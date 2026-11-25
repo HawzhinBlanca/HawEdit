@@ -1355,3 +1355,62 @@ def test_local_ranker_can_only_select_measured_source_excerpts() -> None:
             ),
         )
     ) == ([], 0)
+
+
+def test_multicut_seams_weak_openers_and_cold_open_synthesis() -> None:
+    """Multicut trims weak openers, seam duplicates, dangling tails, and picks a cold open."""
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        synthesize_cold_open_span,
+    )
+
+    toks = [
+        "ئەوەیە",
+        "ئاوایە",
+        "دیارە",
+        "زمانی",
+        "کوردی",
+        "بەردەوام",
+        "پێشکەوتن",
+        "و",
+        "خەڵک",  # skipped between beats
+        "و",
+        "ئێستا",
+        "هەر",
+        "کەس",
+        "ئەپلیکەیشنێکی",
+        "تازە",
+        "دروست",
+        "دەکات",
+        "تۆ",
+    ]
+    words = _make_words(toks, step_ms=420, gap_ms=30)
+    recipe = MultiCutStoryRecipe(
+        story_id="s-seam",
+        hook_title_ckb="ئەپلیکەیشنێکی تازە دروست دەکات",
+        keep_spans=(
+            WordSpan(start_word_idx=0, end_word_idx=7, role="hook"),
+            WordSpan(start_word_idx=9, end_word_idx=17, role="payoff"),
+        ),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="complete",
+        viral_score=0.9,
+    )
+    co = synthesize_cold_open_span(words, recipe)
+    assert co is not None and co.role == "cold_open"
+    assert co.start_word_idx >= 10 and co.end_word_idx <= 16
+    compiled = compile_story_to_assembly_spans(words, recipe)
+    out_toks = [w.w for w in compiled.remapped_words]
+    assert out_toks[0] == "زمانی"
+    assert out_toks[-1] == "دەکات"
+    assert "و و" not in " ".join(out_toks)
+    from hawedit.v8.tiktok_subs import pace_viral_captions
+
+    co_words = _make_words(["دروست", "بۆ", "من"], step_ms=300, gap_ms=10)
+    split_chunks = pace_viral_captions(
+        co_words, duration_ms=co_words[-1].end_ms + 200, hard_breaks_ms=(co_words[0].end_ms,)
+    )
+    assert split_chunks[0].text == "دروست"
+    assert split_chunks[1].text == "بۆ من"

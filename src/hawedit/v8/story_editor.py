@@ -71,6 +71,7 @@ __all__ = [
     "plan_episode_multicut_stories",
     "refine_story_pruning",
     "snap_cut_to_rms_valley",
+    "synthesize_cold_open_span",
     "verify_story_meaning_preservation",
 ]
 
@@ -1820,10 +1821,102 @@ _KURDISH_EMPHATIC_DOUBLES: Final[frozenset[str]] = frozenset(
         "دوو",
     }
 )
+_WEAK_OPENING_TAILS: Final[frozenset[str]] = frozenset(
+    {
+        "ئەوەیە",
+        "ئاوایە",
+        "دیارە",
+        "ئەی",
+        "و",
+        "کە",
+        "جا",
+        "یانی",
+        "ئێ",
+        "ئا",
+        "ئە",
+        "تەبعەن",
+    }
+)
 _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | frozenset(
-    {"و", "بەس", "جا", "هتد", "ئەمانە", "ئەمانەیان"}
+    {
+        "و",
+        "بەس",
+        "جا",
+        "هتد",
+        "ئەمانە",
+        "ئەمانەیان",
+        "تۆ",
+        "من",
+        "ئەو",
+        "ئەم",
+        "ئەوان",
+        "فڵان",
+        "وردە",
+        "بەڵام",
+        "کە",
+        "بۆ",
+        "لە",
+        "بە",
+        "ئەگەر",
+        "ئیتر",
+        "ئەوی",
+    }
 )
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
+
+
+def synthesize_cold_open_span(
+    words: Sequence[Word],
+    recipe: MultiCutStoryRecipe,
+) -> WordSpan | None:
+    """Pick a punchy 1.8-3.5 s climax teaser from a later beat when --cold-open is enabled."""
+    if recipe.cold_open_span is not None or not recipe.keep_spans or not words:
+        return None
+    dropped: set[int] = set()
+    for dr in recipe.drop_ranges:
+        dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+    dropped.update(_detect_spoken_filler_indices(words, recipe.keep_spans))
+    # Prefer later beats so the hook teases what is coming without repeating beat 0.
+    candidates: list[WordSpan] = (
+        list(reversed(recipe.keep_spans[1:]))
+        if len(recipe.keep_spans) > 1
+        else list(recipe.keep_spans)
+    )
+    first_body_start = recipe.keep_spans[0].start_word_idx
+    n_words = len(words)
+    for sp in candidates:
+        surviving = [
+            idx
+            for idx in range(sp.start_word_idx, min(sp.end_word_idx + 1, n_words))
+            if idx not in dropped
+        ]
+        if len(surviving) < 4:
+            continue
+        # For single-beat recipes, sample only the second half to avoid repeating the opening.
+        if len(recipe.keep_spans) == 1:
+            surviving = surviving[len(surviving) // 2 :]
+        for start_pos in range(len(surviving) - 3):
+            s_idx = surviving[start_pos]
+            if s_idx == first_body_start:
+                continue
+            s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if not s_tok or s_tok in _WEAK_OPENING_TAILS:
+                continue
+            for end_pos in range(start_pos + 3, min(len(surviving), start_pos + 11)):
+                e_idx = surviving[end_pos]
+                # Require a contiguous source slice (no dropped holes inside the 2-3.5s cold open).
+                if any(k in dropped for k in range(s_idx, e_idx + 1)):
+                    break
+                dur_ms = words[e_idx].end_ms - words[s_idx].start_ms
+                if dur_ms < 1_800:
+                    continue
+                if dur_ms > 3_500:
+                    break
+                e_tok = words[e_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
+                if not e_tok or e_tok in _DANGLING_ENDING_TAILS:
+                    continue
+                return WordSpan(start_word_idx=s_idx, end_word_idx=e_idx, role="cold_open")
+    return None
 
 
 def _detect_spoken_filler_indices(
@@ -2084,7 +2177,38 @@ def compile_story_to_assembly_spans(
     if not raw_runs:
         raise StoryEditorError(f"Story {recipe.story_id!r} has zero surviving words after drops")
 
-    # Never terminate a reel mid-thought on a dangling Kurdish conjunction/tail.
+    # Trim leading weak continuation fragments from the opening body run.
+    body_start_pos = 1 if raw_runs and raw_runs[0][1] == "cold_open" else 0
+    total_body_words = sum(len(r[0]) for r in raw_runs[body_start_pos:])
+    while total_body_words >= 8 and body_start_pos < len(raw_runs):
+        first_run = raw_runs[body_start_pos][0]
+        head_tok = eff_src_words[first_run[0]].w.strip().strip(_STRIP_PUNCT_FILLER)
+        if head_tok in _WEAK_OPENING_TAILS:
+            first_run.pop(0)
+            dropped_word_count += 1
+            total_body_words -= 1
+            if not first_run:
+                raw_runs.pop(body_start_pos)
+        else:
+            break
+
+    # Drop identical non-emphatic duplicate words created across stitched seams (e.g. 'و و').
+    seam_i = body_start_pos
+    while seam_i + 1 < len(raw_runs):
+        left_run = raw_runs[seam_i][0]
+        right_run = raw_runs[seam_i + 1][0]
+        if left_run and right_run:
+            l_tok = eff_src_words[left_run[-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
+            r_tok = eff_src_words[right_run[0]].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if l_tok and l_tok == r_tok and l_tok not in _KURDISH_EMPHATIC_DOUBLES:
+                left_run.pop()
+                dropped_word_count += 1
+                if not left_run:
+                    raw_runs.pop(seam_i)
+                    continue
+        seam_i += 1
+
+    # Never terminate a reel mid-thought on a dangling Kurdish conjunction/pronoun/tail.
     while raw_runs and len(raw_runs[-1][0]) > 1:
         last_tok = eff_src_words[raw_runs[-1][0][-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
         if last_tok in _DANGLING_ENDING_TAILS:

@@ -51,6 +51,7 @@ from hawedit.v8.story_editor import (
     plan_episode_multicut_stories,
     rank_local_source_spans,
     refine_story_pruning,
+    synthesize_cold_open_span,
     verify_story_meaning_preservation,
 )
 
@@ -1165,6 +1166,12 @@ def compile_v8_episode(
                     model_id=cfg.director_model if story_backend == "local-omni" else None,
                     base_url=cfg.omni_url,
                 )
+                if cfg.cold_open and verified_recipe.cold_open_span is None:
+                    synth_co = synthesize_cold_open_span(words, verified_recipe)
+                    if synth_co is not None:
+                        verified_recipe = dataclasses.replace(
+                            verified_recipe, cold_open_span=synth_co
+                        )
                 compiled = compile_story_to_assembly_spans(
                     words,
                     verified_recipe,

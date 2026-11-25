@@ -782,6 +782,7 @@ class DefaultV8SubtitleRenderer:
         self._y_center_px = y_center_px
         self._hook_y_top_px = 135.0
         self._split_screen_windows_ms: tuple[tuple[int, int], ...] = ()
+        self._hard_breaks_ms: tuple[int, ...] = ()
         self._ffmpeg = ffmpeg
         self._style_preset = style_preset
         self._speaker_bio = speaker_bio
@@ -825,6 +826,9 @@ class DefaultV8SubtitleRenderer:
     def set_split_screen_windows(self, windows_ms: Sequence[tuple[int, int]]) -> None:
         self._split_screen_windows_ms = tuple((int(s), int(e)) for s, e in windows_ms if e > s)
 
+    def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
+        self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
+
     def render_subtitles(
         self,
         *,
@@ -847,7 +851,10 @@ class DefaultV8SubtitleRenderer:
         )
         try:
             chunks = pace_viral_captions(
-                words, duration_ms=clip_duration_ms, power_word_indices=power_indices
+                words,
+                duration_ms=clip_duration_ms,
+                power_word_indices=power_indices,
+                hard_breaks_ms=self._hard_breaks_ms,
             )
             ass_text = build_viral_tiktok_ass(
                 chunks,
@@ -2361,6 +2368,10 @@ def compile_v8_clip(
                 end_card=end_card,
             )
         )
+        if semantic_assembly_spans and isinstance(active_sub, DefaultV8SubtitleRenderer):
+            co_end = sum(sp.duration_ms for sp in semantic_assembly_spans if sp.role == "cold_open")
+            if co_end > 0:
+                active_sub.set_hard_breaks_ms((co_end,))
 
         active_tracker: V8ActiveSpeakerTrackerProtocol | None = (
             speaker_tracker
@@ -2531,7 +2542,10 @@ def compile_v8_clip(
                 enable_web_stock=active_cfg.allow_web_stock,
                 enable_ai_images=(active_cfg.director_backend == "gemini"),
                 verify_with_gemini=(active_cfg.director_backend == "gemini"),
-                verify_with_local_vision=(active_cfg.director_backend == "local-omni"),
+                verify_with_local_vision=(
+                    active_cfg.director_backend == "local-omni"
+                    and active_cfg.local_modality != "text"
+                ),
                 local_vision_url=active_cfg.omni_url,
                 local_vision_model=active_cfg.director_model,
                 ffmpeg=active_cfg.ffmpeg,

@@ -168,6 +168,7 @@ def chunk_viral_kurdish_words(
     max_short_3_chars: int = DEFAULT_MAX_SHORT_3_CHARS,
     long_word_chars: int = DEFAULT_LONG_WORD_CHARS,
     pause_split_ms: int = DEFAULT_PAUSE_SPLIT_MS,
+    hard_breaks_ms: Sequence[int] = (),
 ) -> tuple[ViralCaptionChunk, ...]:
     """Chunk ASR words into 1–2 (max 3 short ``<= 14`` char) viral TikTok Kurdish beats."""
     if max_short_3_chars < 3:
@@ -207,12 +208,16 @@ def chunk_viral_kurdish_words(
     def is_solo(pos: int) -> bool:
         return items[pos].is_power_word or len(_clean(items[pos].text)) >= long_word_chars
 
+    def _crosses_break(end_ms: int, start_ms: int) -> bool:
+        return any(end_ms <= br + 40 and start_ms >= br - 40 for br in hard_breaks_ms)
+
     def can_pair(a: int, b: int) -> bool:
         return (
             b < n
             and not is_solo(a)
             and not is_solo(b)
             and not _ends_sentence(items[a].text)
+            and not _crosses_break(items[a].end_ms, items[b].start_ms)
             and (items[b].start_ms - items[a].end_ms) <= pause_split_ms
         )
 
@@ -270,21 +275,28 @@ def pace_viral_captions(
     *,
     duration_ms: int,
     power_word_indices: AbstractSet[int] = frozenset(),
+    hard_breaks_ms: Sequence[int] = (),
 ) -> tuple[ViralCaptionChunk, ...]:
     """Give short caption phrases more reading time while their word highlight stays aligned."""
-    groups = chunk_viral_kurdish_words(words, power_word_indices=power_word_indices)
+    groups = chunk_viral_kurdish_words(
+        words, power_word_indices=power_word_indices, hard_breaks_ms=hard_breaks_ms
+    )
     target_ms = 650
     merged: list[ViralCaptionChunk] = []
     for chunk in groups:
         if merged:
             prior = merged[-1]
             combined = prior.words + chunk.words
+            crosses_hard = any(
+                prior.end_ms <= br + 40 and chunk.start_ms >= br - 40 for br in hard_breaks_ms
+            )
             if (
                 min(prior.end_ms - prior.start_ms, chunk.end_ms - chunk.start_ms) < target_ms
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 28
                 and chunk.start_ms - prior.end_ms <= 140
                 and chunk.end_ms - prior.start_ms <= 1450
+                and not crosses_hard
                 and not _ends_sentence(prior.words[-1].text)
             ):
                 merged[-1] = replace(
@@ -2293,8 +2305,8 @@ def build_viral_tiktok_ass(
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{font_name},{font_size},{white},{active_bgr},{outline},&H80000000,"
         f"-1,0,0,0,100,100,0,0,1,6.0,2.5,2,80,80,{margin_v},{ASS_ENCODING_AUTO}",
-        f"Style: HookTitle,{font_name},56,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
-        f"-1,0,0,0,100,100,0,0,3,14.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
+        f"Style: HookTitle,{font_name},72,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
+        f"-1,0,0,0,100,100,0,0,3,16.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
         f"Style: InterruptTop,{font_name},48,{white},{int_top_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,8,70,70,175,{ASS_ENCODING_AUTO}",
         f"Style: InterruptChest,{font_name},48,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
@@ -2302,8 +2314,8 @@ def build_viral_tiktok_ass(
     ]
     if norm_bio is not None:
         lines.append(
-            f"Style: SpeakerBio,{font_name},40,{white},{active_bgr},&H2018120E,&H2018120E,"
-            f"-1,0,0,0,100,100,0,0,3,14.0,0.0,3,90,136,240,{ASS_ENCODING_AUTO}"
+            f"Style: SpeakerBio,{font_name},54,{white},{active_bgr},&H2018120E,&H2018120E,"
+            f"-1,0,0,0,100,100,0,0,3,16.0,0.0,3,90,136,240,{ASS_ENCODING_AUTO}"
         )
     if norm_end_card is not None:
         lines.append(
@@ -2361,7 +2373,7 @@ def build_viral_tiktok_ass(
             b_name, b_role = norm_bio
             bio_parts = [f"{RTL_MARK}{_esc_ass(b_name)}"]
             if b_role is not None:
-                bio_parts.append(rf"{{\fs30\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
+                bio_parts.append(rf"{{\fs40\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
             bio_anim = (
                 r"{\fscx88\fscy88\t(0,80,\fscx103\fscy103)\t(80,160,\fscx100\fscy100)\fad(60,260)}"
             )
