@@ -37,7 +37,6 @@ from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import open_without_redirects
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
-from hawedit.silence import KURDISH_FILLER_TOKENS
 from hawedit.transcripts import Word
 from hawedit.v8.director import (
     DEFAULT_GEMINI_DIRECTOR_MODEL,
@@ -309,19 +308,20 @@ STORY_REFINER_SYSTEM_PROMPT: Final[str] = (
     "You receive ONE candidate multi-cut viral story (~120-220 words with exact original word "
     "indices `idx:word`). Your laser-focused job is surgical word-level polish WITHOUT changing "
     "the speaker's true meaning or breaking Sorani grammar:\n"
-    "1. STUMBLES & FALSE STARTS (`kind: 'stumble'`): Catch every verbal restart or duplicate "
-    "slip (e.g. `ئەم پۆست پۆدکاستە` -> drop `پۆست`; `لە لە ساڵی` -> drop first `لە`; "
-    "`40 پەنجا زیاتر ساڵ ئێ پەنجا ساڵ` -> drop the stumble and keep the clean statement).\n"
+    "1. STUMBLES & FALSE STARTS (`kind: 'stumble'`): Catch verbal restarts, partial-word slips, "
+    "or repeated phrases (e.g. `ئەم پۆست پۆدکاستە` -> drop `پۆست`; `لەسەر سەر` -> drop `سەر`; "
+    "`پێ پێشکەشی` -> drop `پێ`; `بە دوو بە تایبەتی` -> drop `بە دوو`; "
+    "`زۆر زۆر شتی بینیوە زۆر زۆر کەم شتی بینیوە` -> drop the false start, keep the correction).\n"
     "2. KURDISH FILLER CRUTCHES (`kind: 'filler'`): Catch every `یانی`, `یەعنی`, `ئێ`, `ئا`, "
-    "`وەڵا`, `وەڵڵا`, `ئەها`, `نازانم چی`, `و نازانم چی`, `بە هەر حاڵ`, `وەکو وتم`.\n"
-    "3. DILUTING HEDGES (`kind: 'redundant_clause'`): Drop brief rambling filler clauses that "
-    "repeat what was just said or add zero factual/emotional value.\n"
+    "`ئام`, `ئێم`, `م`, `ها`, `عەفو`, `وەڵا`, `وەڵڵا`, `ئەها`, `مەسەلەن`, `نازانم چی`, "
+    "`و نازانم چی`, `بە هەر حاڵ`, `وەکو وتم`, `وەکو چۆن دەڵێی`, `ئەگەر سەیرکەی`.\n"
+    "3. DILUTING HEDGES (`kind: 'redundant_clause'`): Drop brief rambling filler clauses or "
+    "duplicated restatements that repeat what was just said and add zero factual/emotional value.\n"
     "4. STRICT MEANING GUARD: NEVER drop negations (`نە`, `نا`, `نییە`, `نەبوو`, `قەت`, `هیچ`), "
     "numbers, names, or grammatical connectors needed for fluent Sorani speech.\n"
-    "5. COLD-OPEN CLIMAX TEASER (`cold_open_start_word_idx`, `cold_open_end_word_idx`): If a "
-    "dramatic 2.0-3.8 s punchline or shocking statement appears later in the story (not at the "
-    "very first word), return its exact `start_word_idx` and `end_word_idx` so it plays at t=0 as "
-    "a cold-open hook teaser; otherwise return `-1` for both.\n"
+    "5. COLD-OPEN CLIMAX TEASER (`cold_open_start_word_idx`, `cold_open_end_word_idx`): For "
+    "`shortlist-*` clips always return `-1` for both. Otherwise, if a complete dramatic 2.0-3.8 s "
+    "punchline appears later in the story, return its exact indices; else return `-1` for both.\n"
     "6. VISUAL CUES (`visual_cues`): Keep or upgrade 2-4 concrete visual cues (`broll_fullscreen` "
     "aligned near major cuts, `broll_pip` on vivid objects, `stat_card` on numbers/years).\n"
     "Return ONLY valid JSON matching the schema."
@@ -1538,7 +1538,8 @@ def refine_story_pruning(
     co_s = payload.get("cold_open_start_word_idx")
     co_e = payload.get("cold_open_end_word_idx")
     if (
-        type(co_s) is int
+        not recipe.story_id.startswith("shortlist-")
+        and type(co_s) is int
         and type(co_e) is int
         and 0 <= co_s <= co_e < n_words
         and co_s in kept_set
@@ -1723,7 +1724,18 @@ _AUTO_PRUNE_FILLER_SINGLES: Final[frozenset[str]] = frozenset(
         "یەعنى",
         "ئێ",
         "ئا",
+        "ئە",
+        "ئام",
+        "ئێم",
+        "ئمم",
+        "ئوو",
+        "ها",
+        "م",
         "ئەها",
+        "ئاها",
+        "عەفو",
+        "خە",
+        "مەسەلەن",
         "وەڵا",
         "وەڵڵا",
         "بەوەڵا",
@@ -1738,6 +1750,44 @@ _AUTO_PRUNE_FILLER_PHRASES: Final[tuple[tuple[str, ...], ...]] = (
     ("نازانم", "بەخوا"),
     ("بەخوا", "نازانم"),
     ("بە", "هەر", "حاڵ"),
+    ("وەکو", "چۆن", "دەڵێی"),
+    ("وەک", "چۆن", "دەڵێی"),
+    ("وەکو", "وتم"),
+    ("وەک", "وتم"),
+    ("ئەگەر", "سەیرکەی"),
+)
+# Function words that legitimately precede/follow longer words sharing a prefix/suffix
+# (e.g. 'بە بەردەوامی', 'لە لەندەن', 'بۆ بۆچوون') and must not be pruned as partial stumbles.
+_NON_STUMBLE_FUNC_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "بە",
+        "لە",
+        "بۆ",
+        "کە",
+        "و",
+        "یا",
+        "یان",
+        "تا",
+        "تۆ",
+        "من",
+        "ئەو",
+        "ئەم",
+        "لەو",
+        "لەم",
+        "بەو",
+        "بەم",
+        "چ",
+        "چی",
+        "هەر",
+        "هیچ",
+        "بێ",
+        "دە",
+        "ئە",
+        "نا",
+        "نە",
+        "لەسەر",
+        "ناو",
+    }
 )
 # Legitimate Kurdish emphatic reduplications (NEVER prune as stumbles, D-397).
 _KURDISH_EMPHATIC_DOUBLES: Final[frozenset[str]] = frozenset(
@@ -1760,14 +1810,14 @@ _KURDISH_EMPHATIC_DOUBLES: Final[frozenset[str]] = frozenset(
 _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | frozenset(
     {"و", "بەس", "جا", "هتد", "ئەمانە", "ئەمانەیان"}
 )
-_STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()[]"
+_STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
 
 
 def _detect_spoken_filler_indices(
     words: Sequence[Word],
     keep_spans: Sequence[WordSpan],
 ) -> set[int]:
-    """Identify pure Kurdish verbal crutches & non-emphatic adjacent word stumbles."""
+    """Identify pure Kurdish verbal crutches & non-emphatic spoken stumbles/restarts."""
     found: set[int] = set()
     for sp in keep_spans:
         s_idx, e_idx = sp.start_word_idx, sp.end_word_idx
@@ -1791,17 +1841,51 @@ def _detect_spoken_filler_indices(
             if matched_phrase:
                 continue
             tok = words[i].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if tok in _AUTO_PRUNE_FILLER_SINGLES and tok in KURDISH_FILLER_TOKENS:
+            if tok in _AUTO_PRUNE_FILLER_SINGLES:
                 found.add(i)
-            elif (
-                i + 1 <= e_idx
-                and tok
-                and tok not in _KURDISH_EMPHATIC_DOUBLES
-                and tok == words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
-                and (words[i + 1].start_ms - words[i].end_ms) <= 350
-            ):
-                # Drop first token of immediate non-emphatic spoken stumble (e.g. 'ئەوە ئەوە').
-                found.add(i)
+                i += 1
+                continue
+            # Immediate 2-word spoken restart (e.g. 'ئەگەر تۆ ئەگەر تۆ').
+            if i + 3 <= e_idx:
+                t0 = tok
+                t1 = words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                t2 = words[i + 2].w.strip().strip(_STRIP_PUNCT_FILLER)
+                t3 = words[i + 3].w.strip().strip(_STRIP_PUNCT_FILLER)
+                if (
+                    t0
+                    and t1
+                    and t0 == t2
+                    and t1 == t3
+                    and (words[i + 2].start_ms - words[i + 1].end_ms) <= 400
+                ):
+                    found.update((i, i + 1))
+                    i += 2
+                    continue
+            if i + 1 <= e_idx and tok and (words[i + 1].start_ms - words[i].end_ms) <= 350:
+                nxt = words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                if nxt and tok not in _KURDISH_EMPHATIC_DOUBLES and tok == nxt:
+                    # Drop first token of immediate non-emphatic repeat (e.g. 'ئەوە ئەوە').
+                    found.add(i)
+                elif (
+                    nxt
+                    and len(tok) >= 2
+                    and tok not in _NON_STUMBLE_FUNC_WORDS
+                    and nxt.startswith(tok)
+                    and len(nxt) >= len(tok) + 2
+                ):
+                    # Prefix false-start stumble (e.g. 'پێ پێشکەشی' -> keep 'پێشکەشی').
+                    found.add(i)
+                elif (
+                    nxt
+                    and len(nxt) >= 2
+                    and nxt not in _NON_STUMBLE_FUNC_WORDS
+                    and tok.endswith(nxt)
+                    and len(tok) >= len(nxt) + 2
+                ):
+                    # Suffix repeat stumble (e.g. 'لەسەر سەر' -> keep 'لەسەر').
+                    found.add(i + 1)
+                    i += 2
+                    continue
             i += 1
     return found
 
@@ -1878,7 +1962,7 @@ def compile_story_to_assembly_spans(
     voice_clearance_ms: int = 25,
     source_duration_ms: int | None = None,
     auto_prune_fillers: bool = True,
-    max_internal_pause_ms: int = 380,
+    max_internal_pause_ms: int = 500,
     target_pause_ms: int = 120,
 ) -> CompiledStoryTimeline:
     """Compile a verified ``MultiCutStoryRecipe`` into exact prosody-snapped ``AssemblySpan``s."""
@@ -2016,9 +2100,15 @@ def compile_story_to_assembly_spans(
         else:
             prev_end = eff_src_words[first_idx - 1].end_ms if first_idx > 0 else 0
             gap_before = max(0, first_w.start_ms - prev_end)
-            lead = min(half_pause_pad, gap_before // 2) if gap_before > 0 else 0
-            raw_in = max(0, first_w.start_ms - lead)
-            min_in = max(prev_end, first_w.start_ms - min(half_pause_pad, gap_before))
+            if first_idx - 1 in dropped:
+                # Keep tight clearance away from excised fillers so 'uh/umm' never bleeds back in.
+                lead = min(15, gap_before // 3) if gap_before > 0 else 0
+                raw_in = max(0, first_w.start_ms - lead)
+                min_in = max(prev_end + min(25, gap_before // 2), first_w.start_ms - lead)
+            else:
+                lead = min(half_pause_pad, gap_before // 2) if gap_before > 0 else 0
+                raw_in = max(0, first_w.start_ms - lead)
+                min_in = max(prev_end, first_w.start_ms - min(half_pause_pad, gap_before))
             max_in = first_w.start_ms
 
         if run_pos == len(raw_runs) - 1:
@@ -2032,10 +2122,21 @@ def compile_story_to_assembly_spans(
                 else max_source_ms
             )
             gap_after = max(0, next_start - last_w.end_ms)
-            tail = min(half_pause_pad, gap_after // 2) if gap_after > 0 else 0
-            raw_out = min(max_source_ms, last_w.end_ms + tail)
+            if last_idx + 1 in dropped:
+                tail = min(15, gap_after // 3) if gap_after > 0 else 0
+                raw_out = min(max_source_ms, last_w.end_ms + tail)
+                max_out = min(
+                    max_source_ms,
+                    max(last_w.end_ms, next_start - min(25, gap_after // 2)),
+                    last_w.end_ms + tail,
+                )
+            else:
+                tail = min(half_pause_pad, gap_after // 2) if gap_after > 0 else 0
+                raw_out = min(max_source_ms, last_w.end_ms + tail)
+                max_out = min(
+                    max_source_ms, next_start, last_w.end_ms + min(half_pause_pad, gap_after)
+                )
             min_out = last_w.end_ms
-            max_out = min(max_source_ms, next_start, last_w.end_ms + min(half_pause_pad, gap_after))
 
         if pcm is not None:
             samples, sr = pcm

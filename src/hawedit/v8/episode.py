@@ -717,19 +717,65 @@ _TRAILING_CLIFFHANGER_CKB: Final[frozenset[str]] = frozenset(
     }
 )
 _CLAUSE_STARTERS_CKB: Final[frozenset[str]] = frozenset({"بەڵام", "بەس", "چونکە"})
+_NEEDS_PRIOR_SUBJECT_CKB: Final[frozenset[str]] = frozenset({"ئەم", "ئەو", "ئەمە", "ئەوە"})
+_QUOTE_INTRODUCERS_CKB: Final[frozenset[str]] = frozenset(
+    {"ئەڵێی", "دەڵێی", "ئەڵێ", "دەڵێ", "وتی", "گوتی"}
+)
+_SUBJECT_BOUNDARY_STOPS_CKB: Final[frozenset[str]] = frozenset(
+    {"ئێ", "ئا", "ئەها", "وەڵا", "وەڵڵا", "بۆنمە", "ڕاستی", "بەڕاستی"}
+)
 
 
 def _trim_opening_filler(
-    words: Sequence[Word], start: int, end: int, *, min_duration_ms: int
+    words: Sequence[Word],
+    start: int,
+    end: int,
+    *,
+    min_duration_ms: int,
+    max_duration_ms: int | None = None,
 ) -> tuple[int, int]:
-    """Trim opening filler and trailing cliffhangers while keeping min duration."""
+    """Trim opening filler, recover cut-off subjects, and trim trailing cliffhangers."""
+    punct = "،,؛;:؟?!.\"'«»…"
     cur = start
     limit = min(end - 14, start + 15)
-    while cur < limit and words[cur].w.strip("،,؛;:؟?!.\"'«»…") in _OPENING_FILLER_CKB:
+    while cur < limit and words[cur].w.strip(punct) in _OPENING_FILLER_CKB:
         nxt = cur + 1
         if words[end].end_ms - words[nxt].start_ms < min_duration_ms:
             break
         cur = nxt
+
+    # If the clip opens on an unresolved demonstrative ('ئەم ئەنجامە'), an indefinite predicate
+    # noun ('بینەرێکە'), or right after a speech introducer ('پێی ئەڵێی'), step back to include
+    # the subject clause so viewers know who/what the speaker is talking about.
+    first_tok = words[cur].w.strip(punct)
+    prev_tok = words[cur - 1].w.strip(punct) if cur > 0 else ""
+    if cur > 0 and (
+        first_tok in _NEEDS_PRIOR_SUBJECT_CKB
+        or first_tok.endswith("ێکە")
+        or prev_tok in _QUOTE_INTRODUCERS_CKB
+    ):
+        back_limit = max(0, cur - 12)
+        recovered = cur
+        probe = cur - 1
+        while probe >= back_limit:
+            gap_ms = words[probe + 1].start_ms - words[probe].end_ms
+            tok = words[probe].w.strip(punct)
+            if (
+                max_duration_ms is not None
+                and words[end].end_ms - words[probe].start_ms > max_duration_ms
+            ):
+                break
+            if probe < cur - 1 and gap_ms >= 900:
+                break
+            if words[probe].w.rstrip("\"'»").endswith((".", "!", "?", "؟", "۔")):
+                break
+            if tok in _SUBJECT_BOUNDARY_STOPS_CKB:
+                break
+            recovered = probe
+            probe -= 1
+        while recovered < cur and words[recovered].w.strip(punct) in _OPENING_FILLER_CKB:
+            recovered += 1
+        cur = recovered
 
     tail = end
     # If the clip ends on an unclosed trailing token, back up past a dangling conjunction
@@ -783,6 +829,7 @@ def _rank_local_episode(
             positions[id(discovery_sentences[indices[0]].words[0])],
             positions[id(discovery_sentences[indices[-1]].words[-1])],
             min_duration_ms=cfg.min_duration_ms,
+            max_duration_ms=cfg.max_duration_ms,
         )
         for indices, _, _ in arcs
     ]

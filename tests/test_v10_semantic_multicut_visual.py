@@ -1251,6 +1251,70 @@ def test_local_ranker_can_only_select_measured_source_excerpts() -> None:
     assert s_start == 0
     assert short_cliff[s_end].w == "کرووە"
 
+    # Subjectless/demonstrative openings recover their prior subject clause cleanly.
+    subj_words = _make_words(
+        [
+            "ڕاستی",
+            "ئێ",
+            "بینەری",
+            "ئێمە",
+            "لە",
+            "هەموو",
+            "چین",
+            "و",
+            "توێژەکان",
+            "بینەرێکە",
+            "مەغدوورە",
+            *[w.w for w in filler_words[4:]],
+        ],
+        step_ms=600,
+        gap_ms=40,
+    )
+    r_start, _ = _trim_opening_filler(
+        subj_words, 9, len(subj_words) - 1, min_duration_ms=10_000, max_duration_ms=68_000
+    )
+    assert subj_words[r_start].w == "بینەری"
+
+    # Deterministic filler + prefix/suffix stumble detector catches real Sorani slips
+    # while preserving emphatic 'زۆر زۆر' and function-word pairs like 'بە بەردەوامی'.
+    from hawedit.v8.story_editor import WordSpan, _detect_spoken_filler_indices
+
+    stumble_words = _make_words(
+        [
+            "خەڵکی",
+            "لەسەر",
+            "سەر",
+            "زمانی",
+            "کوردی",
+            "م",
+            "بە",
+            "بەردەوامی",
+            "زۆر",
+            "زۆر",
+            "پێ",
+            "پێشکەشی",
+            "دەکەن",
+        ],
+        step_ms=300,
+        gap_ms=40,
+    )
+    dropped = _detect_spoken_filler_indices(
+        stumble_words, (WordSpan(0, len(stumble_words) - 1, "setup"),)
+    )
+    kept_tokens = [w.w for i, w in enumerate(stumble_words) if i not in dropped]
+    assert kept_tokens == [
+        "خەڵکی",
+        "لەسەر",
+        "زمانی",
+        "کوردی",
+        "بە",
+        "بەردەوامی",
+        "زۆر",
+        "زۆر",
+        "پێشکەشی",
+        "دەکەن",
+    ]
+
     # Late-episode assembled spans use fast -ss/-t input seeking with shifted trim bounds.
     from hawedit.assembly import assembly_seek_args
     from hawedit.sentences import Sentence
