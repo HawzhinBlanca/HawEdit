@@ -47,6 +47,7 @@ from hawedit.v8.director import (
     OMNI_URL_ENV,
     _openai_strict_schema,
     _strip_json_wrappers,
+    select_local_chat_model,
 )
 
 __all__ = [
@@ -567,13 +568,26 @@ def _resolve_gemini_key(explicit: str | None) -> str:
     return key
 
 
-def _resolve_local_model(base_url: str, explicit_model: str | None, transport: Transport) -> str:
+_LOCAL_MODEL_CACHE: dict[str, str] = {}
+
+
+def _resolve_local_model(
+    base_url: str,
+    explicit_model: str | None,
+    transport: Transport,
+    *,
+    use_cache: bool = False,
+) -> str:
     if explicit_model and explicit_model.strip():
         return explicit_model.strip()
     env_m = os.environ.get(OMNI_MODEL_ENV, "").strip()
     if env_m:
         return env_m
-    status, body = transport(f"{base_url.rstrip('/')}/models", None, {})
+    norm_base = base_url.rstrip("/")
+    if use_cache and norm_base in _LOCAL_MODEL_CACHE:
+        return _LOCAL_MODEL_CACHE[norm_base]
+    endpoint = f"{norm_base}/models"
+    status, body = transport(endpoint, None, {})
     if status != 200:
         raise StoryEditorError(
             f"Local LLM server at {base_url} unavailable for Story Architect (HTTP {status}): "
@@ -581,16 +595,13 @@ def _resolve_local_model(base_url: str, explicit_model: str | None, transport: T
         )
     try:
         data = json.loads(body)
-        models = data.get("data", []) if isinstance(data, Mapping) else []
-        for entry in models:
-            if not isinstance(entry, Mapping):
-                continue
-            mid = str(entry.get("id", "")).strip()
-            if mid and "embed" not in mid.lower():
-                return mid
+        models = data.get("data") if isinstance(data, Mapping) else None
+        selected = select_local_chat_model(models, endpoint=endpoint)
     except ValueError as exc:
-        raise StoryEditorError(f"Malformed /models response from {base_url}: {exc}") from exc
-    raise StoryEditorError(f"No non-embedding chat model loaded on local LLM server {base_url}")
+        raise StoryEditorError(str(exc)) from exc
+    if use_cache:
+        _LOCAL_MODEL_CACHE[norm_base] = selected
+    return selected
 
 
 def _call_structured_llm(
@@ -641,7 +652,9 @@ def _call_structured_llm(
             else os.environ.get(OMNI_URL_ENV, DEFAULT_OMNI_URL).strip() or DEFAULT_OMNI_URL
         ).rstrip("/")
         tx = transport or _make_story_transport(DEFAULT_OMNI_TIMEOUT_S)
-        resolved_model = _resolve_local_model(resolved_url, model_id, tx)
+        resolved_model = _resolve_local_model(
+            resolved_url, model_id, tx, use_cache=transport is None
+        )
         payload = json.dumps(
             {
                 "model": resolved_model,
@@ -1818,6 +1831,8 @@ def _detect_spoken_filler_indices(
     keep_spans: Sequence[WordSpan],
 ) -> set[int]:
     """Identify pure Kurdish verbal crutches & non-emphatic spoken stumbles/restarts."""
+    # shortcut: text-only pruning misses voiced 'umm/uh' omitted by OmniASR CTC; use
+    # --director gemini or add an acoustic disfluency detector when local-only audio requires it.
     found: set[int] = set()
     for sp in keep_spans:
         s_idx, e_idx = sp.start_word_idx, sp.end_word_idx

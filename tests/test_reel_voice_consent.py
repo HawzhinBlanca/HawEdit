@@ -100,3 +100,75 @@ def test_dub_atempo_chain_and_crlf_srt_validation(
     with pytest.raises(RuntimeError, match="worker-reached"):
         dub_reel(movie, srt, "en", worker=tmp_path / "py", weights=tmp_path / "w")
     assert captured == [["First line", "Second line"]]
+
+
+def test_voice_worker_selects_freest_gpu_and_writes_pcm_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import sys
+    import types
+    import wave
+    from typing import Any
+
+    import numpy as np
+
+    from hawedit.v8 import voice_worker
+
+    chosen_devices: list[str] = []
+
+    class FakeTensor:
+        def detach(self) -> "FakeTensor":
+            return self
+
+        def cpu(self) -> "FakeTensor":
+            return self
+
+        def numpy(self) -> np.ndarray[Any, Any]:
+            return np.zeros(240, dtype=np.float32)
+
+    class FakeModel:
+        sr = 24000
+
+        def generate(self, phrase: str, **_: object) -> FakeTensor:
+            assert phrase == "Hello"
+            return FakeTensor()
+
+    class FakeEngine:
+        @staticmethod
+        def from_local(weights: Path, device: str) -> FakeModel:
+            chosen_devices.append(device)
+            return FakeModel()
+
+    fake_cuda = types.SimpleNamespace(
+        is_available=lambda: True,
+        device_count=lambda: 2,
+        mem_get_info=lambda i: (1_000, 24_000) if i == 0 else (18_000, 24_000),
+    )
+    fake_torch = types.SimpleNamespace(cuda=fake_cuda, set_num_threads=lambda _n: None)
+    fake_chatter = types.SimpleNamespace(ChatterboxMultilingualTTS=FakeEngine)
+
+    def fake_import(name: str) -> object:
+        if name == "torch":
+            return fake_torch
+        if name == "chatterbox.mtl_tts":
+            return fake_chatter
+        raise ImportError(name)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    monkeypatch.setattr(sys, "addaudithook", lambda _fn: None)
+
+    req = tmp_path / "speech.json"
+    req.write_text(
+        json.dumps(
+            {"phrases": ["Hello"], "weights": str(tmp_path), "language": "en", "reference": None}
+        ),
+        encoding="utf-8",
+    )
+    voice_worker.main(req)
+    assert chosen_devices == ["cuda:1"]
+    cue_wav = tmp_path / "cue-0.wav"
+    assert cue_wav.is_file()
+    with wave.open(str(cue_wav), "rb") as wf:
+        assert wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 24000
+        assert wf.getnframes() == 240

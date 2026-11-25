@@ -11,6 +11,7 @@ import json
 import re
 import secrets
 import shutil
+import socket
 import sqlite3
 import ssl
 import tempfile
@@ -26,6 +27,59 @@ from hawedit.delivery import ms_to_srt_time, parse_srt_times
 from hawedit.studio_artifacts import UnsatisfiableRange, byte_range
 from hawedit.studio_private import PrivateDirectory
 from hawedit.v8.blind_review import _CRITERIA
+
+_MAX_REVIEW_MEDIA_BYTES = 512 * 1024 * 1024
+_MAX_REVIEW_TEXT_BYTES = 2 * 1024 * 1024
+_TLS_HANDSHAKE_TIMEOUT_S = 15.0
+
+
+def _read_bounded_zip_member(archive: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
+    info = archive.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"Review asset {name!r} exceeds size limit ({info.file_size} bytes)")
+    data = archive.read(info)
+    if len(data) > max_bytes:
+        raise ValueError(f"Review asset {name!r} exceeds size limit ({len(data)} bytes)")
+    return data
+
+
+def _extract_bounded_zip_member(
+    archive: zipfile.ZipFile, name: str, dest: Path, max_bytes: int
+) -> None:
+    info = archive.getinfo(name)
+    if info.file_size > max_bytes:
+        raise ValueError(f"Review asset {name!r} exceeds size limit ({info.file_size} bytes)")
+    written = 0
+    with archive.open(info) as source, dest.open("wb") as out:
+        while chunk := source.read(1024 * 1024):
+            written += len(chunk)
+            if written > max_bytes:
+                raise ValueError(f"Review asset {name!r} exceeds size limit")
+            out.write(chunk)
+
+
+class _ReviewHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that runs per-client TLS handshakes inside worker threads."""
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        *,
+        tls_context: ssl.SSLContext | None = None,
+    ) -> None:
+        self._tls_context = tls_context
+        super().__init__(server_address, handler_cls)
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        if self._tls_context is not None and isinstance(request, socket.socket):
+            try:
+                request.settimeout(_TLS_HANDSHAKE_TIMEOUT_S)
+                request = self._tls_context.wrap_socket(request, server_side=True)
+            except (ssl.SSLError, OSError):
+                self.shutdown_request(request)
+                return
+        super().process_request_thread(request, client_address)
 
 
 class ReviewStore:
@@ -136,27 +190,37 @@ def load_release_candidates(episode: Path, snapshot: Path) -> dict[str, ReviewCl
             key = hashlib.file_digest(stream, "sha256").hexdigest()
         video = snapshot / (key + ".mp4")
         with zipfile.ZipFile(package) as archive:
-            with archive.open("reel.mp4") as source, video.open("wb") as dest:
-                shutil.copyfileobj(source, dest)
-            post = archive.read("post.txt").decode("utf-8")
+            _extract_bounded_zip_member(archive, "reel.mp4", video, _MAX_REVIEW_MEDIA_BYTES)
+            post = _read_bounded_zip_member(archive, "post.txt", _MAX_REVIEW_TEXT_BYTES).decode(
+                "utf-8"
+            )
+            names = set(archive.namelist())
             dubs = {}
             tracks = {}
             for lang in ("ar", "en"):
                 dub = f"reel.{lang}.dub.mp4"
                 caption = f"captions.{lang}.draft.srt"
-                if dub in archive.namelist():
+                if dub in names:
                     target = snapshot / f"{key}.{lang}.mp4"
-                    with archive.open(dub) as source, target.open("wb") as dest:
-                        shutil.copyfileobj(source, dest)
+                    _extract_bounded_zip_member(archive, dub, target, _MAX_REVIEW_MEDIA_BYTES)
                     dubs[lang] = target
-                if caption in archive.namelist():
-                    raw = "\n".join(archive.read(caption).decode("utf-8-sig").splitlines()).strip()
-                    blocks = re.split(r"\n[ \t]*\n+", raw)
+                if caption in names:
+                    raw = "\n".join(
+                        _read_bounded_zip_member(archive, caption, _MAX_REVIEW_TEXT_BYTES)
+                        .decode("utf-8-sig")
+                        .splitlines()
+                    ).strip()
+                    blocks = re.split(r"\n[ \t]*\n+", raw) if raw else []
+                    times = parse_srt_times(raw)
+                    if len(times) != len(blocks):
+                        raise ValueError(f"Malformed subtitle cues in {clip_id} ({caption})")
                     cues = ["WEBVTT"]
-                    for (a, b), lines in zip(parse_srt_times(raw), blocks, strict=True):
+                    for (a, b), lines in zip(times, blocks, strict=True):
                         timing = (ms_to_srt_time(a) + " --> " + ms_to_srt_time(b)).replace(",", ".")
                         cues.append(timing + "\n" + html.escape("\n".join(lines.splitlines()[2:])))
                     tracks[lang] = ("\n\n".join(cues) + "\n").encode()
+        if key in clips:
+            raise ValueError(f"Duplicate review package digest for {clip_id}")
         clips[key] = ReviewClip(video, package, post, dubs, tracks)
     if not clips:
         raise ValueError("No accepted social handoff packages")
@@ -389,9 +453,9 @@ def team_cli(argv: list[str]) -> int:
         tls.load_cert_chain(args.tls_cert, args.tls_key)
     with tempfile.TemporaryDirectory(dir=store.private.path) as tmp:
         clips = load_release_candidates(args.episode, Path(tmp))
-        with ThreadingHTTPServer((str(address), args.port), review_handler(store, clips)) as server:
-            if tls is not None:
-                server.socket = tls.wrap_socket(server.socket, server_side=True)
+        with _ReviewHTTPServer(
+            (str(address), args.port), review_handler(store, clips), tls_context=tls
+        ) as server:
             scheme = "https" if tls else "http"
             print(f"Team review listening on {scheme}://{address}:{server.server_port}", flush=True)
             server.serve_forever()

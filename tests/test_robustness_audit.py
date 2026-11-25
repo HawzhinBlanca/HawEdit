@@ -433,3 +433,74 @@ def test_quality_report_cannot_claim_unperformed_checks() -> None:
     d = report.to_dict()
     assert not d["framing_pass"]
     assert len(d["defect_messages"]) > 0
+
+
+def test_http_repurpose_queue_cap_and_etag_lru(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP repurpose rejects overflow with 409 studio_busy and V8 ETag cache evicts LRU."""
+    import json
+    from collections import OrderedDict
+
+    import hawedit.web as web
+    from hawedit.studio_uploads import UploadStore
+
+    jm = JobManager(jobs_dir=tmp_path / "jobs")
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"fake-video")
+    j1 = jm.submit_job(str(src), client_token="client-token-0001", start_worker=False)
+    j2 = jm.submit_job(str(src), client_token="client-token-0002", start_worker=False)
+    assert jm.active_queue_depth() == 2
+    assert jm.active_queue_depth(client_token="client-token-0001") == 0
+
+    monkeypatch.setattr(web, "JOB_MANAGER", jm)
+    store = UploadStore(tmp_path / "uploads")
+    monkeypatch.setattr(store, "source", lambda _sid: src)
+    monkeypatch.setattr(web, "_upload_store", lambda: store)
+    payload = json.dumps(
+        {
+            "schema": 1,
+            "engine": "v8",
+            "source_id": "a" * 32,
+            "client_token": "client-token-0003",
+        }
+    ).encode()
+    req = (
+        "POST /api/repurpose HTTP/1.1\r\n"
+        "Host: localhost:8080\r\n"
+        "Origin: http://localhost:8080\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n\r\n"
+    ).encode() + payload
+    status, _, body = _handle_request(req)
+    assert status == 409
+    assert json.loads(body)["code"] == "studio_busy"
+    assert j1["job_id"] != j2["job_id"]
+
+    assert isinstance(web._V8_ETAG_CACHE, OrderedDict)
+    monkeypatch.setattr(web, "_V8_ETAG_CACHE", OrderedDict())
+    monkeypatch.setattr(web, "_V8_ETAG_CACHE_MAX", 2)
+    jobs_dir2 = tmp_path / "jobs2"
+    job_id = "v8-etag-job"
+    run_root = jobs_dir2 / job_id
+    run_root.mkdir(parents=True)
+    files = []
+    for idx in range(3):
+        p = run_root / f"reel-{idx}.v8.mp4"
+        p.write_bytes(f"mp4-payload-{idx}".encode())
+        files.append(p)
+    monkeypatch.setattr(web, "JOB_MANAGER", JobManager(jobs_dir=jobs_dir2))
+    for name in ("reel-0.v8.mp4", "reel-1.v8.mp4", "reel-0.v8.mp4", "reel-2.v8.mp4"):
+        req = (
+            f"GET /api/jobs/{job_id}/artifacts/{name} HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+        ).encode()
+        status, _, _ = _handle_request(req)
+        assert status == 200
+    assert len(web._V8_ETAG_CACHE) == 2
+    st0, st1, st2 = (f.stat() for f in files)
+    k0 = (st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns)
+    k1 = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+    k2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+    assert k0 in web._V8_ETAG_CACHE
+    assert k2 in web._V8_ETAG_CACHE
+    assert k1 not in web._V8_ETAG_CACHE

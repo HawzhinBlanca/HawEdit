@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,14 @@ from hawedit.studio_uploads import UploadError, UploadStore
 from hawedit.v8.media_settings import media_setting
 from hawedit.v8.youtube import resolve_youtube_source, youtube_video_id
 
+_MAX_TRACKED_FAILURES = 16
+
 
 class YouTubeImports:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.active: tuple[Path, str] | None = None
-        self.failure: tuple[Path, str, str] | None = None
+        self.failures: OrderedDict[tuple[Path, str], str] = OrderedDict()
 
     def request(self, store: UploadStore, url: str, *, start: bool) -> dict[str, Any]:
         video_id = youtube_video_id(url)
@@ -36,14 +39,14 @@ class YouTubeImports:
                 except (OSError, KeyError, ValueError, UploadError):
                     receipt.unlink(missing_ok=True)
             if not start:
-                if self.failure and self.failure[:2] == key:
-                    return {"state": "failed", "error": self.failure[2]}
+                if key in self.failures:
+                    return {"state": "failed", "error": self.failures[key]}
                 return {"state": "interrupted"}
             if self.active is not None:
                 raise ValueError("Another episode import is running")
             receipts.mkdir(exist_ok=True)
             self.active = key
-            self.failure = None
+            self.failures.pop(key, None)
             worker = threading.Thread(target=self._import, args=(store, url, receipt), daemon=True)
             try:
                 worker.start()
@@ -53,17 +56,23 @@ class YouTubeImports:
             return {"state": "importing", "video_id": video_id}
 
     def _import(self, store: UploadStore, url: str, receipt: Path) -> None:
+        key = (store.root, receipt.stem)
         try:
             library = Path(media_setting("youtube_library") or store.root / "youtube-media")
             movie = resolve_youtube_source(url, library)
             size = movie.stat().st_size
             ticket = store.begin(movie.name, size)
+            # shortcut: copies from youtube_library into private UploadStore to preserve upload
+            # isolation; revisit if 4K archive SSD writes become a bottleneck on a single volume.
             with movie.open("rb") as stream:
                 source = store.receive(ticket["upload_id"], stream, size)
             write_text_atomic(receipt, json.dumps({"source_id": source["source_id"]}))
         except Exception as exc:
             with self.lock:
-                self.failure = (store.root, receipt.stem, str(exc))
+                self.failures[key] = str(exc)
+                self.failures.move_to_end(key)
+                while len(self.failures) > _MAX_TRACKED_FAILURES:
+                    self.failures.popitem(last=False)
         finally:
             with self.lock:
                 self.active = None

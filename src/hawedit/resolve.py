@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import platform
 import sys
@@ -219,9 +220,9 @@ def import_to_resolve(
                 note = f"HawEdit editorial marker ({marker.get('metadata', {}).get('type', '')})"
                 if timeline.AddMarker(start_frame, color, name, note, dur_frames):
                     markers_count += 1
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             # Metadata read failures do not abort timeline creation
-            pass
+            logging.getLogger(__name__).warning("Skipping Resolve editorial markers: %s", exc)
 
     # Import subtitle into media pool if present
     subtitle_imported = False

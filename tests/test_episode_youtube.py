@@ -62,3 +62,15 @@ def test_stale_youtube_receipt_and_blank_media_setting(
     status = imports.request(store, "https://youtu.be/RO1PmSoqmCM", start=False)
     assert status == {"state": "interrupted"}
     assert not stale.exists()
+
+    # Starting video B must not erase video A's recorded failure.
+    imports.failures[(store.root, "RO1PmSoqmCM")] = "yt-dlp failed"
+    imports.failures[(store.root, "xMEcurfWjic")] = "network reset"
+    assert imports.request(store, "https://youtu.be/RO1PmSoqmCM", start=False) == {
+        "state": "failed",
+        "error": "yt-dlp failed",
+    }
+    assert imports.request(store, "https://youtu.be/xMEcurfWjic", start=False) == {
+        "state": "failed",
+        "error": "network reset",
+    }

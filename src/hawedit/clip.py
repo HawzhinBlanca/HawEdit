@@ -915,7 +915,7 @@ def _probe_git_commit() -> str:
         sha = proc.stdout.strip()
         if len(sha) == 40 and all(c in "0123456789abcdefABCDEF" for c in sha):
             return sha
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     return "unknown"
 

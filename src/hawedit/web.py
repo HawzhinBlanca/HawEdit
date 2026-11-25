@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -105,8 +106,9 @@ _V8_ALLOWED_FILE_SUFFIXES: Final[tuple[tuple[str, str], ...]] = (
 _V8_SMALL_ARTIFACT_LIMIT: Final[int] = 32 * 1024 * 1024
 _V8_ETAG_CACHE_MAX: Final[int] = 256
 _V8_ETAG_LOCK = threading.Lock()
-_V8_ETAG_CACHE: dict[tuple[int, int, int, int], str] = {}
+_V8_ETAG_CACHE: OrderedDict[tuple[int, int, int, int], str] = OrderedDict()
 _MAX_IN_MEMORY_COMPLETED_JOBS: Final[int] = 100
+_MAX_ACTIVE_HTTP_JOBS: Final[int] = 2
 _SSE_KEEPALIVE_INTERVAL_S: Final[float] = 15.0
 
 
@@ -602,6 +604,12 @@ class JobManager:
             if review_url is not None:
                 data["review_sheet_url"] = review_url
             return data
+
+    def active_queue_depth(self, *, client_token: str | None = None) -> int:
+        with self._lock:
+            if client_token and any(j.client_token == client_token for j in self._jobs.values()):
+                return 0
+            return sum(1 for j in self._jobs.values() if j.status in {"queued", "running"})
 
     def active_job(self) -> dict[str, Any] | None:
         with self._lock:
@@ -1643,6 +1651,20 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                             },
                         )
                         return
+                    if JOB_MANAGER.active_queue_depth(client_token=client_token) >= (
+                        _MAX_ACTIVE_HTTP_JOBS
+                    ):
+                        self._json_reply(
+                            409,
+                            {
+                                "code": "studio_busy",
+                                "error": (
+                                    "Studio already has active or queued renders; wait for "
+                                    "them to finish before starting another."
+                                ),
+                            },
+                        )
+                        return
                     job = JOB_MANAGER.submit_job(
                         str(source_path),
                         client_token=client_token,
@@ -1677,6 +1699,20 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                             "error": (
                                 "Source validated. The durable studio runner and owner-authorized "
                                 "producer configuration are not connected yet; no job was queued."
+                            ),
+                        },
+                    )
+                    return
+                if JOB_MANAGER.active_queue_depth(client_token=request.client_token) >= (
+                    _MAX_ACTIVE_HTTP_JOBS
+                ):
+                    self._json_reply(
+                        409,
+                        {
+                            "code": "studio_busy",
+                            "error": (
+                                "Studio already has active or queued renders; wait for "
+                                "them to finish before starting another."
                             ),
                         },
                     )
@@ -1808,15 +1844,18 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 cache_key = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
                 with _V8_ETAG_LOCK:
                     cached_etag = _V8_ETAG_CACHE.get(cache_key)
+                    if cached_etag is not None:
+                        _V8_ETAG_CACHE.move_to_end(cache_key)
                 if cached_etag is None:
                     hasher = hashlib.sha256()
                     while chunk := stream.read(1024 * 1024):
                         hasher.update(chunk)
                     cached_etag = f'"{hasher.hexdigest()}"'
                     with _V8_ETAG_LOCK:
-                        if len(_V8_ETAG_CACHE) >= _V8_ETAG_CACHE_MAX:
-                            _V8_ETAG_CACHE.clear()
                         _V8_ETAG_CACHE[cache_key] = cached_etag
+                        _V8_ETAG_CACHE.move_to_end(cache_key)
+                        while len(_V8_ETAG_CACHE) > _V8_ETAG_CACHE_MAX:
+                            _V8_ETAG_CACHE.popitem(last=False)
                 etag = cached_etag
 
                 range_header = self.headers.get("Range")

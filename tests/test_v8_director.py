@@ -944,3 +944,18 @@ def test_create_director_brain_explicit_backends_and_protocol_conformance() -> N
 
     with pytest.raises(ValueError, match="Unsupported director backend"):
         create_director_brain("invalid")  # type: ignore[arg-type]
+
+
+def test_select_local_chat_model_refuses_ambiguous_multi_model_server() -> None:
+    from hawedit.v8.director import select_local_chat_model
+
+    single = [{"id": "text-embedding-nomic"}, {"id": "qwen3.8-27b-obliterated"}]
+    assert select_local_chat_model(single, endpoint="http://127.0.0.1:1234/v1/models") == (
+        "qwen3.8-27b-obliterated"
+    )
+    ambiguous = [
+        {"id": "qwen3.8-27b-obliterated"},
+        {"id": "huihui-deepseek-v4-flash"},
+    ]
+    with pytest.raises(ValueError, match="Multiple local models available"):
+        select_local_chat_model(ambiguous, endpoint="http://127.0.0.1:1234/v1/models")

@@ -88,3 +88,30 @@ def test_private_team_scores_approval_and_range_downloads(tmp_path: Path) -> Non
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_load_release_candidates_rejects_malformed_srt_and_oversized_member(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hawedit.v8.team_review as team_review
+
+    episode = tmp_path / "ep"
+    episode.mkdir()
+    (episode / "episode.v8.json").write_text(
+        json.dumps({"clips": [{"clip_id": "bad", "grill_passed": True}]})
+    )
+    with zipfile.ZipFile(episode / "bad.v8.social.zip", "w") as archive:
+        archive.writestr("reel.mp4", b"video-bytes")
+        archive.writestr("post.txt", "caption")
+        archive.writestr(
+            "captions.en.draft.srt",
+            "1\n00:00:00,100 --> 00:00:01,000\nHi\n\nextra orphan block without timing\n",
+        )
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    with pytest.raises(ValueError, match="no timing line|Malformed subtitle cues in bad"):
+        load_release_candidates(episode, snap)
+
+    monkeypatch.setattr(team_review, "_MAX_REVIEW_MEDIA_BYTES", 4)
+    with pytest.raises(ValueError, match="exceeds size limit"):
+        load_release_candidates(episode, snap)

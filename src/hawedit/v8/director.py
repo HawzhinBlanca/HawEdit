@@ -1154,6 +1154,31 @@ def _build_omni_user_content(
     return user_content
 
 
+def select_local_chat_model(raw_models: object, *, endpoint: str) -> str:
+    """Select the sole non-embedding chat model from an OpenAI ``/models`` ``data`` list."""
+    if not isinstance(raw_models, list):
+        raise ValueError(f"Local LLM /models payload missing 'data' list at {endpoint}")
+    chat_models: list[str] = []
+    for item in raw_models:
+        if isinstance(item, Mapping):
+            mid = item.get("id")
+            if isinstance(mid, str) and mid.strip() and "embed" not in mid.lower():
+                clean = mid.strip()
+                if clean not in chat_models:
+                    chat_models.append(clean)
+    if not chat_models:
+        raise ValueError(
+            f"No multimodal/chat model loaded at LocalOmniDirector endpoint {endpoint}"
+        )
+    if len(chat_models) > 1:
+        listed = ", ".join(chat_models)
+        raise ValueError(
+            f"Multiple local models available at {endpoint} ({listed}); "
+            f"pass --director-model or set {OMNI_MODEL_ENV}"
+        )
+    return chat_models[0]
+
+
 class LocalOmniDirector:
     """Local GPU 1 Qwen-Omni / LM Studio OpenAI-compatible Director (D-384, D-386, D-391)."""
 
@@ -1247,24 +1272,17 @@ class LocalOmniDirector:
         return self._decode_json_object(text, url=url)
 
     def resolve_model(self) -> str:
-        """Return configured ``model_id`` or auto-select the first loaded non-embedding model."""
+        """Return configured ``model_id`` or auto-select the sole non-embedding chat model."""
         if self.model_id:
             return self.model_id
         data = self._request_json("/models")
-        raw_models = data.get("data")
-        if not isinstance(raw_models, list):
-            raise DirectorUnavailable(
-                f"LocalOmniDirector /models payload missing 'data' list at {self.base_url}/models"
+        try:
+            self.model_id = select_local_chat_model(
+                data.get("data"), endpoint=f"{self.base_url}/models"
             )
-        for item in raw_models:
-            if isinstance(item, Mapping):
-                mid = item.get("id")
-                if isinstance(mid, str) and mid.strip() and "embed" not in mid.lower():
-                    self.model_id = mid.strip()
-                    return self.model_id
-        raise DirectorUnavailable(
-            f"No multimodal/chat model loaded at LocalOmniDirector endpoint {self.base_url}/models"
-        )
+        except ValueError as exc:
+            raise DirectorUnavailable(str(exc)) from exc
+        return self.model_id
 
     def _call_chat_completion(
         self,
