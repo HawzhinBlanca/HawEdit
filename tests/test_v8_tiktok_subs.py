@@ -674,3 +674,22 @@ def test_paced_captions_keep_highlights_and_respect_speech_and_clip_boundaries()
         (w.start_ms, w.end_ms) for w in words
     ]
     assert chunks[0].words[0].is_power_word
+
+
+def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> None:
+    words = (
+        Word("کوردی", 100, 500, 0.99),
+        Word("تازە", 520, 900, 0.99),
+        Word("دوای", 2100, 2600, 0.99),
+    )
+    chunks = chunk_viral_kurdish_words(words)
+    ass = build_viral_tiktok_ass(
+        chunks,
+        clip_duration_ms=3000,
+        hook_title_ckb="ئیشە تازەکان چییە",
+        split_screen_windows_ms=((0, 1500),),
+    )
+    assert "Style: HookTitle," in ass and ",8,70,70,56," in ass
+    dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")]
+    assert any(r"\an5\pos(540,960)" in line and "کوردی" in line for line in dialogues)
+    assert all(r"\an5\pos(540,960)" not in line for line in dialogues if "دوای" in line)

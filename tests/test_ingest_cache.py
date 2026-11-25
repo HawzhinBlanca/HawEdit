@@ -182,16 +182,29 @@ def test_unverified_legacy_ingest_checkpoint_is_preserved(tmp_path: Path) -> Non
     assert json.loads(marker.read_text(encoding="utf-8"))["metadata"]["cache_schema"] == 2
 
 
+def _resolved_tool_binary(path: Path) -> Path:
+    marker = path.parent / "current-generation"
+    if marker.is_file():
+        candidate = (
+            path.parent / "generations" / marker.read_text(encoding="utf-8").strip() / path.name
+        )
+        if candidate.is_file():
+            return candidate
+    return path
+
+
 def test_actual_ffmpeg_byte_drift_invalidates_ingest_cache(tmp_path: Path) -> None:
     selected = find_ffmpeg()
     assert selected is not None
+    source_ffmpeg = _resolved_tool_binary(selected)
+    source_ffprobe = _resolved_tool_binary(ffprobe_for(selected))
     binary = tmp_path / selected.name
     probe = ffprobe_for(binary)
-    installed_hash = digest(selected)
-    shutil.copy2(selected, binary)
-    shutil.copy2(ffprobe_for(selected), probe)
+    installed_hash = digest(source_ffmpeg)
+    shutil.copy2(source_ffmpeg, binary)
+    shutil.copy2(source_ffprobe, probe)
     replacement = tmp_path / "changed-ffmpeg.exe"
-    shutil.copy2(selected, replacement)
+    shutil.copy2(source_ffmpeg, replacement)
     with replacement.open("ab") as handle:
         handle.write(b"HawEdit diagnostic overlay; no installed executable modified")
     work = tmp_path / "work"
@@ -211,7 +224,7 @@ def test_actual_ffmpeg_byte_drift_invalidates_ingest_cache(tmp_path: Path) -> No
     assert any("configuration" in event.reason for event in events)
     checkpoint = json.loads((work / "stage0_ingest.done").read_text(encoding="utf-8"))
     assert checkpoint["metadata"]["binding"]["tools"]["ffmpeg"]["sha256"] == digest(binary)
-    assert digest(selected) == installed_hash
+    assert digest(source_ffmpeg) == installed_hash
 
 
 def test_ingest_recovery_storage_failure_preserves_originals(tmp_path: Path) -> None:

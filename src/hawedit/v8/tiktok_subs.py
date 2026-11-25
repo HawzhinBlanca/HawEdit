@@ -2215,6 +2215,7 @@ def build_viral_tiktok_ass(
     margin_v: int = 480,
     hook_title_ckb: str | None = None,
     hook_y_top_px: float = 210.0,
+    split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
@@ -2241,6 +2242,33 @@ def build_viral_tiktok_ass(
     hook_bgr = _hex_to_ass_bgr(preset.hook_border_hex)
     int_top_bgr = _hex_to_ass_bgr(preset.interrupt_top_border_hex)
     int_chest_bgr = _hex_to_ass_bgr(preset.interrupt_chest_border_hex)
+
+    def _in_split(start_ms: int, end_ms: int) -> bool:
+        if not split_screen_windows_ms:
+            return False
+        mid = (start_ms + end_ms) // 2
+        if (
+            norm_end_card is not None
+            and clip_duration_ms is not None
+            and mid >= max(0, clip_duration_ms - END_CARD_DURATION_MS)
+        ):
+            return False
+        dur = max(1, end_ms - start_ms)
+        return any(
+            s_ms <= mid < e_ms or (min(end_ms, e_ms) - max(start_ms, s_ms)) * 3 >= dur
+            for s_ms, e_ms in split_screen_windows_ms
+        )
+
+    hook_end_for_pos = (
+        min(HOOK_DURATION_MS, clip_duration_ms)
+        if clip_duration_ms is not None
+        else HOOK_DURATION_MS
+    )
+    effective_hook_margin = (
+        min(round(hook_y_top_px), 56)
+        if hook_end_for_pos > 0 and _in_split(0, hook_end_for_pos)
+        else round(hook_y_top_px)
+    )
     lines = [
         "[Script Info]",
         "ScriptType: v4.00+",
@@ -2256,7 +2284,7 @@ def build_viral_tiktok_ass(
         f"Style: Default,{font_name},{font_size},{white},{active_bgr},{outline},&H80000000,"
         f"-1,0,0,0,100,100,0,0,1,6.0,2.5,2,80,80,{margin_v},{ASS_ENCODING_AUTO}",
         f"Style: HookTitle,{font_name},56,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
-        f"-1,0,0,0,100,100,0,0,3,14.0,0.0,8,70,70,{round(hook_y_top_px)},{ASS_ENCODING_AUTO}",
+        f"-1,0,0,0,100,100,0,0,3,14.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
         f"Style: InterruptTop,{font_name},48,{white},{int_top_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,8,70,70,175,{ASS_ENCODING_AUTO}",
         f"Style: InterruptChest,{font_name},48,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
@@ -2363,10 +2391,13 @@ def build_viral_tiktok_ass(
 
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
+    split_pos = rf"\an5\pos({play_res_x // 2},{play_res_y // 2})"
+
     for chunk in chunks:
         c_start, c_end = clamp(chunk.start_ms), clamp(chunk.end_ms)
         if c_end <= c_start:
             continue
+        pos_tag = split_pos if _in_split(c_start, c_end) else ""
         if len(chunk.words) == 1:
             w = chunk.words[0]
             accent = (
@@ -2376,7 +2407,7 @@ def build_viral_tiktok_ass(
             )
             lines.append(
                 f"Dialogue: 0,{_ass_ts(c_start)},{_ass_ts(c_end)},Default,,0,0,0,,"
-                f"{{{solo_anim}\\c{accent}&}}{RTL_MARK}{_esc_ass(w.text)}"
+                f"{{{pos_tag}{solo_anim}\\c{accent}&}}{RTL_MARK}{_esc_ass(w.text)}"
             )
             continue
         for idx, aw in enumerate(chunk.words):
@@ -2397,7 +2428,8 @@ def build_viral_tiktok_ass(
                 rf"{{\c{accent if j == idx else white}&}}{_esc_ass(w.text)}"
                 for j, w in enumerate(chunk.words)
             ]
-            prefix = f"{{{multi_anim}}}" if idx == 0 else ""
+            lead_tags = f"{pos_tag}{multi_anim}" if idx == 0 else pos_tag
+            prefix = f"{{{lead_tags}}}" if lead_tags else ""
             body = f"{prefix}{RTL_MARK}" + " ".join(parts)
             lines.append(f"Dialogue: 0,{_ass_ts(s_start)},{_ass_ts(s_end)},Default,,0,0,0,,{body}")
     return "\n".join(lines) + "\n"

@@ -232,7 +232,8 @@ CRITIQUE_SYSTEM_PROMPT: Final[str] = (
     "- `approved`: true if all critical ship-stoppers pass (restrained camera >= 75% locked "
     "with zero sway, joined readable Kurdish RTL glyphs with core technical words accurate, "
     "zero clipped mid-word cuts or >= 0.6 s dead air, legible 1-2 word captions with zero face "
-    "overlap). Do NOT reject for fixed clip-boundary endings, numeral style ('2' vs 'دوو'), "
+    "overlap). Do NOT reject for fixed clip-boundary endings, verbatim source-grounded hook titles "
+    "(up to 10 words), numeral style ('2' vs 'دوو'), "
     "minor spoken-dialect spelling variants, or brief natural breaths (< 0.4 s) that cannot be "
     "fixed by a DirectorScript patch.\n"
     "- `score`: float in `[0.0, 100.0]`.\n"
@@ -720,6 +721,7 @@ def _format_director_user_prompt(
         else "none"
     )
     max_moves = max(2, math.ceil(duration_ms / 15_000))
+    max_moving_ms = duration_ms // 4
     vis_block = (
         "Visual scene intelligence (VideoChat3-4B / TimeLens2-4B / ASD — coordinate camera moves "
         "& visual_interrupts with these grounded observations):\n"
@@ -731,7 +733,8 @@ def _format_director_user_prompt(
     return (
         f"Clip ID: {clip_id}\n"
         f"Clip duration: {duration_ms} ms\n"
-        f"Camera move hard cap: at most {max_moves} moves, <= 25% moving time, 0 sway.\n"
+        f"Camera move hard cap: at most {max_moves} moves, moving total <= {max_moving_ms} ms "
+        f"(25% of {duration_ms} ms; prefer 0-2 short 1500-2500 ms moves), 0 sway.\n"
         f"Source shot cuts: {shot_str}\n"
         f"Candidate editorial jump-cuts: {jump_str}\n\n"
         f"{vis_block}"

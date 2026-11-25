@@ -45,12 +45,23 @@ def test_truncated_iso_header_refuses_before_decoder_discovery(
     assert source.read_bytes() == header
 
 
+def _resolved_tool_binary(path: Path) -> Path:
+    marker = path.parent / "current-generation"
+    if marker.is_file():
+        candidate = (
+            path.parent / "generations" / marker.read_text(encoding="utf-8").strip() / path.name
+        )
+        if candidate.is_file():
+            return candidate
+    return path
+
+
 def test_encoder_recovers_when_real_executable_appears(tmp_path: Path) -> None:
     original = find_ffmpeg()
     assert original is not None, "Real ffmpeg is required to prove encoder recovery"
     executable = tmp_path / original.name
     assert not executable.exists()
     assert encoder_available(Encoder.X264, executable) is False
-    shutil.copyfile(original, executable)
+    shutil.copyfile(_resolved_tool_binary(original), executable)
     executable.chmod(0o700)
     assert encoder_available(Encoder.X264, executable) is True

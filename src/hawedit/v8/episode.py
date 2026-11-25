@@ -668,6 +668,98 @@ def _safe_media_id(stem: str) -> str:
     return cleaned or "episode"
 
 
+_OPENING_FILLER_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "ئەوەیە",
+        "ئاوایە",
+        "دیارە",
+        "عەفو",
+        "بە",
+        "هەر",
+        "حاڵ",
+        "ئەوە",
+        "ئا",
+        "ئێ",
+        "ئەی",
+        "ها",
+        "ئەها",
+        "وەڵا",
+        "یانی",
+        "یەعنی",
+        "ئام",
+        "ئێم",
+        "و",
+    }
+)
+
+
+_TRAILING_CLIFFHANGER_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "ئێستا",
+        "ئەوەیە",
+        "ئەوە",
+        "بەڵام",
+        "بەس",
+        "چونکە",
+        "کە",
+        "و",
+        "یا",
+        "یان",
+        "لە",
+        "بۆ",
+        "بە",
+        "ئەو",
+        "ئەم",
+        "یانی",
+        "یەعنی",
+        "تۆ",
+        "من",
+    }
+)
+_CLAUSE_STARTERS_CKB: Final[frozenset[str]] = frozenset({"بەڵام", "بەس", "چونکە"})
+
+
+def _trim_opening_filler(
+    words: Sequence[Word], start: int, end: int, *, min_duration_ms: int
+) -> tuple[int, int]:
+    """Trim opening filler and trailing cliffhangers while keeping min duration."""
+    cur = start
+    limit = min(end - 14, start + 15)
+    while cur < limit and words[cur].w.strip("،,؛;:؟?!.\"'«»…") in _OPENING_FILLER_CKB:
+        nxt = cur + 1
+        if words[end].end_ms - words[nxt].start_ms < min_duration_ms:
+            break
+        cur = nxt
+
+    tail = end
+    # If the clip ends on an unclosed trailing token, back up past a dangling conjunction
+    # (e.g. "... دروست کرووە بەڵام لەوە موهیمترە ئەوەیە ئێستا" -> "... دروست کرووە").
+    # Allow up to 5 s below nominal min_duration_ms (never below 18 s) to avoid mid-clause tails.
+    tail_floor_ms = max(18_000, min_duration_ms - 5_000)
+    tail_tok = words[tail].w.strip("،,؛;:؟?!.\"'«»…")
+    if tail_tok in _TRAILING_CLIFFHANGER_CKB:
+        floor_idx = max(cur + 14, tail - 8)
+        conj_cut: int | None = None
+        for idx in range(tail, floor_idx - 1, -1):
+            if words[idx].w.strip("،,؛;:؟?!.\"'«»…") in _CLAUSE_STARTERS_CKB:
+                cand = idx - 1
+                if cand >= cur + 14 and words[cand].end_ms - words[cur].start_ms >= tail_floor_ms:
+                    conj_cut = cand
+                    break
+        if conj_cut is not None:
+            tail = conj_cut
+        else:
+            while (
+                tail > floor_idx
+                and words[tail].w.strip("،,؛;:؟?!.\"'«»…") in _TRAILING_CLIFFHANGER_CKB
+            ):
+                cand = tail - 1
+                if words[cand].end_ms - words[cur].start_ms < tail_floor_ms:
+                    break
+                tail = cand
+    return cur, tail
+
+
 def _rank_local_episode(
     words: Sequence[Word],
     discovery_sentences: Sequence[Sentence],
@@ -686,9 +778,11 @@ def _rank_local_episode(
     )
     positions = {id(word): i for i, word in enumerate(words)}
     proposals = [
-        (
+        _trim_opening_filler(
+            words,
             positions[id(discovery_sentences[indices[0]].words[0])],
             positions[id(discovery_sentences[indices[-1]].words[-1])],
+            min_duration_ms=cfg.min_duration_ms,
         )
         for indices, _, _ in arcs
     ]

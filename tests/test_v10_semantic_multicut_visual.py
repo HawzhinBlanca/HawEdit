@@ -1121,6 +1121,112 @@ def test_local_ranker_can_only_select_measured_source_excerpts() -> None:
     assert _source_quote_hook(incomplete, (*tokens, *following), retained_words=retimed) == complete
     assert _source_quote_hook(incomplete, (*tokens, *following), retained_words=retimed[1:]) == ""
 
+    # Continuous unpunctuated OmniASR speech (>12 words, <300ms gaps) still grounds on
+    # a complete Sorani verb-closed clause verbatim in retained_words (never stopping on 'هەن').
+    continuous = (
+        "ڕاستە تۆ ژیری دەستکرد جێگەی هەندێ ئیشەگرێتەوە بەڵام هەن ئیشی تازە دروست ئەبێ "
+        "ئیشە تازە دروست بوونەکانیش چییە داواکارێکی تۆ زۆر شتی تیایە"
+    ).split()
+    cont_words = _make_words(continuous, step_ms=280, gap_ms=20)
+    picked = _source_quote_hook("ئیشی تازە دروست ئەبێ", cont_words, retained_words=cont_words)
+    assert not picked.endswith("هەن")
+    assert picked.endswith(("ئەبێ", "چییە", "تیایە"))
+
+    # Possessive nouns ending in '-ەکەم' ('دەنگەکەم' = "my voice") are not verbs;
+    # colloquial Sorani 'کرووە' qualifies while ASR '-ning' split 'ترێی نین' does not.
+    asr_nin = _make_words(
+        "یەکێک لە هەنە خۆشم هەنێ ترێی نین و ڕاهێنانی هەنێ دەنگەکەم".split(),
+        step_ms=300,
+        gap_ms=20,
+    )
+    payoff_offset = asr_nin[-1].end_ms + 500
+    payoff_words = [
+        Word(w.w, w.start_ms + payoff_offset, w.end_ms + payoff_offset, w.conf)
+        for w in _make_words(
+            "هەر یەکەو بۆ ئیشی خۆی ئەپلیکەیشنێکی بچووکی دروست کرووە".split(),
+            step_ms=300,
+            gap_ms=20,
+        )
+    ]
+    all_r1 = (*asr_nin, *payoff_words)
+    assert (
+        _source_quote_hook("ئەپلیکەیشنێکی بچووکی دروست کردووە", all_r1, retained_words=all_r1)
+        == "هەر یەکەو بۆ ئیشی خۆی ئەپلیکەیشنێکی بچووکی دروست کرووە"
+    )
+
+    # Adaptive PCM silence split preserves soft sentence-final speech (-37 dB in -28 dB podcast)
+    # while still cutting true dead air (-70 dB).
+    from hawedit.v8.story_editor import _split_span_on_pcm_silences
+
+    sr = 1000  # 1 kHz synthetic PCM -> 1 sample per ms
+    main_amp = int(32768 * (10.0 ** (-28.0 / 20.0)))
+    soft_amp = int(32768 * (10.0 ** (-37.0 / 20.0)))
+    pcm_samples = (
+        [main_amp] * 1000  # 0..1000 ms normal speech (-28 dB)
+        + [0] * 500  # 1000..1500 ms true dead air (-inf dB) -> MUST split
+        + [main_amp] * 1000  # 1500..2500 ms normal speech (-28 dB)
+        + [soft_amp] * 500  # 2500..3000 ms soft sentence-final word (-37 dB) -> MUST keep!
+    )
+    split_win = _split_span_on_pcm_silences(0, 3000, pcm_samples, sr, max_silence_ms=380)
+    assert len(split_win) == 2
+    assert split_win[-1][1] == 3000
+
+    # Opening filler words are trimmed from shortlist proposals when duration allows.
+    from hawedit.v8.episode import _trim_opening_filler
+
+    filler_words = _make_words(
+        [
+            "ئەوەیە",
+            "ئاوایە",
+            "دیارە",
+            "عەفو",
+            "خەڵکی",
+            "زۆرە",
+            "ئیش",
+            "لەسەر",
+            "زمانی",
+            "کوردی",
+            "ئەکات",
+            "ئێستا",
+            "بەردەوام",
+            "پێشکەوتن",
+            "هەیە",
+            "لە",
+            "جیهاندا",
+            "ئەمڕۆ",
+            "زۆر",
+            "گرنگە",
+        ],
+        step_ms=1000,
+        gap_ms=50,
+    )
+    trimmed_start, trimmed_end = _trim_opening_filler(
+        filler_words, 0, len(filler_words) - 1, min_duration_ms=10_000
+    )
+    assert filler_words[trimmed_start].w == "خەڵکی"
+    assert trimmed_end == len(filler_words) - 1
+
+    # Trailing unclosed cliffhangers after 'بەڵام' are trimmed back to the finished payoff.
+    cliff_words = _make_words(
+        [
+            *[w.w for w in filler_words[4:]],
+            "دروست",
+            "کرووە",
+            "بەڵام",
+            "لەوە",
+            "موهیمترە",
+            "ئەوەیە",
+            "ئێستا",
+        ],
+        step_ms=1000,
+        gap_ms=50,
+    )
+    c_start, c_end = _trim_opening_filler(
+        cliff_words, 0, len(cliff_words) - 1, min_duration_ms=10_000
+    )
+    assert c_start == 0
+    assert cliff_words[c_end].w == "کرووە"
+
     # Late-episode assembled spans use fast -ss/-t input seeking with shifted trim bounds.
     from hawedit.assembly import assembly_seek_args
     from hawedit.sentences import Sentence

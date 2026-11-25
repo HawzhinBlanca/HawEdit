@@ -857,6 +857,7 @@ class DefaultV8SubtitleRenderer:
                 play_res_y=self._height,
                 hook_title_ckb=script.hook_title_ckb or None,
                 hook_y_top_px=min(self._hook_y_top_px, self._height - 1),
+                split_screen_windows_ms=self._split_screen_windows_ms,
                 visual_interrupts=vis_interrupts,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
