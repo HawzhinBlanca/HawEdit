@@ -278,11 +278,13 @@ STORY_ARCHITECT_SYSTEM_PROMPT: Final[str] = (
     "MANDATORY EDITORIAL RULES:\n"
     "1. COMPLETE, SELF-CONTAINED MULTI-CUT STORIES (NEVER MID-THOUGHT):\n"
     "   - Every story MUST open with an irresistible hook (startling claim, sharp question, bold "
-    "contrast, or dramatic peak — NEVER 'ئەوە', 'یانی', 'وەڵا', or dangling mid-sentence words) "
-    "and END cleanly on a resolved punchline or complete thought.\n"
-    "   - Assemble 2 to 5 non-contiguous `keep_spans` (`hook`, `setup`, `escalation`, `payoff`) "
-    "jumping past boring tangents to build a tight, exciting narrative (each beat MUST start and "
-    "end at natural clause boundaries).\n"
+    "contrast, or dramatic peak — NEVER podcast small-talk intros like 'بۆ من ئەم پۆدکاستە "
+    "ئەڵقەکانی پێشووتریشم', 'ئەوە', 'یانی', 'وەڵا', or mid-sentence words missing their subject) "
+    "and END cleanly on a resolved punchline or finished Kurdish verb.\n"
+    "   - Assemble 2 to 5 genuinely non-contiguous `keep_spans` (`hook`, `setup`, `escalation`, "
+    "`payoff`) that skip >= 10 words of boring tangents between beats (NEVER fake multiple beats "
+    "by splitting one continuous paragraph into touching 1-word-gap chunks). Each beat MUST start "
+    "with a full subject and end at a complete clause boundary.\n"
     "   - Stories MUST cover distinct non-overlapping parts of the episode.\n\n"
     "2. SURGICAL MEANING-PRESERVING PRUNING (`drop_ranges`):\n"
     "   - Mark Kurdish verbal crutches (`یانی`, `یەعنی`, `ئێ`, `ئا`, `وەڵا`, `وەڵڵا`, `ئەها`, "
@@ -860,8 +862,34 @@ def _parse_and_validate_recipes(
             keeps.append(WordSpan(start_word_idx=s_clamped, end_word_idx=e_clamped, role=role))
         if not keeps:
             continue
+        # Merge touching spans separated by <= 2 words so `beats` reports genuine multi-cut jumps.
+        merged_keeps: list[WordSpan] = [keeps[0]]
+        gap_drops: list[DropRange] = []
+        for sp in keeps[1:]:
+            prev_sp = merged_keeps[-1]
+            gap_n = sp.start_word_idx - prev_sp.end_word_idx - 1
+            if 0 <= gap_n <= 2:
+                if gap_n > 0:
+                    for gi in range(prev_sp.end_word_idx + 1, sp.start_word_idx):
+                        used_words.add(gi)
+                    gap_drops.append(
+                        DropRange(
+                            start_word_idx=prev_sp.end_word_idx + 1,
+                            end_word_idx=sp.start_word_idx - 1,
+                            kind="filler",
+                            reason="absorbed touching span gap",
+                        )
+                    )
+                merged_keeps[-1] = WordSpan(
+                    start_word_idx=prev_sp.start_word_idx,
+                    end_word_idx=sp.end_word_idx,
+                    role=prev_sp.role,
+                )
+            else:
+                merged_keeps.append(sp)
+        keeps = merged_keeps
 
-        drops: list[DropRange] = []
+        drops: list[DropRange] = list(gap_drops)
         raw_drops = item.get("drop_ranges")
         if isinstance(raw_drops, list):
             for dr in raw_drops:
@@ -1476,6 +1504,32 @@ def refine_story_pruning(
 
     new_drops: list[DropRange] = list(recipe.drop_ranges)
     seen_spans: set[tuple[int, int]] = {(dr.start_word_idx, dr.end_word_idx) for dr in new_drops}
+    det_fillers = _detect_spoken_filler_indices(words, recipe.keep_spans)
+
+    def _local_micro_drop_allowed(ds: int, de: int, kind: DropKind) -> bool:
+        if backend != "local-omni" or (de - ds) > 1 or kind not in ("filler", "stumble"):
+            return True
+        for wi in range(ds, de + 1):
+            if wi in det_fillers:
+                continue
+            tok = words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if tok in _AUTO_PRUNE_FILLER_SINGLES:
+                continue
+            nxt = words[wi + 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi + 1 < len(words) else ""
+            prv = words[wi - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi > 0 else ""
+            # Allow genuine partial-word slips (e.g. 'پۆست پۆدکاستە') or exact neighbor repeats.
+            is_slip = (
+                len(tok) >= 2
+                and tok not in _NON_STUMBLE_FUNC_WORDS
+                and (
+                    (nxt and (tok == nxt or (len(nxt) > len(tok) and nxt[:2] == tok[:2])))
+                    or (prv and tok == prv)
+                )
+            )
+            if not is_slip:
+                return False
+        return True
+
     raw_drops = payload.get("drop_ranges")
     if isinstance(raw_drops, list):
         for dr in raw_drops:
@@ -1491,8 +1545,10 @@ def refine_story_pruning(
                 continue
             if (ds, de) in seen_spans:
                 continue
-            seen_spans.add((ds, de))
             kind: DropKind = kind_raw if kind_raw in _VALID_DROP_KINDS else "filler"  # type: ignore[assignment]
+            if not _local_micro_drop_allowed(ds, de, kind):
+                continue
+            seen_spans.add((ds, de))
             new_drops.append(
                 DropRange(start_word_idx=ds, end_word_idx=de, kind=kind, reason=reason)
             )
@@ -1919,6 +1975,98 @@ def synthesize_cold_open_span(
     return None
 
 
+_OPENING_PREPOSITION_CONNECTORS: Final[frozenset[str]] = frozenset(
+    {
+        "لەسەر",
+        "سەر",
+        "لە",
+        "بە",
+        "بۆ",
+        "ژیری",
+        "زمانی",
+        "ئیش",
+        "ئەم",
+        "ئەو",
+        "هەموو",
+        "کۆمەڵێ",
+        "کۆمەڵێک",
+        "یەکێک",
+        "زۆرە",
+    }
+)
+
+
+def _is_kurdish_clause_closer(raw_word: str) -> bool:
+    """Return True when ``raw_word`` cleanly closes a Sorani Kurdish sentence/clause."""
+    if raw_word.rstrip("""'"»""").endswith(tuple(_HOOK_TERMINAL)):
+        return True
+    tok = raw_word.strip(_HOOK_EDGE)
+    if not tok:
+        return False
+    is_possessive_noun = tok.endswith(("ەکەم", "ەکەی")) and tok not in (
+        "دەکەم",
+        "ئەکەم",
+        "دەکەی",
+        "ئەکەی",
+    )
+    return tok in _HOOK_PREDICATES or (
+        not is_possessive_noun
+        and tok.startswith(_HOOK_VERB_PREFIXES)
+        and tok.endswith(_HOOK_VERB_ENDINGS)
+    )
+
+
+def _snap_keep_spans_to_clause_bounds(
+    words: Sequence[Word],
+    keep_spans: Sequence[WordSpan],
+) -> tuple[WordSpan, ...]:
+    """Recover a chopped opening subject and complete an unfinished closing verb clause."""
+    if not keep_spans or not words:
+        return tuple(keep_spans)
+    spans = list(keep_spans)
+    n_words = len(words)
+
+    # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers.
+    first = spans[0]
+    s = first.start_word_idx
+    if s > 0 and (words[s].start_ms - words[s - 1].end_ms) <= 320:
+        prev_tok = words[s - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+        if prev_tok in _OPENING_PREPOSITION_CONNECTORS:
+            new_s = s
+            for back in range(1, min(7, s + 1)):
+                cand = s - back
+                c_tok = words[cand].w.strip().strip(_STRIP_PUNCT_FILLER)
+                if c_tok in _AUTO_PRUNE_FILLER_SINGLES or c_tok in _WEAK_OPENING_TAILS:
+                    break
+                if c_tok in {"حاڵ", "ئەوە", "ئەمە"}:
+                    break
+                new_s = cand
+                if cand > 0 and (words[cand].start_ms - words[cand - 1].end_ms) >= 260:
+                    break
+                if cand > 0 and _is_kurdish_clause_closer(words[cand - 1].w):
+                    break
+            if new_s < s:
+                spans[0] = WordSpan(
+                    start_word_idx=new_s, end_word_idx=first.end_word_idx, role=first.role
+                )
+
+    # 2. Closing verb completion: when a long clip ends mid-clause, extend up to 10 words to finish.
+    last = spans[-1]
+    e = last.end_word_idx
+    if n_words > 20 and e + 1 < n_words and not _is_kurdish_clause_closer(words[e].w):
+        for fwd in range(1, min(11, n_words - e)):
+            cand = e + fwd
+            if words[cand].start_ms - words[cand - 1].end_ms > 1_000:
+                break
+            if _is_kurdish_clause_closer(words[cand].w):
+                spans[-1] = WordSpan(
+                    start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
+                )
+                break
+
+    return tuple(spans)
+
+
 def _detect_spoken_filler_indices(
     words: Sequence[Word],
     keep_spans: Sequence[WordSpan],
@@ -1995,6 +2143,40 @@ def _detect_spoken_filler_indices(
                     i += 2
                     continue
             i += 1
+
+        # Spoken false-start self-correction (e.g. 'زۆر شتی بینیوە -> زۆر کەم شتی بینیوە'):
+        # drop the aborted clause when the next clause reuses >= 2 tokens and ends on the same verb.
+        surv = [idx for idx in range(s_idx, e_idx + 1) if idx not in found]
+        p = 0
+        while p + 6 <= len(surv):
+            matched_restart = False
+            for alen in (4, 5, 3, 6):
+                if p + alen + 3 > len(surv):
+                    continue
+                a_idxs = surv[p : p + alen]
+                a_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in a_idxs]
+                a_end = a_toks[-1]
+                if not a_end or len(a_end) < 3:
+                    continue
+                for blen in range(max(3, alen - 1), min(len(surv) - (p + alen), alen + 3) + 1):
+                    b_idxs = surv[p + alen : p + alen + blen]
+                    if words[b_idxs[0]].start_ms - words[a_idxs[-1]].end_ms > 1_200:
+                        break
+                    b_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in b_idxs]
+                    b_end = b_toks[-1]
+                    same_or_neg = b_end == a_end or b_end == f"نە{a_end}" or a_end == f"نە{b_end}"
+                    if not same_or_neg or a_toks[0] != b_toks[0]:
+                        continue
+                    shared = set(a_toks) & set(b_toks)
+                    if len(shared) >= 2 and (b_toks != a_toks or alen >= 3):
+                        found.update(a_idxs)
+                        p += alen
+                        matched_restart = True
+                        break
+                if matched_restart:
+                    break
+            if not matched_restart:
+                p += 1
     return found
 
 
@@ -2077,11 +2259,12 @@ def compile_story_to_assembly_spans(
     if not words:
         raise StoryEditorError("Cannot compile multi-cut story with empty words")
 
+    effective_keep_spans = _snap_keep_spans_to_clause_bounds(words, recipe.keep_spans)
     dropped: set[int] = set()
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
     if auto_prune_fillers:
-        dropped.update(_detect_spoken_filler_indices(words, recipe.keep_spans))
+        dropped.update(_detect_spoken_filler_indices(words, effective_keep_spans))
 
     pcm = _load_pcm16_mono(audio_wav) if audio_wav is not None else None
     max_source_ms = (
@@ -2090,7 +2273,7 @@ def compile_story_to_assembly_spans(
         else max(w.end_ms for w in words) + clip_pad_after_ms
     )
 
-    # Tighten CTC-smeared silence edges against 16 kHz PCM so interior dead air is exposed.
+    # Tighten CTC-smeared silence edges and trim swallowed voiced 'umm/uh' islands against PCM.
     eff_src_words = list(words)
     if pcm is not None:
         samples, sr = pcm
@@ -2106,9 +2289,9 @@ def compile_story_to_assembly_spans(
             return math.sqrt(sq / (i1 - i0))
 
         spans_to_tighten = (
-            (recipe.cold_open_span, *recipe.keep_spans)
+            (recipe.cold_open_span, *effective_keep_spans)
             if recipe.cold_open_span is not None
-            else recipe.keep_spans
+            else effective_keep_spans
         )
         for sp in spans_to_tighten:
             for idx in range(sp.start_word_idx, sp.end_word_idx + 1):
@@ -2118,27 +2301,59 @@ def compile_story_to_assembly_spans(
                 if w.end_ms - w.start_ms < 450:
                     continue
                 t = w.start_ms
-                first_voiced: int | None = None
-                last_voiced: int | None = None
+                islands: list[tuple[int, int]] = []
+                cur_s: int | None = None
+                cur_e: int | None = None
+                quiet_ms = 0
                 while t < w.end_ms:
                     if _win_rms(t) >= floor_rms:
-                        if first_voiced is None:
-                            first_voiced = t
-                        last_voiced = t + 20
+                        if cur_s is None:
+                            cur_s = t
+                        cur_e = t + 20
+                        quiet_ms = 0
+                    else:
+                        if cur_s is not None and cur_e is not None:
+                            quiet_ms += 20
+                            if quiet_ms >= 60:
+                                islands.append((cur_s, cur_e))
+                                cur_s = None
+                                cur_e = None
                     t += 20
-                if first_voiced is not None and last_voiced is not None:
-                    new_s = (
-                        max(w.start_ms, first_voiced - 25)
-                        if (first_voiced - w.start_ms) >= 180
-                        else w.start_ms
-                    )
-                    new_e = (
-                        min(w.end_ms, last_voiced + 35)
-                        if (w.end_ms - last_voiced) >= 180
-                        else w.end_ms
-                    )
-                    if new_e - new_s >= 60:
-                        eff_src_words[idx] = Word(w=w.w, start_ms=new_s, end_ms=new_e, conf=w.conf)
+                if cur_s is not None and cur_e is not None:
+                    islands.append((cur_s, cur_e))
+                if not islands:
+                    continue
+                first_voiced = islands[0][0]
+                last_voiced = islands[-1][1]
+                # When a stretched word (>=600ms) immediately follows a dropped CTC hesitation
+                # token ('ئێ'/'ئا'), drop the leading swallowed voiced 'ehhh/umm' island.
+                prev_is_dropped_filler = (
+                    idx > 0
+                    and (idx - 1) in dropped
+                    and words[idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    in _AUTO_PRUNE_FILLER_SINGLES
+                )
+                if prev_is_dropped_filler and (w.end_ms - w.start_ms) >= 600 and len(islands) >= 2:
+                    min_word_ms = max(160, len(w.w.strip().strip(_STRIP_PUNCT_FILLER)) * 28)
+                    tail_start = islands[-1][0]
+                    for k in range(len(islands) - 1, 0, -1):
+                        if last_voiced - islands[k][0] >= min_word_ms:
+                            tail_start = islands[k][0]
+                            break
+                        tail_start = islands[k][0]
+                    if tail_start > islands[0][1] + 55 and last_voiced - tail_start >= 140:
+                        first_voiced = tail_start
+
+                new_s = (
+                    max(w.start_ms, first_voiced - 25)
+                    if (first_voiced - w.start_ms) >= 180
+                    else w.start_ms
+                )
+                new_e = (
+                    min(w.end_ms, last_voiced + 35) if (w.end_ms - last_voiced) >= 180 else w.end_ms
+                )
+                if new_e - new_s >= 60:
+                    eff_src_words[idx] = Word(w=w.w, start_ms=new_s, end_ms=new_e, conf=w.conf)
 
     # Collect ordered contiguous surviving word runs, prepending any cold_open_span teaser at t=0.
     raw_runs: list[tuple[list[int], StoryBeatRole]] = []
@@ -2152,7 +2367,7 @@ def compile_story_to_assembly_spans(
         if co_indices:
             raw_runs.append((co_indices, "cold_open"))
     dropped_word_count = 0
-    for sp in recipe.keep_spans:
+    for sp in effective_keep_spans:
         cur: list[int] = []
         for idx in range(sp.start_word_idx, sp.end_word_idx + 1):
             if idx in dropped:

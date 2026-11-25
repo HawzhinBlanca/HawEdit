@@ -1414,3 +1414,212 @@ def test_multicut_seams_weak_openers_and_cold_open_synthesis() -> None:
     )
     assert split_chunks[0].text == "دروست"
     assert split_chunks[1].text == "بۆ من"
+
+
+def test_acoustic_filler_island_self_correction_and_subject_guards(tmp_path: Path) -> None:
+    """Trim CTC-swallowed umm/uh, self-corrections, local content-word drops & subject cuts."""
+    import wave
+
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _detect_spoken_filler_indices,
+        _parse_and_validate_recipes,
+        _snap_keep_spans_to_clause_bounds,
+        refine_story_pruning,
+    )
+
+    # 1. Spoken false-start self-correction drops the aborted clause, keeps the correction.
+    corr_words = _make_words(
+        [
+            "بینەرێکە",
+            "زۆر",
+            "زۆر",
+            "شتی",
+            "بینیوە",
+            "یانی",
+            "زۆر",
+            "زۆر",
+            "کەم",
+            "شتی",
+            "بینیوە",
+            "تەواو",
+        ],
+        step_ms=260,
+        gap_ms=40,
+    )
+    dropped = _detect_spoken_filler_indices(corr_words, (WordSpan(0, len(corr_words) - 1, "hook"),))
+    assert {1, 2, 3, 4, 5}.issubset(dropped)
+    assert {6, 7, 8, 9, 10}.isdisjoint(dropped)
+
+    # 2. Opening subject recovery + closing verb completion.
+    clause_toks = [
+        "عەفو",
+        "ئەوە",
+        "خەڵکی",
+        "زۆرە",
+        "ئیش",
+        "لەسەر",
+        "زمانی",
+        "کوردی",
+        "ئەکات",
+        "و",
+        "بەردەوام",
+        "ئێستا",
+        "کۆمەڵێ",
+        "کەسی",
+        "ئاسایی",
+        "بۆ",
+        "ئیشی",
+        "خۆی",
+        "ئەپلیکەیشنێکی",
+        "بچووکی",
+        "دروست",
+        "دەکات",
+        "ئینجا",
+    ]
+    clause_words = _make_words(clause_toks, step_ms=280, gap_ms=30)
+    snapped = _snap_keep_spans_to_clause_bounds(clause_words, (WordSpan(6, 20, "hook"),))
+    assert snapped[0].start_word_idx == 2  # recovered 'خەڵکی زۆرە ئیش لەسەر'
+    assert snapped[0].end_word_idx == 21  # completed on verb 'دەکات'
+
+    # 3. Local refiner protects standalone noun 'بینەرەی' while allowing 'پۆست' slip.
+    ref_words = _make_words(
+        [
+            "ئەم",
+            "پۆست",
+            "پۆدکاستە",
+            "بۆ",
+            "ئەو",
+            "بینەرەی",
+            "بە",
+            "پلەی",
+            "یەکەم",
+            "زانیاری",
+            "دروست",
+            "پێشکەش",
+            "دەکات",
+        ],
+        step_ms=300,
+        gap_ms=20,
+    )
+    base_rec = MultiCutStoryRecipe(
+        story_id="s-ref",
+        hook_title_ckb="پێشکەش دەکات",
+        keep_spans=(WordSpan(0, len(ref_words) - 1, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    fake_ref_resp = json.dumps(
+        {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "hook_title_ckb": "پێشکەش دەکات",
+                                "cold_open_start_word_idx": -1,
+                                "cold_open_end_word_idx": -1,
+                                "drop_ranges": [
+                                    {
+                                        "start_word_idx": 1,
+                                        "end_word_idx": 1,
+                                        "kind": "stumble",
+                                        "reason": "slip",
+                                    },
+                                    {
+                                        "start_word_idx": 5,
+                                        "end_word_idx": 5,
+                                        "kind": "filler",
+                                        "reason": "bad",
+                                    },
+                                ],
+                                "visual_cues": [],
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+    )
+    refined = refine_story_pruning(
+        ref_words,
+        base_rec,
+        backend="local-omni",
+        model_id="test-model",
+        transport=lambda *_: (200, fake_ref_resp),
+    )
+    ref_dropped = {dr.start_word_idx for dr in refined.drop_ranges}
+    assert 1 in ref_dropped  # 'پۆست' slip allowed
+    assert 5 not in ref_dropped  # 'بینەرەی' content noun protected!
+
+    # 4. Touching spans (gap <= 2 words) merge into 1 honest beat.
+    long_toks = ["کوردی"] * 80
+    long_w = _make_words(long_toks, step_ms=420, gap_ms=30)
+    merged_recs = _parse_and_validate_recipes(
+        {
+            "stories": [
+                {
+                    "story_id": "s-touch",
+                    "hook_title_ckb": "کوردی",
+                    "viral_score": 0.85,
+                    "rationale_ckb": "test",
+                    "keep_spans": [
+                        {"start_word_idx": 0, "end_word_idx": 29, "role": "hook"},
+                        {"start_word_idx": 31, "end_word_idx": 65, "role": "payoff"},
+                    ],
+                    "drop_ranges": [],
+                    "visual_cues": [],
+                }
+            ]
+        },
+        long_w,
+        max_stories=1,
+        min_duration_ms=20_000,
+        max_duration_ms=45_000,
+    )
+    assert len(merged_recs[0].keep_spans) == 1
+
+    # 5. Acoustic island trimmer drops 480ms swallowed voiced 'ئاااا' after 40ms dropped 'ئا'.
+    sr = 1000
+    wav_path = tmp_path / "hesit.wav"
+    loud = int(32768 * 0.25)
+    # 0..300ms 'بەڵام', 300..340ms 'ئا' (dropped), 340..1740ms 'لەوە':
+    # 340..540 silence, 540..1020 swallowed 'ئاااا', 1020..1220 silence, 1220..1620 real 'لەوە'.
+    pcm = (
+        [loud] * 300
+        + [loud] * 40
+        + [0] * 200
+        + [loud] * 480
+        + [0] * 200
+        + [loud] * 400
+        + [0] * 120
+        + [loud] * 300
+        + [loud] * 300
+    )
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"".join(int(s).to_bytes(2, "little", signed=True) for s in pcm))
+    hesit_words = (
+        Word("بەڵام", 0, 300, 1.0),
+        Word("ئا", 300, 340, 1.0),
+        Word("لەوە", 340, 1740, 1.0),
+        Word("موهیمترە", 1740, 2040, 1.0),
+        Word("ئێستا", 2040, 2340, 1.0),
+    )
+    hesit_rec = MultiCutStoryRecipe(
+        story_id="s-hesit",
+        hook_title_ckb="لەوە موهیمترە",
+        keep_spans=(WordSpan(0, 4, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp = compile_story_to_assembly_spans(hesit_words, hesit_rec, audio_wav=wav_path)
+    # Span starting 'لەوە' must skip the 540..1020ms swallowed 'ئاااا' and start near 1200ms!
+    assert comp.assembly_spans[-1].source_in_ms >= 1150

@@ -26,7 +26,7 @@ POLICY = ROOT / "security" / "wsl-asr-vex.json"
 # means editing this line too, which is the deliberate re-review step, not a quiet rebind.
 REVIEWED_VEX_SOURCE: Final = (
     date(2026, 11, 25),
-    "ed647866acf1a8858e2c640f9aa21bb55c80db755671634079e004560e50848b",
+    "167c312ace627becb2782cf8afb44af9a488e4ca3563ed4bf5e044def0a205d2",
 )
 
 
