@@ -735,7 +735,7 @@ def _trim_opening_filler(
     # If the clip ends on an unclosed trailing token, back up past a dangling conjunction
     # (e.g. "... دروست کرووە بەڵام لەوە موهیمترە ئەوەیە ئێستا" -> "... دروست کرووە").
     # Allow up to 5 s below nominal min_duration_ms (never below 18 s) to avoid mid-clause tails.
-    tail_floor_ms = max(18_000, min_duration_ms - 5_000)
+    tail_floor_ms = min(min_duration_ms, max(18_000, min_duration_ms - 5_000))
     tail_tok = words[tail].w.strip("،,؛;:؟?!.\"'«»…")
     if tail_tok in _TRAILING_CLIFFHANGER_CKB:
         floor_idx = max(cur + 14, tail - 8)
@@ -748,15 +748,15 @@ def _trim_opening_filler(
                     break
         if conj_cut is not None:
             tail = conj_cut
-        else:
-            while (
-                tail > floor_idx
-                and words[tail].w.strip("،,؛;:؟?!.\"'«»…") in _TRAILING_CLIFFHANGER_CKB
-            ):
-                cand = tail - 1
-                if words[cand].end_ms - words[cur].start_ms < tail_floor_ms:
-                    break
-                tail = cand
+        strip_floor = max(cur + 14, tail - 8)
+        while (
+            tail > strip_floor
+            and words[tail].w.strip("،,؛;:؟?!.\"'«»…") in _TRAILING_CLIFFHANGER_CKB
+        ):
+            cand = tail - 1
+            if words[cand].end_ms - words[cur].start_ms < tail_floor_ms:
+                break
+            tail = cand
     return cur, tail
 
 

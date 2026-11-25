@@ -1834,7 +1834,7 @@ def _split_span_on_pcm_silences(
     if nonzero_rms:
         p85_rms = nonzero_rms[min(len(nonzero_rms) - 1, int(len(nonzero_rms) * 0.85))]
         p85_db = 20.0 * math.log10(max(p85_rms, 1e-6) / 32768.0)
-        effective_floor_db = max(-52.0, min(floor_db, p85_db - 18.0))
+        effective_floor_db = min(floor_db, max(-52.0, p85_db - 18.0))
     else:
         effective_floor_db = floor_db
     floor_rms = 32768.0 * (10.0 ** (effective_floor_db / 20.0))

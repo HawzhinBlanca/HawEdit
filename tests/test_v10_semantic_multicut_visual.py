@@ -1170,6 +1170,10 @@ def test_local_ranker_can_only_select_measured_source_excerpts() -> None:
     split_win = _split_span_on_pcm_silences(0, 3000, pcm_samples, sr, max_silence_ms=380)
     assert len(split_win) == 2
     assert split_win[-1][1] == 3000
+    # Explicit quiet floor_db below -52 dB is never clamped upward.
+    quiet_amp = int(32768 * (10.0 ** (-55.0 / 20.0)))
+    quiet_pcm = [main_amp] * 1000 + [quiet_amp] * 500 + [main_amp] * 1000
+    assert len(_split_span_on_pcm_silences(0, 2500, quiet_pcm, sr, floor_db=-60.0)) == 1
 
     # Opening filler words are trimmed from shortlist proposals when duration allows.
     from hawedit.v8.episode import _trim_opening_filler
@@ -1226,6 +1230,26 @@ def test_local_ranker_can_only_select_measured_source_excerpts() -> None:
     )
     assert c_start == 0
     assert cliff_words[c_end].w == "کرووە"
+
+    # Short clips (<18 s) still trim cliffhangers and strip dangling 'و' before 'بەڵام'.
+    short_cliff = _make_words(
+        [
+            *[w.w for w in filler_words[4:]],
+            "دروست",
+            "کرووە",
+            "و",
+            "بەڵام",
+            "لەوە",
+            "ئێستا",
+        ],
+        step_ms=600,
+        gap_ms=40,
+    )
+    s_start, s_end = _trim_opening_filler(
+        short_cliff, 0, len(short_cliff) - 1, min_duration_ms=10_000
+    )
+    assert s_start == 0
+    assert short_cliff[s_end].w == "کرووە"
 
     # Late-episode assembled spans use fast -ss/-t input seeking with shifted trim bounds.
     from hawedit.assembly import assembly_seek_args

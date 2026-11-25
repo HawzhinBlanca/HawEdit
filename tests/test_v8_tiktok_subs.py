@@ -693,3 +693,18 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
     dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")]
     assert any(r"\an5\pos(540,960)" in line and "کوردی" in line for line in dialogues)
     assert all(r"\an5\pos(540,960)" not in line for line in dialogues if "دوای" in line)
+
+    # End-card guard still suppresses split-screen centering when clip_duration_ms is None.
+    ec_words = (
+        Word("سەرەتا", 100, 600, 0.99),
+        Word("کۆتایی", 4200, 4800, 0.99),
+    )
+    ec_ass = build_viral_tiktok_ass(
+        chunk_viral_kurdish_words(ec_words),
+        clip_duration_ms=None,
+        split_screen_windows_ms=((0, 5000),),
+        end_card=("بەشداری بکە", None, "@hawedit"),
+    )
+    ec_dialogues = [line for line in ec_ass.splitlines() if line.startswith("Dialogue: 0,")]
+    assert any(r"\an5\pos(540,960)" in line and "سەرەتا" in line for line in ec_dialogues)
+    assert all(r"\an5\pos(540,960)" not in line for line in ec_dialogues if "کۆتایی" in line)

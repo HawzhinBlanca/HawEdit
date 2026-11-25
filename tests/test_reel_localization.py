@@ -164,3 +164,33 @@ def test_translate_sidecar_retries_and_splits_on_dropped_cue(
     text = out.read_text(encoding="utf-8")
     assert text.count("-->") == 4
     assert "Sentence ڕستەی 4" in text
+
+
+def test_translate_sidecar_enforces_whole_clip_arabic_leak_cap_after_chunk_split(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from hawedit.v8.story_editor import _ContextLimit
+
+    path = tmp_path / "clip.srt"
+    path.write_text(
+        "\n\n".join(
+            f"{i}\n00:00:{i * 3:02d},000 --> 00:00:{i * 3 + 1:02d},000\nڕستەی {i}"
+            for i in range(1, 5)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HAWEDIT_OMNI_URL", "http://127.0.0.1:1234/v1")
+
+    def leak_one_char_per_leaf(**kwargs: object) -> tuple[dict[str, object], object]:
+        cues = json.loads(str(kwargs["user_prompt"]))["cues"]
+        if len(cues) > 1:
+            raise _ContextLimit("Context size has been exceeded.")
+        # Each single-cue leaf leaks 1 Sorani-only char (4 total >= 3 across the whole clip).
+        return ({"cues": [{"id": 1, "text": "ڤيديو"}]}, {})
+
+    monkeypatch.setattr("hawedit.v8.localization._call_structured_llm", leak_one_char_per_leaf)
+    with pytest.raises(ValueError, match="untranslated Sorani"):
+        translate_sidecar(path, "ar", "local-model")

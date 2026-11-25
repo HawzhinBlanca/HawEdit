@@ -2243,15 +2243,25 @@ def build_viral_tiktok_ass(
     int_top_bgr = _hex_to_ass_bgr(preset.interrupt_top_border_hex)
     int_chest_bgr = _hex_to_ass_bgr(preset.interrupt_chest_border_hex)
 
+    def clamp(ms: int) -> int:
+        v = max(0, ms - clip_in_ms)
+        return min(v, clip_duration_ms) if clip_duration_ms is not None else v
+
+    ec_total: int | None = None
+    ec_start: int | None = None
+    if norm_end_card is not None:
+        ec_total = (
+            clip_duration_ms
+            if clip_duration_ms is not None
+            else max((clamp(c.end_ms) for c in chunks), default=END_CARD_DURATION_MS)
+        )
+        ec_start = max(0, ec_total - END_CARD_DURATION_MS)
+
     def _in_split(start_ms: int, end_ms: int) -> bool:
         if not split_screen_windows_ms:
             return False
         mid = (start_ms + end_ms) // 2
-        if (
-            norm_end_card is not None
-            and clip_duration_ms is not None
-            and mid >= max(0, clip_duration_ms - END_CARD_DURATION_MS)
-        ):
+        if ec_start is not None and mid >= ec_start:
             return False
         dur = max(1, end_ms - start_ms)
         return any(
@@ -2325,10 +2335,6 @@ def build_viral_tiktok_ass(
                 f"Dialogue: 1,{_ass_ts(0)},{_ass_ts(h_end)},HookTitle,,0,0,0,,{anim}{body}"
             )
 
-    def clamp(ms: int) -> int:
-        v = max(0, ms - clip_in_ms)
-        return min(v, clip_duration_ms) if clip_duration_ms is not None else v
-
     int_anim = r"{\fscx86\fscy86\t(0,70,\fscx104\fscy104)\t(70,140,\fscx100\fscy100)\fad(40,200)}"
     for i_start, i_end, i_text, i_pos in norm_interrupts:
         s_ms = max(VISUAL_INTERRUPT_MIN_START_MS, clamp(i_start))
@@ -2364,30 +2370,26 @@ def build_viral_tiktok_ass(
                 f"{bio_anim}" + r"\N".join(bio_parts)
             )
 
-    if norm_end_card is not None:
-        ec_total = (
-            clip_duration_ms
-            if clip_duration_ms is not None
-            else max((clamp(c.end_ms) for c in chunks), default=END_CARD_DURATION_MS)
+    if (
+        norm_end_card is not None
+        and ec_total is not None
+        and ec_start is not None
+        and ec_total > ec_start
+    ):
+        ec_title, ec_sub, ec_handle = norm_end_card
+        ec_parts = [
+            f"{RTL_MARK}{_esc_ass(t)}"
+            for t in _balance_hook_lines(ec_title.split(), max_single_line_chars=22)
+        ]
+        if ec_sub is not None:
+            ec_parts.append(rf"{{\fs34}}{RTL_MARK}{_esc_ass(ec_sub)}")
+        if ec_handle is not None:
+            ec_parts.append(rf"{{\fs38\c{active_bgr}&}}{_esc_ass(ec_handle)}")
+        ec_anim = r"{\fscx88\fscy88\t(0,90,\fscx103\fscy103)\t(90,180,\fscx100\fscy100)\fad(140,0)}"
+        lines.append(
+            f"Dialogue: 4,{_ass_ts(ec_start)},{_ass_ts(ec_total)},EndCard,,0,0,0,,"
+            f"{ec_anim}" + r"\N".join(ec_parts)
         )
-        ec_start = max(0, ec_total - END_CARD_DURATION_MS)
-        if ec_total > ec_start:
-            ec_title, ec_sub, ec_handle = norm_end_card
-            ec_parts = [
-                f"{RTL_MARK}{_esc_ass(t)}"
-                for t in _balance_hook_lines(ec_title.split(), max_single_line_chars=22)
-            ]
-            if ec_sub is not None:
-                ec_parts.append(rf"{{\fs34}}{RTL_MARK}{_esc_ass(ec_sub)}")
-            if ec_handle is not None:
-                ec_parts.append(rf"{{\fs38\c{active_bgr}&}}{_esc_ass(ec_handle)}")
-            ec_anim = (
-                r"{\fscx88\fscy88\t(0,90,\fscx103\fscy103)\t(90,180,\fscx100\fscy100)\fad(140,0)}"
-            )
-            lines.append(
-                f"Dialogue: 4,{_ass_ts(ec_start)},{_ass_ts(ec_total)},EndCard,,0,0,0,,"
-                f"{ec_anim}" + r"\N".join(ec_parts)
-            )
 
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"

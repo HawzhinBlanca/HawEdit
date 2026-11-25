@@ -146,7 +146,8 @@ def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
                     f"Return EXACTLY {len(sub_phrases)} cues with IDs 1..{len(sub_phrases)}."
                 )
                 continue
-            if language != "ar" or len(_SORANI_ONLY_RE.findall(assembled)) < 3:
+            leaf_limit = 2 if len(sub_phrases) < len(phrases) else 3
+            if language != "ar" or len(_SORANI_ONLY_RE.findall(assembled)) < leaf_limit:
                 assert isinstance(raw_cues, list)
                 return raw_cues
             last_err = "Arabic translation leaked untranslated Sorani Kurdish text"
@@ -162,6 +163,8 @@ def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
     translated_rows = _translate_chunk(phrases)
     renumbered = [{"id": i, "text": row["text"]} for i, row in enumerate(translated_rows, 1)]
     result = assemble_translation(phrases, renumbered)
+    if language == "ar" and len(_SORANI_ONLY_RE.findall(result)) >= 3:
+        raise ValueError("Arabic translation leaked untranslated Sorani Kurdish text")
     output = srt.with_suffix(f".{language}.draft.srt")
     write_text_atomic(output, result)
     return output
