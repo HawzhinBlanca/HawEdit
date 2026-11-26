@@ -365,3 +365,153 @@ def test_sorani_boundary_surgeon_strips_host_meta_spillover_and_unclosed_tails()
     words_b = _make_words(toks_b, step_ms=300, gap_ms=60)
     snapped_b = _snap_keep_spans_to_clause_bounds(words_b, (WordSpan(0, len(words_b) - 1, "hook"),))
     assert words_b[snapped_b[0].end_word_idx].w == "تێئەگا"
+
+    # 4. Unanswered trailing host question ('یەکەم دانە چییە') is stripped back to the answer,
+    #    and internal multi-cut beats never terminate mid-clause on 'نەک هەر ئەوەی کە'.
+    toks_c = [
+        "بە",
+        "پێچەوانەوە",
+        "لە",
+        "ئاستێکی",
+        "زۆر",
+        "خراپە",
+        "نەک",
+        "هەر",
+        "ئەوەی",
+        "کە",
+        "سیستەمەکە",
+        "چۆنە",
+        "عەینی",
+        "جوابت",
+        "دەداتەوە",
+        "مەجالی",
+        "غەڵەتیشی",
+        "زۆر",
+        "کەم",
+        "ئێستا",
+        "لە",
+        "دنیایە",
+        "بە",
+        "پلەی",
+        "1",
+        "یەکەم",
+        "دانە",
+        "چییە",
+    ]
+    words_c: list[Word] = []
+    t = 1_000
+    for i, tok in enumerate(toks_c):
+        if i == 19:
+            t += 550
+        words_c.append(Word(w=tok, start_ms=t, end_ms=t + 260, conf=0.95))
+        t += 320
+    snapped_c = _snap_keep_spans_to_clause_bounds(
+        words_c,
+        (WordSpan(0, 9, "hook"), WordSpan(10, len(words_c) - 1, "payoff")),
+    )
+    assert (
+        words_c[snapped_c[0].end_word_idx].w == "خراپە"
+    )  # Internal beat trimmed past 'نەک هەر ئەوەی کە'
+    assert words_c[snapped_c[-1].end_word_idx].w == "کەم"  # Unanswered trailing question stripped!
+
+    # 5. Headless relative stub ('ئەوەی | زۆر تێبینیم کردبێ [pause] کۆمەڵگەی کوردی...') trims
+    #    cleanly to the real subject, and a leftover previous-topic tail before a host Q&A turn
+    #    ('...غەڵەتیشی زۆر کەم | ئێستا ... یەکەم دانە چییە [pause] یەکەم شت...') opens on Q.
+    stub_toks = [
+        "ئەوەی",
+        "زۆر",
+        "تێبینیم",
+        "کردبێ",
+        "کۆمەڵگەی",
+        "کوردی",
+        "دابەش",
+        "دەبێت",
+        "بەسەر",
+        "دوو",
+        "ئاست",
+        "کە",
+        "باگراوندێکی",
+        "باشی",
+        "زانستی",
+        "هەیە",
+        "و",
+        "زۆر",
+        "جێگای",
+        "دڵخۆشییە",
+        "بۆ",
+        "هەمووان",
+    ]
+    stub_words: list[Word] = []
+    t = 1_000
+    for i, tok in enumerate(stub_toks):
+        if i == 4:
+            t += 900
+        stub_words.append(Word(w=tok, start_ms=t, end_ms=t + 260, conf=0.95))
+        t += 300
+    snapped_stub = _snap_keep_spans_to_clause_bounds(
+        stub_words, (WordSpan(1, len(stub_words) - 1, "hook"),)
+    )
+    assert stub_words[snapped_stub[0].start_word_idx].w == "کۆمەڵگەی"
+
+    qa_toks = [
+        "ژیری",
+        "دەستکرد",
+        "خۆی",
+        "دەزانێت",
+        "سیستەمەکە",
+        "چۆنە",
+        "مەجالی",
+        "غەڵەتیشی",
+        "زۆر",
+        "کەم",
+        "ئێستا",
+        "لە",
+        "دنیایە",
+        "بە",
+        "پلەی",
+        "1",
+        "یەکەم",
+        "دانە",
+        "چییە",
+        "یەکەم",
+        "شت",
+        "ئیشی",
+        "سکرتێری",
+        "دانانی",
+        "مەوعید",
+        "لە",
+        "عەیادەیەکای",
+        "دەتوانێت",
+        "جوابی",
+        "هەموو",
+        "پەیامەکان",
+        "بداتەوە",
+        "و",
+        "لە",
+        "واتسئەپ",
+        "و",
+        "تەلێگرام",
+        "چاتەکانت",
+        "بخوێنێتەوە",
+        "و",
+        "داتاکانت",
+        "دەربێنێ",
+        "و",
+        "ئەو",
+        "شتەی",
+        "دەتەوێ",
+        "بۆت",
+        "بکات",
+    ]
+    qa_words: list[Word] = []
+    t = 1_000
+    for i, tok in enumerate(qa_toks):
+        if i == 19:
+            t += 1_200
+        qa_words.append(Word(w=tok, start_ms=t, end_ms=t + 750, conf=0.95))
+        t += 820
+    snapped_qa = _snap_keep_spans_to_clause_bounds(
+        qa_words, (WordSpan(0, len(qa_words) - 1, "hook"),)
+    )
+    assert qa_words[snapped_qa[0].start_word_idx].w == "ئێستا"
+    assert qa_words[snapped_qa[0].end_word_idx].w == "بکات"

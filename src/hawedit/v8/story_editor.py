@@ -1335,9 +1335,15 @@ def format_episode_transcript_dom(
                 for t, ct in zip(toks, clean_toks, strict=True)
             )
             or "پلەی یەک" in text
+            or "پلەی 1" in text
+            or "پلەی ١" in text
+            or "یەکەم دانە" in text
             or "دوو ئاست" in text
             or "2 ئاست" in text
             or "یەکەم شت" in text
+            or "بیست و چوار" in text
+            or "24" in text
+            or "٢٤" in text
         )
         has_climax = any(ct in _DOM_CLIMAX_MARKERS for ct in clean_toks)
         is_meta = any(ct in _DOM_META_MARKERS for ct in clean_toks)
@@ -1378,23 +1384,27 @@ _WORD_BOUNDARY_SURGEON_PROMPT: Final[str] = (
     "start word, end word, cold-open teaser, Kurdish headline, and numeric Stat Cards.\n"
     "MANDATORY RULES:\n"
     "1. `start_word_idx`: MUST start cleanly on the FIRST word of a complete topic-opening "
-    "sentence where the subject is immediately clear (trim any preceding host-question tail, "
-    "greeting, or mid-sentence fragment!).\n"
+    "sentence where the subject is immediately clear. If a host asks a fresh topic question "
+    "within the first 25 words (e.g. 'ئێستا لە دنیایە... بە پلەی 1... یەکەم دانە چییە؟') followed "
+    "by a complete answer, START on that host question so ZERO tail from the previous topic leaks "
+    "into the opening! Never drop 'ئەوەی' and leave a headless stub like 'زۆر تێبینیم کردبێ'.\n"
     "2. `end_word_idx`: MUST end cleanly on the FINAL word of a complete, resolved Sorani "
     "declarative punchline/verb (trim any trailing host question, podcast meta-chatter, "
-    "'بۆ نموونە لە عەیادەیەکای', or unfinished 'ئەگەر ...' clause!).\n"
-    "3. Keep duration 34-56s (trim weak/tangential outer edges, NEVER cut mid-clause).\n"
+    "unfinished 'ئەگەر ...' clause, or a half-started next paragraph ('لە هەموو موهیمتر'!).\n"
+    "3. Keep duration 32-56s (trim weak/tangential outer edges, NEVER cut mid-clause).\n"
     "4. `cold_open_start_idx` / `cold_open_end_idx`: pick ONE razor-sharp 5-10 word COMPLETE "
-    "Sorani sentence from the second half of the story (NOT the opening) that creates instant "
-    "curiosity, or -1 if none qualifies.\n"
+    "Sorani sentence from the second half of the story (NOT the opening, NOT starting with 'وەڵای' "
+    "or mid-'ئەگەر') that creates instant curiosity, or -1 if none qualifies.\n"
     "5. `hook_title_ckb`: write a crisp, natural, COMPLETE 4-7 word Sorani Kurdish headline "
-    "matching the exact story topic (never generic 2-word titles like 'ئامێرێکی نوێ').\n"
+    "matching the exact story topic (NEVER generic 2-word titles like 'کۆمەڵگەی کوردی' or "
+    "'سیستەمی زیرەک').\n"
     "6. `stat_cues`: 0-2 contrasting numeric Stat Cards grounded in spoken numbers in the clip "
-    "(e.g. '15–20%', '80%', '#1', '24/7', '2 ئاست' — NEVER trivial '1 comment').\n"
+    "(if TWO contrasting stats appear like '15–20%' AND '80%', include BOTH; NEVER trivial '1').\n"
     "7. Respond ONLY with valid JSON:\n"
-    '{"start_word_idx":371,"end_word_idx":603,"cold_open_start_idx":598,'
-    '"cold_open_end_idx":603,"hook_title_ckb":"...","stat_cues":'
-    '[{"anchor_word_idx":441,"stat_hero":"15–20%","label_ckb":"نوخبەی زانستی"}]}'
+    '{"start_word_idx":371,"end_word_idx":503,"cold_open_start_idx":464,'
+    '"cold_open_end_idx":474,"hook_title_ckb":"...","stat_cues":'
+    '[{"anchor_word_idx":441,"stat_hero":"15–20%","label_ckb":"نوخبەی زانستی"},'
+    '{"anchor_word_idx":465,"stat_hero":"80%","label_ckb":"ئاستی دیکەی کۆمەڵگا"}]}'
 )
 
 
@@ -1416,8 +1426,8 @@ def _cure_local_story_boundaries_word_level(
     # or finish a sentence cleanly right outside the raw block edge.
     orig_start = recipe.keep_spans[0].start_word_idx
     orig_end = recipe.keep_spans[-1].end_word_idx
-    view_lo = max(0, orig_start - 10)
-    view_hi = min(n_words - 1, orig_end + 10)
+    view_lo = max(0, orig_start - 12)
+    view_hi = min(n_words - 1, orig_end + 18)
     indexed_txt = " ".join(f"{i}:{words[i].w}" for i in range(view_lo, view_hi + 1))
     user_prompt = (
         f"Current raw bounds: start={orig_start}, end={orig_end} "
@@ -1564,13 +1574,13 @@ def plan_local_block_multicut_stories(
     dom_lines = dom_text.splitlines()
     n_blocks = len(blocks)
 
-    # For full episodes (> 18 blocks), run windowed Map-Reduce over top-signal chapters so a local
-    # 27B model reads <= 16 blocks per call with zero lost-in-the-middle bias and scales to 2h+.
+    # For full episodes (> 20 blocks), run windowed Map-Reduce over top-signal chapters so a local
+    # 27B model reads <= 20 blocks per call with zero lost-in-the-middle bias and scales to 2h+.
     windows_to_scan: list[tuple[int, int, int]] = []  # (start_bid, end_bid_excl, ask_count)
-    if n_blocks <= 18:
+    if n_blocks <= 20:
         windows_to_scan.append((0, n_blocks, max_stories))
     else:
-        win_size = 18
+        win_size = 20
         stride = 6
         scored_wins: list[tuple[float, int, int]] = []
         pos = 0
@@ -1832,7 +1842,25 @@ def plan_local_block_multicut_stories(
 
 _DANGLING_HOOK_WORDS: Final[frozenset[str]] = (
     frozenset(
-        {"و", "لە", "بە", "بۆ", "کە", "یا", "یان", "ئەو", "ئەم", "تا", "وەکو", "وەک", "وەکوو"}
+        {
+            "و",
+            "لە",
+            "بە",
+            "بۆ",
+            "کە",
+            "یا",
+            "یان",
+            "ئەو",
+            "ئەم",
+            "تا",
+            "وەکو",
+            "وەک",
+            "وەکوو",
+            "ناو",
+            "لەناو",
+            "لەسەر",
+            "سەر",
+        }
     )
     | DANGLING_CONJUNCTIONS_CKB
 )
@@ -1868,6 +1896,15 @@ _HOOK_PREDICATES = frozenset(
         "گۆڕا",
         "نەبێت",
         "نەبێ",
+        "بکات",
+        "بکا",
+        "بکەن",
+        "بدات",
+        "باتەوە",
+        "بگرێتەوە",
+        "بێتەوە",
+        "دەربێنێ",
+        "بخوێنێتەوە",
     }
 )
 _HOOK_VERB_PREFIXES = (
@@ -1970,7 +2007,9 @@ def _source_quote_hook(
                 return True
         return False
 
-    def scan(*, allow_verb_breaks: bool) -> list[tuple[bool, int, bool, int, str]]:
+    def scan(
+        *, allow_verb_breaks: bool, max_words: int = 8, max_chars: int = 58
+    ) -> list[tuple[bool, int, bool, int, str]]:
         found: list[tuple[bool, int, bool, int, str]] = []
         start = 0
         for end, word in enumerate(words):
@@ -1984,14 +2023,14 @@ def _source_quote_hook(
             if allow_verb_breaks:
                 while seg_start < end and words[seg_start].w.strip(_HOOK_EDGE) in edge_blocked:
                     seg_start += 1
-            if 3 <= end - seg_start + 1 <= 12:
+            if 3 <= end - seg_start + 1 <= max_words:
                 phrase = " ".join(w.w for w in words[seg_start : end + 1])
                 tokens = phrase.split()
                 first, last = tokens[0].strip(_HOOK_EDGE), tokens[-1].strip(_HOOK_EDGE)
                 overlap = len(wanted & terms(phrase))
                 if (
-                    3 <= len(tokens) <= 12
-                    and len(phrase) <= 76
+                    3 <= len(tokens) <= max_words
+                    and len(phrase) <= max_chars
                     and first not in edge_blocked
                     and not first.isdigit()
                     and last not in edge_blocked
@@ -2004,9 +2043,13 @@ def _source_quote_hook(
             start = end + 1
         return found
 
-    candidates = scan(allow_verb_breaks=False)
+    candidates = scan(allow_verb_breaks=False, max_words=8, max_chars=58)
+    if not candidates:
+        candidates = scan(allow_verb_breaks=False, max_words=12, max_chars=76)
     if not candidates and len(words) > 12:
-        candidates = scan(allow_verb_breaks=True)
+        candidates = scan(allow_verb_breaks=True, max_words=8, max_chars=58)
+    if not candidates and len(words) > 12:
+        candidates = scan(allow_verb_breaks=True, max_words=12, max_chars=76)
     return max(candidates)[-1] if candidates else ""
 
 
@@ -2482,6 +2525,8 @@ _AUTO_PRUNE_FILLER_SINGLES: Final[frozenset[str]] = frozenset(
         "مەسەلەن",
         "وەڵا",
         "وەڵڵا",
+        "وەڵای",
+        "وەڵڵای",
         "بەوەڵا",
         "بەوەڵڵا",
         "بەخوا",
@@ -2642,6 +2687,18 @@ _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = _WEAK_OPENING_TAILS | frozenset(
         "بەڕێی",
         "بۆنمە",
         "نموونە",
+        "وەڵای",
+        "وەڵڵای",
+        "وەڵا",
+        "شناوە",
+        "شناوەکەن",
+        "ناو",
+        "لەناو",
+        "لەسەر",
+        "سەر",
+        "بۆ",
+        "بە",
+        "لە",
     }
 )
 
@@ -2667,29 +2724,48 @@ _COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = frozenset(
         "زەڕوور",
     }
 )
-_COPULA_COMPLEMENT_PREPS: Final[frozenset[str]] = frozenset({"بۆ", "لە", "بە", "لەسەر", "لەگەڵ"})
+_COPULA_COMPLEMENT_PREPS: Final[frozenset[str]] = frozenset({"بۆ", "لەسەر", "لەگەڵ"})
+_COPULA_PREDICATES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "کارەساتە",
+        "خراپە",
+        "باشە",
+        "گرنگە",
+        "گرینگە",
+        "پێویستە",
+        "زەروورە",
+        "زەڕوورە",
+        "دروستە",
+        "هەڵەیە",
+        "ڕاستە",
+        "زۆرە",
+        "ئاسانە",
+        "قورسە",
+        "مەترسیدارە",
+        "سوودمەندە",
+        "گونجاوە",
+        "تەواوە",
+        "سەیرە",
+        "جیاوازە",
+        "موهمە",
+        "بێزارکەرە",
+    }
+)
+_UNANSWERED_QUESTION_ENDINGS: Final[frozenset[str]] = frozenset(
+    {"چییە", "چین", "کێیە", "چۆنە", "بۆچی", "کامەیە", "کەیە"}
+)
 _SUBJUNCTIVE_COND_VERBS: Final[frozenset[str]] = frozenset(
     {"بێ", "بێت", "بێتن", "هەبێ", "هەبێت", "هەبێتن", "بکەی", "بکەیت", "بکەین"}
 )
 
 
-_NON_PREDICATE_E_NOUNS: Final[frozenset[str]] = frozenset(
-    {"نموونە", "بابەتە", "شتە", "جۆرە", "شێوەیە", "ئەوە", "ئەمە", "کاتە", "شوێنە", "حاڵەتە"}
-)
-
-
 def _closes_with_copula_complement(words: Sequence[Word], idx: int, start_idx: int) -> bool:
-    """True for copula predicate + prepositional complement ('کارەساتە بۆ کۆمەڵگاکەمان')."""
+    """True for explicit copula predicate + complement ('کارەساتە بۆ کۆمەڵگاکەمان')."""
     if idx - start_idx < 2:
         return False
     prep = words[idx - 1].w.strip(_HOOK_EDGE)
     pred = words[idx - 2].w.strip(_HOOK_EDGE)
-    return (
-        prep in _COPULA_COMPLEMENT_PREPS
-        and len(pred) >= 4
-        and pred.endswith("ە")
-        and pred not in _NON_PREDICATE_E_NOUNS
-    )
+    return prep in _COPULA_COMPLEMENT_PREPS and pred in _COPULA_PREDICATES_CKB
 
 
 def _ends_on_unclosed_conditional(
@@ -2780,7 +2856,7 @@ def synthesize_cold_open_span(
                 slice_toks = [
                     words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
                 ]
-                if "بەڵێ" in slice_toks:
+                if any(bad in slice_toks for bad in ("بەڵێ", "شناوە", "شناوەکەن")):
                     continue
                 hit_score = sum(
                     2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()
@@ -2826,10 +2902,14 @@ def _is_kurdish_clause_closer(raw_word: str) -> bool:
     is_possessive_noun = tok.endswith(("ەکەم", "ەکەی")) and not tok.endswith(
         ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
     )
-    return tok in _HOOK_PREDICATES or (
-        not is_possessive_noun
-        and tok.startswith(_HOOK_VERB_PREFIXES)
-        and tok.endswith(_HOOK_VERB_ENDINGS)
+    return (
+        tok in _HOOK_PREDICATES
+        or tok in _COPULA_PREDICATES_CKB
+        or (
+            not is_possessive_noun
+            and tok.startswith(_HOOK_VERB_PREFIXES)
+            and tok.endswith(_HOOK_VERB_ENDINGS)
+        )
     )
 
 
@@ -2867,23 +2947,126 @@ def _snap_keep_spans_to_clause_bounds(
                 new_s = cand
                 if cand > 0 and (words[cand].start_ms - words[cand - 1].end_ms) >= 260:
                     break
-                if cand > 0 and _is_kurdish_clause_closer(words[cand - 1].w):
+                if (
+                    cand > 0
+                    and words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    not in _OPENING_PREPOSITION_CONNECTORS
+                    and _is_kurdish_clause_closer(words[cand - 1].w)
+                ):
                     break
             if new_s < s:
                 spans[0] = WordSpan(
                     start_word_idx=new_s, end_word_idx=first.end_word_idx, role=first.role
                 )
+                first = spans[0]
+                s = new_s
 
-    # 2a. Strip trailing host-transition / podcast-meta spillover in the final 16 words
-    #     (e.g. '...بڕیاری لەسەر دەدا [pause] جا پێش پۆدکاستەکەش پرسیارم لێکردی...').
+    # 1a. Trim headless relative/conditional opening stub when the introducer ('ئەوەی'/'ئەگەر')
+    #     was dropped right before `s` and a clear pause (>= 650 ms) opens the real subject clause.
+    if s > 0 and (first.end_word_idx - s) >= 16:
+        prev_intro = words[s - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+        if prev_intro in {"ئەوەی", "ئەمەی", "ئەگەر", "کە", "چونکە", "بۆیە"}:
+            for probe in range(s, min(first.end_word_idx - 10, s + 6)):
+                if (words[probe + 1].start_ms - words[probe].end_ms) >= 650:
+                    nxt_tok = words[probe + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    if nxt_tok and nxt_tok not in _WEAK_OPENING_TAILS:
+                        spans[0] = WordSpan(
+                            start_word_idx=probe + 1,
+                            end_word_idx=first.end_word_idx,
+                            role=first.role,
+                        )
+                        first = spans[0]
+                        s = first.start_word_idx
+                        break
+
+    # 1a2. Trim leftover tail of a previous topic when a fresh host Q&A turn opens cleanly inside
+    #      the first 5..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
+    total_story_ms = words[spans[-1].end_word_idx].end_ms - words[s].start_ms
+    if total_story_ms >= 34_000 and (first.end_word_idx - s) >= 45:
+        for q_start in range(s + 5, min(first.end_word_idx - 35, s + 24)):
+            q_tok = words[q_start].w.strip(_HOOK_EDGE)
+            if q_tok not in {"ئێستا", "باشە", "کەواتە", "جا"}:
+                continue
+            prev_tok = words[q_start - 1].w.strip(_HOOK_EDGE)
+            prev_resolved = (
+                _is_kurdish_clause_closer(words[q_start - 1].w)
+                or _closes_with_copula_complement(words, q_start - 1, s)
+                or prev_tok in {"کەم", "زۆر", "باش", "خراپ"}
+            )
+            if not prev_resolved:
+                continue
+            # Confirm a genuine host question ending in _UNANSWERED_QUESTION_ENDINGS + answer pause.
+            found_qa = False
+            for q_end in range(q_start + 5, min(first.end_word_idx - 20, q_start + 28)):
+                if (
+                    words[q_end].w.strip(_HOOK_EDGE) in _UNANSWERED_QUESTION_ENDINGS
+                    and (words[q_end + 1].start_ms - words[q_end].end_ms) >= 600
+                ):
+                    found_qa = True
+                    break
+            if (
+                found_qa
+                and (words[spans[-1].end_word_idx].end_ms - words[q_start].start_ms) >= 28_000
+            ):
+                spans[0] = WordSpan(
+                    start_word_idx=q_start,
+                    end_word_idx=first.end_word_idx,
+                    role=first.role,
+                )
+                first = spans[0]
+                s = q_start
+                break
+
+    # 1b. Cure EVERY internal multi-cut beat seam: trim weak leading continuations after a jump
+    #     cut, and ensure no beat terminates mid-clause on 'کە'/'و' or an orphan noun phrase.
+    if len(spans) > 1:
+        jump_openers = _WEAK_OPENING_TAILS | {"بەڵێ", "بەڵام", "یاخود"}
+        cured_internal: list[WordSpan] = []
+        for idx_sp, sp in enumerate(spans):
+            bs = sp.start_word_idx
+            be = sp.end_word_idx
+            if idx_sp > 0 and cured_internal and bs > cured_internal[-1].end_word_idx + 1:
+                while bs < be and words[bs].w.strip(_HOOK_EDGE) in jump_openers:
+                    bs += 1
+            if idx_sp == len(spans) - 1:
+                cured_internal.append(WordSpan(bs, be, sp.role))
+                continue
+            while be > bs and words[be].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+                be -= 1
+            if not (
+                _is_kurdish_clause_closer(words[be].w)
+                or _closes_with_copula_complement(words, be, bs)
+            ):
+                # Walk back up to 10 words to the last resolved clause closer in this beat.
+                for back in range(1, min(11, be - bs + 1)):
+                    cand = be - back
+                    if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
+                        words, cand, bs
+                    ):
+                        be = cand
+                        break
+            # Drop tiny broken bridge fragments (<4 surviving words with no clause closer).
+            if (be - bs + 1) < 4 and not (
+                _is_kurdish_clause_closer(words[be].w)
+                or _closes_with_copula_complement(words, be, bs)
+            ):
+                continue
+            if idx_sp == 0 or be >= bs:
+                cured_internal.append(WordSpan(bs, be, sp.role))
+        if cured_internal:
+            spans = cured_internal
+
+    # 2a. Strip trailing host-transition / podcast-meta / unanswered-question spillover in last 22w
+    #     (e.g. '...بڕیاری لەسەر دەدا [pause] جا پێش پۆدکاستەکەش پرسیارم لێکردی...' or
+    #      '...مەجالی غەڵەتیشی زۆر کەم [pause] ئێستا لە دنیایە با بڵێین... یەکەم دانە چییە').
     last = spans[-1]
     e = last.end_word_idx
+    trimmed_trailing_turn = False
     if e - last.start_word_idx >= 12:
-        scan_lo = max(last.start_word_idx + 8, e - 16)
+        scan_lo = max(last.start_word_idx + 8, e - 22)
         meta_cut: int | None = None
-        for idx_m in range(scan_lo, e + 1):
+        for idx_m in range(max(last.start_word_idx + 8, e - 16), e + 1):
             if words[idx_m].w.strip(_HOOK_EDGE) in _DOM_META_MARKERS:
-                # Walk back to the transition opener ('جا'/'پێش') or pause just before meta chatter.
                 cut_pt = idx_m - 1
                 while cut_pt > last.start_word_idx + 8 and words[cut_pt].w.strip(_HOOK_EDGE) in (
                     _TRAILING_TURN_OPENERS | _AUTO_PRUNE_FILLER_SINGLES | _DANGLING_ENDING_TAILS
@@ -2897,8 +3080,32 @@ def _snap_keep_spans_to_clause_bounds(
             )
             last = spans[-1]
             e = meta_cut
-        else:
+            trimmed_trailing_turn = True
+        elif words[e].w.strip(_HOOK_EDGE) in _UNANSWERED_QUESTION_ENDINGS:
+            # Never leave a viewer hanging on an unanswered trailing question ('یەکەم دانە چییە'):
+            # cut back to the last resolved declarative sentence before the trailing question turn.
             for cut_cand in range(e - 1, scan_lo - 1, -1):
+                c_tok = words[cut_cand].w.strip(_HOOK_EDGE)
+                if c_tok in _UNANSWERED_QUESTION_ENDINGS:
+                    continue
+                gap_after = words[cut_cand + 1].start_ms - words[cut_cand].end_ms
+                nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
+                is_turn_break = gap_after >= 320 or nxt_tok in _TRAILING_TURN_OPENERS
+                if is_turn_break and (
+                    _is_kurdish_clause_closer(words[cut_cand].w)
+                    or _closes_with_copula_complement(words, cut_cand, last.start_word_idx)
+                    or c_tok in _COPULA_PREDICATES_CKB
+                    or c_tok in {"کەم", "زۆر", "باش", "خراپ"}
+                ):
+                    spans[-1] = WordSpan(
+                        start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
+                    )
+                    last = spans[-1]
+                    e = cut_cand
+                    trimmed_trailing_turn = True
+                    break
+        else:
+            for cut_cand in range(e - 1, max(last.start_word_idx + 8, e - 16) - 1, -1):
                 gap_after = words[cut_cand + 1].start_ms - words[cut_cand].end_ms
                 if gap_after < 380:
                     continue
@@ -2913,6 +3120,7 @@ def _snap_keep_spans_to_clause_bounds(
                     )
                     last = spans[-1]
                     e = cut_cand
+                    trimmed_trailing_turn = True
                     break
 
     # 2b. Strip trailing dangling modifiers ('بۆ ئەو جۆرە', 'بتوانێت') before verb check.
@@ -2940,6 +3148,7 @@ def _snap_keep_spans_to_clause_bounds(
                 break
     elif (
         n_words > 20
+        and not trimmed_trailing_turn
         and not _is_kurdish_clause_closer(words[e].w)
         and not _closes_with_copula_complement(words, e, last.start_word_idx)
     ):
@@ -2947,7 +3156,14 @@ def _snap_keep_spans_to_clause_bounds(
         if e + 1 < n_words:
             for fwd in range(1, min(11, n_words - e)):
                 cand = e + fwd
-                if words[cand].start_ms - words[cand - 1].end_ms > 1_000:
+                c_tok = words[cand].w.strip(_HOOK_EDGE)
+                gap_prev = words[cand].start_ms - words[cand - 1].end_ms
+                if (
+                    gap_prev > 1_000
+                    or c_tok in _DOM_META_MARKERS
+                    or c_tok in _UNANSWERED_QUESTION_ENDINGS
+                    or (gap_prev >= 320 and c_tok in _TRAILING_TURN_OPENERS)
+                ):
                     break
                 if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
                     words, cand, last.start_word_idx
@@ -3357,12 +3573,21 @@ def compile_story_to_assembly_spans(
         else:
             break
 
-    # Drop identical non-emphatic duplicate words created across stitched seams (e.g. 'و و').
+    # Drop identical non-emphatic duplicate words and dangling jump-cut tails across stitched seams.
     seam_i = body_start_pos
     while seam_i + 1 < len(raw_runs):
         left_run = raw_runs[seam_i][0]
         right_run = raw_runs[seam_i + 1][0]
         if left_run and right_run:
+            # Across a real multi-word jump cut (>=4 omitted source words), never leave a dangling
+            # 'کە'/'و'/'ئەوەی' clause stub at the tail of left_run.
+            if right_run[0] - left_run[-1] >= 4:
+                while len(left_run) > 1 and (
+                    eff_src_words[left_run[-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    in _DANGLING_ENDING_TAILS
+                ):
+                    left_run.pop()
+                    dropped_word_count += 1
             l_tok = eff_src_words[left_run[-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
             r_tok = eff_src_words[right_run[0]].w.strip().strip(_STRIP_PUNCT_FILLER)
             if l_tok and l_tok == r_tok and l_tok not in _KURDISH_EMPHATIC_DOUBLES:
