@@ -146,6 +146,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit full ClientDeliveryPack (.srt, .edl, .otio, .cover.png, client-review.html).",
     )
+    p.add_argument(
+        "--pro",
+        action="store_true",
+        help=(
+            "One-command #1 Pro Kurdish Reel preset: enables HyperFrames motion graphics, "
+            "curious Rhodes voice-ducked music bed, cold-open hook, semantic multi-cut story "
+            "editing, cinema grade, active-speaker tracking, and critique."
+        ),
+    )
     _add_shared_v9_style_flags(p)
     return p
 
@@ -243,6 +252,15 @@ def build_episode_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Disable local §7 VideoChat3-4B / TimeLens2-4B visual grounding.",
     )
+    p.add_argument(
+        "--pro",
+        action="store_true",
+        help=(
+            "One-command #1 Pro Kurdish Reel preset: enables HyperFrames motion graphics, "
+            "curious Rhodes voice-ducked music bed, cold-open hook, semantic multi-cut story "
+            "editing, cinema grade, active-speaker tracking, and critique."
+        ),
+    )
     _add_shared_v9_style_flags(p)
     return p
 
@@ -272,8 +290,14 @@ def _run_doctor_cli(argv: Sequence[str]) -> int:
 def _run_episode_cli(argv: Sequence[str]) -> int:
     args = build_episode_parser().parse_args(list(argv))
     director_backend: DirectorBackend = args.director
-    sub_engine: SubtitleEngine = args.sub_engine
+    sub_engine: SubtitleEngine = "hyperframes" if args.pro else args.sub_engine
     local_modality: LocalDirectorModality | None = args.local_modality
+    cold_open = True if args.pro else args.cold_open
+    condense = True if args.pro else args.condense
+    music_mood: Any = "curious" if (args.pro and args.music_mood == "none") else args.music_mood
+    story_mode: Any = (
+        "semantic-multicut" if (args.pro and args.story_mode == "auto") else args.story_mode
+    )
 
     try:
         source = (
@@ -291,8 +315,8 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             min_duration_ms=args.min_duration_ms,
             max_duration_ms=args.max_duration_ms,
             min_separation_ms=args.min_separation_ms,
-            condense=args.condense,
-            cold_open=args.cold_open,
+            condense=condense,
+            cold_open=cold_open,
             fps=args.fps,
             encoder=args.encoder,
             cinema_grade=not args.no_cinema_grade,
@@ -314,7 +338,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             omni_url=args.omni_url,
             local_modality=local_modality,
             asd_onnx_path=args.asd_onnx,
-            story_mode=args.story_mode,
+            story_mode=story_mode,
             subtitle_languages=tuple(args.subtitles),
             dub_languages=tuple(args.dub),
             translation_model=args.translation_model,
@@ -322,7 +346,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             enable_broll=not args.no_broll,
             broll_dir=args.broll_dir,
             enable_banter_split=not args.no_banter_split,
-            music_mood=args.music_mood,
+            music_mood=music_mood,
             overgenerate_candidates=not args.no_overgenerate,
             enable_local_vlm=not args.no_local_vlm,
         )
@@ -393,8 +417,11 @@ def main(
 
     args = build_parser().parse_args(argv_list)
     director_backend: DirectorBackend = args.director
-    sub_engine: SubtitleEngine = args.sub_engine
+    sub_engine: SubtitleEngine = "hyperframes" if args.pro else args.sub_engine
     local_modality: LocalDirectorModality | None = args.local_modality
+    cold_open = True if args.pro else args.cold_open
+    condense = True if args.pro else args.condense
+    music_mood: Any = "curious" if (args.pro and args.music_mood == "none") else args.music_mood
 
     try:
         words = load_transcript_words(args.transcript)
@@ -431,8 +458,8 @@ def main(
                 enable_critique=not args.no_critique,
                 enable_asd=not args.no_asd,
                 encoder=args.encoder,
-                condense=args.condense,
-                cold_open=args.cold_open,
+                condense=condense,
+                cold_open=cold_open,
                 silence_threshold_ms=args.silence_threshold_ms,
                 silence_target_gap_ms=args.silence_target_gap_ms,
                 excise_fillers=not args.no_excise_fillers,
@@ -448,7 +475,7 @@ def main(
                 end_card_title_ckb=args.end_card_title,
                 end_card_subtitle_ckb=args.end_card_subtitle,
                 end_card_handle=args.end_card_handle,
-                music_mood=args.music_mood,
+                music_mood=music_mood,
                 # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                 keep_overlay=True if args.client_pack else args.keep_overlay,
             ),

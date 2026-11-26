@@ -608,6 +608,19 @@ def _strip_json_wrappers(raw_text: str) -> str:
     fenced = _CODE_FENCE_RE.search(cleaned)
     if fenced is not None:
         return fenced.group(1).strip()
+    # Grammar-free local models sometimes emit plain-text analysis before the JSON object without
+    # markdown fences or </think>; extract the first complete top-level JSON object if present.
+    if cleaned and cleaned[0] not in "{[":
+        decoder = json.JSONDecoder()
+        pos = cleaned.find("{")
+        while pos != -1:
+            try:
+                obj, end = decoder.raw_decode(cleaned, pos)
+                if isinstance(obj, dict):
+                    return cleaned[pos:end].strip()
+            except ValueError:
+                pass
+            pos = cleaned.find("{", pos + 1)
     return cleaned
 
 
@@ -1852,13 +1865,14 @@ class OfflineRestrainedDirector:
                     )
                     used_moving_ms += push_end - push_start
 
-        # (b) Max 2 crisp punch_cuts ONLY on major editorial jump-cuts (>= 600 ms removed).
+        # (b) Max 2 crisp punch_cuts ONLY on major editorial jump-cuts (>= 600 ms removed),
+        # kept >= 900 ms clear of real camera cuts so they never trigger forensic double-cuts.
         major_jumps = [
             (at_ms, rem_ms)
             for at_ms, rem_ms in jump_cuts_ms
             if rem_ms >= _MIN_MAJOR_JUMP_CUT_MS
-            and 2_500 <= at_ms <= duration_ms - 2_000
-            and all(abs(at_ms - shot_ms) >= 500 for shot_ms in shot_cuts_ms)
+            and 2_800 <= at_ms <= duration_ms - 2_500
+            and all(abs(at_ms - shot_ms) >= 900 for shot_ms in shot_cuts_ms)
         ]
         major_jumps.sort(key=lambda item: (-item[1], item[0]))
 

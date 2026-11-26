@@ -90,11 +90,11 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
     is_pct = "%" in hero or "٪" in hero
     target_val = nums[-1] if nums else None
-    bar_pct: float | None = None
-    if is_pct and target_val is not None:
-        bar_pct = max(6.0, min(100.0, target_val))
-    elif target_val is not None and 0.0 < target_val <= 100.0 and len(nums) == 1:
-        bar_pct = max(8.0, min(100.0, target_val))
+    # Only genuine percentages render a proportional progress gauge; ranks (#1) and ratios (24/7)
+    # render a centered glowing accent divider so #1 never displays a misleading 8% sliver bar.
+    bar_pct: float | None = (
+        max(6.0, min(100.0, target_val)) if (is_pct and target_val is not None) else None
+    )
     return {
         "hero": hero,
         "label": label,
@@ -121,6 +121,7 @@ def _build_overlay_payload(
     hook_y_top_px: float,
     split_screen_windows_ms: Sequence[tuple[int, int]],
     cold_open_end_ms: int | None,
+    progress_bar: bool = True,
 ) -> dict[str, Any]:
     chunk_items: list[dict[str, Any]] = []
     for ch in chunks:
@@ -210,6 +211,8 @@ def _build_overlay_payload(
         "speaker_bio": bio_data,
         "end_card": end_card_data,
         "split_windows": [[int(s), int(e)] for s, e in split_screen_windows_ms if e > s],
+        "cold_open_end_ms": co_end,
+        "progress_bar": bool(progress_bar),
     }
 
 
@@ -231,6 +234,7 @@ def build_hyperframes_overlay_html(
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     cold_open_end_ms: int | None = None,
+    progress_bar: bool = True,
 ) -> str:
     """Build a self-contained deterministic HyperFrames HTML/CSS/JS Kurdish overlay document."""
     if duration_ms <= 0:
@@ -256,6 +260,7 @@ def build_hyperframes_overlay_html(
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
         cold_open_end_ms=cold_open_end_ms,
+        progress_bar=progress_bar,
     )
     duration_s = f"{duration_ms / 1000.0:.3f}"
     # Escape closing script tag sequence inside embedded JSON safely.
@@ -308,7 +313,55 @@ def build_hyperframes_overlay_html(
         background: transparent !important;
         direction: rtl;
       }}
-      /* 1. Kinetic Hook Banner (upper safe band, frosted dark glass + gold edge) */
+      /* 0. Luminous Top Progress Bar, Caption Scrim & Cold-Open Editorial Flash */
+      #progress-track {{
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 8px;
+        background: rgba(8, 12, 20, 0.36);
+        direction: ltr;
+        pointer-events: none;
+        z-index: 40;
+      }}
+      #progress-fill {{
+        height: 100%;
+        width: 0%;
+        border-radius: 0 999px 999px 0;
+        background: linear-gradient(90deg, #ff9f1c, var(--accent));
+        box-shadow: 0 0 18px rgba(255, 229, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.55);
+      }}
+      #caption-scrim {{
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 620px;
+        background: linear-gradient(
+          to top,
+          rgba(6, 10, 18, 0.56) 0%,
+          rgba(6, 10, 18, 0.22) 42%,
+          rgba(6, 10, 18, 0) 100%
+        );
+        pointer-events: none;
+        opacity: 0;
+        z-index: 5;
+      }}
+      #cut-flash {{
+        position: absolute;
+        inset: 0;
+        background: radial-gradient(
+          circle at 50% 42%,
+          rgba(255, 248, 220, 0.92) 0%,
+          rgba(255, 229, 0, 0.36) 55%,
+          rgba(255, 255, 255, 0.14) 100%
+        );
+        pointer-events: none;
+        opacity: 0;
+        z-index: 50;
+      }}
+      /* 1. Kinetic Hook Banner (upper safe band, frosted dark glass + gold edge + sheen) */
       #hook-wrap {{
         position: absolute;
         left: 64px;
@@ -319,8 +372,11 @@ def build_hyperframes_overlay_html(
         pointer-events: none;
         opacity: 0;
         will-change: transform, opacity;
+        z-index: 25;
       }}
       #hook-card {{
+        position: relative;
+        overflow: hidden;
         display: inline-flex;
         align-items: center;
         gap: 18px;
@@ -329,7 +385,21 @@ def build_hyperframes_overlay_html(
         border-radius: 24px;
         background: linear-gradient(135deg, rgba(12, 15, 24, 0.90), rgba(24, 28, 42, 0.84));
         border: 2px solid var(--glass-border);
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      }}
+      .card-sheen {{
+        position: absolute;
+        top: -20%;
+        bottom: -20%;
+        width: 44%;
+        left: -60%;
+        background: linear-gradient(
+          110deg,
+          transparent 20%,
+          rgba(255, 255, 255, 0.22) 50%,
+          transparent 80%
+        );
+        pointer-events: none;
       }}
       #hook-rail {{
         width: 8px;
@@ -406,6 +476,15 @@ def build_hyperframes_overlay_html(
         background: linear-gradient(90deg, var(--accent), #ff9f1c);
         box-shadow: 0 0 18px rgba(255, 229, 0, 0.65);
       }}
+      #stat-divider {{
+        width: 0px;
+        height: 5px;
+        margin: 14px auto 14px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, transparent, var(--accent), transparent);
+        box-shadow: 0 0 14px rgba(255, 229, 0, 0.65);
+        display: none;
+      }}
       #stat-label {{
         font-size: 46px;
         font-weight: 700;
@@ -449,6 +528,20 @@ def build_hyperframes_overlay_html(
         line-height: 1.25;
         margin-top: 2px;
       }}
+      #bio-eq {{
+        display: inline-flex;
+        align-items: flex-end;
+        gap: 4px;
+        height: 36px;
+        margin-right: 6px;
+      }}
+      .eq-bar {{
+        width: 5px;
+        height: 8px;
+        border-radius: 4px;
+        background: linear-gradient(180deg, var(--accent), #ff9f1c);
+        box-shadow: 0 0 8px rgba(255, 229, 0, 0.45);
+      }}
       /* 4. Spring-Pop Kinetic Kurdish Karaoke Captions */
       #caption-wrap {{
         position: absolute;
@@ -478,6 +571,8 @@ def build_hyperframes_overlay_html(
         font-size: 102px;
         font-weight: 900;
         color: #ffffff;
+        padding: 2px 14px;
+        border-radius: 20px;
         -webkit-text-stroke: 4px #090b10;
         paint-order: stroke fill;
         text-shadow:
@@ -487,17 +582,32 @@ def build_hyperframes_overlay_html(
       }}
       .cap-word.active {{
         color: var(--accent);
+        background: rgba(10, 14, 24, 0.68);
+        box-shadow:
+          0 8px 24px rgba(0, 0, 0, 0.48),
+          inset 0 0 0 2px rgba(255, 229, 0, 0.42);
         text-shadow:
           0 6px 0 #090b10,
           0 0 26px rgba(255, 229, 0, 0.55),
+          0 12px 28px rgba(0, 0, 0, 0.85);
+      }}
+      .cap-word.power-active {{
+        color: var(--power);
+        background: rgba(10, 18, 14, 0.72);
+        box-shadow:
+          0 8px 26px rgba(0, 0, 0, 0.52),
+          inset 0 0 0 2px rgba(184, 255, 46, 0.48);
+        text-shadow:
+          0 6px 0 #090b10,
+          0 0 30px rgba(184, 255, 46, 0.60),
           0 12px 28px rgba(0, 0, 0, 0.85);
       }}
       .cap-word.power {{
         color: var(--power);
         text-shadow:
           0 6px 0 #090b10,
-          0 0 30px rgba(184, 255, 46, 0.60),
-          0 12px 28px rgba(0, 0, 0, 0.85);
+          0 0 24px rgba(184, 255, 46, 0.52),
+          0 12px 26px rgba(0, 0, 0, 0.82);
       }}
       /* 5. Branded End Card */
       #endcard-wrap {{
@@ -545,8 +655,15 @@ def build_hyperframes_overlay_html(
       data-width="{width}"
       data-height="{height}"
     >
+      <div id="progress-track" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="progress-fill"></div>
+      </div>
+      <div id="caption-scrim" class="clip" data-start="0" data-duration="{duration_s}"></div>
+      <div id="cut-flash" class="clip" data-start="0" data-duration="{duration_s}"></div>
+
       <div id="hook-wrap" class="clip" data-start="0" data-duration="{duration_s}">
         <div id="hook-card">
+          <div id="hook-sheen" class="card-sheen"></div>
           <div id="hook-rail"></div>
           <div id="hook-text"></div>
         </div>
@@ -554,9 +671,11 @@ def build_hyperframes_overlay_html(
 
       <div id="stat-wrap" class="clip" data-start="0" data-duration="{duration_s}">
         <div id="stat-card">
+          <div id="stat-sheen" class="card-sheen"></div>
           <div id="stat-top-glow"></div>
           <div id="stat-hero"></div>
           <div id="stat-bar-track"><div id="stat-bar-fill"></div></div>
+          <div id="stat-divider"></div>
           <div id="stat-label"></div>
         </div>
       </div>
@@ -566,6 +685,13 @@ def build_hyperframes_overlay_html(
         <div>
           <div id="bio-name"></div>
           <div id="bio-role"></div>
+        </div>
+        <div id="bio-eq">
+          <div class="eq-bar"></div>
+          <div class="eq-bar"></div>
+          <div class="eq-bar"></div>
+          <div class="eq-bar"></div>
+          <div class="eq-bar"></div>
         </div>
       </div>
 
@@ -583,21 +709,31 @@ def build_hyperframes_overlay_html(
 
     <script>
       const DATA = {data_json};
+      const progressTrack = document.getElementById("progress-track");
+      const progressFill = document.getElementById("progress-fill");
+      const captionScrim = document.getElementById("caption-scrim");
+      const cutFlash = document.getElementById("cut-flash");
       const hookWrap = document.getElementById("hook-wrap");
+      const hookSheen = document.getElementById("hook-sheen");
       const hookText = document.getElementById("hook-text");
       const statWrap = document.getElementById("stat-wrap");
+      const statSheen = document.getElementById("stat-sheen");
       const statHero = document.getElementById("stat-hero");
       const statBarTrack = document.getElementById("stat-bar-track");
       const statBarFill = document.getElementById("stat-bar-fill");
+      const statDivider = document.getElementById("stat-divider");
       const statLabel = document.getElementById("stat-label");
       const bioWrap = document.getElementById("bio-wrap");
       const bioName = document.getElementById("bio-name");
       const bioRole = document.getElementById("bio-role");
+      const eqBars = Array.from(document.querySelectorAll(".eq-bar"));
       const capWrap = document.getElementById("caption-wrap");
       const capLine = document.getElementById("caption-line");
       const endWrap = document.getElementById("endcard-wrap");
       const endTitle = document.getElementById("endcard-title");
       const endHandle = document.getElementById("endcard-handle");
+
+      progressTrack.style.display = DATA.progress_bar ? "block" : "none";
 
       if (DATA.hook) {{
         hookText.textContent = DATA.hook.text;
@@ -649,6 +785,23 @@ def build_hyperframes_overlay_html(
       function renderAtMs(tMs) {{
         const isSplit = inSplitScreen(tMs);
 
+        // 0a. Luminous top progress bar
+        if (DATA.progress_bar) {{
+          const pct = clamp01(tMs / Math.max(1, DATA.duration_ms)) * 100.0;
+          progressFill.style.width = pct.toFixed(2) + "%";
+        }}
+
+        // 0b. Cold-open editorial optical flash pulse (140 ms centered on cold_open_end_ms)
+        if (DATA.cold_open_end_ms > 0) {{
+          const dt = Math.abs(tMs - DATA.cold_open_end_ms);
+          if (dt <= 75) {{
+            const fAlpha = (1.0 - dt / 75.0) * 0.40;
+            cutFlash.style.opacity = fAlpha.toFixed(4);
+          }} else {{
+            cutFlash.style.opacity = "0";
+          }}
+        }}
+
         // 1. HookTitle banner
         if (DATA.hook && tMs >= DATA.hook.start_ms && tMs <= DATA.hook.end_ms) {{
           const inP = clamp01((tMs - DATA.hook.start_ms) / 260);
@@ -658,11 +811,13 @@ def build_hyperframes_overlay_html(
           hookWrap.style.top = (isSplit ? 68 : DATA.hook.y_top_px) + "px";
           hookWrap.style.opacity = alpha.toFixed(4);
           hookWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
+          const sheenP = clamp01((tMs - DATA.hook.start_ms - 80) / 620);
+          hookSheen.style.left = (-60 + sheenP * 220).toFixed(1) + "%";
         }} else {{
           hookWrap.style.opacity = "0";
         }}
 
-        // 2. Animated Stat Cards / Visual Interrupts
+        // 2. Animated Stat Cards / Visual Interrupts (split-screen-aware: lower-third avoids heads)
         let activeIv = null;
         for (let i = 0; i < DATA.interrupts.length; i++) {{
           const iv = DATA.interrupts[i];
@@ -678,19 +833,24 @@ def build_hyperframes_overlay_html(
           const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
           const scale = 0.88 + 0.12 * easeOutBack(inP);
           const dy = (1 - easeOutCubic(inP)) * 28;
-          const topPx = activeIv.position === "chest" ? (isSplit ? 1090 : 900) : 210;
+          const topPx = isSplit ? 1520 : activeIv.position === "chest" ? 900 : 210;
           statWrap.style.top = topPx + "px";
           statWrap.style.opacity = alpha.toFixed(4);
           statWrap.style.transform =
             "translateY(" + dy.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
+          const sSheenP = clamp01((tMs - activeIv.start_ms - 100) / 620);
+          statSheen.style.left = (-60 + sSheenP * 220).toFixed(1) + "%";
           statHero.textContent = formatAnimatedHero(activeIv, countP);
           statLabel.textContent = activeIv.label || "";
           statLabel.style.display = activeIv.label ? "block" : "none";
           if (activeIv.bar_pct !== null && activeIv.bar_pct !== undefined) {{
             statBarTrack.style.display = "block";
             statBarFill.style.width = (activeIv.bar_pct * countP).toFixed(2) + "%";
+            statDivider.style.display = "none";
           }} else {{
             statBarTrack.style.display = "none";
+            statDivider.style.display = activeIv.label ? "block" : "none";
+            statDivider.style.width = Math.round(180 * countP) + "px";
           }}
         }} else {{
           statWrap.style.opacity = "0";
@@ -708,6 +868,20 @@ def build_hyperframes_overlay_html(
           const dx = (1 - easeOutCubic(inP)) * 42;
           bioWrap.style.opacity = alpha.toFixed(4);
           bioWrap.style.transform = "translateX(" + dx.toFixed(1) + "px)";
+          let speaking = false;
+          for (let i = 0; i < DATA.chunks.length; i++) {{
+            const ch = DATA.chunks[i];
+            if (tMs >= ch.start_ms && tMs < ch.end_ms) {{
+              speaking = true;
+              break;
+            }}
+          }}
+          for (let b = 0; b < eqBars.length; b++) {{
+            const h = speaking
+              ? 10 + Math.round((0.5 + 0.5 * Math.sin(tMs * 0.017 + b * 1.35)) * 24)
+              : 6;
+            eqBars[b].style.height = h + "px";
+          }}
         }} else {{
           bioWrap.style.opacity = "0";
         }}
@@ -743,14 +917,15 @@ def build_hyperframes_overlay_html(
           capWrap.style.opacity = easeOutCubic(enterP).toFixed(4);
           capWrap.style.transform =
             "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
+          captionScrim.style.opacity = isSplit ? "0" : easeOutCubic(enterP).toFixed(4);
           for (let j = 0; j < ch.words.length; j++) {{
             const w = ch.words[j];
             const el = wordEls[j];
             const isAct = tMs >= w.start_ms && tMs < w.end_ms;
             if (isAct) {{
               const wP = clamp01((tMs - w.start_ms) / 90);
-              const wScale = 1.0 + 0.09 * easeOutBack(wP);
-              el.className = w.is_power ? "cap-word power" : "cap-word active";
+              const wScale = 1.0 + 0.08 * easeOutBack(wP);
+              el.className = w.is_power ? "cap-word power-active" : "cap-word active";
               el.style.transform = "scale(" + wScale.toFixed(4) + ")";
               el.style.opacity = "1";
             }} else if (tMs >= w.end_ms) {{
@@ -765,6 +940,7 @@ def build_hyperframes_overlay_html(
           }}
         }} else {{
           capWrap.style.opacity = "0";
+          captionScrim.style.opacity = "0";
         }}
 
         // 5. Branded End Card
@@ -819,6 +995,7 @@ def render_hyperframes_overlay_video(
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     cold_open_end_ms: int | None = None,
+    progress_bar: bool = True,
     cli_path: Path | None = None,
     timeout_s: float = DEFAULT_HYPERFRAMES_TIMEOUT_S,
 ) -> Path:
@@ -865,6 +1042,7 @@ def render_hyperframes_overlay_video(
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
         cold_open_end_ms=cold_open_end_ms,
+        progress_bar=progress_bar,
     )
 
     with tempfile.TemporaryDirectory(prefix="hawedit-hf-overlay-") as tmp_dir:

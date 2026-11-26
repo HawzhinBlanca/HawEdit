@@ -621,6 +621,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <option value="libass">libass</option>
               </select>
             </div>
+            <div class="field">
+              <label for="optMusicMood">مۆسیقای پاشبنەما — Music Bed</label>
+              <select id="optMusicMood">
+                <option value="none" selected>None (Voice Only)</option>
+                <option value="curious">Curious Rhodes (Podcast)</option>
+                <option value="cinematic">Cinematic Pad</option>
+                <option value="energetic">Energetic Pulse</option>
+              </select>
+            </div>
           </div>
           <fieldset><legend>وەشانی زمانەکان</legend>
             <label><input type="checkbox" id="subAr"> ژێرنووسی عەرەبی</label>
@@ -1242,6 +1251,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             style_preset: state.stylePreset || 'viral_gold',
             director: $('optDirector').value,
             sub_engine: $('optSubEngine').value,
+            music_mood: $('optMusicMood').value,
             condense: $('optCondense').checked,
             cold_open: $('optColdOpen').checked,
             max_clips: Number($('optMaxClips').value),
@@ -1276,6 +1286,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             'style_preset',
             'director',
             'sub_engine',
+            'music_mood',
             'condense',
             'cold_open',
             'max_clips',
@@ -1302,6 +1313,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ].includes(value.style_preset) &&
             ['offline', 'gemini', 'local-omni'].includes(value.director) &&
             ['skia', 'libass', 'hyperframes'].includes(value.sub_engine) &&
+            (value.music_mood === undefined ||
+              ['none', 'curious', 'cinematic', 'energetic'].includes(value.music_mood)) &&
             typeof value.condense === 'boolean' &&
             typeof value.cold_open === 'boolean' &&
             [1, 2, 3, 5, 10].includes(value.max_clips) &&
@@ -1339,6 +1352,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           state.stylePreset = value.style_preset || 'viral_gold';
           $('optDirector').value = value.director || 'offline';
           $('optSubEngine').value = value.sub_engine || 'skia';
+          $('optMusicMood').value = value.music_mood || 'none';
           $('optCondense').checked = value.condense !== false;
           $('optColdOpen').checked = value.cold_open !== false;
           $('optMaxClips').value = String(value.max_clips);

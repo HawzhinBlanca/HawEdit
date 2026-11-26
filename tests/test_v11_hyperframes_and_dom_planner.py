@@ -51,6 +51,7 @@ def test_hyperframes_html_generation_and_stat_card_parsing() -> None:
         visual_interrupts=(
             (1_200, 2_800, "15–20% | نوخبەی زانستی", "chest"),
             (3_100, 4_600, "80% | ئاستی لاواز و دەمارگیری", "chest"),
+            (5_000, 6_500, "#1 | ئیشی سکرتێری و مەوعید", "top"),
         ),
         speaker_bio=("یونس گەردوونی", "پۆدکاستی زار"),
         end_card=("پۆدکاستی زار", None, "@zarpodcast"),
@@ -65,6 +66,13 @@ def test_hyperframes_html_generation_and_stat_card_parsing() -> None:
     assert "80%" in doc
     assert '"bar_pct": 20.0' in doc
     assert '"bar_pct": 80.0' in doc
+    assert '"hero": "#1"' in doc
+    assert '"bar_pct": null' in doc  # Rank #1 uses accent divider, never a fake 8% gauge bar
+    assert "isSplit ? 1520" in doc  # Split-screen Stat Cards stay clear of both speakers' heads
+    assert 'id="cut-flash"' in doc
+    assert 'id="caption-scrim"' in doc
+    assert 'id="progress-fill"' in doc
+    assert 'id="bio-eq"' in doc
     assert '"y_top_px": 148' in doc
     assert "top: 176px;" in doc
     assert "bottom: 350px;" not in doc
@@ -201,10 +209,15 @@ def test_transcript_dom_and_grammar_free_local_reasoning_multicut() -> None:
                 {
                     "stories": [
                         {
+                            "scratchpad_en": "Skip filler blocks 0, 2, 4 to stitch 20% vs 80%.",
                             "story_id": "dom-20-80",
                             "hook_title_ckb": "سەتا 80 لە ئاستێکی زۆر خراپە",
                             "keep_block_ids": [1, 3, 5],
                             "cold_open_block_id": -1,
+                            "stat_cues": [
+                                {"block_id": 1, "stat_hero": "20%", "label_ckb": "نوخبەی زانستی"},
+                                {"block_id": 3, "stat_hero": "80%", "label_ckb": "ئاستی لاواز"},
+                            ],
                             "viral_score": 0.96,
                             "rationale_ckb": "چیرۆکێکی تەواوی ٣-بەشی",
                         }
@@ -230,6 +243,9 @@ def test_transcript_dom_and_grammar_free_local_reasoning_multicut() -> None:
     assert "response_format" not in seen_bodies[0]  # Grammar lock omitted when reasoning enabled!
     assert len(recipes) == 1
     assert len(recipes[0].keep_spans) == 3  # Genuine 3-beat non-contiguous multi-cut!
+    assert len(recipes[0].visual_cues) == 2  # Paired Stat Cards parsed from DOM planner!
+    assert recipes[0].visual_cues[0].stat_hero == "20%"
+    assert recipes[0].visual_cues[1].stat_hero == "80%"
     assert recipes[0].keep_spans[0].role == "hook"
     assert recipes[0].keep_spans[-1].role == "payoff"
 

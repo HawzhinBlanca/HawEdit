@@ -776,6 +776,7 @@ class DefaultV8SubtitleRenderer:
         style_preset: ClientStylePreset | str | None = None,
         speaker_bio: tuple[str, str | None] | None = None,
         end_card: tuple[str, str | None, str | None] | None = None,
+        progress_bar: bool = True,
     ) -> None:
         self._fonts_dir = fonts_dir
         self._fps = fps
@@ -789,6 +790,7 @@ class DefaultV8SubtitleRenderer:
         self._style_preset = style_preset
         self._speaker_bio = speaker_bio
         self._end_card = end_card
+        self._progress_bar = progress_bar
 
     def protect_outro_faces(
         self,
@@ -909,6 +911,7 @@ class DefaultV8SubtitleRenderer:
                     speaker_bio=self._speaker_bio,
                     end_card=self._end_card,
                     cold_open_end_ms=getattr(self, "_cold_open_end_ms", None),
+                    progress_bar=self._progress_bar,
                 )
             except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
                 raise V8CompileError(f"HyperFrames motion-graphics overlay failed: {exc}") from exc
@@ -1332,7 +1335,7 @@ class DefaultV8ClipRenderer:
                     position="top",
                 )
             )
-            if config.progress_bar
+            if (config.progress_bar and subtitles.engine != "hyperframes")
             else None
         )
 
@@ -2406,6 +2409,7 @@ def compile_v8_clip(
                 style_preset=resolved_style,
                 speaker_bio=speaker_bio,
                 end_card=end_card,
+                progress_bar=active_cfg.progress_bar,
             )
         )
         if semantic_assembly_spans and isinstance(active_sub, DefaultV8SubtitleRenderer):
@@ -2862,6 +2866,8 @@ def compile_v8_clip(
 
         def _run(
             cur: DirectorScript,
+            *,
+            reuse_subs: SubtitleArtifact | None = None,
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
             validate_director_script(cur, duration_ms=effective_duration_ms, words=effective_words)
             effective_script = cur
@@ -2945,12 +2951,16 @@ def compile_v8_clip(
                 shot_cuts_ms=effective_shot_cuts,
                 jump_cuts_ms=effective_jump_cuts,
             )
-            sub_art = active_sub.render_subtitles(
-                words=repaired,
-                script=effective_script,
-                clip_duration_ms=effective_duration_ms,
-                out_dir=out_dir,
-                engine=active_cfg.sub_engine,
+            sub_art = (
+                reuse_subs
+                if reuse_subs is not None
+                else active_sub.render_subtitles(
+                    words=repaired,
+                    script=effective_script,
+                    clip_duration_ms=effective_duration_ms,
+                    out_dir=out_dir,
+                    engine=active_cfg.sub_engine,
+                )
             )
             rendered = active_rnd.render_clip_media(
                 source_mp4=source_mp4,
@@ -3012,7 +3022,8 @@ def compile_v8_clip(
         ]:
             report = _grill(cur_mp4)
             if report is not None and not report.passed:
-                # Auto-repair camera-induced double/trailing cuts by locking to 1.00x tripod.
+                # Auto-repair camera-induced double/trailing cuts by locking to 1.00x tripod,
+                # reusing already-rendered subtitles/HyperFrames overlay so repair takes seconds.
                 if cur_script.camera_moves and (report.double_cuts or report.trailing_cuts):
                     repaired_script = apply_critique_patch(cur_script, {"camera_moves": []})
                     if use_real_media and cur_mp4.is_file():
@@ -3024,7 +3035,7 @@ def compile_v8_clip(
                         cur_cam_jumps,
                         cur_subs,
                         cur_mp4,
-                    ) = _run(repaired_script)
+                    ) = _run(repaired_script, reuse_subs=cur_subs)
                     report = _grill(cur_mp4)
                 if report is not None and not report.passed:
                     defect_msg = "; ".join(report.defects) if report.defects else "unspecified"

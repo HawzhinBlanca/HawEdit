@@ -690,8 +690,9 @@ def _call_structured_llm(
             ],
         }
         # llama.cpp/LM Studio deadlocks when combining `<think>` reasoning with strict
-        # `json_schema` grammar constraints; omit `response_format` when reasoning is enabled
-        # and parse the JSON after `</think>` via `_strip_json_wrappers`.
+        # `json_schema` grammar constraints; omit `response_format` when reasoning is enabled.
+        # Passing `schema={}` in non-reasoning mode uses a minimal `{type: "object"}` anchor that
+        # forces JSON on token #1 without nested GBNF logit distortion.
         if local_reasoning_effort == "none":
             req_obj["response_format"] = {
                 "type": "json_schema",
@@ -1220,20 +1221,26 @@ _BLOCK_MULTICUT_SYSTEM_PROMPT: Final[str] = (
     "You are the Lead Kurdish (Sorani) Short-Form Video Editor (D-396 Transcript-as-DOM).\n"
     "You receive an entire podcast packed into numbered spoken blocks `[B00 | mm:ss-mm:ss | Xs]`.\n"
     "Craft COMPLETE, SELF-CONTAINED viral multi-cut reels (target 38-55 s edited after trimming "
-    "fillers/pauses -> pick ~48-75 s of raw block duration across 2-5 non-contiguous beats).\n"
+    "fillers/pauses -> pick ~45-70 s of raw block duration across 3-5 NON-CONTIGUOUS beats).\n"
     "MANDATORY RULES:\n"
-    "1. SKIP podcast greetings/meta small-talk (praising previous episodes, 'پێش پۆدکاستەکە'), "
-    "host crosstalk, and rambling tangents — leave gaps in `keep_block_ids` to stitch the sharpest "
-    "Hook -> Setup -> Escalation -> Payoff!\n"
-    "2. Every story MUST open with its clear subject named immediately AND end on a complete, "
+    "1. First fill `edit_plan_en` (2 short sentences) naming which boring/crosstalk/tangent "
+    "blocks to SKIP so `keep_block_ids` has genuine gaps stitching Hook -> Setup -> Escalation -> "
+    "Payoff (NEVER return one lazy contiguous block range when tangents exist between beats).\n"
+    "2. SKIP podcast greetings/meta small-talk ('پێش پۆدکاستەکە'), host interruptions, and "
+    "rambling detours.\n"
+    "3. Every story MUST open with its clear subject named immediately AND end on a complete, "
     "resolved punchline/warning (NEVER stop mid-question or on an unclosed 'ئەگەر ... هەبێتن').\n"
-    "3. Prefer stories with `[STAT]` blocks (vivid percentages/numbers) or `[ENERGY:HIGH]` peaks.\n"
-    "4. Set `cold_open_block_id` to one punchy climax block ID inside `keep_block_ids` (not the "
-    "first block; or -1 if none qualifies).\n"
-    "5. Write a punchy 4-7 word Central Kurdish (Sorani, Arabic script) `hook_title_ckb`.\n"
-    "6. Respond with ONLY valid JSON (no markdown commentary outside JSON) matching:\n"
-    '{"stories":[{"story_id":"s1","hook_title_ckb":"...","keep_block_ids":[10,11,14,15],'
-    '"cold_open_block_id":15,"viral_score":0.95,"rationale_ckb":"..."}]}'
+    "4. Prefer stories with `[STAT]` blocks (vivid percentages/numbers) or `[ENERGY:HIGH]` peaks, "
+    "and emit 1-2 contrasting `stat_cues` (`block_id`, `stat_hero`, `label_ckb`) when blocks state "
+    "concrete numbers/ranks/percentages.\n"
+    "5. Set `cold_open_block_id` to one punchy 1.5-4.5s climax block ID inside `keep_block_ids` "
+    "(NOT the first block; or -1 if none qualifies).\n"
+    "6. Write a punchy 4-7 word Central Kurdish (Sorani, Arabic script) `hook_title_ckb`.\n"
+    "7. Respond with ONLY valid JSON (no markdown outside JSON) matching:\n"
+    '{"stories":[{"edit_plan_en":"...","story_id":"s1","hook_title_ckb":"...",'
+    '"keep_block_ids":[10,12,15,16],"cold_open_block_id":16,'
+    '"stat_cues":[{"block_id":12,"stat_hero":"20%","label_ckb":"..."}],'
+    '"viral_score":0.95,"rationale_ckb":"..."}]}'
 )
 
 
@@ -1323,7 +1330,7 @@ def plan_local_block_multicut_stories(
     model_id: str | None = None,
     base_url: str | None = None,
     transport: Transport | None = None,
-    reasoning_effort: str = "low",
+    reasoning_effort: str = "none",
 ) -> tuple[MultiCutStoryRecipe, ...]:
     """Plan non-contiguous multi-cut stories locally over Transcript-as-DOM blocks (D-396)."""
     if not words:
@@ -1353,7 +1360,7 @@ def plan_local_block_multicut_stories(
         base_url=base_url,
         transport=transport,
         local_reasoning_effort=reasoning_effort,
-        local_max_tokens=2048,
+        local_max_tokens=6144 if reasoning_effort != "none" else 4096,
     )
     raw_stories = payload.get("stories")
     if not isinstance(raw_stories, list) or not raw_stories:
@@ -1423,13 +1430,50 @@ def plan_local_block_multicut_stories(
         if score > 1.0:
             score = min(1.0, score / 100.0 if score > 10.0 else score / 10.0)
 
+        stat_cues: list[VisualCue] = []
+        raw_stats = item.get("stat_cues")
+        if isinstance(raw_stats, list):
+            for sc in raw_stats:
+                if not isinstance(sc, Mapping):
+                    continue
+                sbid = sc.get("block_id")
+                shero = str(sc.get("stat_hero") or "").strip()
+                slabel = str(sc.get("label_ckb") or "").strip()
+                if (
+                    type(sbid) is int
+                    and sbid in clean_ids
+                    and 0 <= sbid < n_blocks
+                    and shero
+                    and any(ch.isdigit() for ch in shero)
+                    and slabel
+                    and len(stat_cues) < 2
+                ):
+                    sblk = blocks[sbid]
+                    # Anchor to the first stat-like token inside the block if present.
+                    anchor_idx = sblk.start_word_idx
+                    for wi in range(sblk.start_word_idx, sblk.end_word_idx + 1):
+                        tok = words[wi].w.strip(_HOOK_EDGE)
+                        if tok in _DOM_STAT_MARKERS or "%" in tok or any(c.isdigit() for c in tok):
+                            anchor_idx = wi
+                            break
+                    stat_cues.append(
+                        VisualCue(
+                            anchor_word_idx=anchor_idx,
+                            duration_ms=2_600,
+                            layout="stat_card",
+                            query_en=f"stat callout {shero}",
+                            stat_hero=shero[:18],
+                            label_ckb=slabel[:42],
+                        )
+                    )
+
         parsed.append(
             MultiCutStoryRecipe(
                 story_id=str(item.get("story_id") or f"dom-{s_idx + 1:02d}").strip(),
                 hook_title_ckb=hook_title,
                 keep_spans=tuple(keeps),
                 drop_ranges=(),
-                visual_cues=(),
+                visual_cues=tuple(stat_cues),
                 rationale_ckb=rationale,
                 viral_score=score,
                 cold_open_span=co_span,

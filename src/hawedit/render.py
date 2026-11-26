@@ -2481,7 +2481,7 @@ def render_clip(
                 f"{a_in}asplit=2[dia_mix][dia_sc];"
                 f"[music_in][dia_sc]{sc_filter}[ducked_music];"
                 f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
-                f"[a_mixed]{speech_af}[a_out]"
+                f"[a_mixed]{speech_af},alimiter=limit=-1.0dB:level=false[a_out]"
             )
         elif has_sfx and sfx_input_idx is not None:
             a_chain = (
