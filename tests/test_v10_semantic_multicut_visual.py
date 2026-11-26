@@ -1685,3 +1685,14 @@ def test_acoustic_filler_island_self_correction_and_subject_guards(tmp_path: Pat
     )
     trimmed_end = _snap_keep_spans_to_clause_bounds(tail_words, (WordSpan(0, 20, "hook"),))
     assert trimmed_end[0].end_word_idx == 13
+
+    # 8. PCM end-of-word release tracer prevents clipping final syllables after tight CTC spikes.
+    from hawedit.v8.story_editor import _extend_end_to_pcm_release
+    from hawedit.v8.tiktok_subs import build_viral_tiktok_ass
+
+    # Speech stays active for 220ms past word_end_ms=500, then drops to silence.
+    rel_pcm = [loud] * 720 + [0] * 400
+    rel_end = _extend_end_to_pcm_release(rel_pcm, 1000, 500, max_end_ms=920, release_pad_ms=120)
+    assert 800 <= rel_end <= 920
+    ass_sample = build_viral_tiktok_ass([], clip_duration_ms=2000)
+    assert "Style: Default,Vazirmatn,114," in ass_sample

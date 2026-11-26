@@ -2221,7 +2221,7 @@ def build_viral_tiktok_ass(
     clip_in_ms: int = 0,
     clip_duration_ms: int | None = None,
     font_name: str = DEFAULT_CAPTION_FONT,
-    font_size: int = 86,
+    font_size: int = 114,
     play_res_x: int = 1080,
     play_res_y: int = 1920,
     margin_v: int = 480,
@@ -2304,17 +2304,17 @@ def build_viral_tiktok_ass(
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{font_name},{font_size},{white},{active_bgr},{outline},&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,6.0,2.5,2,80,80,{margin_v},{ASS_ENCODING_AUTO}",
-        f"Style: HookTitle,{font_name},72,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
-        f"-1,0,0,0,100,100,0,0,3,16.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
-        f"Style: InterruptTop,{font_name},48,{white},{int_top_bgr},&H231C120F,&H231C120F,"
+        f"-1,0,0,0,100,100,0,0,1,7.5,3.0,2,64,64,{margin_v},{ASS_ENCODING_AUTO}",
+        f"Style: HookTitle,{font_name},84,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
+        f"-1,0,0,0,100,100,0,0,3,18.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
+        f"Style: InterruptTop,{font_name},56,{white},{int_top_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,8,70,70,175,{ASS_ENCODING_AUTO}",
-        f"Style: InterruptChest,{font_name},48,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
+        f"Style: InterruptChest,{font_name},56,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,2,70,70,750,{ASS_ENCODING_AUTO}",
     ]
     if norm_bio is not None:
         lines.append(
-            f"Style: SpeakerBio,{font_name},54,{white},{active_bgr},&H2018120E,&H2018120E,"
+            f"Style: SpeakerBio,{font_name},64,{white},{active_bgr},&H2018120E,&H2018120E,"
             f"-1,0,0,0,100,100,0,0,3,16.0,0.0,3,90,136,240,{ASS_ENCODING_AUTO}"
         )
     if norm_end_card is not None:
@@ -2373,7 +2373,7 @@ def build_viral_tiktok_ass(
             b_name, b_role = norm_bio
             bio_parts = [f"{RTL_MARK}{_esc_ass(b_name)}"]
             if b_role is not None:
-                bio_parts.append(rf"{{\fs40\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
+                bio_parts.append(rf"{{\fs46\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
             bio_anim = (
                 r"{\fscx88\fscy88\t(0,80,\fscx103\fscy103)\t(80,160,\fscx100\fscy100)\fad(60,260)}"
             )

@@ -2228,6 +2228,52 @@ def _detect_spoken_filler_indices(
     return found
 
 
+def _extend_end_to_pcm_release(
+    samples: Sequence[int],
+    sr: int,
+    word_end_ms: int,
+    *,
+    max_end_ms: int,
+    release_pad_ms: int = 65,
+) -> int:
+    """Follow active PCM voice past a tight CTC spike so final syllables are never clipped."""
+    if not samples or sr <= 0 or max_end_ms <= word_end_ms:
+        return word_end_ms
+    step_ms = 20
+    step_n = max(1, (sr * step_ms) // 1000)
+    total_n = len(samples)
+
+    def _rms(ms: int) -> float:
+        i0 = max(0, min(total_n - 1, int(ms * sr // 1000)))
+        i1 = min(total_n, i0 + step_n)
+        if i1 <= i0:
+            return 0.0
+        return math.sqrt(sum(s * s for s in samples[i0:i1]) / (i1 - i0))
+
+    # Calibrate speech release floor from the word's own ending energy.
+    peak_rms = 0.0
+    t_ref = max(0, word_end_ms - 180)
+    while t_ref <= word_end_ms + 40:
+        peak_rms = max(peak_rms, _rms(t_ref))
+        t_ref += step_ms
+    abs_floor = 32768.0 * (10.0 ** (-44.0 / 20.0))
+    speech_floor = max(abs_floor, peak_rms * 0.14)
+
+    voiced_end = word_end_ms
+    quiet_run = 0
+    t = word_end_ms
+    while t < max_end_ms:
+        if _rms(t) >= speech_floor:
+            voiced_end = min(max_end_ms, t + step_ms)
+            quiet_run = 0
+        else:
+            quiet_run += step_ms
+            if quiet_run >= 40:
+                break
+        t += step_ms
+    return min(max_end_ms, voiced_end + release_pad_ms)
+
+
 def _split_span_on_pcm_silences(
     span_in: int,
     span_out: int,
@@ -2494,7 +2540,7 @@ def compile_story_to_assembly_spans(
         first_w = eff_src_words[first_idx]
         last_w = eff_src_words[last_idx]
 
-        # Compute safe non-overlapping audio bounds around the run without bleeding into neighbors.
+        # Compute safe non-overlapping audio bounds around the run without clipping syllables.
         if run_pos == 0:
             raw_in = max(0, first_w.start_ms - clip_pad_before_ms)
             min_in = max(0, first_w.start_ms - clip_pad_before_ms)
@@ -2503,42 +2549,81 @@ def compile_story_to_assembly_spans(
             prev_end = eff_src_words[first_idx - 1].end_ms if first_idx > 0 else 0
             gap_before = max(0, first_w.start_ms - prev_end)
             if first_idx - 1 in dropped:
-                # Keep tight clearance away from excised fillers so 'uh/umm' never bleeds back in.
-                lead = min(15, gap_before // 3) if gap_before > 0 else 0
+                # Keep >=30ms clear of excised fillers while giving leading consonants room.
+                safe_lead = max(0, gap_before - 30)
+                lead = min(40, safe_lead, gap_before // 2) if gap_before > 0 else 0
                 raw_in = max(0, first_w.start_ms - lead)
-                min_in = max(prev_end + min(25, gap_before // 2), first_w.start_ms - lead)
+                min_in = max(prev_end + min(30, gap_before // 2), first_w.start_ms - lead)
             else:
                 lead = min(half_pause_pad, gap_before // 2) if gap_before > 0 else 0
                 raw_in = max(0, first_w.start_ms - lead)
                 min_in = max(prev_end, first_w.start_ms - min(half_pause_pad, gap_before))
             max_in = first_w.start_ms
 
+        next_src_start = (
+            eff_src_words[last_idx + 1].start_ms
+            if last_idx + 1 < len(eff_src_words)
+            else max_source_ms
+        )
         if run_pos == len(raw_runs) - 1:
-            raw_out = min(max_source_ms, last_w.end_ms + clip_pad_after_ms)
-            min_out = last_w.end_ms
-            max_out = min(max_source_ms, last_w.end_ms + clip_pad_after_ms)
-        else:
-            next_start = (
-                eff_src_words[last_idx + 1].start_ms
-                if last_idx + 1 < len(eff_src_words)
-                else max_source_ms
-            )
-            gap_after = max(0, next_start - last_w.end_ms)
-            if last_idx + 1 in dropped:
-                tail = min(15, gap_after // 3) if gap_after > 0 else 0
-                raw_out = min(max_source_ms, last_w.end_ms + tail)
-                max_out = min(
-                    max_source_ms,
-                    max(last_w.end_ms, next_start - min(25, gap_after // 2)),
-                    last_w.end_ms + tail,
+            # Final word of the reel: let the real PCM syllable finish completely (+140ms decay),
+            # never bleeding into the next unspoken source word.
+            end_cap = min(max_source_ms, last_w.end_ms + max(clip_pad_after_ms, 420))
+            if last_idx + 1 < len(eff_src_words) and next_src_start > last_w.end_ms + 80:
+                end_cap = min(end_cap, next_src_start - 35)
+            if pcm is not None:
+                rel_out = _extend_end_to_pcm_release(
+                    pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=140
                 )
+                raw_out = rel_out
+                min_out = max(last_w.end_ms, rel_out - 40)
+                max_out = min(end_cap, rel_out + 40)
             else:
-                tail = min(half_pause_pad, gap_after // 2) if gap_after > 0 else 0
-                raw_out = min(max_source_ms, last_w.end_ms + tail)
-                max_out = min(
-                    max_source_ms, next_start, last_w.end_ms + min(half_pause_pad, gap_after)
-                )
-            min_out = last_w.end_ms
+                raw_out = min(max_source_ms, last_w.end_ms + clip_pad_after_ms)
+                min_out = last_w.end_ms
+                max_out = raw_out
+        else:
+            gap_after = max(0, next_src_start - last_w.end_ms)
+            if last_idx + 1 in dropped:
+                # Let the spoken word finish its acoustic release while staying >=35ms clear.
+                safe_tail = max(0, gap_after - 35)
+                if pcm is not None and safe_tail > 0:
+                    end_cap = min(max_source_ms, last_w.end_ms + min(240, safe_tail))
+                    rel_out = _extend_end_to_pcm_release(
+                        pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=55
+                    )
+                    raw_out = rel_out
+                    min_out = max(last_w.end_ms, rel_out - 30)
+                    max_out = min(end_cap, rel_out + 25)
+                else:
+                    tail = min(15, gap_after // 3) if gap_after > 0 else 0
+                    raw_out = min(max_source_ms, last_w.end_ms + tail)
+                    min_out = last_w.end_ms
+                    max_out = min(
+                        max_source_ms,
+                        max(last_w.end_ms, next_src_start - min(25, gap_after // 2)),
+                        last_w.end_ms + tail,
+                    )
+            else:
+                if pcm is not None and gap_after > 40:
+                    end_cap = min(
+                        max_source_ms, last_w.end_ms + min(240, max(half_pause_pad, gap_after - 40))
+                    )
+                    rel_out = _extend_end_to_pcm_release(
+                        pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=55
+                    )
+                    raw_out = rel_out
+                    min_out = max(last_w.end_ms, rel_out - 30)
+                    max_out = min(end_cap, rel_out + 25)
+                else:
+                    tail = min(half_pause_pad, gap_after // 2) if gap_after > 0 else 0
+                    raw_out = min(max_source_ms, last_w.end_ms + tail)
+                    min_out = last_w.end_ms
+                    max_out = min(
+                        max_source_ms,
+                        next_src_start,
+                        last_w.end_ms + min(half_pause_pad, gap_after),
+                    )
 
         if pcm is not None:
             samples, sr = pcm
