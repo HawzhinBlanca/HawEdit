@@ -68,6 +68,8 @@ def test_hyperframes_html_generation_and_stat_card_parsing() -> None:
     assert '"y_top_px": 148' in doc
     assert "top: 176px;" in doc
     assert "bottom: 350px;" not in doc
+    assert '"end_ms": 3171' in doc  # HookTitle exits cleanly at co_end + 1100 ms
+    assert '"start_ms": 3521' in doc  # SpeakerBio enters 350 ms after HookTitle exits (no overlap)
     assert "@zarpodcast" in doc
     assert "یونس گەردوونی" in doc
 

@@ -156,12 +156,13 @@ def _build_overlay_payload(
         )
 
     co_end = int(cold_open_end_ms) if cold_open_end_ms and cold_open_end_ms > 0 else 0
+    hook_end_ms = 0
     hook_data: dict[str, Any] | None = None
     if hook_title_ckb and hook_title_ckb.strip():
         # Keep the HookTitle cleanly in the upper safe band so it never collides with cold-open
         # captions or the speaker's face, holding through the cold-open cut into Beat 1.
         hook_end_ms = (
-            min(duration_ms, max(3_200, co_end + 2_200)) if co_end else min(duration_ms, 3_400)
+            min(duration_ms, max(2_800, co_end + 1_100)) if co_end else min(duration_ms, 3_000)
         )
         hook_data = {
             "text": hook_title_ckb.strip(),
@@ -172,8 +173,9 @@ def _build_overlay_payload(
 
     bio_data: dict[str, Any] | None = None
     if speaker_bio and speaker_bio[0] and speaker_bio[0].strip():
-        bio_start = max(2_800, co_end + 650) if co_end else 2_800
-        bio_end = min(duration_ms - 1_500, bio_start + 4_200)
+        # Never overlap HookTitle in the upper band: enter 350 ms after HookTitle exits.
+        bio_start = max(hook_end_ms + 350, 2_800) if hook_end_ms > 0 else 2_800
+        bio_end = min(duration_ms - 1_500, bio_start + 3_800)
         if bio_end > bio_start + 800:
             bio_data = {
                 "name": speaker_bio[0].strip(),
