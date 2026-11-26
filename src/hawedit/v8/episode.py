@@ -548,6 +548,20 @@ def _score_span_heuristics(
         hook_bonus += 0.07
         tags.append("payoff-arc")
 
+    # Penalize podcast-meta small-talk openers (e.g. 'پێش پۆدکاستەکەش پرسیارم لێکردی').
+    if any(
+        meta in opening_window
+        for meta in ("پێش پۆدکاست", "ئەڵقەکانی پێشوو", "بۆ من ئەم پۆدکاست", "بۆ من ئەم پۆست")
+    ):
+        hook_bonus -= 0.28
+        tags.append("meta-intro-opener")
+
+    # Extra bonus for spoken percentages ('سەتا 15', 'سەتا هەشتای', '80%') inside the story body.
+    body_tokens = [_clean_token(w.w) for s in span_sents for w in s.words]
+    if any(t in ("سەتا", "سەدا", "لەسەدا", "لەسەتا") or t.endswith("%") for t in body_tokens[:-2]):
+        hook_bonus += 0.14
+        tags.append("stat-rich")
+
     # Penalize unresolved pronouns or continuation conjunctions at clip start.
     if first_tok in _UNRESOLVED_OPENERS_CKB or first_two in ("لەبەر ئەوە", "لەبەر ئەوەی"):
         hook_bonus -= 0.24
@@ -779,11 +793,30 @@ def _trim_opening_filler(
         cur = recovered
 
     tail = end
+    # If the clip ends on an unclosed conditional ('ئەگەر هاوڕێیەکت هەبێتن'), back up before it.
+    tail_floor_ms = min(min_duration_ms, max(18_000, min_duration_ms - 5_000))
+    tail_tok = words[tail].w.strip("،,؛;:؟?!.\"'«»…")
+    if tail_tok in {"بێ", "بێت", "بێتن", "هەبێ", "هەبێت", "هەبێتن"}:
+        for probe in range(tail - 1, max(cur + 13, tail - 7), -1):
+            if words[probe].w.strip("،,؛;:؟?!.\"'«»…") == "ئەگەر":
+                cand = probe - 1
+                while cand > cur + 14 and words[cand].w.strip("،,؛;:؟?!.\"'«»…") in {
+                    "تۆ",
+                    "چۆن",
+                    "مەسەلەن",
+                    "چی",
+                    "چییە",
+                    "ئێ",
+                    "یانی",
+                }:
+                    cand -= 1
+                if cand >= cur + 14 and words[cand].end_ms - words[cur].start_ms >= tail_floor_ms:
+                    tail = cand
+                    tail_tok = words[tail].w.strip("،,؛;:؟?!.\"'«»…")
+                break
     # If the clip ends on an unclosed trailing token, back up past a dangling conjunction
     # (e.g. "... دروست کرووە بەڵام لەوە موهیمترە ئەوەیە ئێستا" -> "... دروست کرووە").
     # Allow up to 5 s below nominal min_duration_ms (never below 18 s) to avoid mid-clause tails.
-    tail_floor_ms = min(min_duration_ms, max(18_000, min_duration_ms - 5_000))
-    tail_tok = words[tail].w.strip("،,؛;:؟?!.\"'«»…")
     if tail_tok in _TRAILING_CLIFFHANGER_CKB:
         floor_idx = max(cur + 14, tail - 8)
         conj_cut: int | None = None
@@ -1032,6 +1065,7 @@ def compile_v8_episode(
     use_omni_asr: bool = False,
     config: V8EpisodeConfig | None = None,
     sentence_ranges: Sequence[Sequence[int]] | None = None,
+    story_recipes: Sequence[MultiCutStoryRecipe] | None = None,
     audio_wav_path: Path | None = None,
     clip_compiler: Callable[..., V8CompileResult] | None = None,
     cover_extractor: Callable[[Path, Path, float], Path] | None = None,
@@ -1088,18 +1122,21 @@ def compile_v8_episode(
     )
 
     # 2. Select top viral arcs (override | V10.2 semantic-multicut | legacy Path A / offline).
-    use_semantic_multicut = sentence_ranges is None and (
-        cfg.story_mode == "semantic-multicut"
-        or (
-            cfg.story_mode == "auto"
-            and cfg.director in ("gemini", "local-omni")
-            and gemini_discoverer is None
+    use_semantic_multicut = story_recipes is not None or (
+        sentence_ranges is None
+        and (
+            cfg.story_mode == "semantic-multicut"
+            or (
+                cfg.story_mode == "auto"
+                and cfg.director in ("gemini", "local-omni")
+                and gemini_discoverer is None
+            )
         )
     )
     if use_semantic_multicut:
         if cfg.director == "gemini":
             story_backend: Literal["gemini", "local-omni"] = "gemini"
-        elif cfg.director == "local-omni":
+        elif cfg.director == "local-omni" or story_recipes is not None:
             story_backend = "local-omni"
         else:
             raise V8EpisodeError(
@@ -1114,7 +1151,9 @@ def compile_v8_episode(
         src_dur_ms = probe_duration_ms(source, ffmpeg_bin) if ffmpeg_bin is not None else None
         plan_count = cfg.max_clips + 2 if cfg.overgenerate_candidates else cfg.max_clips
         try:
-            if cfg.story_mode == "auto" and story_backend == "local-omni":
+            if story_recipes is not None:
+                recipes = tuple(story_recipes)
+            elif cfg.story_mode == "auto" and story_backend == "local-omni":
                 if resolved_wav_path is None:
                     raise V8EpisodeError(
                         "Full-episode local ranking requires measured source audio"

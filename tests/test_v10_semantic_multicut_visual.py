@@ -1696,3 +1696,134 @@ def test_acoustic_filler_island_self_correction_and_subject_guards(tmp_path: Pat
     assert 800 <= rel_end <= 920
     ass_sample = build_viral_tiktok_ass([], clip_duration_ms=2000)
     assert "Style: Default,Vazirmatn,114," in ass_sample
+
+    # 9. Unclosed 'ئەگەر ... هەبێتن' conditional trims back; cold-open prefers climax over 'بەڵێ';
+    #    paired Stat Cards filter filler words and Sorani orthography fixes common ASR typos.
+    from hawedit.caption_polish import repair_kurdish_asr_orthography
+    from hawedit.v8.broll import extract_kurdish_stat_interrupts
+    from hawedit.v8.episode import _trim_opening_filler
+
+    cond_words = _make_words(
+        [
+            "بینەری",
+            "ئێمە",
+            "مەغدوورە",
+            "کەمترین",
+            "بابەتی",
+            "زانستی",
+            "هەیە",
+            "بۆیە",
+            "دەبێ",
+            "زانیاری",
+            "بگەیەنم",
+            "و",
+            "بە",
+            "پلەی",
+            "دووەمیش",
+            "غەدری",
+            "لێنەکەم",
+            "غەدرکردن",
+            "چی",
+            "تۆ",
+            "چۆن",
+            "ئەگەر",
+            "هاوڕێیەکت",
+            "هەبێتن",
+        ],
+        step_ms=420,
+        gap_ms=40,
+    )
+    _, trim_e = _trim_opening_filler(cond_words, 0, len(cond_words) - 1, min_duration_ms=5_000)
+    assert cond_words[trim_e].w != "هەبێتن"
+    snapped_cond = _snap_keep_spans_to_clause_bounds(
+        cond_words, (WordSpan(0, len(cond_words) - 1, "setup"),)
+    )
+    assert cond_words[snapped_cond[0].end_word_idx].w == "لێنەکەم"
+
+    climax_words = _make_words(
+        [
+            "کۆمەڵگەی",
+            "کوردی",
+            "دابەش",
+            "دەبێتن",
+            "بەشێکیان",
+            "بەڵێ",
+            "قبووڵی",
+            "ناکەن",
+            "چونکە",
+            "ئەگەر",
+            "قبووڵی",
+            "نەکەین",
+            "کارەساتە",
+            "بۆ",
+            "کۆمەڵگاکەمان",
+        ],
+        step_ms=450,
+        gap_ms=40,
+    )
+    climax_rec = MultiCutStoryRecipe(
+        story_id="s-climax",
+        hook_title_ckb="کارەساتە بۆ کۆمەڵگاکەمان",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 14, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.95,
+    )
+    best_co = synthesize_cold_open_span(climax_words, climax_rec)
+    assert best_co is not None
+    co_txt = " ".join(
+        climax_words[k].w for k in range(best_co.start_word_idx, best_co.end_word_idx + 1)
+    )
+    assert "بەڵێ" not in co_txt
+    assert "کارەساتە" in co_txt
+
+    stat_words = _make_words(
+        [
+            "مقدمه",
+            "یەک",
+            "دوو",
+            "سێ",
+            "چوار",
+            "پێنج",
+            "شەش",
+            "حەوت",
+            "هەشت",
+            "سەتا",
+            "15",
+            "بۆ",
+            "20",
+            "ی",
+            "کۆمەڵگا",
+            "کەمە",
+            "زۆر",
+            "ئەوەی",
+            "تر",
+            "سەتا",
+            "هەشتای",
+            "دەمێنێتەوە",
+            "پێچەوانەوە",
+            "ئاستێکی",
+            "خراپە",
+            "کۆتایی",
+            "دەق",
+            "تەواو",
+            "بوو",
+            "بەڵێ",
+        ],
+        step_ms=450,
+        gap_ms=100,
+    )
+    stats = extract_kurdish_stat_interrupts(
+        stat_words, duration_ms=stat_words[-1].end_ms + 3_000, min_spacing_ms=5_000
+    )
+    assert len(stats) == 2
+    assert stats[0].text_ckb.startswith("15–20% |")
+    assert "کەمە" not in stats[0].text_ckb
+    assert stats[1].text_ckb.startswith("80% |")
+    assert "دەمێنێتەوە" not in stats[1].text_ckb
+
+    repaired_s, _ = repair_kurdish_asr_orthography(
+        [Sentence(words=_make_words(["نخوبەکە", "فیزیایەکان", "دڵخۆشیە"]), complete=True)]
+    )
+    assert [w.w for w in repaired_s[0].words] == ["نوخبەکە", "فیزیاییەکان", "دڵخۆشییە"]

@@ -1231,7 +1231,7 @@ _HOOK_PREDICATES = frozenset(
         "نەبێ",
     }
 )
-_HOOK_VERB_PREFIXES = ("دە", "ئە", "نا", "نە")
+_HOOK_VERB_PREFIXES = ("دە", "ئە", "نا", "نە", "لێنە", "پێنە", "تێنە")
 _HOOK_VERB_ENDINGS = (
     "کەم",
     "کەی",
@@ -1272,11 +1272,8 @@ def _source_quote_hook(
         explicit_end = raw_word.rstrip("""'"»""").endswith(tuple(_HOOK_TERMINAL))
         token = raw_word.strip(_HOOK_EDGE)
         # Exclude definite possessive nouns like 'دەنگەکەم' ("my voice") ending in '-ەکەم'/'-ەکەی'.
-        is_possessive_noun = token.endswith(("ەکەم", "ەکەی")) and token not in (
-            "دەکەم",
-            "ئەکەم",
-            "دەکەی",
-            "ئەکەی",
+        is_possessive_noun = token.endswith(("ەکەم", "ەکەی")) and not token.endswith(
+            ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
         )
         return (
             explicit_end,
@@ -1939,11 +1936,60 @@ _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = _WEAK_OPENING_TAILS | frozenset(
 )
 
 
+_COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = frozenset(
+    {
+        "سەتا",
+        "کارەساتە",
+        "دەمارگیری",
+        "دەمارگیریشیان",
+        "خراپە",
+        "مەغدوورە",
+        "خیانەتی",
+        "غەدری",
+        "نازانم",
+        "قبووڵی",
+        "قبوڵیشی",
+        "نەکەین",
+        "ناتوانێت",
+        "گرینگە",
+        "گرنگە",
+        "زەروور",
+        "زەڕوور",
+    }
+)
+_COPULA_COMPLEMENT_PREPS: Final[frozenset[str]] = frozenset({"بۆ", "لە", "بە", "لەسەر", "لەگەڵ"})
+_SUBJUNCTIVE_COND_VERBS: Final[frozenset[str]] = frozenset(
+    {"بێ", "بێت", "بێتن", "هەبێ", "هەبێت", "هەبێتن", "بکەی", "بکەیت", "بکەین"}
+)
+
+
+def _closes_with_copula_complement(words: Sequence[Word], idx: int, start_idx: int) -> bool:
+    """True for copula predicate + prepositional complement ('کارەساتە بۆ کۆمەڵگاکەمان')."""
+    if idx - start_idx < 2:
+        return False
+    prep = words[idx - 1].w.strip(_HOOK_EDGE)
+    pred = words[idx - 2].w.strip(_HOOK_EDGE)
+    return prep in _COPULA_COMPLEMENT_PREPS and len(pred) >= 4 and pred.endswith("ە")
+
+
+def _ends_on_unclosed_conditional(
+    words: Sequence[Word], start_idx: int, end_idx: int
+) -> int | None:
+    """Return index of 'ئەگەر' when the tail is an unclosed conditional clause, else None."""
+    tail_tok = words[end_idx].w.strip(_HOOK_EDGE)
+    if tail_tok not in _SUBJUNCTIVE_COND_VERBS:
+        return None
+    for probe in range(end_idx - 1, max(start_idx - 1, end_idx - 7), -1):
+        if words[probe].w.strip(_HOOK_EDGE) == "ئەگەر":
+            return probe
+    return None
+
+
 def synthesize_cold_open_span(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
 ) -> WordSpan | None:
-    """Pick a punchy 1.8-3.8 s verb-closed climax teaser when --cold-open is enabled."""
+    """Pick a punchy 1.6-3.8 s verb/predicate-closed climax teaser when --cold-open is enabled."""
     if recipe.cold_open_span is not None or not recipe.keep_spans or not words:
         return None
     dropped: set[int] = set()
@@ -1958,7 +2004,8 @@ def synthesize_cold_open_span(
     )
     first_body_start = recipe.keep_spans[0].start_word_idx
     n_words = len(words)
-    for sp in candidates:
+    scored: list[tuple[int, int, int, int]] = []  # (score, beat_pref, s_idx, e_idx)
+    for beat_rank, sp in enumerate(candidates):
         surviving = [
             idx
             for idx in range(sp.start_word_idx, min(sp.end_word_idx + 1, n_words))
@@ -1993,17 +2040,36 @@ def synthesize_cold_open_span(
                 if any(k in dropped for k in range(s_idx, e_idx + 1)):
                     break
                 dur_ms = words[e_idx].end_ms - words[s_idx].start_ms
-                if dur_ms < 1_800:
+                if dur_ms < 1_600:
                     continue
                 if dur_ms > 3_800:
                     break
                 e_tok = words[e_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
                 if not e_tok or e_tok in _DANGLING_ENDING_TAILS:
                     continue
-                if not _is_kurdish_clause_closer(words[e_idx].w):
+                if _ends_on_unclosed_conditional(words, s_idx, e_idx) is not None:
                     continue
-                return WordSpan(start_word_idx=s_idx, end_word_idx=e_idx, role="cold_open")
-    return None
+                closes_clean = _is_kurdish_clause_closer(
+                    words[e_idx].w
+                ) or _closes_with_copula_complement(words, e_idx, s_idx)
+                if not closes_clean:
+                    continue
+                slice_toks = [
+                    words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
+                ]
+                if "بەڵێ" in slice_toks:
+                    continue
+                hit_score = sum(
+                    2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()
+                )
+                if 2_000 <= dur_ms <= 3_300:
+                    hit_score += 1
+                scored.append((hit_score, -beat_rank, s_idx, e_idx))
+    if not scored:
+        return None
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    _, _, best_s, best_e = scored[0]
+    return WordSpan(start_word_idx=best_s, end_word_idx=best_e, role="cold_open")
 
 
 _OPENING_PREPOSITION_CONNECTORS: Final[frozenset[str]] = frozenset(
@@ -2034,11 +2100,8 @@ def _is_kurdish_clause_closer(raw_word: str) -> bool:
     tok = raw_word.strip(_HOOK_EDGE)
     if not tok:
         return False
-    is_possessive_noun = tok.endswith(("ەکەم", "ەکەی")) and tok not in (
-        "دەکەم",
-        "ئەکەم",
-        "دەکەی",
-        "ئەکەی",
+    is_possessive_noun = tok.endswith(("ەکەم", "ەکەی")) and not tok.endswith(
+        ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
     )
     return tok in _HOOK_PREDICATES or (
         not is_possessive_noun
@@ -2090,14 +2153,35 @@ def _snap_keep_spans_to_clause_bounds(
     # 2. Closing verb completion: extend up to 10 words to finish, or trim back to last verb.
     last = spans[-1]
     e = last.end_word_idx
-    if n_words > 20 and not _is_kurdish_clause_closer(words[e].w):
+    unclosed_cond = _ends_on_unclosed_conditional(words, last.start_word_idx, e)
+    if unclosed_cond is not None and (unclosed_cond - last.start_word_idx) >= 12:
+        # Trim back past an unclosed 'ئەگەر ... هەبێتن' conditional (and any rhetorical setup).
+        cut = unclosed_cond - 1
+        for back in range(0, min(8, cut - last.start_word_idx - 7)):
+            cand = cut - back
+            if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
+                words, cand, last.start_word_idx
+            ):
+                spans[-1] = WordSpan(
+                    start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
+                )
+                last = spans[-1]
+                e = cand
+                break
+    elif (
+        n_words > 20
+        and not _is_kurdish_clause_closer(words[e].w)
+        and not _closes_with_copula_complement(words, e, last.start_word_idx)
+    ):
         extended = False
         if e + 1 < n_words:
             for fwd in range(1, min(11, n_words - e)):
                 cand = e + fwd
                 if words[cand].start_ms - words[cand - 1].end_ms > 1_000:
                     break
-                if _is_kurdish_clause_closer(words[cand].w):
+                if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
+                    words, cand, last.start_word_idx
+                ):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )
@@ -2106,7 +2190,9 @@ def _snap_keep_spans_to_clause_bounds(
         if not extended and (e - last.start_word_idx) >= 12:
             for back in range(1, min(13, e - last.start_word_idx - 7)):
                 cand = e - back
-                if _is_kurdish_clause_closer(words[cand].w):
+                if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
+                    words, cand, last.start_word_idx
+                ):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )

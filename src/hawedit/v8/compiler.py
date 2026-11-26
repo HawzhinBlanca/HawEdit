@@ -65,6 +65,7 @@ from hawedit.v8.director import (
     DirectorUnavailable,
     LocalDirectorModality,
     OfflineRestrainedDirector,
+    _compute_word_energy_zscores,
     create_director_brain,
     critique_rendered_clip,
 )
@@ -2675,6 +2676,7 @@ def compile_v8_clip(
                     (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
                 ),
                 max_cards=max(0, 2 - len(script.visual_interrupts) - len(cue_stat_interrupts)),
+                min_spacing_ms=5_000,
             )
             routed_stats: list[VisualInterrupt] = []
             for svi in raw_auto_stats:
@@ -2758,6 +2760,34 @@ def compile_v8_clip(
                     visual_interrupts=script.visual_interrupts,
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
+
+        # When a text-only LLM director emits zero camera moves on a motion-enabled style, add
+        # restrained earned moves (>= 80% locked tripod, 1 payoff push + up to 2 jump-cut punches).
+        if (
+            use_real_media
+            and director is None
+            and resolved_style.allow_camera_moves
+            and not script.camera_moves
+            and effective_words
+        ):
+            energy_z = _compute_word_energy_zscores(
+                effective_words,
+                prepared.clip_wav_path if prepared is not None else None,
+            )
+            jump_pairs = (
+                tuple(semantic_cut_times_ms)
+                if semantic_cut_times_ms
+                else tuple((t, 800) for t in effective_jump_cuts)
+            )
+            earned_moves = OfflineRestrainedDirector._plan_restrained_camera_moves(
+                words=effective_words,
+                energy_scores=energy_z,
+                duration_ms=effective_duration_ms,
+                shot_cuts_ms=effective_shot_cuts,
+                jump_cuts_ms=jump_pairs,
+            )
+            if earned_moves:
+                script = replace(script, camera_moves=earned_moves)
 
         def _run(
             cur: DirectorScript,
