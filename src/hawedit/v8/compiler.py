@@ -2737,14 +2737,31 @@ def compile_v8_clip(
                     routed_stats.append(svi)
             auto_stat_interrupts = tuple(routed_stats)
 
-        all_extra_stats = (*cue_stat_interrupts, *auto_stat_interrupts)
+        all_extra_stats = tuple(
+            sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms)
+        )
         if all_extra_stats:
-            merged_vis = list(script.visual_interrupts)
+            merged_vis = sorted(script.visual_interrupts, key=lambda v: v.start_ms)
             for cvi in all_extra_stats:
                 if len(merged_vis) >= 3:
                     break
+                # Rapidly paired contrasting stats (e.g. "15-20%" then "80%") may start slightly
+                # before the first card's tail finishes; trim the prior card cleanly 180 ms early
+                # instead of silently dropping the second stat card.
+                if (
+                    merged_vis
+                    and cvi.start_ms - merged_vis[-1].start_ms >= 1_500
+                    and merged_vis[-1].end_ms + 300 > cvi.start_ms
+                ):
+                    prev = merged_vis[-1]
+                    merged_vis[-1] = VisualInterrupt(
+                        start_ms=prev.start_ms,
+                        end_ms=cvi.start_ms - 180,
+                        text_ckb=prev.text_ckb,
+                        position=prev.position,
+                    )
                 if all(
-                    cvi.start_ms >= ex.end_ms + 300 or cvi.end_ms + 300 <= ex.start_ms
+                    cvi.start_ms >= ex.end_ms + 150 or cvi.end_ms + 150 <= ex.start_ms
                     for ex in merged_vis
                 ):
                     merged_vis.append(cvi)

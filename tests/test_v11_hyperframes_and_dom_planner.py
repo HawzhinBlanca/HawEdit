@@ -14,6 +14,7 @@ Covers:
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -65,6 +66,8 @@ def test_hyperframes_html_generation_and_stat_card_parsing() -> None:
     assert '"bar_pct": 20.0' in doc
     assert '"bar_pct": 80.0' in doc
     assert '"y_top_px": 148' in doc
+    assert "top: 176px;" in doc
+    assert "bottom: 350px;" not in doc
     assert "@zarpodcast" in doc
     assert "یونس گەردوونی" in doc
 
@@ -93,9 +96,7 @@ def test_hyperframes_render_strict_fail_stop_and_mocked_cli_invocation(
     fake_gsap = fake_pkg / "dist" / "vendor" / "npm" / "gsap@3.15.0" / "dist" / "gsap.min.js"
     fake_gsap.parent.mkdir(parents=True)
     fake_gsap.write_text("// gsap", encoding="utf-8")
-    monkeypatch.setattr(
-        hyperframes_subs.shutil, "which", lambda name: "node" if name == "node" else None
-    )
+    monkeypatch.setattr(shutil, "which", lambda name: "node" if name == "node" else None)
 
     captured_cmds: list[list[str]] = []
 
@@ -105,7 +106,7 @@ def test_hyperframes_render_strict_fail_stop_and_mocked_cli_invocation(
         Path(cmd[out_idx]).write_bytes(b"\x00\x00\x00\x18ftypqt  ")
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
-    monkeypatch.setattr(hyperframes_subs.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     rendered = hyperframes_subs.render_hyperframes_overlay_video(
         chunks,
         duration_ms=3_000,
@@ -120,7 +121,7 @@ def test_hyperframes_render_strict_fail_stop_and_mocked_cli_invocation(
 
     # Strict fail-stop on non-zero CLI exit (zero silent fallback).
     monkeypatch.setattr(
-        hyperframes_subs.subprocess,
+        subprocess,
         "run",
         lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="chrome boom"),
     )

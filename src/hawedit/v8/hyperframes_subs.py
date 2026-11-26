@@ -411,11 +411,11 @@ def build_hyperframes_overlay_html(
         color: #f4f7ff;
         text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
       }}
-      /* 3. Frosted-Glass SpeakerBio Lower-Third */
+      /* 3. Frosted-Glass SpeakerBio Badge (upper-right safe band, enters after HookTitle exits) */
       #bio-wrap {{
         position: absolute;
-        right: 64px;
-        bottom: 350px;
+        right: 56px;
+        top: 176px;
         display: flex;
         align-items: center;
         gap: 16px;
