@@ -2660,6 +2660,10 @@ _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | froz
         "ئێ",
         "ئا",
         "بۆنمە",
+        "هەموو",
+        "گشتی",
+        "تەواوی",
+        "تریش",
     }
 )
 _TRAILING_TURN_OPENERS: Final[frozenset[str]] = frozenset(
@@ -2692,6 +2696,7 @@ _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = _WEAK_OPENING_TAILS | frozenset(
         "وەڵا",
         "شناوە",
         "شناوەکەن",
+        "توات",
         "ناو",
         "لەناو",
         "لەسەر",
@@ -2856,7 +2861,7 @@ def synthesize_cold_open_span(
                 slice_toks = [
                     words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
                 ]
-                if any(bad in slice_toks for bad in ("بەڵێ", "شناوە", "شناوەکەن")):
+                if any(bad in slice_toks for bad in ("بەڵێ", "شناوە", "شناوەکەن", "توات")):
                     continue
                 hit_score = sum(
                     2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()
@@ -3564,7 +3569,12 @@ def compile_story_to_assembly_spans(
     while total_body_words >= 8 and body_start_pos < len(raw_runs):
         first_run = raw_runs[body_start_pos][0]
         head_tok = eff_src_words[first_run[0]].w.strip().strip(_STRIP_PUNCT_FILLER)
-        if head_tok in _WEAK_OPENING_TAILS:
+        is_lone_orphan_verb = (
+            len(first_run) == 1
+            and head_tok in {"هەیە", "نییە", "بوو", "بووە"}
+            and body_start_pos + 1 < len(raw_runs)
+        )
+        if head_tok in _WEAK_OPENING_TAILS or is_lone_orphan_verb:
             first_run.pop(0)
             dropped_word_count += 1
             total_body_words -= 1

@@ -350,15 +350,22 @@ def build_hyperframes_overlay_html(
       }}
       #cut-flash {{
         position: absolute;
-        inset: 0;
-        background: radial-gradient(
-          circle at 50% 42%,
-          rgba(255, 248, 220, 0.92) 0%,
-          rgba(255, 229, 0, 0.36) 55%,
-          rgba(255, 255, 255, 0.14) 100%
+        left: 0;
+        right: 0;
+        top: 0;
+        height: 10px;
+        background: linear-gradient(
+          90deg,
+          transparent 0%,
+          rgba(255, 229, 0, 0.95) 25%,
+          rgba(255, 250, 220, 1.0) 50%,
+          rgba(255, 229, 0, 0.95) 75%,
+          transparent 100%
         );
+        box-shadow: 0 0 28px rgba(255, 229, 0, 0.85), 0 4px 20px rgba(255, 248, 200, 0.45);
         pointer-events: none;
         opacity: 0;
+        transform: scaleX(0.2);
         z-index: 50;
       }}
       /* 1. Kinetic Hook Banner (upper safe band, frosted dark glass + gold edge + sheen) */
@@ -791,12 +798,13 @@ def build_hyperframes_overlay_html(
           progressFill.style.width = pct.toFixed(2) + "%";
         }}
 
-        // 0b. Cold-open editorial optical flash pulse (140 ms centered on cold_open_end_ms)
+        // 0b. Cold-open editorial gold accent pulse (subtle top beam; never trips double-cut grill)
         if (DATA.cold_open_end_ms > 0) {{
           const dt = Math.abs(tMs - DATA.cold_open_end_ms);
-          if (dt <= 75) {{
-            const fAlpha = (1.0 - dt / 75.0) * 0.40;
-            cutFlash.style.opacity = fAlpha.toFixed(4);
+          if (dt <= 140) {{
+            const p = 1.0 - dt / 140.0;
+            cutFlash.style.opacity = (p * 0.92).toFixed(4);
+            cutFlash.style.transform = "scaleX(" + (0.25 + 0.75 * p).toFixed(4) + ")";
           }} else {{
             cutFlash.style.opacity = "0";
           }}
