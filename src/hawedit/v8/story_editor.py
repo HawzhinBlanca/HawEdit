@@ -1214,6 +1214,7 @@ _HOOK_PREDICATES = frozenset(
         "نیە",
         "چییە",
         "تیایە",
+        "تێدایە",
         "هات",
         "کرد",
         "کردووە",
@@ -1310,6 +1311,8 @@ def _source_quote_hook(
         start = 0
         for end, word in enumerate(words):
             explicit_end, closes_clause = closes(word.w)
+            if not closes_clause and _closes_with_copula_complement(words, end, start):
+                closes_clause = True
             is_break = breaks_after(end) or (allow_verb_breaks and closes_clause)
             if not is_break:
                 continue
@@ -1326,6 +1329,7 @@ def _source_quote_hook(
                     3 <= len(tokens) <= 12
                     and len(phrase) <= 76
                     and first not in edge_blocked
+                    and not first.isdigit()
                     and last not in edge_blocked
                     and closes_clause
                     and (spoken is None or f" {phrase.casefold()} " in spoken)
@@ -1592,11 +1596,20 @@ def refine_story_pruning(
                     label_ckb=label_ckb,
                 )
             )
-    final_cues = (
-        tuple(refined_cues[:5])
-        if refined_cues
-        else tuple(vc for vc in recipe.visual_cues if vc.anchor_word_idx not in dropped_set)
-    )
+    preserved_stats = [
+        vc
+        for vc in recipe.visual_cues
+        if vc.layout == "stat_card" and vc.anchor_word_idx not in dropped_set
+    ]
+    if refined_cues:
+        stat_anchors = {vc.anchor_word_idx for vc in preserved_stats}
+        merged_cues = [
+            *preserved_stats,
+            *(vc for vc in refined_cues if vc.anchor_word_idx not in stat_anchors),
+        ]
+        final_cues = tuple(merged_cues[:5])
+    else:
+        final_cues = tuple(vc for vc in recipe.visual_cues if vc.anchor_word_idx not in dropped_set)
     hook_cand = str(payload.get("hook_title_ckb") or "").strip()
     final_hook = hook_cand if hook_cand and len(hook_cand) >= 4 else recipe.hook_title_ckb
     if recipe.story_id.startswith("shortlist-"):

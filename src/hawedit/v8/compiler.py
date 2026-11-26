@@ -2718,6 +2718,17 @@ def compile_v8_clip(
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
 
+        # Text-only local LLMs cannot hear the audio; drop speculative LLM word_repairs so
+        # they never corrupt valid Kurdish grammar ('کۆمەڵگەی' -> 'کۆمەڵگەکەی').
+        if (
+            use_real_media
+            and director is None
+            and active_cfg.director_backend == "local-omni"
+            and active_cfg.local_modality == "text"
+            and script.word_repairs
+        ):
+            script = replace(script, word_repairs=())
+
         # Augment multimodal Director repairs with deterministic Sorani ASR orthography fixes
         # on untouched word indices (Director's audio-grounded repairs always win on overlap).
         if use_real_media and director is None and effective_words:
