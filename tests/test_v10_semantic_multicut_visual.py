@@ -1623,3 +1623,65 @@ def test_acoustic_filler_island_self_correction_and_subject_guards(tmp_path: Pat
     comp = compile_story_to_assembly_spans(hesit_words, hesit_rec, audio_wav=wav_path)
     # Span starting 'لەوە' must skip the 540..1020ms swallowed 'ئاااا' and start near 1200ms!
     assert comp.assembly_spans[-1].source_in_ms >= 1150
+
+    # 6. Cold-open synthesis rejects mid-clause noun endings ('ژیری') & requires verb-closed clause.
+    from hawedit.v8.story_editor import synthesize_cold_open_span
+
+    broken_co_words = _make_words(
+        [
+            "زمانی",
+            "کوردی",
+            "زۆر",
+            "گرنگە",
+            "لەبەر",
+            "ئەوەی",
+            "ڕاستە",
+            "تۆ",
+            "ژیری",
+            "دەستکرد",
+            "هەیە",
+        ],
+        step_ms=520,
+        gap_ms=30,
+    )
+    broken_rec = MultiCutStoryRecipe(
+        story_id="s-co-guard",
+        hook_title_ckb="زمانی کوردی گرنگە",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 9, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert synthesize_cold_open_span(broken_co_words, broken_rec) is None
+
+    # 7. Backward trim-to-last-verb when no closing verb finishes within the next 10 words.
+    tail_words = _make_words(
+        [
+            "ئەمڕۆ",
+            "ئەپلیکەیشن",
+            "دروست",
+            "دەکات",
+            "کە",
+            "خەڵکی",
+            "ئاسایی",
+            "لە",
+            "شارەکان",
+            "بۆ",
+            "کاری",
+            "خۆیان",
+            "بەکاری",
+            "دەکەن",
+            "لە",
+            "هەولێر",
+            "سلێمانی",
+            "چ",
+            "خەڵک",
+            "بە",
+            "دوو",
+        ],
+        step_ms=260,
+        gap_ms=20,
+    )
+    trimmed_end = _snap_keep_spans_to_clause_bounds(tail_words, (WordSpan(0, 20, "hook"),))
+    assert trimmed_end[0].end_word_idx == 13

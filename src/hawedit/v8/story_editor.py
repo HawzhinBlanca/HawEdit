@@ -1921,11 +1921,29 @@ _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | froz
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
 
 
+_COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = _WEAK_OPENING_TAILS | frozenset(
+    {
+        "لەبەر",
+        "بۆیە",
+        "چونکە",
+        "کەواتە",
+        "بەڵام",
+        "بەس",
+        "یاخود",
+        "ئەگەر",
+        "هەتا",
+        "هێشتا",
+        "بەڕێ",
+        "بەڕێی",
+    }
+)
+
+
 def synthesize_cold_open_span(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
 ) -> WordSpan | None:
-    """Pick a punchy 1.8-3.5 s climax teaser from a later beat when --cold-open is enabled."""
+    """Pick a punchy 1.8-3.8 s verb-closed climax teaser when --cold-open is enabled."""
     if recipe.cold_open_span is not None or not recipe.keep_spans or not words:
         return None
     dropped: set[int] = set()
@@ -1956,20 +1974,33 @@ def synthesize_cold_open_span(
             if s_idx == first_body_start:
                 continue
             s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if not s_tok or s_tok in _WEAK_OPENING_TAILS:
+            if not s_tok or s_tok in _COLD_OPEN_WEAK_STARTS:
                 continue
-            for end_pos in range(start_pos + 3, min(len(surviving), start_pos + 11)):
+            # Start only at a natural clause boundary (span start, pause, dropped filler, or verb).
+            at_clause_start = (
+                s_idx == sp.start_word_idx
+                or s_idx == 0
+                or (s_idx - 1) in dropped
+                or words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
+                or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
+                or _is_kurdish_clause_closer(words[s_idx - 1].w)
+            )
+            if not at_clause_start:
+                continue
+            for end_pos in range(start_pos + 3, min(len(surviving), start_pos + 13)):
                 e_idx = surviving[end_pos]
-                # Require a contiguous source slice (no dropped holes inside the 2-3.5s cold open).
+                # Require a contiguous source slice (no dropped holes inside the cold open).
                 if any(k in dropped for k in range(s_idx, e_idx + 1)):
                     break
                 dur_ms = words[e_idx].end_ms - words[s_idx].start_ms
                 if dur_ms < 1_800:
                     continue
-                if dur_ms > 3_500:
+                if dur_ms > 3_800:
                     break
                 e_tok = words[e_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
                 if not e_tok or e_tok in _DANGLING_ENDING_TAILS:
+                    continue
+                if not _is_kurdish_clause_closer(words[e_idx].w):
                     continue
                 return WordSpan(start_word_idx=s_idx, end_word_idx=e_idx, role="cold_open")
     return None
@@ -2026,12 +2057,18 @@ def _snap_keep_spans_to_clause_bounds(
     spans = list(keep_spans)
     n_words = len(words)
 
-    # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers.
+    # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers or SOV verbs.
     first = spans[0]
     s = first.start_word_idx
     if s > 0 and (words[s].start_ms - words[s - 1].end_ms) <= 320:
         prev_tok = words[s - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
-        if prev_tok in _OPENING_PREPOSITION_CONNECTORS:
+        start_tok = words[s].w.strip().strip(_STRIP_PUNCT_FILLER)
+        starts_mid_verb = (
+            len(start_tok) >= 5
+            and start_tok.startswith(("ئە", "دە"))
+            and start_tok not in {"ئەوەیە", "ئەمەیە", "ئەوانە", "ئەمانە"}
+        )
+        if prev_tok in _OPENING_PREPOSITION_CONNECTORS or starts_mid_verb:
             new_s = s
             for back in range(1, min(7, s + 1)):
                 cand = s - back
@@ -2050,19 +2087,30 @@ def _snap_keep_spans_to_clause_bounds(
                     start_word_idx=new_s, end_word_idx=first.end_word_idx, role=first.role
                 )
 
-    # 2. Closing verb completion: when a long clip ends mid-clause, extend up to 10 words to finish.
+    # 2. Closing verb completion: extend up to 10 words to finish, or trim back to last verb.
     last = spans[-1]
     e = last.end_word_idx
-    if n_words > 20 and e + 1 < n_words and not _is_kurdish_clause_closer(words[e].w):
-        for fwd in range(1, min(11, n_words - e)):
-            cand = e + fwd
-            if words[cand].start_ms - words[cand - 1].end_ms > 1_000:
-                break
-            if _is_kurdish_clause_closer(words[cand].w):
-                spans[-1] = WordSpan(
-                    start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
-                )
-                break
+    if n_words > 20 and not _is_kurdish_clause_closer(words[e].w):
+        extended = False
+        if e + 1 < n_words:
+            for fwd in range(1, min(11, n_words - e)):
+                cand = e + fwd
+                if words[cand].start_ms - words[cand - 1].end_ms > 1_000:
+                    break
+                if _is_kurdish_clause_closer(words[cand].w):
+                    spans[-1] = WordSpan(
+                        start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
+                    )
+                    extended = True
+                    break
+        if not extended and (e - last.start_word_idx) >= 12:
+            for back in range(1, min(13, e - last.start_word_idx - 7)):
+                cand = e - back
+                if _is_kurdish_clause_closer(words[cand].w):
+                    spans[-1] = WordSpan(
+                        start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
+                    )
+                    break
 
     return tuple(spans)
 
