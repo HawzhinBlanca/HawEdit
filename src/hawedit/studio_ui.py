@@ -617,6 +617,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               <label for="optSubEngine">بزوێنەری ژێرنووس — Subtitles</label>
               <select id="optSubEngine">
                 <option value="skia" selected>Skia TikTok Pills</option>
+                <option value="hyperframes">HyperFrames Motion Graphics</option>
                 <option value="libass">libass</option>
               </select>
             </div>
@@ -1300,7 +1301,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               'broadcast_news',
             ].includes(value.style_preset) &&
             ['offline', 'gemini', 'local-omni'].includes(value.director) &&
-            ['skia', 'libass'].includes(value.sub_engine) &&
+            ['skia', 'libass', 'hyperframes'].includes(value.sub_engine) &&
             typeof value.condense === 'boolean' &&
             typeof value.cold_open === 'boolean' &&
             [1, 2, 3, 5, 10].includes(value.max_clips) &&

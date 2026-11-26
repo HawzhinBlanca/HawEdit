@@ -1,0 +1,10 @@
+{
+  "name": "hawedit-hyperframes-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned Apache-2.0 HeyGen HyperFrames runtime for HawEdit V11 Kurdish motion-graphics overlays (D-396).",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "hyperframes": "0.9.99"
+  }
+}

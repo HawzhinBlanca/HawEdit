@@ -48,7 +48,8 @@ _V8_STYLE_PRESETS: Final[frozenset[str]] = frozenset(
     {"viral_gold", "crimson_punch", "executive_cyan", "luxury_minimal", "broadcast_news"}
 )
 _V8_DIRECTORS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
-_V8_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass"})
+_V8_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
+_V8_MUSIC_MOODS: Final[frozenset[str]] = frozenset({"none", "curious", "cinematic", "energetic"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _SOURCE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{32}\Z")
 _CLIENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}\Z")
@@ -74,6 +75,7 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "end_card_title_ckb",
         "end_card_handle",
         "use_omni_asr",
+        "music_mood",
     }
 )
 _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
@@ -240,6 +242,11 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
             raise ValueError("use_omni_asr must be a boolean")
     else:
         use_omni_asr = True
+    music_mood = merged.get("music_mood", "none")
+    if not isinstance(music_mood, str) or music_mood not in _V8_MUSIC_MOODS:
+        raise ValueError(
+            f"Unsupported music_mood {music_mood!r}; choose one of {sorted(_V8_MUSIC_MOODS)}"
+        )
 
     normalized: dict[str, Any] = {
         "engine": "v8",
@@ -248,6 +255,7 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         "sub_engine": sub_engine,
         "condense": condense,
         "cold_open": cold_open,
+        "music_mood": music_mood,
         "max_clips": max_clips,
         "brand_accent_hex": brand_accent_hex,
         "speaker_name_ckb": speaker_name_ckb,
@@ -430,6 +438,7 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "end_card": end_card,
         "end_card_title_ckb": end_title,
         "end_card_handle": end_handle,
+        "music_mood": str(opts.get("music_mood", "none")),
     }
     if opts.get("director") == "local-omni":
         from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV

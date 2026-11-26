@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Replay a saved DirectorScript JSON deterministically (zero LLM call).",
     )
-    p.add_argument("--sub-engine", choices=("skia", "libass"), default="skia")
+    p.add_argument("--sub-engine", choices=("skia", "libass", "hyperframes"), default="skia")
     p.add_argument("--clip-id", type=str, default=None)
     p.add_argument("--fps", type=float, default=25.0)
     p.add_argument("--encoder", type=str, default="h264_nvenc")
@@ -135,6 +135,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-critique", action="store_true")
     p.add_argument("--no-asd", action="store_true")
     p.add_argument("--no-cinema-grade", action="store_true")
+    p.add_argument(
+        "--music-mood",
+        choices=("none", "curious", "cinematic", "energetic"),
+        default="none",
+        help="Optional subtle CC0 procedural voice-ducked ambient music bed (D-395).",
+    )
     p.add_argument(
         "--client-pack",
         action="store_true",
@@ -179,7 +185,7 @@ def build_episode_parser() -> argparse.ArgumentParser:
         "--audio-wav", type=Path, default=None, help="Optional pre-extracted 16 kHz WAV."
     )
     p.add_argument("--director", choices=("gemini", "local-omni", "offline"), default="offline")
-    p.add_argument("--sub-engine", choices=("skia", "libass"), default="skia")
+    p.add_argument("--sub-engine", choices=("skia", "libass", "hyperframes"), default="skia")
     p.add_argument("--fps", type=float, default=25.0)
     p.add_argument("--encoder", type=str, default="h264_nvenc")
     p.add_argument("--condense", action="store_true", help="Condense long stories to 30-48s.")
@@ -442,6 +448,7 @@ def main(
                 end_card_title_ckb=args.end_card_title,
                 end_card_subtitle_ckb=args.end_card_subtitle,
                 end_card_handle=args.end_card_handle,
+                music_mood=args.music_mood,
                 # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                 keep_overlay=True if args.client_pack else args.keep_overlay,
             ),

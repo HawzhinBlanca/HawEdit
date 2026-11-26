@@ -69,6 +69,7 @@ from hawedit.v8.director import (
     create_director_brain,
     critique_rendered_clip,
 )
+from hawedit.v8.hyperframes_subs import render_hyperframes_overlay_video
 from hawedit.v8.schema import (
     CAMERA_MAX_SCALE,
     CAMERA_MIN_SCALE,
@@ -133,11 +134,11 @@ __all__ = [
 ]
 
 DirectorBackend = Literal["gemini", "local-omni", "offline"]
-SubtitleEngine = Literal["skia", "libass"]
+SubtitleEngine = Literal["skia", "libass", "hyperframes"]
 _T = TypeVar("_T")
 
 _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
-_SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass"})
+_SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
 _LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
 MAX_CRITIQUE_REVISIONS: Final[int] = 1
 PATCHABLE_DIRECTOR_FIELDS: Final[frozenset[str]] = frozenset(
@@ -830,6 +831,9 @@ class DefaultV8SubtitleRenderer:
     def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
         self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
 
+    def set_cold_open_end_ms(self, end_ms: int | None) -> None:
+        self._cold_open_end_ms: int | None = int(end_ms) if end_ms and end_ms > 0 else None
+
     def render_subtitles(
         self,
         *,
@@ -884,8 +888,36 @@ class DefaultV8SubtitleRenderer:
 
         font_path = fonts_dir / "Vazirmatn.ttf"
         if not font_path.is_file():
-            raise V8CompileError(f"Missing required Sorani font for Skia overlay: {font_path}")
+            raise V8CompileError(f"Missing required Sorani font for overlay: {font_path}")
         overlay_path = out_dir / f"{script.clip_id}.v8.overlay.mov"
+        if engine == "hyperframes":
+            try:
+                render_hyperframes_overlay_video(
+                    chunks,
+                    duration_ms=clip_duration_ms,
+                    output_mov_or_webm=overlay_path,
+                    font_path=font_path,
+                    hook_title_ckb=script.hook_title_ckb or None,
+                    fps=self._fps,
+                    width=self._width,
+                    height=self._height,
+                    y_center_px=self._y_center_px,
+                    hook_y_top_px=self._hook_y_top_px,
+                    split_screen_windows_ms=self._split_screen_windows_ms,
+                    visual_interrupts=vis_interrupts,
+                    style_preset=self._style_preset,
+                    speaker_bio=self._speaker_bio,
+                    end_card=self._end_card,
+                    cold_open_end_ms=getattr(self, "_cold_open_end_ms", None),
+                )
+            except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
+                raise V8CompileError(f"HyperFrames motion-graphics overlay failed: {exc}") from exc
+            return SubtitleArtifact(
+                engine="hyperframes",
+                ass_path=ass_path,
+                overlay_path=overlay_path,
+                chunk_count=len(chunks),
+            )
         try:
             render_tiktok_overlay_video(
                 chunks,
@@ -1304,7 +1336,14 @@ class DefaultV8ClipRenderer:
             else None
         )
 
-        sfx_events_ms = tuple(sorted({int(t) for t in camera_jump_cuts_ms if t > 0}))
+        cut_sfx_points = {int(t) for t in camera_jump_cuts_ms if t > 0}
+        if self._assembly_spans and len(self._assembly_spans) > 1:
+            acc_ms = 0
+            for sp in self._assembly_spans[:-1]:
+                acc_ms += sp.duration_ms
+                if sp.role != "cold_open" and acc_ms > 0:
+                    cut_sfx_points.add(acc_ms)
+        sfx_events_ms = tuple(sorted(cut_sfx_points))
         pop_events_ms = tuple(
             sorted(
                 {
@@ -1355,7 +1394,7 @@ class DefaultV8ClipRenderer:
             cinema_riser_events_ms=riser_events_ms,
             cinema_music_mood=config.music_mood,
             cinema_speech_intervals_ms=speech_intervals,
-            subtitle_overlay_path=subtitles.overlay_path if subtitles.engine == "skia" else None,
+            subtitle_overlay_path=subtitles.overlay_path if subtitles.engine != "libass" else None,
         )
         return output_mp4
 
@@ -2373,6 +2412,7 @@ def compile_v8_clip(
             co_end = sum(sp.duration_ms for sp in semantic_assembly_spans if sp.role == "cold_open")
             if co_end > 0:
                 active_sub.set_hard_breaks_ms((co_end,))
+                active_sub.set_cold_open_end_ms(co_end)
 
         active_tracker: V8ActiveSpeakerTrackerProtocol | None = (
             speaker_tracker
@@ -2703,7 +2743,10 @@ def compile_v8_clip(
             for cvi in all_extra_stats:
                 if len(merged_vis) >= 3:
                     break
-                if all(abs(cvi.start_ms - ex.start_ms) >= 6_000 for ex in merged_vis):
+                if all(
+                    cvi.start_ms >= ex.end_ms + 300 or cvi.end_ms + 300 <= ex.start_ms
+                    for ex in merged_vis
+                ):
                     merged_vis.append(cvi)
             merged_vis.sort(key=lambda v: v.start_ms)
             if tuple(merged_vis) != script.visual_interrupts:

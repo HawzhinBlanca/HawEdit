@@ -49,6 +49,7 @@ from hawedit.v8.story_editor import (
     StoryEditorError,
     compile_story_to_assembly_spans,
     plan_episode_multicut_stories,
+    plan_local_block_multicut_stories,
     rank_local_source_spans,
     refine_story_pruning,
     synthesize_cold_open_span,
@@ -65,7 +66,7 @@ __all__ = [
 ]
 
 _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
-_SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass"})
+_SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]+")
 _PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…"
@@ -273,6 +274,7 @@ class V8EpisodeConfig:
             "end_card_handle": self.end_card_handle,
             "director_model": self.director_model,
             "omni_url": self.omni_url,
+            "music_mood": self.music_mood,
         }
 
 
@@ -1160,6 +1162,16 @@ def compile_v8_episode(
                     )
                 recipes = _rank_local_episode(
                     words, discovery_sentences, resolved_wav_path, plan_count, cfg
+                )
+            elif cfg.story_mode == "semantic-multicut" and story_backend == "local-omni":
+                recipes = plan_local_block_multicut_stories(
+                    words,
+                    max_stories=plan_count,
+                    min_duration_ms=cfg.min_duration_ms,
+                    max_duration_ms=cfg.max_duration_ms,
+                    audio_wav=resolved_wav_path,
+                    model_id=cfg.director_model,
+                    base_url=cfg.omni_url,
                 )
             else:
                 recipes = plan_episode_multicut_stories(

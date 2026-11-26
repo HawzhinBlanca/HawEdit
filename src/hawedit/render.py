@@ -2487,8 +2487,8 @@ def render_clip(
             a_chain = (
                 f"[{sfx_input_idx}:a]aformat=channel_layouts=stereo[sfx_st];"
                 f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
-                f"[dia_norm][sfx_st]amix=inputs=2:duration=first:dropout_transition=0:normalize=0"
-                f"[a_out]"
+                f"[dia_norm][sfx_st]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+                f"alimiter=limit=-1.0dB:level=false[a_out]"
             )
         else:
             a_chain = f"{a_in}{speech_af}[a_out]"

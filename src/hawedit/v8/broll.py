@@ -33,7 +33,7 @@ from typing import Any, Final
 
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.captions import find_ffmpeg
-from hawedit.credentials import GEMINI_API_KEY, read_credential
+from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
 from hawedit.http_transport import open_without_redirects
 from hawedit.render import BRollItem
@@ -61,6 +61,7 @@ __all__ = [
     "generate_bespoke_broll_image",
     "resolve_visual_cues_to_broll",
     "search_local_broll",
+    "search_pexels_broll",
     "search_wikimedia_broll",
     "verify_broll_relevance",
     "verify_broll_relevance_local",
@@ -757,7 +758,8 @@ def search_pexels_broll(
     transport: Transport | None = None,
 ) -> BRollAsset | None:
     """Fetch a commercial-safe HD vertical MP4 clip from Pexels when ``PEXELS_API_KEY`` is set."""
-    key = (api_key or os.environ.get("PEXELS_API_KEY", "") or "").strip()
+    resolved = api_key if api_key is not None else read_credential(PEXELS_API_KEY)
+    key = (resolved or "").strip()
     if not key:
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)

@@ -64,11 +64,14 @@ __all__ = [
     "MultiCutStoryRecipe",
     "StoryBeatRole",
     "StoryEditorError",
+    "TranscriptBlock",
     "VisualCue",
     "VisualCueLayout",
     "WordSpan",
     "compile_story_to_assembly_spans",
+    "format_episode_transcript_dom",
     "plan_episode_multicut_stories",
+    "plan_local_block_multicut_stories",
     "refine_story_pruning",
     "snap_cut_to_rms_valley",
     "synthesize_cold_open_span",
@@ -129,6 +132,24 @@ class WordSpan:
             "end_word_idx": self.end_word_idx,
             "role": self.role,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptBlock:
+    """One natural pause/clause-bounded spoken block in the Transcript-as-DOM view (D-396)."""
+
+    block_id: int
+    start_word_idx: int
+    end_word_idx: int
+    start_ms: int
+    end_ms: int
+    text: str
+    high_energy: bool = False
+    has_stat: bool = False
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, self.end_ms - self.start_ms)
 
 
 @dataclass(frozen=True, slots=True)
@@ -658,27 +679,29 @@ def _call_structured_llm(
         resolved_model = _resolve_local_model(
             resolved_url, model_id, tx, use_cache=transport is None
         )
-        payload = json.dumps(
-            {
-                "model": resolved_model,
-                "temperature": 0.0,
-                "max_tokens": local_max_tokens,
-                "reasoning_effort": local_reasoning_effort,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": schema_name,
-                        "strict": True,
-                        "schema": _openai_strict_schema(schema),
-                    },
+        req_obj: dict[str, Any] = {
+            "model": resolved_model,
+            "temperature": 0.0 if local_reasoning_effort == "none" else 0.2,
+            "max_tokens": local_max_tokens,
+            "reasoning_effort": local_reasoning_effort,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        # llama.cpp/LM Studio deadlocks when combining `<think>` reasoning with strict
+        # `json_schema` grammar constraints; omit `response_format` when reasoning is enabled
+        # and parse the JSON after `</think>` via `_strip_json_wrappers`.
+        if local_reasoning_effort == "none":
+            req_obj["response_format"] = {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": _openai_strict_schema(schema),
                 },
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
+            }
+        payload = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
         status, body = tx(f"{resolved_url}/chat/completions", payload, {})
         if status in (408, 504) or (status == 0 and "timed out" in body.lower()):
             raise _LocalTimeout(f"Local model {resolved_model} timed out on the request")
@@ -1190,6 +1213,231 @@ def plan_episode_multicut_stories(
     if not nominations:
         raise _NoStory("No episode window produced a valid source-grounded story")
     return _distinct_recipes(nominations, max_stories)
+
+
+_DOM_STAT_MARKERS: Final[frozenset[str]] = frozenset({"سەتا", "سەدا", "لەسەدا", "لەسەتا"})
+_BLOCK_MULTICUT_SYSTEM_PROMPT: Final[str] = (
+    "You are the Lead Kurdish (Sorani) Short-Form Video Editor (D-396 Transcript-as-DOM).\n"
+    "You receive an entire podcast packed into numbered spoken blocks `[B00 | mm:ss-mm:ss | Xs]`.\n"
+    "Craft COMPLETE, SELF-CONTAINED viral multi-cut reels (target 38-55 s edited after trimming "
+    "fillers/pauses -> pick ~48-75 s of raw block duration across 2-5 non-contiguous beats).\n"
+    "MANDATORY RULES:\n"
+    "1. SKIP podcast greetings/meta small-talk (praising previous episodes, 'پێش پۆدکاستەکە'), "
+    "host crosstalk, and rambling tangents — leave gaps in `keep_block_ids` to stitch the sharpest "
+    "Hook -> Setup -> Escalation -> Payoff!\n"
+    "2. Every story MUST open with its clear subject named immediately AND end on a complete, "
+    "resolved punchline/warning (NEVER stop mid-question or on an unclosed 'ئەگەر ... هەبێتن').\n"
+    "3. Prefer stories with `[STAT]` blocks (vivid percentages/numbers) or `[ENERGY:HIGH]` peaks.\n"
+    "4. Set `cold_open_block_id` to one punchy climax block ID inside `keep_block_ids` (not the "
+    "first block; or -1 if none qualifies).\n"
+    "5. Write a punchy 4-7 word Central Kurdish (Sorani, Arabic script) `hook_title_ckb`.\n"
+    "6. Respond with ONLY valid JSON (no markdown commentary outside JSON) matching:\n"
+    '{"stories":[{"story_id":"s1","hook_title_ckb":"...","keep_block_ids":[10,11,14,15],'
+    '"cold_open_block_id":15,"viral_score":0.95,"rationale_ckb":"..."}]}'
+)
+
+
+def format_episode_transcript_dom(
+    words: Sequence[Word],
+    *,
+    audio_wav: Path | None = None,
+) -> tuple[str, tuple[TranscriptBlock, ...]]:
+    """Pack an episode transcript into a compact Transcript-as-DOM Markdown block list (D-396)."""
+    if not words:
+        return "", ()
+    raw_spans: list[tuple[int, int]] = []
+    start = 0
+    n_words = len(words)
+    for idx, w in enumerate(words):
+        gap = (words[idx + 1].start_ms - w.end_ms) if idx + 1 < n_words else 9_999
+        span_len = idx - start + 1
+        end_here = (
+            idx == n_words - 1
+            or (span_len >= 8 and gap >= 420)
+            or (span_len >= 14 and _is_kurdish_clause_closer(w.w) and gap >= 160)
+            or span_len >= 32
+        )
+        if end_here:
+            raw_spans.append((start, idx))
+            start = idx + 1
+
+    high_energy: set[int] = set()
+    pcm = _load_pcm16_mono(audio_wav) if audio_wav is not None else None
+    if pcm is not None and raw_spans:
+        samples, sr = pcm
+        energies = [
+            _line_rms(samples, sr, words[s].start_ms, words[e].end_ms) for s, e in raw_spans
+        ]
+        nonzero = sorted(val for val in energies if val > 0.0)
+        if nonzero:
+            p78 = nonzero[min(len(nonzero) - 1, int(len(nonzero) * 0.78))]
+            high_energy = {i for i, val in enumerate(energies) if val >= p78}
+
+    blocks: list[TranscriptBlock] = []
+    lines: list[str] = []
+    for bid, (s_idx, e_idx) in enumerate(raw_spans):
+        s_ms = words[s_idx].start_ms
+        e_ms = words[e_idx].end_ms
+        toks = [words[k].w for k in range(s_idx, e_idx + 1)]
+        text = " ".join(toks)
+        has_stat = any(
+            t.strip(_HOOK_EDGE) in _DOM_STAT_MARKERS
+            or "%" in t
+            or (t.strip(_HOOK_EDGE).isdigit() and int(t.strip(_HOOK_EDGE)) >= 10)
+            for t in toks
+        )
+        hi = bid in high_energy
+        blocks.append(
+            TranscriptBlock(
+                block_id=bid,
+                start_word_idx=s_idx,
+                end_word_idx=e_idx,
+                start_ms=s_ms,
+                end_ms=e_ms,
+                text=text,
+                high_energy=hi,
+                has_stat=has_stat,
+            )
+        )
+        m0, s0 = divmod(s_ms // 1000, 60)
+        m1, s1 = divmod(e_ms // 1000, 60)
+        tags = ""
+        if hi:
+            tags += " [ENERGY:HIGH]"
+        if has_stat:
+            tags += " [STAT]"
+        lines.append(
+            f"[B{bid:02d} | {m0:02d}:{s0:02d}-{m1:02d}:{s1:02d} | "
+            f"{(e_ms - s_ms) / 1000.0:.1f}s]{tags} {text}"
+        )
+    return "\n".join(lines), tuple(blocks)
+
+
+def plan_local_block_multicut_stories(
+    words: Sequence[Word],
+    *,
+    max_stories: int = 2,
+    min_duration_ms: int = 28_000,
+    max_duration_ms: int = 60_000,
+    audio_wav: Path | None = None,
+    model_id: str | None = None,
+    base_url: str | None = None,
+    transport: Transport | None = None,
+    reasoning_effort: str = "low",
+) -> tuple[MultiCutStoryRecipe, ...]:
+    """Plan non-contiguous multi-cut stories locally over Transcript-as-DOM blocks (D-396)."""
+    if not words:
+        raise StoryEditorError("Cannot plan block multi-cut stories from an empty transcript")
+    dom_text, blocks = format_episode_transcript_dom(words, audio_wav=audio_wav)
+    if not blocks:
+        raise StoryEditorError("Transcript produced zero DOM blocks")
+
+    user_prompt = (
+        f"Episode has {len(blocks)} blocks (B00..B{len(blocks) - 1:02d}, "
+        f"total {(words[-1].end_ms - words[0].start_ms) / 1000.0:.1f}s).\n"
+        f"Return {max_stories} distinct, non-overlapping viral multi-cut stories in `stories`.\n"
+        f"Target edited duration: {min_duration_ms / 1000.0:.0f}s-{max_duration_ms / 1000.0:.0f}s "
+        f"(aim for {min_duration_ms * 1.25 / 1000.0:.0f}s-{max_duration_ms * 1.35 / 1000.0:.0f}s "
+        "raw block duration before filler/pause cuts).\n\n"
+        f"TRANSCRIPT DOM:\n{dom_text}\n"
+    )
+    payload, _ = _call_structured_llm(
+        backend="local-omni",
+        system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        schema={},
+        schema_name="hawedit_dom_block_multicut",
+        model_id=model_id,
+        default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
+        api_key=None,
+        base_url=base_url,
+        transport=transport,
+        local_reasoning_effort=reasoning_effort,
+        local_max_tokens=2048,
+    )
+    raw_stories = payload.get("stories")
+    if not isinstance(raw_stories, list) or not raw_stories:
+        raise StoryEditorError("Local DOM block planner returned zero stories")
+
+    parsed: list[MultiCutStoryRecipe] = []
+    n_blocks = len(blocks)
+    for s_idx, item in enumerate(raw_stories):
+        if not isinstance(item, Mapping):
+            continue
+        raw_ids = item.get("keep_block_ids")
+        if not isinstance(raw_ids, list):
+            continue
+        clean_ids = sorted({int(b) for b in raw_ids if type(b) is int and 0 <= b < n_blocks})
+        if not clean_ids:
+            continue
+        # Merge contiguous block IDs into non-contiguous WordSpan beats.
+        runs: list[list[int]] = [[clean_ids[0]]]
+        for bid in clean_ids[1:]:
+            if bid == runs[-1][-1] + 1:
+                runs[-1].append(bid)
+            else:
+                runs.append([bid])
+
+        keeps: list[WordSpan] = []
+        for r_idx, run in enumerate(runs):
+            role: StoryBeatRole = (
+                "hook"
+                if r_idx == 0
+                else (
+                    "payoff" if r_idx == len(runs) - 1 else "setup" if r_idx == 1 else "escalation"
+                )
+            )
+            keeps.append(
+                WordSpan(
+                    start_word_idx=blocks[run[0]].start_word_idx,
+                    end_word_idx=blocks[run[-1]].end_word_idx,
+                    role=role,
+                )
+            )
+        est_dur = _estimate_kept_duration_ms(words, keeps, ())
+        if est_dur < max(18_000, int(min_duration_ms * 0.72)) or est_dur > int(
+            max_duration_ms * 1.65
+        ):
+            continue
+
+        co_span: WordSpan | None = None
+        co_bid = item.get("cold_open_block_id")
+        if (
+            type(co_bid) is int
+            and co_bid in clean_ids
+            and co_bid != clean_ids[0]
+            and 0 <= co_bid < n_blocks
+        ):
+            blk = blocks[co_bid]
+            if 1_400 <= blk.duration_ms <= 4_500:
+                co_span = WordSpan(blk.start_word_idx, blk.end_word_idx, "cold_open")
+
+        hook_title = str(item.get("hook_title_ckb") or "").strip()
+        if not hook_title:
+            hook_title = blocks[clean_ids[0]].text[:60].strip()
+        rationale = str(item.get("rationale_ckb") or "").strip()
+        try:
+            score = float(item.get("viral_score", 0.85))
+        except (TypeError, ValueError):
+            score = 0.85
+        if score > 1.0:
+            score = min(1.0, score / 100.0 if score > 10.0 else score / 10.0)
+
+        parsed.append(
+            MultiCutStoryRecipe(
+                story_id=str(item.get("story_id") or f"dom-{s_idx + 1:02d}").strip(),
+                hook_title_ckb=hook_title,
+                keep_spans=tuple(keeps),
+                drop_ranges=(),
+                visual_cues=(),
+                rationale_ckb=rationale,
+                viral_score=score,
+                cold_open_span=co_span,
+            )
+        )
+    if not parsed:
+        raise StoryEditorError("Local DOM block planner produced no stories within duration bounds")
+    return _distinct_recipes(parsed, max_stories)
 
 
 _DANGLING_HOOK_WORDS: Final[frozenset[str]] = (

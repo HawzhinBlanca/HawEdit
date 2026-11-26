@@ -1,0 +1,933 @@
+"""HawEdit V11 Apache-2.0 HyperFrames HTML/CSS/JS Kurdish Motion-Graphics Overlay Renderer (D-396).
+
+Renders a deterministic transparent ProRes 4444 (`.mov`) or VP9 alpha (`.webm`) overlay via the
+pinned local `heygen-com/hyperframes` CLI (`tools/hyperframes/`, Apache 2.0) and headless Chrome:
+- Native Chromium Blink + HarfBuzz RTL shaping for Central Kurdish (Sorani, Arabic script).
+- Offline local `@font-face` (`Vazirmatn.ttf`) and vendored `gsap.min.js` (zero CDN/network calls).
+- Spring-physics kinetic karaoke captions, animated frosted-glass visual Stat Cards with numeric
+  counters & proportional bars, non-colliding HookTitle banner, SpeakerBio, and End Card.
+
+Strict fail-stop policy (GEMINI.md / D-396): if Node/HyperFrames/Chrome is missing or rendering
+exits non-zero, raises ``TikTokSubtitleError`` immediately (zero silent fallback to libass/skia).
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Final
+
+from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
+from hawedit.v8.tiktok_subs import (
+    DEFAULT_Y_CENTER_PX,
+    END_CARD_DURATION_MS,
+    TikTokSubtitleError,
+    ViralCaptionChunk,
+)
+
+__all__ = [
+    "DEFAULT_HYPERFRAMES_TIMEOUT_S",
+    "HYPERFRAMES_BIN_ENV",
+    "build_hyperframes_overlay_html",
+    "find_hyperframes_cli",
+    "render_hyperframes_overlay_video",
+]
+
+HYPERFRAMES_BIN_ENV: Final[str] = "HAWEDIT_HYPERFRAMES_BIN"
+DEFAULT_HYPERFRAMES_TIMEOUT_S: Final[float] = 240.0
+_REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
+_DEFAULT_HYPERFRAMES_DIR: Final[Path] = _REPO_ROOT / "tools" / "hyperframes"
+_NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?)")
+
+
+def find_hyperframes_cli() -> Path | None:
+    """Locate the pinned HyperFrames CLI entry point (`hyperframes.mjs` or `.cmd`/binary)."""
+    env_override = os.environ.get(HYPERFRAMES_BIN_ENV, "").strip()
+    if env_override:
+        cand = Path(env_override)
+        return cand if cand.is_file() else None
+
+    mjs = _DEFAULT_HYPERFRAMES_DIR / "node_modules" / "hyperframes" / "bin" / "hyperframes.mjs"
+    if mjs.is_file():
+        return mjs
+
+    bin_name = "hyperframes.cmd" if os.name == "nt" else "hyperframes"
+    local_bin = _DEFAULT_HYPERFRAMES_DIR / "node_modules" / ".bin" / bin_name
+    if local_bin.is_file():
+        return local_bin
+
+    found = shutil.which("hyperframes")
+    return Path(found) if found else None
+
+
+def _find_vendored_gsap(cli_path: Path | None) -> Path | None:
+    roots: list[Path] = []
+    if cli_path is not None:
+        # .../node_modules/hyperframes/bin/hyperframes.mjs -> .../node_modules/hyperframes
+        roots.append(cli_path.resolve().parent.parent)
+    roots.append(_DEFAULT_HYPERFRAMES_DIR / "node_modules" / "hyperframes")
+    for pkg_root in roots:
+        vendor_npm = pkg_root / "dist" / "vendor" / "npm"
+        if vendor_npm.is_dir():
+            for cand in sorted(vendor_npm.glob("gsap@*/dist/gsap.min.js"), reverse=True):
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
+    """Parse ``'HERO | LABEL'`` into structured hero numeral, bar percentage, and Sorani label."""
+    parts = [p.strip() for p in text_ckb.split("|", 1)]
+    hero = parts[0] if parts else text_ckb.strip()
+    label = parts[1] if len(parts) > 1 else ""
+    nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
+    is_pct = "%" in hero or "٪" in hero
+    target_val = nums[-1] if nums else None
+    bar_pct: float | None = None
+    if is_pct and target_val is not None:
+        bar_pct = max(6.0, min(100.0, target_val))
+    elif target_val is not None and 0.0 < target_val <= 100.0 and len(nums) == 1:
+        bar_pct = max(8.0, min(100.0, target_val))
+    return {
+        "hero": hero,
+        "label": label,
+        "is_stat": bool(label),
+        "is_pct": is_pct,
+        "nums": nums,
+        "bar_pct": bar_pct,
+    }
+
+
+def _build_overlay_payload(
+    chunks: Sequence[ViralCaptionChunk],
+    *,
+    duration_ms: int,
+    hook_title_ckb: str | None,
+    visual_interrupts: Sequence[tuple[int, int, str, str]],
+    style: ClientStylePreset,
+    speaker_bio: tuple[str, str | None] | None,
+    end_card: tuple[str, str | None, str | None] | None,
+    fps: float,
+    width: int,
+    height: int,
+    y_center_px: int,
+    hook_y_top_px: float,
+    split_screen_windows_ms: Sequence[tuple[int, int]],
+    cold_open_end_ms: int | None,
+) -> dict[str, Any]:
+    chunk_items: list[dict[str, Any]] = []
+    for ch in chunks:
+        chunk_items.append(
+            {
+                "start_ms": int(ch.start_ms),
+                "end_ms": int(ch.end_ms),
+                "words": [
+                    {
+                        "text": w.text,
+                        "start_ms": int(w.start_ms),
+                        "end_ms": int(w.end_ms),
+                        "is_power": bool(w.is_power_word),
+                    }
+                    for w in ch.words
+                ],
+            }
+        )
+
+    interrupt_items: list[dict[str, Any]] = []
+    for s_ms, e_ms, text_ckb, pos in visual_interrupts:
+        if e_ms <= s_ms or not text_ckb.strip():
+            continue
+        parsed = _parse_stat_card(text_ckb)
+        interrupt_items.append(
+            {
+                "start_ms": int(s_ms),
+                "end_ms": int(e_ms),
+                "text": text_ckb.strip(),
+                "position": "chest" if pos == "chest" else "top",
+                **parsed,
+            }
+        )
+
+    co_end = int(cold_open_end_ms) if cold_open_end_ms and cold_open_end_ms > 0 else 0
+    hook_data: dict[str, Any] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        # Keep the HookTitle cleanly in the upper safe band so it never collides with cold-open
+        # captions or the speaker's face, holding through the cold-open cut into Beat 1.
+        hook_end_ms = (
+            min(duration_ms, max(3_200, co_end + 2_200)) if co_end else min(duration_ms, 3_400)
+        )
+        hook_data = {
+            "text": hook_title_ckb.strip(),
+            "start_ms": 0,
+            "end_ms": hook_end_ms,
+            "y_top_px": 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), 260.0)),
+        }
+
+    bio_data: dict[str, Any] | None = None
+    if speaker_bio and speaker_bio[0] and speaker_bio[0].strip():
+        bio_start = max(2_800, co_end + 650) if co_end else 2_800
+        bio_end = min(duration_ms - 1_500, bio_start + 4_200)
+        if bio_end > bio_start + 800:
+            bio_data = {
+                "name": speaker_bio[0].strip(),
+                "role": (speaker_bio[1] or "").strip(),
+                "start_ms": bio_start,
+                "end_ms": bio_end,
+            }
+
+    end_card_data: dict[str, Any] | None = None
+    if end_card and end_card[0] and end_card[0].strip() and duration_ms >= END_CARD_DURATION_MS:
+        end_card_data = {
+            "title": end_card[0].strip(),
+            "subtitle": (end_card[1] or "").strip(),
+            "handle": (end_card[2] or "").strip(),
+            "start_ms": max(0, duration_ms - END_CARD_DURATION_MS),
+            "end_ms": duration_ms,
+        }
+
+    accent_hex = style.active_pill_hex or "#FFE500"
+    power_hex = style.power_pill_hex or "#B8FF2E"
+    return {
+        "duration_ms": int(duration_ms),
+        "fps": float(fps),
+        "width": int(width),
+        "height": int(height),
+        "y_center_px": int(y_center_px),
+        "accent_hex": accent_hex,
+        "power_hex": power_hex,
+        "chunks": chunk_items,
+        "interrupts": interrupt_items,
+        "hook": hook_data,
+        "speaker_bio": bio_data,
+        "end_card": end_card_data,
+        "split_windows": [[int(s), int(e)] for s, e in split_screen_windows_ms if e > s],
+    }
+
+
+def build_hyperframes_overlay_html(
+    chunks: Sequence[ViralCaptionChunk],
+    *,
+    duration_ms: int,
+    font_filename: str = "Vazirmatn.ttf",
+    gsap_filename: str = "gsap.min.js",
+    hook_title_ckb: str | None = None,
+    visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
+    style_preset: ClientStylePreset | str | None = None,
+    speaker_bio: tuple[str, str | None] | None = None,
+    end_card: tuple[str, str | None, str | None] | None = None,
+    fps: float = 25.0,
+    width: int = 1080,
+    height: int = 1920,
+    y_center_px: int = DEFAULT_Y_CENTER_PX,
+    hook_y_top_px: float = 160.0,
+    split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    cold_open_end_ms: int | None = None,
+) -> str:
+    """Build a self-contained deterministic HyperFrames HTML/CSS/JS Kurdish overlay document."""
+    if duration_ms <= 0:
+        raise TikTokSubtitleError(f"duration_ms must be positive, got {duration_ms}")
+    if width <= 0 or height <= 0:
+        raise TikTokSubtitleError(f"Invalid canvas dimensions {width}x{height}")
+    if fps <= 0.0:
+        raise TikTokSubtitleError(f"fps must be positive, got {fps}")
+
+    style = resolve_client_style_preset(style_preset)
+    payload = _build_overlay_payload(
+        chunks,
+        duration_ms=duration_ms,
+        hook_title_ckb=hook_title_ckb,
+        visual_interrupts=visual_interrupts,
+        style=style,
+        speaker_bio=speaker_bio,
+        end_card=end_card,
+        fps=fps,
+        width=width,
+        height=height,
+        y_center_px=y_center_px,
+        hook_y_top_px=hook_y_top_px,
+        split_screen_windows_ms=split_screen_windows_ms,
+        cold_open_end_ms=cold_open_end_ms,
+    )
+    duration_s = f"{duration_ms / 1000.0:.3f}"
+    # Escape closing script tag sequence inside embedded JSON safely.
+    data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    safe_font = html.escape(font_filename, quote=True)
+    safe_gsap = html.escape(gsap_filename, quote=True)
+    accent = html.escape(payload["accent_hex"], quote=True)
+    power = html.escape(payload["power_hex"], quote=True)
+
+    return f"""<!doctype html>
+<html lang="ckb" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width={width}, height={height}" />
+    <script src="./{safe_gsap}"></script>
+    <style>
+      @font-face {{
+        font-family: "HawEditKurdish";
+        src: url("./{safe_font}") format("truetype");
+        font-weight: 100 900;
+        font-style: normal;
+        font-display: block;
+      }}
+      :root {{
+        --accent: {accent};
+        --power: {power};
+        --ink: #ffffff;
+        --glass: rgba(12, 16, 24, 0.84);
+        --glass-border: rgba(255, 229, 0, 0.58);
+      }}
+      * {{
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }}
+      html,
+      body {{
+        width: {width}px;
+        height: {height}px;
+        overflow: hidden;
+        background: transparent !important;
+        font-family: "HawEditKurdish", "Noto Naskh Arabic", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: geometricPrecision;
+      }}
+      #root {{
+        position: relative;
+        width: {width}px;
+        height: {height}px;
+        background: transparent !important;
+        direction: rtl;
+      }}
+      /* 1. Kinetic Hook Banner (upper safe band, frosted dark glass + gold edge) */
+      #hook-wrap {{
+        position: absolute;
+        left: 64px;
+        right: 64px;
+        top: 148px;
+        display: flex;
+        justify-content: center;
+        pointer-events: none;
+        opacity: 0;
+        will-change: transform, opacity;
+      }}
+      #hook-card {{
+        display: inline-flex;
+        align-items: center;
+        gap: 18px;
+        max-width: 940px;
+        padding: 20px 34px;
+        border-radius: 24px;
+        background: linear-gradient(135deg, rgba(12, 15, 24, 0.90), rgba(24, 28, 42, 0.84));
+        border: 2px solid var(--glass-border);
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      }}
+      #hook-rail {{
+        width: 8px;
+        align-self: stretch;
+        border-radius: 6px;
+        background: linear-gradient(180deg, var(--accent), #ff9f1c);
+        box-shadow: 0 0 18px rgba(255, 229, 0, 0.55);
+        flex-shrink: 0;
+      }}
+      #hook-text {{
+        color: #ffffff;
+        font-size: 56px;
+        font-weight: 800;
+        line-height: 1.32;
+        text-align: center;
+        text-shadow: 0 3px 12px rgba(0, 0, 0, 0.65);
+      }}
+      /* 2. Animated Broadcast Stat Card (Hero counter + progress bar + Sorani label) */
+      #stat-wrap {{
+        position: absolute;
+        left: 64px;
+        right: 64px;
+        top: 1020px;
+        display: flex;
+        justify-content: center;
+        pointer-events: none;
+        opacity: 0;
+        will-change: transform, opacity;
+      }}
+      #stat-card {{
+        min-width: 560px;
+        max-width: 900px;
+        padding: 26px 40px 28px;
+        border-radius: 28px;
+        background: linear-gradient(145deg, rgba(10, 14, 22, 0.92), rgba(22, 27, 42, 0.86));
+        border: 2px solid var(--glass-border);
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        text-align: center;
+        position: relative;
+        overflow: hidden;
+      }}
+      #stat-top-glow {{
+        position: absolute;
+        top: 0;
+        left: 16%;
+        right: 16%;
+        height: 4px;
+        border-radius: 4px;
+        background: linear-gradient(90deg, transparent, var(--accent), transparent);
+      }}
+      #stat-hero {{
+        direction: ltr;
+        unicode-bidi: isolate;
+        font-size: 92px;
+        font-weight: 900;
+        line-height: 1.05;
+        letter-spacing: -0.02em;
+        color: var(--accent);
+        text-shadow: 0 4px 24px rgba(255, 229, 0, 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
+      }}
+      #stat-bar-track {{
+        width: 100%;
+        height: 12px;
+        margin: 16px auto 16px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.14);
+        overflow: hidden;
+        direction: ltr;
+      }}
+      #stat-bar-fill {{
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--accent), #ff9f1c);
+        box-shadow: 0 0 18px rgba(255, 229, 0, 0.65);
+      }}
+      #stat-label {{
+        font-size: 46px;
+        font-weight: 700;
+        line-height: 1.3;
+        color: #f4f7ff;
+        text-shadow: 0 2px 10px rgba(0, 0, 0, 0.65);
+      }}
+      /* 3. Frosted-Glass SpeakerBio Lower-Third */
+      #bio-wrap {{
+        position: absolute;
+        right: 64px;
+        bottom: 350px;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 16px 28px 16px 34px;
+        border-radius: 20px;
+        background: linear-gradient(135deg, rgba(12, 15, 24, 0.88), rgba(24, 29, 44, 0.82));
+        border: 1.5px solid rgba(255, 255, 255, 0.18);
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.48);
+        opacity: 0;
+        will-change: transform, opacity;
+      }}
+      #bio-bar {{
+        width: 7px;
+        height: 76px;
+        border-radius: 6px;
+        background: linear-gradient(180deg, var(--accent), #ff9f1c);
+        box-shadow: 0 0 14px rgba(255, 229, 0, 0.5);
+      }}
+      #bio-name {{
+        color: #ffffff;
+        font-size: 50px;
+        font-weight: 800;
+        line-height: 1.15;
+      }}
+      #bio-role {{
+        color: rgba(255, 229, 0, 0.92);
+        font-size: 32px;
+        font-weight: 600;
+        line-height: 1.25;
+        margin-top: 2px;
+      }}
+      /* 4. Spring-Pop Kinetic Kurdish Karaoke Captions */
+      #caption-wrap {{
+        position: absolute;
+        left: 56px;
+        right: 56px;
+        top: {y_center_px}px;
+        transform: translateY(-50%);
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        pointer-events: none;
+        opacity: 0;
+        will-change: transform, opacity;
+      }}
+      #caption-line {{
+        display: inline-flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        align-items: baseline;
+        gap: 0 22px;
+        max-width: 960px;
+        text-align: center;
+        line-height: 1.28;
+      }}
+      .cap-word {{
+        display: inline-block;
+        font-size: 102px;
+        font-weight: 900;
+        color: #ffffff;
+        -webkit-text-stroke: 4px #090b10;
+        paint-order: stroke fill;
+        text-shadow:
+          0 6px 0 #090b10,
+          0 12px 26px rgba(0, 0, 0, 0.78);
+        transform-origin: center 70%;
+      }}
+      .cap-word.active {{
+        color: var(--accent);
+        text-shadow:
+          0 6px 0 #090b10,
+          0 0 26px rgba(255, 229, 0, 0.55),
+          0 12px 28px rgba(0, 0, 0, 0.85);
+      }}
+      .cap-word.power {{
+        color: var(--power);
+        text-shadow:
+          0 6px 0 #090b10,
+          0 0 30px rgba(184, 255, 46, 0.60),
+          0 12px 28px rgba(0, 0, 0, 0.85);
+      }}
+      /* 5. Branded End Card */
+      #endcard-wrap {{
+        position: absolute;
+        left: 80px;
+        right: 80px;
+        bottom: 180px;
+        display: flex;
+        justify-content: center;
+        pointer-events: none;
+        opacity: 0;
+        will-change: transform, opacity;
+      }}
+      #endcard-pill {{
+        padding: 22px 44px;
+        border-radius: 26px;
+        background: linear-gradient(135deg, rgba(12, 15, 24, 0.92), rgba(26, 30, 46, 0.88));
+        border: 2px solid var(--glass-border);
+        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.62);
+        text-align: center;
+      }}
+      #endcard-title {{
+        color: #ffffff;
+        font-size: 48px;
+        font-weight: 800;
+        line-height: 1.25;
+      }}
+      #endcard-handle {{
+        direction: ltr;
+        unicode-bidi: isolate;
+        color: var(--accent);
+        font-size: 36px;
+        font-weight: 700;
+        margin-top: 6px;
+      }}
+    </style>
+  </head>
+  <body>
+    <div
+      id="root"
+      data-composition-id="main"
+      data-start="0"
+      data-duration="{duration_s}"
+      data-fps="{fps:g}"
+      data-width="{width}"
+      data-height="{height}"
+    >
+      <div id="hook-wrap" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="hook-card">
+          <div id="hook-rail"></div>
+          <div id="hook-text"></div>
+        </div>
+      </div>
+
+      <div id="stat-wrap" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="stat-card">
+          <div id="stat-top-glow"></div>
+          <div id="stat-hero"></div>
+          <div id="stat-bar-track"><div id="stat-bar-fill"></div></div>
+          <div id="stat-label"></div>
+        </div>
+      </div>
+
+      <div id="bio-wrap" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="bio-bar"></div>
+        <div>
+          <div id="bio-name"></div>
+          <div id="bio-role"></div>
+        </div>
+      </div>
+
+      <div id="caption-wrap" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="caption-line"></div>
+      </div>
+
+      <div id="endcard-wrap" class="clip" data-start="0" data-duration="{duration_s}">
+        <div id="endcard-pill">
+          <div id="endcard-title"></div>
+          <div id="endcard-handle"></div>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const DATA = {data_json};
+      const hookWrap = document.getElementById("hook-wrap");
+      const hookText = document.getElementById("hook-text");
+      const statWrap = document.getElementById("stat-wrap");
+      const statHero = document.getElementById("stat-hero");
+      const statBarTrack = document.getElementById("stat-bar-track");
+      const statBarFill = document.getElementById("stat-bar-fill");
+      const statLabel = document.getElementById("stat-label");
+      const bioWrap = document.getElementById("bio-wrap");
+      const bioName = document.getElementById("bio-name");
+      const bioRole = document.getElementById("bio-role");
+      const capWrap = document.getElementById("caption-wrap");
+      const capLine = document.getElementById("caption-line");
+      const endWrap = document.getElementById("endcard-wrap");
+      const endTitle = document.getElementById("endcard-title");
+      const endHandle = document.getElementById("endcard-handle");
+
+      if (DATA.hook) {{
+        hookText.textContent = DATA.hook.text;
+        hookWrap.style.top = DATA.hook.y_top_px + "px";
+      }}
+      if (DATA.speaker_bio) {{
+        bioName.textContent = DATA.speaker_bio.name;
+        bioRole.textContent = DATA.speaker_bio.role || "";
+        bioRole.style.display = DATA.speaker_bio.role ? "block" : "none";
+      }}
+      if (DATA.end_card) {{
+        endTitle.textContent = DATA.end_card.title;
+        const sub = [DATA.end_card.subtitle, DATA.end_card.handle].filter(Boolean).join("  ·  ");
+        endHandle.textContent = sub;
+        endHandle.style.display = sub ? "block" : "none";
+      }}
+
+      function clamp01(v) {{
+        return v < 0 ? 0 : v > 1 ? 1 : v;
+      }}
+      function easeOutBack(x) {{
+        const c1 = 1.65;
+        const c3 = c1 + 1;
+        return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+      }}
+      function easeOutCubic(x) {{
+        return 1 - Math.pow(1 - x, 3);
+      }}
+      function inSplitScreen(tMs) {{
+        for (let i = 0; i < DATA.split_windows.length; i++) {{
+          const w = DATA.split_windows[i];
+          if (tMs >= w[0] && tMs <= w[1]) return true;
+        }}
+        return false;
+      }}
+      function formatAnimatedHero(iv, prog) {{
+        if (!iv.nums || iv.nums.length === 0 || prog >= 0.999) return iv.hero;
+        let idx = 0;
+        return iv.hero.replace(/\\d+(?:\\.\\d+)?/g, (match) => {{
+          const target = iv.nums[idx++];
+          const val = Math.round(target * prog);
+          return String(val);
+        }});
+      }}
+
+      let lastChunkIdx = -1;
+      let wordEls = [];
+
+      function renderAtMs(tMs) {{
+        const isSplit = inSplitScreen(tMs);
+
+        // 1. HookTitle banner
+        if (DATA.hook && tMs >= DATA.hook.start_ms && tMs <= DATA.hook.end_ms) {{
+          const inP = clamp01((tMs - DATA.hook.start_ms) / 260);
+          const outP = clamp01((DATA.hook.end_ms - tMs) / 260);
+          const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
+          const dy = (1 - easeOutBack(inP)) * -28;
+          hookWrap.style.top = (isSplit ? 68 : DATA.hook.y_top_px) + "px";
+          hookWrap.style.opacity = alpha.toFixed(4);
+          hookWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
+        }} else {{
+          hookWrap.style.opacity = "0";
+        }}
+
+        // 2. Animated Stat Cards / Visual Interrupts
+        let activeIv = null;
+        for (let i = 0; i < DATA.interrupts.length; i++) {{
+          const iv = DATA.interrupts[i];
+          if (tMs >= iv.start_ms && tMs <= iv.end_ms) {{
+            activeIv = iv;
+            break;
+          }}
+        }}
+        if (activeIv) {{
+          const inP = clamp01((tMs - activeIv.start_ms) / 280);
+          const outP = clamp01((activeIv.end_ms - tMs) / 220);
+          const countP = easeOutCubic(clamp01((tMs - activeIv.start_ms) / 560));
+          const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
+          const scale = 0.88 + 0.12 * easeOutBack(inP);
+          const dy = (1 - easeOutCubic(inP)) * 28;
+          const topPx = activeIv.position === "chest" ? (isSplit ? 1090 : 900) : 210;
+          statWrap.style.top = topPx + "px";
+          statWrap.style.opacity = alpha.toFixed(4);
+          statWrap.style.transform =
+            "translateY(" + dy.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
+          statHero.textContent = formatAnimatedHero(activeIv, countP);
+          statLabel.textContent = activeIv.label || "";
+          statLabel.style.display = activeIv.label ? "block" : "none";
+          if (activeIv.bar_pct !== null && activeIv.bar_pct !== undefined) {{
+            statBarTrack.style.display = "block";
+            statBarFill.style.width = (activeIv.bar_pct * countP).toFixed(2) + "%";
+          }} else {{
+            statBarTrack.style.display = "none";
+          }}
+        }} else {{
+          statWrap.style.opacity = "0";
+        }}
+
+        // 3. SpeakerBio Lower-Third
+        if (
+          DATA.speaker_bio &&
+          tMs >= DATA.speaker_bio.start_ms &&
+          tMs <= DATA.speaker_bio.end_ms
+        ) {{
+          const inP = clamp01((tMs - DATA.speaker_bio.start_ms) / 300);
+          const outP = clamp01((DATA.speaker_bio.end_ms - tMs) / 260);
+          const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
+          const dx = (1 - easeOutCubic(inP)) * 42;
+          bioWrap.style.opacity = alpha.toFixed(4);
+          bioWrap.style.transform = "translateX(" + dx.toFixed(1) + "px)";
+        }} else {{
+          bioWrap.style.opacity = "0";
+        }}
+
+        // 4. Spring-Pop Kinetic Kurdish Karaoke Captions
+        let cIdx = -1;
+        for (let i = 0; i < DATA.chunks.length; i++) {{
+          const ch = DATA.chunks[i];
+          if (tMs >= ch.start_ms && tMs < ch.end_ms) {{
+            cIdx = i;
+            break;
+          }}
+        }}
+        if (cIdx >= 0) {{
+          const ch = DATA.chunks[cIdx];
+          if (cIdx !== lastChunkIdx) {{
+            lastChunkIdx = cIdx;
+            capLine.innerHTML = "";
+            wordEls = [];
+            for (let j = 0; j < ch.words.length; j++) {{
+              const sp = document.createElement("span");
+              sp.className = "cap-word";
+              sp.textContent = ch.words[j].text;
+              capLine.appendChild(sp);
+              wordEls.push(sp);
+            }}
+          }}
+          const enterP = clamp01((tMs - ch.start_ms) / 140);
+          const scale = 0.86 + 0.14 * easeOutBack(enterP);
+          const dy = (1 - easeOutCubic(enterP)) * 18;
+          const capY = isSplit ? Math.round(DATA.height * 0.5) : Math.max(DATA.y_center_px, 1420);
+          capWrap.style.top = capY + "px";
+          capWrap.style.opacity = easeOutCubic(enterP).toFixed(4);
+          capWrap.style.transform =
+            "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
+          for (let j = 0; j < ch.words.length; j++) {{
+            const w = ch.words[j];
+            const el = wordEls[j];
+            const isAct = tMs >= w.start_ms && tMs < w.end_ms;
+            if (isAct) {{
+              const wP = clamp01((tMs - w.start_ms) / 90);
+              const wScale = 1.0 + 0.09 * easeOutBack(wP);
+              el.className = w.is_power ? "cap-word power" : "cap-word active";
+              el.style.transform = "scale(" + wScale.toFixed(4) + ")";
+              el.style.opacity = "1";
+            }} else if (tMs >= w.end_ms) {{
+              el.className = w.is_power ? "cap-word power" : "cap-word";
+              el.style.transform = "scale(1)";
+              el.style.opacity = "0.96";
+            }} else {{
+              el.className = "cap-word";
+              el.style.transform = "scale(1)";
+              el.style.opacity = "0.86";
+            }}
+          }}
+        }} else {{
+          capWrap.style.opacity = "0";
+        }}
+
+        // 5. Branded End Card
+        if (DATA.end_card && tMs >= DATA.end_card.start_ms && tMs <= DATA.end_card.end_ms) {{
+          const inP = clamp01((tMs - DATA.end_card.start_ms) / 320);
+          const dy = (1 - easeOutCubic(inP)) * 28;
+          endWrap.style.opacity = easeOutCubic(inP).toFixed(4);
+          endWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
+        }} else {{
+          endWrap.style.opacity = "0";
+        }}
+      }}
+
+      const totalSec = Math.max(0.1, DATA.duration_ms / 1000.0);
+      const clock = {{ t: 0 }};
+      const tl = gsap.timeline({{ paused: true }});
+      tl.to(
+        clock,
+        {{
+          t: totalSec,
+          duration: totalSec,
+          ease: "none",
+          onUpdate: () => renderAtMs(clock.t * 1000.0),
+        }},
+        0
+      );
+      window.__timelines = window.__timelines || {{}};
+      window.__timelines["main"] = tl;
+      renderAtMs(0);
+      tl.seek(0);
+    </script>
+  </body>
+</html>
+"""
+
+
+def render_hyperframes_overlay_video(
+    chunks: Sequence[ViralCaptionChunk],
+    *,
+    duration_ms: int,
+    output_mov_or_webm: Path,
+    font_path: Path,
+    hook_title_ckb: str | None = None,
+    visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
+    style_preset: ClientStylePreset | str | None = None,
+    speaker_bio: tuple[str, str | None] | None = None,
+    end_card: tuple[str, str | None, str | None] | None = None,
+    fps: float = 25.0,
+    width: int = 1080,
+    height: int = 1920,
+    y_center_px: int = DEFAULT_Y_CENTER_PX,
+    hook_y_top_px: float = 160.0,
+    split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    cold_open_end_ms: int | None = None,
+    cli_path: Path | None = None,
+    timeout_s: float = DEFAULT_HYPERFRAMES_TIMEOUT_S,
+) -> Path:
+    """Render transparent alpha motion-graphics overlay via pinned Apache-2.0 HyperFrames CLI."""
+    if not font_path.is_file():
+        raise TikTokSubtitleError(f"Missing Sorani font for HyperFrames overlay: {font_path}")
+    resolved_cli = cli_path if cli_path is not None else find_hyperframes_cli()
+    if resolved_cli is None or not resolved_cli.is_file():
+        raise TikTokSubtitleError(
+            "HyperFrames CLI not found. Install pinned Apache-2.0 runtime under "
+            "tools/hyperframes (`npm ci`) or set HAWEDIT_HYPERFRAMES_BIN."
+        )
+    gsap_src = _find_vendored_gsap(resolved_cli)
+    if gsap_src is None:
+        raise TikTokSubtitleError(
+            f"Vendored gsap.min.js not found alongside HyperFrames CLI: {resolved_cli}"
+        )
+
+    suffix = output_mov_or_webm.suffix.lower()
+    if suffix == ".webm":
+        fmt = "webm"
+    elif suffix == ".mov":
+        fmt = "mov"
+    else:
+        raise TikTokSubtitleError(
+            f"HyperFrames overlay output must end in .mov or .webm, got {output_mov_or_webm.name!r}"
+        )
+
+    output_mov_or_webm.parent.mkdir(parents=True, exist_ok=True)
+    html_text = build_hyperframes_overlay_html(
+        chunks,
+        duration_ms=duration_ms,
+        font_filename=font_path.name,
+        gsap_filename=gsap_src.name,
+        hook_title_ckb=hook_title_ckb,
+        visual_interrupts=visual_interrupts,
+        style_preset=style_preset,
+        speaker_bio=speaker_bio,
+        end_card=end_card,
+        fps=fps,
+        width=width,
+        height=height,
+        y_center_px=y_center_px,
+        hook_y_top_px=hook_y_top_px,
+        split_screen_windows_ms=split_screen_windows_ms,
+        cold_open_end_ms=cold_open_end_ms,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="hawedit-hf-overlay-") as tmp_dir:
+        proj_dir = Path(tmp_dir)
+        shutil.copy2(font_path, proj_dir / font_path.name)
+        shutil.copy2(gsap_src, proj_dir / gsap_src.name)
+        (proj_dir / "index.html").write_text(html_text, encoding="utf-8")
+
+        fps_str = str(int(fps)) if float(fps).is_integer() else f"{fps:g}"
+        if resolved_cli.suffix.lower() in (".mjs", ".js"):
+            node_bin = shutil.which("node")
+            if not node_bin:
+                raise TikTokSubtitleError("Node.js binary not found on PATH for HyperFrames render")
+            cmd = [node_bin, str(resolved_cli)]
+        else:
+            cmd = [str(resolved_cli)]
+
+        cmd.extend(
+            [
+                "render",
+                str(proj_dir),
+                "--format",
+                fmt,
+                "--fps",
+                fps_str,
+                "--workers",
+                "4",
+                "--quiet",
+                "--no-best-effort",
+                "-o",
+                str(output_mov_or_webm),
+            ]
+        )
+        if fmt == "mov":
+            cmd.extend(["--prores-profile", "4444"])
+
+        env = os.environ.copy()
+        env.setdefault("HYPERFRAMES_TELEMETRY", "0")
+        env.setdefault("DO_NOT_TRACK", "1")
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TikTokSubtitleError(
+                f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
+            ) from exc
+        except OSError as exc:
+            raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
+
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+            raise TikTokSubtitleError(
+                f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
+            )
+
+    if not output_mov_or_webm.is_file() or output_mov_or_webm.stat().st_size == 0:
+        raise TikTokSubtitleError(
+            f"HyperFrames render exited 0 but produced no output file: {output_mov_or_webm}"
+        )
+    return output_mov_or_webm
