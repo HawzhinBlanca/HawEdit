@@ -283,3 +283,85 @@ def test_paired_non_overlapping_stat_cards_spacing_rule() -> None:
         overlapping.start_ms >= ex.end_ms + 300 or overlapping.end_ms + 300 <= ex.start_ms
         for ex in existing
     )
+
+
+def test_sorani_boundary_surgeon_strips_host_meta_spillover_and_unclosed_tails() -> None:
+    from hawedit.v8.story_editor import (
+        WordSpan,
+        _is_high_impact_stat_hero,
+        _snap_keep_spans_to_clause_bounds,
+    )
+
+    # 1. Trivial '1' comment stat rejected; real '#1', '20%', '24/7' accepted.
+    assert not _is_high_impact_stat_hero("1")
+    assert _is_high_impact_stat_hero("#1")
+    assert _is_high_impact_stat_hero("15–20%")
+    assert _is_high_impact_stat_hero("24/7")
+
+    # 2. Trailing host meta-question after pause + resolved verb ('دەدا') is trimmed cleanly.
+    toks_a = [
+        "بە",
+        "شێوەیەکی",
+        "دروست",
+        "دەبێ",
+        "زانیاری",
+        "بگوازمەوە",
+        "دەستی",
+        "بینەرەکان",
+        "دەگەڕێتەوە",
+        "سەر",
+        "بینەر",
+        "چۆن",
+        "بڕیاری",
+        "لەسەر",
+        "دەدا",
+        "جا",
+        "پێش",
+        "پۆدکاستەکەش",
+        "پرسیارم",
+        "لێکردی",
+        "چۆن",
+        "بوو",
+    ]
+    words_a: list[Word] = []
+    t = 1_000
+    for i, tok in enumerate(toks_a):
+        if i == 15:  # 700ms turn-change pause before host's trailing question
+            t += 700
+        words_a.append(Word(w=tok, start_ms=t, end_ms=t + 300, conf=0.95))
+        t += 360
+    snapped_a = _snap_keep_spans_to_clause_bounds(words_a, (WordSpan(0, len(words_a) - 1, "hook"),))
+    assert words_a[snapped_a[0].end_word_idx].w == "دەدا"
+
+    # 3. Unclosed 'ئەگەر ... بێ ... هێشتا بتوانێت بۆ ئەو جۆرە' trims back to resolved 'تێئەگا'.
+    toks_b = [
+        "کۆمەڵگای",
+        "کوردی",
+        "زۆر",
+        "فەرقە",
+        "لەگەڵ",
+        "ئەو",
+        "شێوازی",
+        "ڕیکلامەی",
+        "کە",
+        "ژیری",
+        "دەستکرد",
+        "لێی",
+        "تێئەگا",
+        "ئەگەر",
+        "ژیری",
+        "دەستکرد",
+        "پەیا",
+        "بێ",
+        "کوردییەکەی",
+        "باشتریش",
+        "بێ",
+        "هێشتا",
+        "بتوانێت",
+        "بۆ",
+        "ئەو",
+        "جۆرە",
+    ]
+    words_b = _make_words(toks_b, step_ms=300, gap_ms=60)
+    snapped_b = _snap_keep_spans_to_clause_bounds(words_b, (WordSpan(0, len(words_b) - 1, "hook"),))
+    assert words_b[snapped_b[0].end_word_idx].w == "تێئەگا"

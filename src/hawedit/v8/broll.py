@@ -417,6 +417,7 @@ _UNIT_WORDS_CKB: Final[dict[str, str]] = {
     "ملیۆن": "ملیۆن",
     "ملیار": "ملیار",
     "هەزار": "هەزار",
+    "ئاست": "ئاست",
 }
 _STAT_STOP_CKB: Final[frozenset[str]] = frozenset(
     {
@@ -519,6 +520,19 @@ def extract_kurdish_stat_interrupts(
                     candidates.append((3, words[i].start_ms, f"{n1}% | {label}"))
                 i += 2
                 continue
+
+        # 2b. Spoken Sorani rank '#1': 'بە پلەی یەک' / 'بە پلەی 1' / 'بە پلەی یەکەم'
+        if (
+            tok == "پلەی"
+            and i + 1 < n
+            and words[i + 1].w.strip().strip(_STAT_STRIP).translate(_ARABIC_TO_ASCII_DIGITS)
+            in ("1", "یەک", "یەکەم")
+        ):
+            label = _stat_context_label(words, i, i + 1)
+            if label:
+                candidates.append((3, words[i].start_ms, f"#1 | {label}"))
+            i += 2
+            continue
 
         # 3. 4-digit historical/future year (1900..2150) or meaningful unit ('50 ساڵ', '12 ساڵەی')
         num_val = _parse_stat_num(tok)

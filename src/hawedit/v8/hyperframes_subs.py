@@ -571,8 +571,8 @@ def build_hyperframes_overlay_html(
         font-size: 102px;
         font-weight: 900;
         color: #ffffff;
-        padding: 2px 14px;
-        border-radius: 20px;
+        padding: 4px 18px;
+        border-radius: 22px;
         -webkit-text-stroke: 4px #090b10;
         paint-order: stroke fill;
         text-shadow:
