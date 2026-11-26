@@ -1142,7 +1142,9 @@ class OmniAsrBackend:
                 surface for surface, group in zip(surfaces, token_groups, strict=True) if not group
             ]
             raise RuntimeError(f"CTC tokenizer produced no acoustic tokens for {missing!r}")
-        blank = int(getattr(pipeline.tokenizer.vocab_info, "pad_idx", 0) or 0)
+        # fairseq2 Wav2Vec2AsrModel trains torch.nn.functional.ctc_loss with default blank=0
+        # (NOT tokenizer.vocab_info.pad_idx, which is 1 in omniASR_tokenizer_written_v2).
+        blank = 0
         needed = sorted({blank, *(token for group in token_groups for token in group)})
         compact_id = {token: index for index, token in enumerate(needed)}
         columns = torch.tensor(needed)

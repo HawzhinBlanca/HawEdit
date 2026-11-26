@@ -1748,3 +1748,36 @@ def test_worker_checks_gpu_headroom_before_loading_the_real_backend(
     with pytest.raises(RuntimeError, match="GPU 1 has 0.0"):
         run_request(request, tmp_path / "output.json")
     assert not (tmp_path / "output.json").exists()
+
+
+def test_align_emissions_uses_ctc_blank_zero_not_pad_idx() -> None:
+    """OmniASR CTC-3B trains with CTC blank=0 even when SentencePiece pad_idx=1."""
+    import torch
+
+    # Vocab: 0=CTC blank, 1=<pad> (never emitted), 4='ئ', 5='ب'
+    # Frames: 0..2 blank, 3..4 'ئ', 5..7 blank, 8..9 'ب'
+    rows = []
+    for f in range(10):
+        row = [-12.0] * 6
+        if f in (3, 4):
+            row[4] = -0.05
+        elif f in (8, 9):
+            row[5] = -0.05
+        else:
+            row[0] = -0.05
+        rows.append(row)
+    log_probs = torch.tensor(rows, dtype=torch.float32)
+
+    fake_pipe = SimpleNamespace(
+        tokenizer=SimpleNamespace(
+            vocab_info=SimpleNamespace(pad_idx=1, bos_idx=0, eos_idx=2),
+        ),
+        token_encoder=lambda surface: [4] if surface == "ئ" else [5],
+    )
+    backend = OmniAsrBackend()
+    words = backend._align_emissions(fake_pipe, log_probs, 10, "ئ ب", 1.0)
+    assert len(words) == 2
+    assert words[0].start_ms == 300 and words[0].end_ms == 500
+    assert words[1].start_ms == 800 and words[1].end_ms == 1000
+    assert words[1].start_ms - words[0].end_ms == 300
+    assert words[0].conf > 0.9 and words[1].conf > 0.9
