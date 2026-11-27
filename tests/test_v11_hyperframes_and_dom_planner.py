@@ -702,3 +702,27 @@ def test_v12_end_bleed_guard_ablative_guard_loudness_and_studio_pro(tmp_path: Pa
     repaired_sents, repaired_cnt = repair_kurdish_asr_orthography((bi_sent,))
     assert repaired_cnt == 3
     assert [w.w for w in repaired_sents[0].words] == ["کار", "لەسەر", "ئیشانە", "یەکەم"]
+
+    # 6. _source_quote_hook rejects non-closing modals ('دەبێ') & dangling negation ('نەک').
+    modal_words = _make_words(
+        [
+            "نوخبەکەش",
+            "هەر",
+            "بە",
+            "تەنها",
+            "نوخبە",
+            "نییە",
+            "نەک",
+            "ئەوەی",
+            "کە",
+            "ئەوە",
+            "هیچ",
+            "کە",
+            "دەبێ",
+        ],
+        step_ms=320,
+        gap_ms=400,
+    )
+    modal_hook = _source_quote_hook("نەک ئەوەی کە ئەوە هیچ کە دەبێ", modal_words)
+    assert not modal_hook.startswith("نەک")
+    assert not modal_hook.endswith("دەبێ")

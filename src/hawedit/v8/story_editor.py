@@ -1883,6 +1883,9 @@ _DANGLING_HOOK_WORDS: Final[frozenset[str]] = (
             "لەناو",
             "لەسەر",
             "سەر",
+            "نەک",
+            "دەبێ",
+            "ئەبێ",
         }
     )
     | DANGLING_CONJUNCTIONS_CKB
@@ -1995,21 +1998,7 @@ def _source_quote_hook(
 
     def closes(raw_word: str) -> tuple[bool, bool]:
         explicit_end = raw_word.rstrip("""'"»""").endswith(tuple(_HOOK_TERMINAL))
-        token = raw_word.strip(_HOOK_EDGE)
-        # Exclude definite possessive nouns like 'دەنگەکەم' ("my voice") ending in '-ەکەم'/'-ەکەی'.
-        is_possessive_noun = token.endswith(("ەکەم", "ەکەی")) and not token.endswith(
-            ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
-        )
-        return (
-            explicit_end,
-            explicit_end
-            or token in _HOOK_PREDICATES
-            or (
-                not is_possessive_noun
-                and token.startswith(_HOOK_VERB_PREFIXES)
-                and token.endswith(_HOOK_VERB_ENDINGS)
-            ),
-        )
+        return explicit_end, explicit_end or _is_kurdish_clause_closer(raw_word)
 
     def terms(phrase: str) -> set[str]:
         return {part.strip(_HOOK_EDGE).casefold() for part in phrase.split()}
