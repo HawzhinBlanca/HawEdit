@@ -331,7 +331,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         inset-block-start: 12px;
         z-index: 10;
       }
-      input[type='text'] {
+      input[type='text'],
+      input[type='url'] {
         min-block-size: 44px;
         inline-size: 100%;
         color: var(--text);
@@ -339,6 +340,43 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         border: 1px solid var(--border);
         border-radius: 6px;
         padding: 8px 12px;
+      }
+      .yt-row {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .yt-row input[type='url'] {
+        flex: 1 1 200px;
+      }
+      .pro-preset-bar {
+        display: grid;
+        gap: 8px;
+        padding: 12px;
+        border-radius: 8px;
+        border: 1px solid var(--gold);
+        background: #1b1e23;
+      }
+      .pro-btn {
+        border-color: var(--gold);
+        color: var(--gold);
+        background: var(--surface);
+        font-weight: 700;
+      }
+      .pro-btn:not(:disabled):hover {
+        background: #272c33;
+        border-color: var(--accent);
+      }
+      .lang-fieldset {
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 10px 12px;
+      }
+      .lang-fieldset legend {
+        font-weight: 600;
+        font-size: 14px;
+        padding-inline: 6px;
       }
       .health-strip {
         max-inline-size: 1280px;
@@ -576,8 +614,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="field">
           <label for="youtubeUrl">بەستەری ئەڵقەی YouTube</label>
-          <input id="youtubeUrl" type="url" dir="ltr" placeholder="https://youtu.be/…" />
-          <button id="youtubeBtn" type="button">هێنانی ئەڵقە</button>
+          <div class="yt-row">
+            <input id="youtubeUrl" type="url" dir="ltr" placeholder="https://youtu.be/…" />
+            <button id="youtubeBtn" type="button">هێنانی ئەڵقە</button>
+          </div>
         </div>
         <progress
           id="uploadProgress"
@@ -594,6 +634,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </select>
         </div>
         <fieldset id="v8Controls" class="v8-panel stack">
+          <div class="pro-preset-bar">
+            <button id="applyProBtn" type="button" class="pro-btn">
+              پڕۆ V11 — HyperFrames + Rhodes + Cold-Open
+            </button>
+            <p id="proPresetHint" role="status" aria-live="polite" class="muted">
+              یەک کرتە بۆ ڕێکخستنی ئاژانسی V11 (HyperFrames RTL، Rhodes، Cold-Open).
+            </p>
+          </div>
           <div class="field">
             <span class="field-label">شێوازی براندی کڕیار — Client Style Presets</span>
             <div
@@ -631,11 +679,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </select>
             </div>
           </div>
-          <fieldset><legend>وەشانی زمانەکان</legend>
-            <label><input type="checkbox" id="subAr"> ژێرنووسی عەرەبی</label>
-            <label><input type="checkbox" id="subEn"> ژێرنووسی ئینگلیزی</label>
-            <label><input type="checkbox" id="dubAr"> دەنگی عەرەبی</label>
-            <label><input type="checkbox" id="dubEn"> دەنگی ئینگلیزی</label>
+          <fieldset class="lang-fieldset">
+            <legend>وەشانی زمانەکان</legend>
+            <div class="settings-grid">
+              <label class="checkbox"><input type="checkbox" id="subAr" /> ژێرنووسی عەرەبی</label>
+              <label class="checkbox"><input type="checkbox" id="subEn" /> ژێرنووسی ئینگلیزی</label>
+              <label class="checkbox"><input type="checkbox" id="dubAr" /> دەنگی عەرەبی</label>
+              <label class="checkbox"><input type="checkbox" id="dubEn" /> دەنگی ئینگلیزی</label>
+            </div>
           </fieldset>
           <label class="checkbox">
             <input id="optCondense" type="checkbox" checked />
@@ -857,6 +908,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <dd id="playerDuration">نەزانراو</dd>
                   <dt>ڕێژەی دەموچاو</dt>
                   <dd id="faceShare">نەزانراو</dd>
+                  <dt>دەنگی پەخش (EBU R128)</dt>
+                  <dd id="measuredLoudness" dir="ltr">نەزانراو</dd>
                 </dl>
                 <a id="privateCopy" class="action" hidden>داگرتنی کۆپی تایبەت</a>
                 <div
@@ -923,6 +976,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         presetsEpoch: 0,
         stylePreset: 'viral_gold',
         presets: [],
+        localOmniReady: false,
+        hyperframesReady: false,
         previewController: null,
         eventSource: null,
       };
@@ -1455,7 +1510,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         $('privateCopy').removeAttribute('href');
         $('privateCopy').removeAttribute('download');
         $('retryPreviewBtn').hidden = true;
-        for (const id of ['measuredDuration', 'qualityScore', 'playerDuration', 'faceShare'])
+        for (const id of [
+          'measuredDuration',
+          'qualityScore',
+          'playerDuration',
+          'faceShare',
+          'measuredLoudness',
+        ])
           $(id).textContent = unknown;
         message('previewError', '');
         message('previewStatus', '');
@@ -1714,6 +1775,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('qualityScore').textContent = String(clip.hook_score);
         if (Number.isFinite(clip.face_share) && clip.face_share >= 0)
           $('faceShare').textContent = Math.round(clip.face_share * 100) + '%';
+        if (Number.isFinite(clip.loudness_lufs)) {
+          const lufs = clip.loudness_lufs.toFixed(1) + ' LUFS';
+          $('measuredLoudness').textContent = Number.isFinite(clip.true_peak_dbtp)
+            ? lufs + ' · ' + clip.true_peak_dbtp.toFixed(1) + ' dBTP'
+            : lufs;
+        }
         if (typeof clip.cover_url === 'string' && clip.cover_url.startsWith('/api/')) {
           $('clipCoverImg').src = clip.cover_url;
           $('clipCoverImg').hidden = false;
@@ -1898,12 +1965,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           gpu_nvenc: 'GPU / NVENC',
           ffmpeg_rtl: 'FFmpeg RTL',
           skia_harfbuzz: 'Skia + HarfBuzz',
+          hyperframes: 'HyperFrames',
           wsl_asr: 'WSL ASR',
           gemini_director: 'Gemini',
           local_omni_director: 'Local Omni',
           disk_space: 'Disk',
         };
-        const checks = report && Array.isArray(report.checks) ? report.checks : [];
+        const checks = report && Array.isArray(report.checks) ? [...report.checks] : [];
+        if (report && report.hyperframes && typeof report.hyperframes === 'object') {
+          checks.push(report.hyperframes);
+        }
+        state.localOmniReady = checks.some(
+          (c) => c && c.name === 'local_omni_director' && c.status === 'ok',
+        );
+        state.hyperframesReady = checks.some(
+          (c) => c && c.name === 'hyperframes' && c.status === 'ok',
+        );
         if (!checks.length) {
           const pill = document.createElement('span');
           pill.className = 'health-pill';
@@ -2103,6 +2180,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
       $('youtubeBtn').addEventListener('click', () => importYouTube($('youtubeUrl').value.trim()));
+      $('applyProBtn').addEventListener('click', () => {
+        if (state.busy || state.requestUncertain) return;
+        $('optEngine').value = 'v8';
+        state.stylePreset = 'viral_gold';
+        $('optSubEngine').value = 'hyperframes';
+        $('optMusicMood').value = 'curious';
+        $('optCondense').checked = true;
+        $('optColdOpen').checked = true;
+        if (state.localOmniReady) $('optDirector').value = 'local-omni';
+        syncEngineVisibility();
+        renderPresets();
+        save('options', options());
+        message(
+          'proPresetHint',
+          'ڕێکخستنی پڕۆ V11 چالاک کرا (HyperFrames + Rhodes + Cold-Open).',
+        );
+        controls();
+      });
       $('uploadBtn').addEventListener('click', upload);
       $('recoverUploadBtn').addEventListener('click', recoverUpload);
       $('startBtn').addEventListener('click', generate);

@@ -79,6 +79,7 @@ class ClientDeliveryPack:
     long_silences_count: int = 0
     audio_flat_factor: float = 0.0
     loudness_lufs: float | None = None
+    true_peak_dbtp: float | None = None
     social_zip_path: Path | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -106,6 +107,7 @@ class ClientDeliveryPack:
             "long_silences_count": self.long_silences_count,
             "audio_flat_factor": self.audio_flat_factor,
             "loudness_lufs": self.loudness_lufs,
+            "true_peak_dbtp": self.true_peak_dbtp,
         }
 
 
@@ -436,6 +438,7 @@ def write_client_delivery_pack(
     cover_extractor: Callable[[Path, Path, float], Path] | None = None,
     face_share: float | None = None,
     loudness_lufs: float | None = None,
+    true_peak_dbtp: float | None = None,
 ) -> ClientDeliveryPack:
     """Emit the complete client delivery bundle for one compiled V8 reel (D-389).
 
@@ -562,6 +565,26 @@ def write_client_delivery_pack(
         if result.subtitles.ass_path is not None and result.subtitles.ass_path.is_file()
         else None
     )
+    measured_lufs = loudness_lufs
+    measured_tp = true_peak_dbtp
+    if measured_lufs is None and cover_extractor is None and duration_ms > 0:
+        from hawedit.render import RenderError, measure_audio_loudness
+
+        try:
+            stats = measure_audio_loudness(
+                result.output_mp4,
+                0,
+                duration_ms,
+                binary=ffmpeg,
+                speech_chain=False,
+            )
+            if math.isfinite(stats.input_i):
+                measured_lufs = round(stats.input_i, 2)
+            if math.isfinite(stats.input_tp):
+                measured_tp = round(stats.input_tp, 2)
+        except (RenderError, OSError):
+            pass
+
     grill = result.grill_report
     pack = ClientDeliveryPack(
         clip_id=result.clip_id,
@@ -584,7 +607,8 @@ def write_client_delivery_pack(
         trailing_cuts_count=len(grill.trailing_cuts) if grill is not None else 0,
         long_silences_count=len(grill.long_silences) if grill is not None else 0,
         audio_flat_factor=grill.audio_flat_factor if grill is not None else 0.0,
-        loudness_lufs=loudness_lufs,
+        loudness_lufs=measured_lufs,
+        true_peak_dbtp=measured_tp,
     )
     verify_client_pack_complete(pack)
     copy = "\n\n".join(part.strip() for part in (resolved_hook, *post_cta) if part and part.strip())
@@ -740,11 +764,14 @@ def write_client_review_html(
             badge_cls = "badge-warn"
             badge_txt = "GRILL NOT RUN"
 
-        loud_str = (
-            f"{pack.loudness_lufs:.1f} LUFS"
-            if pack.loudness_lufs is not None
-            else f"Flat {pack.audio_flat_factor:.3f}"
-        )
+        if pack.loudness_lufs is not None:
+            loud_str = (
+                f"{pack.loudness_lufs:.1f} LUFS · {pack.true_peak_dbtp:.1f} dBTP"
+                if pack.true_peak_dbtp is not None
+                else f"{pack.loudness_lufs:.1f} LUFS"
+            )
+        else:
+            loud_str = f"Flat {pack.audio_flat_factor:.3f}"
         hook_display = html.escape(pack.hook_title_ckb or pack.clip_id, quote=True)
         clip_id_esc = html.escape(pack.clip_id, quote=True)
         summary_esc = html.escape(pack.grill_summary, quote=True)

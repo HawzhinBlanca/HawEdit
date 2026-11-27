@@ -55,6 +55,7 @@ __all__ = [
     "DoctorReport",
     "DoctorStatus",
     "format_doctor_report",
+    "probe_hyperframes_readiness",
     "run_v8_doctor",
 ]
 
@@ -118,12 +119,15 @@ class DoctorReport:
     ready_for_production: bool
     elapsed_ms: float
     gpu_note: str
+    hyperframes: DoctorCheck | None = None
 
     def get(self, name: str) -> DoctorCheck | None:
         """Look up a check by its canonical name."""
         for check in self.checks:
             if check.name == name:
                 return check
+        if self.hyperframes is not None and self.hyperframes.name == name:
+            return self.hyperframes
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -140,6 +144,7 @@ class DoctorReport:
             },
             "checks": checks_list,
             "checks_by_name": {c.name: c.to_dict() for c in self.checks},
+            "hyperframes": self.hyperframes.to_dict() if self.hyperframes is not None else None,
         }
 
 
@@ -793,6 +798,40 @@ def _check_disk_space(work_dir: Path | None, *, min_disk_gb: float) -> DoctorChe
     )
 
 
+def probe_hyperframes_readiness() -> DoctorCheck:
+    """Read-only probe for local Node.js + pinned Apache-2.0 HyperFrames CLI (D-396)."""
+    from hawedit.v8.hyperframes_subs import find_hyperframes_cli
+
+    t0 = time.perf_counter()
+    node_bin = shutil.which("node")
+    cli_path = find_hyperframes_cli()
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    details = {
+        "node_path": node_bin,
+        "cli_path": str(cli_path) if cli_path is not None else None,
+    }
+    if node_bin and cli_path is not None:
+        return DoctorCheck(
+            name="hyperframes",
+            status="ok",
+            summary=f"HyperFrames ready ({cli_path.name} + node)",
+            details=details,
+            elapsed_ms=elapsed,
+        )
+    missing = [
+        part
+        for part, present in (("node", bool(node_bin)), ("hyperframes CLI", cli_path is not None))
+        if not present
+    ]
+    return DoctorCheck(
+        name="hyperframes",
+        status="warn",
+        summary=f"HyperFrames optional engine unavailable (missing: {', '.join(missing)})",
+        details=details,
+        elapsed_ms=elapsed,
+    )
+
+
 def run_v8_doctor(
     *,
     work_dir: Path | None = None,
@@ -812,7 +851,7 @@ def run_v8_doctor(
     t_start = time.perf_counter()
     resolved_ffmpeg = ffmpeg if ffmpeg is not None else find_ffmpeg()
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         fut_gpu = pool.submit(_check_gpu_nvenc, resolved_ffmpeg)
         fut_ffmpeg = pool.submit(_check_ffmpeg_rtl, resolved_ffmpeg)
         fut_skia = pool.submit(_check_skia_harfbuzz, fonts_dir)
@@ -820,6 +859,7 @@ def run_v8_doctor(
         fut_gemini = pool.submit(_check_gemini_director)
         fut_omni = pool.submit(_check_local_omni_director, omni_url, timeout_s=http_timeout_s)
         fut_disk = pool.submit(_check_disk_space, work_dir, min_disk_gb=min_disk_gb)
+        fut_hf = pool.submit(probe_hyperframes_readiness)
 
         gpu_check, gpu_note = fut_gpu.result()
         checks = (
@@ -831,6 +871,7 @@ def run_v8_doctor(
             fut_omni.result(),
             fut_disk.result(),
         )
+        hf_check = fut_hf.result()
 
     by_name = {c.name: c for c in checks}
     ready = all(by_name[name].status == "ok" for name in CORE_PRODUCTION_CHECKS)
@@ -840,6 +881,7 @@ def run_v8_doctor(
         ready_for_production=ready,
         elapsed_ms=total_ms,
         gpu_note=gpu_note,
+        hyperframes=hf_check,
     )
 
 

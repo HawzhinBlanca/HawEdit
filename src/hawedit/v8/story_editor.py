@@ -1384,7 +1384,9 @@ _WORD_BOUNDARY_SURGEON_PROMPT: Final[str] = (
     "start word, end word, cold-open teaser, Kurdish headline, and numeric Stat Cards.\n"
     "MANDATORY RULES:\n"
     "1. `start_word_idx`: MUST start cleanly on the FIRST word of a complete topic-opening "
-    "sentence where the subject is immediately clear. If a host asks a fresh topic question "
+    "sentence where the subject is immediately clear (NEVER start on a floating adverb or "
+    "pronounless predicate like 'زۆر زۆر بە وردی پرسیار...' whose subject appeared earlier — "
+    "walk back to the topic-opening sentence!). If a host asks a fresh topic question "
     "within the first 25 words (e.g. 'ئێستا لە دنیایە... بە پلەی 1... یەکەم دانە چییە؟') followed "
     "by a complete answer, START on that host question so ZERO tail from the previous topic leaks "
     "into the opening! Never drop 'ئەوەی' and leave a headless stub like 'زۆر تێبینیم کردبێ'.\n"
@@ -1426,7 +1428,7 @@ def _cure_local_story_boundaries_word_level(
     # or finish a sentence cleanly right outside the raw block edge.
     orig_start = recipe.keep_spans[0].start_word_idx
     orig_end = recipe.keep_spans[-1].end_word_idx
-    view_lo = max(0, orig_start - 12)
+    view_lo = max(0, orig_start - 35)
     view_hi = min(n_words - 1, orig_end + 18)
     indexed_txt = " ".join(f"{i}:{words[i].w}" for i in range(view_lo, view_hi + 1))
     user_prompt = (
@@ -2033,6 +2035,11 @@ def _source_quote_hook(
                     and len(phrase) <= max_chars
                     and first not in edge_blocked
                     and not first.isdigit()
+                    and not (
+                        seg_start > 0
+                        and words[seg_start - 1].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
+                    )
+                    and not (first.endswith("ەوە") and not _is_kurdish_clause_closer(tokens[0]))
                     and last not in edge_blocked
                     and closes_clause
                     and (spoken is None or f" {phrase.casefold()} " in spoken)
@@ -2729,6 +2736,9 @@ _COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = frozenset(
         "زەڕوور",
     }
 )
+_PREPOSITION_OBJECT_INTROS: Final[frozenset[str]] = frozenset(
+    {"ناو", "لەناو", "لەسەر", "بەسەر", "بۆ", "بە", "لە"}
+)
 _COPULA_COMPLEMENT_PREPS: Final[frozenset[str]] = frozenset({"بۆ", "لەسەر", "لەگەڵ"})
 _COPULA_PREDICATES_CKB: Final[frozenset[str]] = frozenset(
     {
@@ -2826,6 +2836,11 @@ def synthesize_cold_open_span(
                 continue
             s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
             if not s_tok or s_tok in _COLD_OPEN_WEAK_STARTS:
+                continue
+            # Never split a prepositional phrase ('بچێتە ناو درایڤەوە' -> 'درایڤەوە').
+            if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS:
+                continue
+            if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
                 continue
             # Start only at a natural clause boundary (span start, pause, dropped filler, or verb).
             at_clause_start = (
@@ -3658,10 +3673,13 @@ def compile_story_to_assembly_spans(
         )
         if run_pos == len(raw_runs) - 1:
             # Final word of the reel: let the real PCM syllable finish completely (+140ms decay),
-            # never bleeding into the next unspoken source word.
+            # never bleeding into the next unspoken source word — even on fast 0-80ms transitions.
             end_cap = min(max_source_ms, last_w.end_ms + max(clip_pad_after_ms, 420))
-            if last_idx + 1 < len(eff_src_words) and next_src_start > last_w.end_ms + 80:
-                end_cap = min(end_cap, next_src_start - 35)
+            if last_idx + 1 < len(eff_src_words):
+                if next_src_start > last_w.end_ms + 80:
+                    end_cap = min(end_cap, next_src_start - 35)
+                else:
+                    end_cap = min(end_cap, max(last_w.end_ms + 25, next_src_start))
             if pcm is not None:
                 rel_out = _extend_end_to_pcm_release(
                     pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=140
@@ -3670,7 +3688,7 @@ def compile_story_to_assembly_spans(
                 min_out = max(last_w.end_ms, rel_out - 40)
                 max_out = min(end_cap, rel_out + 40)
             else:
-                raw_out = min(max_source_ms, last_w.end_ms + clip_pad_after_ms)
+                raw_out = min(end_cap, last_w.end_ms + clip_pad_after_ms)
                 min_out = last_w.end_ms
                 max_out = raw_out
         else:

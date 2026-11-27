@@ -9,6 +9,7 @@ import http.server
 import importlib
 import inspect
 import json
+import math
 import os
 import re
 import socket
@@ -1341,6 +1342,22 @@ class JobManager:
                 grill_summary = str(
                     getattr(item, "grill_summary", "") or getattr(pack, "grill_summary", "")
                 )
+                raw_lufs = getattr(pack, "loudness_lufs", None)
+                loudness_lufs = (
+                    round(float(raw_lufs), 2)
+                    if isinstance(raw_lufs, int | float)
+                    and not isinstance(raw_lufs, bool)
+                    and math.isfinite(float(raw_lufs))
+                    else None
+                )
+                raw_tp = getattr(pack, "true_peak_dbtp", None)
+                true_peak_dbtp = (
+                    round(float(raw_tp), 2)
+                    if isinstance(raw_tp, int | float)
+                    and not isinstance(raw_tp, bool)
+                    and math.isfinite(float(raw_tp))
+                    else None
+                )
 
                 download_urls: dict[str, str] = {}
                 for dl_kind in (
@@ -1373,6 +1390,8 @@ class JobManager:
                         "face_share": face_share,
                         "grill_passed": grill_passed,
                         "grill_summary": grill_summary,
+                        "loudness_lufs": loudness_lufs,
+                        "true_peak_dbtp": true_peak_dbtp,
                         "editorial_reason": getattr(item, "editorial_reason", ""),
                         "source_quotes": list(getattr(item, "source_quotes", ())),
                         "preview_url": preview_url,
@@ -1394,6 +1413,8 @@ class JobManager:
                     "face_share": face_share,
                     "grill_passed": grill_passed,
                     "grill_summary": grill_summary,
+                    "loudness_lufs": loudness_lufs,
+                    "true_peak_dbtp": true_peak_dbtp,
                     "sha256": mp4_sha256,
                 }
                 mp4_rel_str = rel_map.get("mp4", "v8")

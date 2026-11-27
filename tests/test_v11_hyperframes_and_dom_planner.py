@@ -515,3 +515,127 @@ def test_sorani_boundary_surgeon_strips_host_meta_spillover_and_unclosed_tails()
     )
     assert qa_words[snapped_qa[0].start_word_idx].w == "ئێستا"
     assert qa_words[snapped_qa[0].end_word_idx].w == "بکات"
+
+
+def test_v12_end_bleed_guard_ablative_guard_loudness_and_studio_pro(tmp_path: Path) -> None:
+    """V12: zero next-word breath bleed, zero ablative fragment hooks, EBU R128 & Studio Pro UI."""
+    from hawedit.v8.delivery_pack import ClientDeliveryPack, write_client_review_html
+    from hawedit.v8.doctor import probe_hyperframes_readiness
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _source_quote_hook,
+        compile_story_to_assembly_spans,
+        synthesize_cold_open_span,
+    )
+    from hawedit.web import DASHBOARD_HTML
+
+    # 1. Fast 0-40ms gap after final kept word ('بکات') before excluded 'لە هەموو' NEVER bleeds.
+    bleed_words = [
+        Word(w="ژیری", start_ms=1_000, end_ms=1_300, conf=0.95),
+        Word(w="دەستکرد", start_ms=1_320, end_ms=1_700, conf=0.95),
+        Word(w="ئەو", start_ms=1_720, end_ms=1_900, conf=0.95),
+        Word(w="شتەی", start_ms=1_920, end_ms=2_200, conf=0.95),
+        Word(w="بۆت", start_ms=2_220, end_ms=2_500, conf=0.95),
+        Word(w="بکات", start_ms=2_520, end_ms=2_800, conf=0.95),
+        Word(w="لە", start_ms=2_815, end_ms=2_980, conf=0.95),  # 15ms gap! excluded!
+        Word(w="هەموو", start_ms=2_990, end_ms=3_300, conf=0.95),
+    ]
+    rec = MultiCutStoryRecipe(
+        story_id="s-bleed",
+        hook_title_ckb="ژیری دەستکرد ئەو شتەی بۆت بکات",
+        keep_spans=(WordSpan(0, 5, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="complete",
+        viral_score=0.9,
+    )
+    tl = compile_story_to_assembly_spans(bleed_words, rec)
+    assert tl.assembly_spans[-1].source_out_ms <= 2_825  # never walks 420ms into 'لە هەموو'
+
+    # 2. Ablative/prepositional object ('ناو درایڤەوە') never starts a cold open or headline.
+    abl_words = _make_words(
+        [
+            "ئێستا",
+            "ئەتوانێ",
+            "جوابت",
+            "باتەوە",
+            "و",
+            "بچێتە",
+            "ناو",
+            "درایڤەوە",
+            "داتاکانی",
+            "تۆ",
+            "دەربێنێ",
+            "و",
+            "ئەتوانێ",
+            "مەوعیدت",
+            "بۆ",
+            "دانێ",
+            "و",
+            "چاتەکانت",
+            "بخوێنێتەوە",
+        ],
+        step_ms=420,
+        gap_ms=40,
+    )
+    abl_rec = MultiCutStoryRecipe(
+        story_id="s-abl",
+        hook_title_ckb="درایڤەوە داتاکانی تۆ دەربێنێ",
+        keep_spans=(WordSpan(0, len(abl_words) - 1, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="complete",
+        viral_score=0.9,
+    )
+    co = synthesize_cold_open_span(abl_words, abl_rec)
+    if co is not None:
+        assert abl_words[co.start_word_idx].w != "درایڤەوە"
+    hook = _source_quote_hook("درایڤەوە داتاکانی تۆ دەربێنێ", abl_words)
+    assert not hook.startswith("درایڤەوە")
+
+    # 3. EBU R128 loudness_lufs + true_peak_dbtp render cleanly in delivery pack & review HTML.
+    mp4 = tmp_path / "clip.v8.mp4"
+    mp4.write_bytes(b"mp4")
+    srt = tmp_path / "clip.v8.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nسڵاو\n", encoding="utf-8")
+    edl = tmp_path / "clip.v8.edl"
+    edl.write_text("TITLE: test\n", encoding="utf-8")
+    otio = tmp_path / "clip.v8.otio"
+    otio.write_text('{"OTIO_SCHEMA":"Timeline.1"}', encoding="utf-8")
+    cov = tmp_path / "clip.v8.cover.png"
+    cov.write_bytes(b"png")
+    djs = tmp_path / "clip.director.json"
+    djs.write_text('{"clip_id":"clip"}', encoding="utf-8")
+    pack = ClientDeliveryPack(
+        clip_id="clip",
+        mp4_path=mp4,
+        srt_path=srt,
+        edl_path=edl,
+        otio_path=otio,
+        cover_png_path=cov,
+        director_json_path=djs,
+        grill_json_path=None,
+        duration_ms=42_000,
+        face_share=0.99,
+        hook_title_ckb="کۆمەڵگەی کوردی دابەش دەبێت",
+        grill_passed=True,
+        grill_summary="PASSED",
+        loudness_lufs=-14.1,
+        true_peak_dbtp=-1.0,
+    )
+    assert pack.to_dict()["loudness_lufs"] == -14.1
+    assert pack.to_dict()["true_peak_dbtp"] == -1.0
+    review_html = write_client_review_html([pack], tmp_path / "client-review.html")
+    html_text = review_html.read_text(encoding="utf-8")
+    assert "-14.1 LUFS · -1.0 dBTP" in html_text
+
+    # 4. HyperFrames doctor probe + Studio Pro UI controls & loudness telemetry contracts.
+    hf_check = probe_hyperframes_readiness()
+    assert hf_check.name == "hyperframes"
+    assert hf_check.status in ("ok", "warn")
+    assert 'id="applyProBtn"' in DASHBOARD_HTML
+    assert 'id="measuredLoudness"' in DASHBOARD_HTML
+    assert "hyperframes: 'HyperFrames'" in DASHBOARD_HTML
+    assert 'class="lang-fieldset"' in DASHBOARD_HTML
+    assert 'class="yt-row"' in DASHBOARD_HTML

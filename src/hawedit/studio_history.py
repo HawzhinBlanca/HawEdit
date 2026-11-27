@@ -228,6 +228,14 @@ def _candidates(
                     clip_entry["grill_passed"] = meta["grill_passed"]
                 if isinstance(meta.get("grill_summary"), str):
                     clip_entry["grill_summary"] = _text(meta["grill_summary"])
+                if type(meta.get("loudness_lufs")) in {int, float} and math.isfinite(
+                    float(meta["loudness_lufs"])
+                ):
+                    clip_entry["loudness_lufs"] = round(float(meta["loudness_lufs"]), 2)
+                if type(meta.get("true_peak_dbtp")) in {int, float} and math.isfinite(
+                    float(meta["true_peak_dbtp"])
+                ):
+                    clip_entry["true_peak_dbtp"] = round(float(meta["true_peak_dbtp"]), 2)
                 if isinstance(meta.get("sha256"), str) and meta["sha256"]:
                     clip_entry["sha256"] = _text(meta["sha256"], limit=128)
                     if clip_entry["duration_s"] and clip_entry["duration_s"] > 0:
