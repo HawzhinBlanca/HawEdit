@@ -7,6 +7,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E"
+    />
     <title>HawEdit — Pro Kurdish Social Reel Studio</title>
     <style>
       @font-face {
@@ -636,10 +640,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <fieldset id="v8Controls" class="v8-panel stack">
           <div class="pro-preset-bar">
             <button id="applyProBtn" type="button" class="pro-btn">
-              پڕۆ V11 — HyperFrames + Rhodes + Cold-Open
+              پڕۆ V11 — &#x2066;HyperFrames + Rhodes + Cold-Open&#x2069;
             </button>
             <p id="proPresetHint" role="status" aria-live="polite" class="muted">
-              یەک کرتە بۆ ڕێکخستنی ئاژانسی V11 (HyperFrames RTL، Rhodes، Cold-Open).
+              یەک کرتە بۆ ئاژانسی V11 (&#x2066;HyperFrames RTL · Rhodes · Cold-Open&#x2069;).
             </p>
           </div>
           <div class="field">
@@ -652,7 +656,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ></div>
             <p id="presetStatus" class="muted">بارکردنی شێوازەکان…</p>
           </div>
-          <div class="settings-grid">
+          <div class="stack">
             <div class="field">
               <label for="optDirector">دەرهێنەر — Director Brain</label>
               <select id="optDirector">
@@ -2194,7 +2198,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         save('options', options());
         message(
           'proPresetHint',
-          'ڕێکخستنی پڕۆ V11 چالاک کرا (HyperFrames + Rhodes + Cold-Open).',
+          'ڕێکخستنی پڕۆ V11 چالاک کرا (\u2066HyperFrames + Rhodes + Cold-Open\u2069).',
         );
         controls();
       });
