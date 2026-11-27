@@ -726,3 +726,81 @@ def test_v12_end_bleed_guard_ablative_guard_loudness_and_studio_pro(tmp_path: Pa
     modal_hook = _source_quote_hook("نەک ئەوەی کە ئەوە هیچ کە دەبێ", modal_words)
     assert not modal_hook.startswith("نەک")
     assert not modal_hook.endswith("دەبێ")
+
+
+def test_hyperframes_retries_once_on_transient_windows_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient Windows Chromium crash retries the exact same command once; still fail-stops."""
+    import subprocess
+
+    from hawedit.v8 import hyperframes_subs
+    from hawedit.v8.tiktok_subs import TikTokSubtitleError
+
+    fake_cli = tmp_path / "hyperframes.cmd"
+    fake_cli.write_text("@echo off\n", encoding="utf-8")
+    fake_font = tmp_path / "Vazirmatn.ttf"
+    fake_font.write_bytes(b"font")
+    fake_gsap = tmp_path / "gsap.min.js"
+    fake_gsap.write_text("window.gsap={};", encoding="utf-8")
+    monkeypatch.setattr(hyperframes_subs, "_find_vendored_gsap", lambda _cli: fake_gsap)
+
+    # 1. Transient 0xC0000409 (3221226505) on attempt 1 -> retries once and succeeds.
+    out_ok = tmp_path / "ok.mov"
+    calls: list[int] = []
+
+    def fake_run_recover(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            out_ok.write_bytes(b"partial")
+            return subprocess.CompletedProcess(cmd, 3221226505, "", "")
+        out_ok.write_bytes(b"valid-prores")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_recover)
+    res = hyperframes_subs.render_hyperframes_overlay_video(
+        chunks=[],
+        duration_ms=2_000,
+        output_mov_or_webm=out_ok,
+        font_path=fake_font,
+        cli_path=fake_cli,
+    )
+    assert res == out_ok
+    assert calls == [1, 2]
+
+    # 2. Persistent 0xC0000409 fails after the single retry (strict fail-stop).
+    calls.clear()
+    out_fail = tmp_path / "fail.mov"
+
+    def fake_run_always_crash(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(len(calls) + 1)
+        return subprocess.CompletedProcess(cmd, 3221226505, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_always_crash)
+    with pytest.raises(TikTokSubtitleError, match="3221226505"):
+        hyperframes_subs.render_hyperframes_overlay_video(
+            chunks=[],
+            duration_ms=2_000,
+            output_mov_or_webm=out_fail,
+            font_path=fake_font,
+            cli_path=fake_cli,
+        )
+    assert calls == [1, 2]
+
+    # 3. Non-transient exit code (1) fails immediately on attempt 1 without retry.
+    calls.clear()
+
+    def fake_run_err(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(len(calls) + 1)
+        return subprocess.CompletedProcess(cmd, 1, "", "bad html")
+
+    monkeypatch.setattr(subprocess, "run", fake_run_err)
+    with pytest.raises(TikTokSubtitleError, match="bad html"):
+        hyperframes_subs.render_hyperframes_overlay_video(
+            chunks=[],
+            duration_ms=2_000,
+            output_mov_or_webm=out_fail,
+            font_path=fake_font,
+            cli_path=fake_cli,
+        )
+    assert calls == [1]

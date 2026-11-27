@@ -45,6 +45,10 @@ DEFAULT_HYPERFRAMES_TIMEOUT_S: Final[float] = 240.0
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _DEFAULT_HYPERFRAMES_DIR: Final[Path] = _REPO_ROOT / "tools" / "hyperframes"
 _NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?)")
+# Transient Windows headless Chromium native-crash codes (0xC0000409 / 0xC0000005).
+_TRANSIENT_CRASH_CODES: Final[frozenset[int]] = frozenset(
+    {3221226505, -1073740791, 3221225477, -1073741819}
+)
 
 
 def find_hyperframes_cli() -> Path | None:
@@ -1090,25 +1094,30 @@ def render_hyperframes_overlay_video(
         env = os.environ.copy()
         env.setdefault("HYPERFRAMES_TELEMETRY", "0")
         env.setdefault("DO_NOT_TRACK", "1")
-        try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                env=env,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TikTokSubtitleError(
-                f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
-            ) from exc
-        except OSError as exc:
-            raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
+        for attempt in range(2):
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_s,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise TikTokSubtitleError(
+                    f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
+                ) from exc
+            except OSError as exc:
+                raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
 
-        if proc.returncode != 0:
+            if proc.returncode == 0:
+                break
+            if attempt == 0 and proc.returncode in _TRANSIENT_CRASH_CODES:
+                output_mov_or_webm.unlink(missing_ok=True)
+                continue
             detail = (proc.stderr or proc.stdout or "").strip()[-600:]
             raise TikTokSubtitleError(
                 f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
