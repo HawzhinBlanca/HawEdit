@@ -60,18 +60,17 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
         executable = str(uv_tool) if uv_tool.is_file() else None
     if executable is None:
         raise ValueError("Install yt-dlp for new downloads or select an existing source library")
+    from hawedit.captions import find_ffmpeg
+
+    ff = find_ffmpeg()
+    if ff is None or not ff.is_file():
+        raise ValueError(
+            "Pinned FFmpeg binary is required for YouTube downloads; run scripts/fetch-ffmpeg.sh"
+        )
+    ffmpeg_args = ["--ffmpeg-location", str(ff.parent)]
     with tempfile.TemporaryDirectory(dir=library) as staging:
         bundle = Path(staging) / video_id
         bundle.mkdir()
-        ffmpeg_args: list[str] = []
-        try:
-            from hawedit.captions import find_ffmpeg
-
-            ff = find_ffmpeg()
-            if ff is not None and ff.is_file():
-                ffmpeg_args = ["--ffmpeg-location", str(ff.parent)]
-        except Exception:
-            pass
         cmd = [
             executable,
             "--ignore-config",

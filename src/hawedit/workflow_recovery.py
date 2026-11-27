@@ -190,11 +190,9 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+    from hawedit.atomic_fs import sha256_file
+
+    return sha256_file(path, chunk_size=65536)
 
 
 def validate_preflight_resources(

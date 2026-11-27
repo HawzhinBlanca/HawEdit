@@ -799,28 +799,41 @@ def _check_disk_space(work_dir: Path | None, *, min_disk_gb: float) -> DoctorChe
 
 
 def probe_hyperframes_readiness() -> DoctorCheck:
-    """Read-only probe for local Node.js + pinned Apache-2.0 HyperFrames CLI (D-396)."""
-    from hawedit.v8.hyperframes_subs import find_hyperframes_cli
+    """Read-only probe for local Node.js, HyperFrames CLI, gsap.min.js, and Chrome (D-396)."""
+    from hawedit.v8.hyperframes_subs import (
+        find_hyperframes_chrome,
+        find_hyperframes_cli,
+        find_vendored_gsap,
+    )
 
     t0 = time.perf_counter()
     node_bin = shutil.which("node")
     cli_path = find_hyperframes_cli()
+    gsap_path = find_vendored_gsap(cli_path) if cli_path is not None else None
+    chrome_path = find_hyperframes_chrome()
     elapsed = (time.perf_counter() - t0) * 1000.0
     details = {
         "node_path": node_bin,
         "cli_path": str(cli_path) if cli_path is not None else None,
+        "gsap_path": str(gsap_path) if gsap_path is not None else None,
+        "chrome_path": str(chrome_path) if chrome_path is not None else None,
     }
-    if node_bin and cli_path is not None:
+    if node_bin and cli_path is not None and gsap_path is not None and chrome_path is not None:
         return DoctorCheck(
             name="hyperframes",
             status="ok",
-            summary=f"HyperFrames ready ({cli_path.name} + node)",
+            summary=f"HyperFrames ready ({cli_path.name} + node + {chrome_path.name})",
             details=details,
             elapsed_ms=elapsed,
         )
     missing = [
         part
-        for part, present in (("node", bool(node_bin)), ("hyperframes CLI", cli_path is not None))
+        for part, present in (
+            ("node", bool(node_bin)),
+            ("hyperframes CLI", cli_path is not None),
+            ("vendored gsap.min.js", gsap_path is not None),
+            ("Chrome/Chromium", chrome_path is not None),
+        )
         if not present
     ]
     return DoctorCheck(

@@ -19,14 +19,18 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Protocol
 
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import rename_directory_noreplace, sha256_file
 from hawedit.captions import ffprobe_for, find_ffmpeg
 from hawedit.studio_private import PrivateDirectory, StudioStorageError, write_text_atomic
 
 DEFAULT_MAX_BYTES = 32 * 1024**3
+_FAST_SOURCE_HASH_THRESHOLD_BYTES = 64 * 1024 * 1024
+_EDGE_HASH_WINDOW_BYTES = 1024 * 1024
+_MAX_TERMINAL_TICKET_CACHE = 2048
 _DEMUXERS = {
     ".mp4": ("mov",),
     ".mov": ("mov",),
@@ -146,10 +150,21 @@ def _probe(media: Path) -> dict[str, int]:
 
 
 def _sha256(path: Path) -> str:
+    return sha256_file(path)
+
+
+def _edge_sha256(path: Path, size: int) -> str:
+    """Fast O(1) edge fingerprint (size + first 1 MiB + last 1 MiB) for >64 MiB sources."""
     digest = hashlib.sha256()
+    digest.update(str(size).encode("ascii"))
+    digest.update(b":")
     with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
+        head = stream.read(_EDGE_HASH_WINDOW_BYTES)
+        digest.update(head)
+        if size > _EDGE_HASH_WINDOW_BYTES:
+            tail_start = max(_EDGE_HASH_WINDOW_BYTES, size - _EDGE_HASH_WINDOW_BYTES)
+            stream.seek(tail_start)
+            digest.update(stream.read(_EDGE_HASH_WINDOW_BYTES))
     return digest.hexdigest()
 
 
@@ -173,7 +188,9 @@ class UploadStore:
         self.reservation_seconds = reservation_seconds
         self._lock = threading.Lock()
         self._active: set[str] = set()
-        self._terminal_ticket_cache: dict[str, tuple[int, int, int, int, int]] = {}
+        self._terminal_ticket_cache: OrderedDict[str, tuple[int, int, int, int, int]] = (
+            OrderedDict()
+        )
         self._containers = {
             name: self._storage.child(name, create=True)
             for name in ("tickets", "incoming", "sources")
@@ -278,6 +295,7 @@ class UploadStore:
                     )
                     if identity == cached and info.st_nlink == 1:
                         tickets_dir.member_identity(path.name)
+                        self._terminal_ticket_cache.move_to_end(stem)
                         continue
                 except (OSError, StudioStorageError):
                     self._terminal_ticket_cache.pop(stem, None)
@@ -298,9 +316,41 @@ class UploadStore:
                             info.st_mtime_ns,
                             info.st_nlink,
                         )
+                        self._terminal_ticket_cache.move_to_end(stem)
+                        while len(self._terminal_ticket_cache) > _MAX_TERMINAL_TICKET_CACHE:
+                            self._terminal_ticket_cache.popitem(last=False)
                 except OSError:
                     pass
         return total
+
+    def prune_expired_tickets(self, *, max_age_s: float = 7 * 24 * 3600) -> int:
+        """Delete expired non-ready reservation/failed tickets older than ``max_age_s``."""
+        if max_age_s < 0 or not math.isfinite(max_age_s):
+            raise ValueError("max_age_s must be finite and nonnegative")
+        removed = 0
+        now = time.time()
+        with self._lock:
+            self._verify()
+            tickets_dir = self._containers["tickets"]
+            for path in list((self.root / "tickets").glob("*.json")):
+                stem = path.stem
+                if stem in self._active or (self.root / "sources" / stem).exists():
+                    continue
+                try:
+                    record = self._record(stem)
+                except UploadError:
+                    continue
+                state = record.get("state")
+                expires_at = float(record.get("expires_at", 0))
+                if state in {"reserved", "failed"} and now - expires_at >= max_age_s:
+                    try:
+                        identity = tickets_dir.member_identity(path.name)
+                        tickets_dir.remove_owned(path.name, identity)
+                        self._terminal_ticket_cache.pop(stem, None)
+                        removed += 1
+                    except (OSError, StudioStorageError):
+                        continue
+        return removed
 
     def begin(self, filename: str, size: int) -> dict[str, Any]:
         suffix = _filename_suffix(filename)
@@ -350,28 +400,40 @@ class UploadStore:
             remaining = content_length
             with stage.open_new_file(media.name) as output:
                 owned[media.name] = stage.member_identity(media.name)
+                stage.verify()
+                self._verify()
+                # Verify once before streaming and again on flush/commit instead of calling
+                # Windows ACL checks thousands of times inside the 1 MiB chunk hot loop.
                 while remaining:
                     chunk = stream.read(min(1024 * 1024, remaining))
                     if not chunk:
                         raise UploadError("Upload interrupted before its declared length")
-                    self._verify()
-                    stage.verify()
-                    if stage.member_identity(media.name) != owned[media.name]:
-                        raise StudioStorageError("Studio upload staging media identity changed")
                     output.write(chunk)
                     digest.update(chunk)
                     remaining -= len(chunk)
                 output.flush()
                 os.fsync(output.fileno())
+                fd_info = os.fstat(output.fileno())
+                if (
+                    fd_info.st_dev,
+                    fd_info.st_ino,
+                ) != owned[media.name][:2] or fd_info.st_nlink != 1:
+                    raise StudioStorageError("Studio upload staging media identity changed")
             stage.verify()
             self._verify()
+            if stage.member_identity(media.name) != owned[media.name]:
+                raise StudioStorageError("Studio upload staging media identity changed")
+            media_stat = stage.check_file(media.name)
             measurement = _probe(media)
+            edge_digest = _edge_sha256(media, media_stat.st_size)
             stage.verify()
             self._verify()
             record.update(
                 {
                     "source_id": upload_id,
                     "sha256": digest.hexdigest(),
+                    "edge_sha256": edge_digest,
+                    "mtime_ns": media_stat.st_mtime_ns,
                     **measurement,
                     "state": "ready",
                 }
@@ -475,20 +537,50 @@ class UploadStore:
         record = self._record(source_id)
         if record["state"] != "ready":
             raise UploadError("Source is not finalized; upload it again")
-        return self._validated_source(record)
+        path, _verified = self._validated_source(record, allow_fast_large_check=False)
+        return path
 
-    def _validated_source(self, record: dict[str, Any]) -> Path:
+    def source_for_job(self, source_id: str) -> tuple[Path, str, bool]:
+        """Resolve a finalized source for HTTP job enqueue without timing out on multi-GB files.
+
+        Returns ``(path, expected_sha256, full_hash_verified)``. Files <= 64 MiB undergo full
+        SHA-256 verification inline; larger files verify container ACLs, size, mtime_ns, and
+        head+tail edge SHA-256 inline so HTTP 202 returns in milliseconds while the background
+        worker performs the single full-file SHA-256 verification before ASR.
+        """
+        record = self._record(source_id)
+        if record["state"] != "ready":
+            raise UploadError("Source is not finalized; upload it again")
+        path, full_verified = self._validated_source(record, allow_fast_large_check=True)
+        return path, str(record["sha256"]), full_verified
+
+    def _validated_source(
+        self, record: dict[str, Any], *, allow_fast_large_check: bool = False
+    ) -> tuple[Path, bool]:
         self._verify()
         source_id: str = record["source_id"]
         path = self.root / "sources" / source_id / f"source{record['suffix']}"
+        full_verified = False
         try:
             directory = self._containers["sources"].child(source_id)
             before = directory.member_identity(path.name)
-            if (
-                directory.check_file(path.name).st_size != record["size"]
-                or _sha256(path) != record["sha256"]
-            ):
+            info = directory.check_file(path.name)
+            if info.st_size != record["size"]:
                 raise UploadError("Source bytes changed after upload; upload it again")
+            can_fast_check = (
+                allow_fast_large_check
+                and info.st_size > _FAST_SOURCE_HASH_THRESHOLD_BYTES
+                and isinstance(record.get("edge_sha256"), str)
+                and type(record.get("mtime_ns")) is int
+                and info.st_mtime_ns == record["mtime_ns"]
+            )
+            if can_fast_check:
+                if _edge_sha256(path, info.st_size) != record["edge_sha256"]:
+                    raise UploadError("Source bytes changed after upload; upload it again")
+            else:
+                if _sha256(path) != record["sha256"]:
+                    raise UploadError("Source bytes changed after upload; upload it again")
+                full_verified = True
             if directory.member_identity(path.name) != before:
                 raise UploadError("Source identity changed while reading")
             self._verify()
@@ -496,4 +588,4 @@ class UploadStore:
             raise UploadError("Source private storage is unsafe or unavailable") from exc
         except OSError as exc:
             raise UploadError("Source bytes are missing or unreadable") from exc
-        return path
+        return path, full_verified

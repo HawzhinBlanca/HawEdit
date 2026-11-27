@@ -36,7 +36,9 @@ __all__ = [
     "DEFAULT_HYPERFRAMES_TIMEOUT_S",
     "HYPERFRAMES_BIN_ENV",
     "build_hyperframes_overlay_html",
+    "find_hyperframes_chrome",
     "find_hyperframes_cli",
+    "find_vendored_gsap",
     "render_hyperframes_overlay_video",
 ]
 
@@ -71,7 +73,8 @@ def find_hyperframes_cli() -> Path | None:
     return Path(found) if found else None
 
 
-def _find_vendored_gsap(cli_path: Path | None) -> Path | None:
+def find_vendored_gsap(cli_path: Path | None = None) -> Path | None:
+    """Locate the vendored offline ``gsap.min.js`` shipped with HyperFrames."""
     roots: list[Path] = []
     if cli_path is not None:
         # .../node_modules/hyperframes/bin/hyperframes.mjs -> .../node_modules/hyperframes
@@ -83,6 +86,67 @@ def _find_vendored_gsap(cli_path: Path | None) -> Path | None:
             for cand in sorted(vendor_npm.glob("gsap@*/dist/gsap.min.js"), reverse=True):
                 if cand.is_file():
                     return cand
+    return None
+
+
+_find_vendored_gsap = find_vendored_gsap
+
+
+def find_hyperframes_chrome() -> Path | None:
+    """Locate a usable Chrome/Chromium binary for HyperFrames headless rendering."""
+    for env_key in ("CHROME_PATH", "PUPPETEER_EXECUTABLE_PATH", "HYPERFRAMES_CHROME_PATH"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            cand = Path(raw)
+            return cand if cand.is_file() else None
+
+    for name in ("google-chrome", "chromium", "chromium-browser", "chrome", "msedge"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+
+    candidates: list[Path] = []
+    home = Path.home()
+    if os.name == "nt":
+        for root_env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            base = os.environ.get(root_env, "").strip()
+            if base:
+                base_p = Path(base)
+                candidates.extend(
+                    (
+                        base_p / "Google" / "Chrome" / "Application" / "chrome.exe",
+                        base_p / "Chromium" / "Application" / "chrome.exe",
+                        base_p / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+                    )
+                )
+        for cache_root in (
+            home / ".hyperframes" / "browsers",
+            home / ".cache" / "puppeteer",
+            Path(os.environ.get("LOCALAPPDATA", str(home))) / "ms-playwright",
+        ):
+            if cache_root.is_dir():
+                for exe in sorted(cache_root.rglob("chrome.exe"), reverse=True):
+                    if exe.is_file():
+                        return exe
+    else:
+        candidates.extend(
+            (
+                Path("/usr/bin/google-chrome"),
+                Path("/usr/bin/google-chrome-stable"),
+                Path("/usr/bin/chromium"),
+                Path("/usr/bin/chromium-browser"),
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            )
+        )
+        for cache_root in (home / ".hyperframes" / "browsers", home / ".cache" / "puppeteer"):
+            if cache_root.is_dir():
+                for exe in sorted(cache_root.rglob("chrome"), reverse=True):
+                    if exe.is_file() and os.access(exe, os.X_OK):
+                        return exe
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
     return None
 
 

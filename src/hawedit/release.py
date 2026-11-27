@@ -658,11 +658,9 @@ def _create_locked_builder(
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from hawedit.atomic_fs import sha256_file
+
+    return sha256_file(path)
 
 
 def _build_once(project_root: Path, destination: Path, python: Path, epoch: int) -> Path:

@@ -157,6 +157,9 @@ _UNRESOLVED_OPENERS_CKB: Final[frozenset[str]] = frozenset(
 )
 
 
+HAWEDIT_ENGINE_VERSION: Final[str] = "V13"
+
+
 class V8EpisodeError(V8CompileError):
     """Raised on any strict fail-stop violation during V8/V9 episode discovery or batch compile."""
 
@@ -1357,7 +1360,7 @@ def compile_v8_episode(
         review_html_path = write_client_review_html(
             [item.delivery_pack for item in sem_items],
             out_dir / "client-review.html",
-            episode_title=f"HawEdit V11 — {source.stem}",
+            episode_title=f"HawEdit {HAWEDIT_ENGINE_VERSION} — {source.stem}",
             source_name=source.name,
             director_backend=cfg.director,
             total_wall_s=total_wall_s,
@@ -1546,7 +1549,7 @@ def compile_v8_episode(
     review_html_path = write_client_review_html(
         [item.delivery_pack for item in items],
         out_dir / "client-review.html",
-        episode_title=f"HawEdit V9 — {source.stem}",
+        episode_title=f"HawEdit {HAWEDIT_ENGINE_VERSION} — {source.stem}",
         source_name=source.name,
         director_backend=cfg.director,
         total_wall_s=total_wall_s,

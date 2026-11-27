@@ -30,7 +30,7 @@ _REQUIRED = {
     "headline",
     "clips",
 }
-_OPTIONAL = {"error", "client_token", "options"}
+_OPTIONAL = {"error", "client_token", "options", "stages"}
 _STATES = {
     "queued",
     "running",
@@ -112,6 +112,25 @@ def _validate_record(data: dict[str, Any], job_id: str) -> None:
         _text(data["error"], limit=16384)
     if data.get("client_token") is not None:
         _text(data["client_token"], limit=128)
+    raw_stages = data.get("stages")
+    if raw_stages is not None:
+        if (
+            not isinstance(raw_stages, list)
+            or len(raw_stages) > 64
+            or any(
+                not isinstance(row, dict)
+                or set(row.keys()) != {"stage", "state"}
+                or not isinstance(row.get("stage"), str)
+                or not isinstance(row.get("state"), str)
+                or not row["stage"].strip()
+                or not row["state"].strip()
+                for row in raw_stages
+            )
+        ):
+            raise HistoryError("Historical stages field is invalid")
+        for row in raw_stages:
+            _text(row["stage"], limit=128)
+            _text(row["state"], limit=64)
 
 
 def _diagnostic(job_id: str | None, code: str, message: str) -> dict[str, Any]:
@@ -120,7 +139,7 @@ def _diagnostic(job_id: str | None, code: str, message: str) -> dict[str, Any]:
 
 def _candidates(
     root: Path, job_id: str
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, bool]:
     try:
         report = read_studio_record(root, job_id, "report").document
         manifest = report.get("episode_manifest")
@@ -130,7 +149,8 @@ def _candidates(
         if not isinstance(rows, list) or len(rows) > 1000:
             raise HistoryError("Private candidate manifest entries are invalid")
         encoded_job_id = quote(job_id, safe="")
-        v8_ep = report.get("v8_episode") if report.get("engine") == "v8" else None
+        is_v8_report = report.get("engine") == "v8"
+        v8_ep = report.get("v8_episode") if is_v8_report else None
         v8_clips_map = v8_ep.get("clips") if isinstance(v8_ep, dict) else None
         v8_meta_map = v8_ep.get("clip_meta") if isinstance(v8_ep, dict) else None
         review_sheet_url: str | None = None
@@ -241,7 +261,10 @@ def _candidates(
                     if clip_entry["duration_s"] and clip_entry["duration_s"] > 0:
                         clip_entry["preview_verified"] = True
             clips.append(clip_entry)
-        return clips, [], review_sheet_url
+        v8_verified = bool(
+            is_v8_report and clips and all(c.get("preview_verified") is True for c in clips)
+        )
+        return clips, [], review_sheet_url, v8_verified
     except (ArtifactError, HistoryError, ValueError) as exc:
         code = (
             "candidate_manifest_missing"
@@ -259,6 +282,7 @@ def _candidates(
                 )
             ],
             None,
+            False,
         )
 
 
@@ -279,9 +303,21 @@ def read_historical_job(
     recorded_status = data["status"]
     recovery = recorded_status in {"queued", "running", "interrupted"}
     terminal = recorded_status in {"failed", "cancelled", "interrupted"}
-    status = "interrupted" if recovery else recorded_status if terminal else "unverified-historical"
-    clips, diagnostics, review_sheet_url = (
-        _candidates(jobs_root, job_id) if include_candidates else ([], [], None)
+    clips, diagnostics, review_sheet_url, v8_verified = (
+        _candidates(jobs_root, job_id) if include_candidates else ([], [], None, False)
+    )
+    if recovery:
+        status = "interrupted"
+    elif terminal:
+        status = recorded_status
+    elif recorded_status == "completed" and v8_verified and not diagnostics:
+        status = "completed"
+    else:
+        status = "unverified-historical"
+    persisted_stages = (
+        [{"stage": row["stage"], "state": row["state"]} for row in data.get("stages", [])]
+        if isinstance(data.get("stages"), list) and (v8_verified or terminal)
+        else []
     )
     record_out: dict[str, Any] = {
         "job_id": job_id,
@@ -290,22 +326,27 @@ def read_historical_job(
         "status": status,
         "recorded_status": recorded_status,
         "historical": True,
+        "v8_verified": v8_verified,
         "record_sha256": record.sha256,
         "record_bytes": record.size_bytes,
         "created_at": _timestamp(data["created_at"]),
         "updated_at": _timestamp(data["updated_at"]),
         "recorded_stage": data["stage"],
-        "stage": None,
-        "progress_percent": None,
+        "stage": data["stage"] if (v8_verified and not recovery) else None,
+        "progress_percent": 100 if (status == "completed" and v8_verified) else None,
         "work_progress": None,
-        "stages": [],
+        "stages": persisted_stages,
         "clips": clips,
         "diagnostics": diagnostics,
         "publication_verified": False,
         "published_count": 0,
         "recovery_required": recovery,
         "recorded_error_present": bool(data.get("error")),
-        "code": "legacy_recovery_required" if recovery else "historical_evidence_unverified",
+        "code": (
+            "legacy_recovery_required"
+            if recovery
+            else ("v8_verified_complete" if v8_verified else "historical_evidence_unverified")
+        ),
         "error": "Recovery reconciliation is required before retrying this historical job"
         if recovery
         else None,

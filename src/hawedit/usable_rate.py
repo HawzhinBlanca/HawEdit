@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import os
 import subprocess
@@ -97,11 +96,9 @@ def canonicalize_verdict(verdict: str) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from hawedit.atomic_fs import sha256_file
+
+    return sha256_file(path, chunk_size=65536)
 
 
 def _resolve_commit(commit: str | None) -> str:

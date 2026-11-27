@@ -38,6 +38,13 @@ from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import open_without_redirects
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.transcripts import Word
+from hawedit.v8.ckb_lexicon import (
+    CKB_CLIMAX_MARKERS,
+    CKB_META_PODCAST_MARKERS,
+    CKB_PREPOSITION_INTROS,
+    CKB_STAT_MARKERS,
+    CKB_WEAK_START_WORDS,
+)
 from hawedit.v8.director import (
     DEFAULT_GEMINI_DIRECTOR_MODEL,
     DEFAULT_GEMINI_TIMEOUT_S,
@@ -1216,31 +1223,9 @@ def plan_episode_multicut_stories(
     return _distinct_recipes(nominations, max_stories)
 
 
-_DOM_STAT_MARKERS: Final[frozenset[str]] = frozenset({"سەتا", "سەدا", "لەسەدا", "لەسەتا"})
-_DOM_META_MARKERS: Final[frozenset[str]] = frozenset(
-    {"پۆدکاست", "پۆدکاستەکە", "پۆدکاستەکەش", "پۆدکاستە", "بەخێربێیت", "پرسیارم", "ئەڵقەی"}
-)
-_DOM_CLIMAX_MARKERS: Final[frozenset[str]] = frozenset(
-    {
-        "کارەساتە",
-        "دەمارگیری",
-        "خراپە",
-        "مەغدوورە",
-        "خیانەتی",
-        "غەدری",
-        "قبووڵی",
-        "نەکەین",
-        "گرینگە",
-        "گرنگە",
-        "زەروور",
-        "زەڕوور",
-        "شوێنی",
-        "بگرێتەوە",
-        "گەورەترین",
-        "فێرە",
-        "فێر",
-    }
-)
+_DOM_STAT_MARKERS: Final[frozenset[str]] = CKB_STAT_MARKERS
+_DOM_META_MARKERS: Final[frozenset[str]] = CKB_META_PODCAST_MARKERS
+_DOM_CLIMAX_MARKERS: Final[frozenset[str]] = CKB_CLIMAX_MARKERS
 _STAT_IMPACT_CHARS: Final[tuple[str, ...]] = ("%", "٪", "#", "/", "x", "X", "+", "–", "-")
 _STAT_IMPACT_UNITS: Final[tuple[str, ...]] = ("ساڵ", "ملیۆن", "ملیار", "هەزار", "ئاست")
 
@@ -2692,63 +2677,11 @@ _NON_CLOSING_MODALS: Final[frozenset[str]] = frozenset(
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
 
 
-_COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = _WEAK_OPENING_TAILS | frozenset(
-    {
-        "لەبەر",
-        "بۆیە",
-        "چونکە",
-        "کەواتە",
-        "بەڵام",
-        "بەس",
-        "یاخود",
-        "ئەگەر",
-        "هەتا",
-        "هێشتا",
-        "بەڕێ",
-        "بەڕێی",
-        "بۆنمە",
-        "نموونە",
-        "وەڵای",
-        "وەڵڵای",
-        "وەڵا",
-        "شناوە",
-        "شناوەکەن",
-        "توات",
-        "ناو",
-        "لەناو",
-        "لەسەر",
-        "سەر",
-        "بۆ",
-        "بە",
-        "لە",
-    }
+_COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = (
+    _WEAK_OPENING_TAILS | CKB_WEAK_START_WORDS | frozenset({"لەبەر"})
 )
-
-
-_COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = frozenset(
-    {
-        "سەتا",
-        "کارەساتە",
-        "دەمارگیری",
-        "دەمارگیریشیان",
-        "خراپە",
-        "مەغدوورە",
-        "خیانەتی",
-        "غەدری",
-        "نازانم",
-        "قبووڵی",
-        "قبوڵیشی",
-        "نەکەین",
-        "ناتوانێت",
-        "گرینگە",
-        "گرنگە",
-        "زەروور",
-        "زەڕوور",
-    }
-)
-_PREPOSITION_OBJECT_INTROS: Final[frozenset[str]] = frozenset(
-    {"ناو", "لەناو", "لەسەر", "بەسەر", "بۆ", "بە", "لە"}
-)
+_COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = CKB_CLIMAX_MARKERS
+_PREPOSITION_OBJECT_INTROS: Final[frozenset[str]] = CKB_PREPOSITION_INTROS
 _COPULA_COMPLEMENT_PREPS: Final[frozenset[str]] = frozenset({"بۆ", "لەسەر", "لەگەڵ"})
 _COPULA_PREDICATES_CKB: Final[frozenset[str]] = frozenset(
     {
@@ -2886,7 +2819,7 @@ def synthesize_cold_open_span(
                 slice_toks = [
                     words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
                 ]
-                if any(bad in slice_toks for bad in ("بەڵێ", "شناوە", "شناوەکەن", "توات")):
+                if any(bad in slice_toks for bad in ("بەڵێ",)):
                     continue
                 hit_score = sum(
                     2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()

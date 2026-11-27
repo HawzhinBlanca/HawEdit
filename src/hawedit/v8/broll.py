@@ -38,6 +38,7 @@ from hawedit.gemini import API_ROOT
 from hawedit.http_transport import open_without_redirects
 from hawedit.render import BRollItem
 from hawedit.transcripts import Word
+from hawedit.v8.ckb_lexicon import CKB_INSIGHT_ANCHORS, CKB_WEAK_EDGE_WORDS
 from hawedit.v8.director import (
     DEFAULT_OMNI_URL,
     OMNI_MODEL_ENV,
@@ -586,66 +587,39 @@ def extract_kurdish_stat_interrupts(
     return tuple(chosen)
 
 
-_INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = frozenset(
-    {
-        "گرینگە",
-        "گرنگە",
-        "پێویستییەکی",
-        "پێویستیەکی",
-        "پێویستە",
-        "زەروور",
-        "زەڕوور",
-        "سەرەکی",
-        "کێشەیە",
-        "زانستی",
-        "واتسئەپ",
-        "تەلێگرام",
-        "داتاکانت",
-        "چاتەکانت",
-        "باشترین",
-        "داهاتوو",
-        "ئاگادار",
-        "سەرکەوتن",
-        "نهێنی",
-        "ڕاستی",
-        "پێشخستنی",
-        "خستنی",
-        "مەوعید",
-    }
-)
-_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = frozenset(
-    {
-        "و",
-        "کە",
-        "لە",
-        "بە",
-        "بۆ",
-        "ئەو",
-        "ئەم",
-        "ئەوەی",
-        "ی",
-        "هەم",
-        "هەمیش",
-        "وەکو",
-        "نەک",
-        "دەبێ",
-        "ئەبێ",
-        "بڵێم",
-        "ڕەنگە",
-        "ئەگەر",
-        "زۆر",
-        "بەڵام",
-        "چونکە",
-        "لەناو",
-        "لەسەر",
-        "بەسەر",
-        "ئەوە",
-        "هیچ",
-        "دەتوانم",
-        "ئەتوانێ",
-        "دەتوانێت",
-    }
-)
+_INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
+_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS
+
+
+def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
+    """Return a clean verbatim 2..4 word Sorani phrase around ``idx`` not crossing >450ms pauses."""
+    n = len(words)
+    lo = max(0, idx - 2)
+    hi = min(n - 1, idx + 2)
+    for k in range(idx, lo, -1):
+        if words[k].start_ms - words[k - 1].end_ms > 450:
+            lo = k
+            break
+    for k in range(idx, hi):
+        if words[k + 1].start_ms - words[k].end_ms > 450:
+            hi = k
+            break
+    for s_k, e_k in (
+        (max(lo, idx - 1), min(hi, idx + 2)),
+        (max(lo, idx - 2), min(hi, idx + 1)),
+        (max(lo, idx - 1), min(hi, idx + 1)),
+        (lo, hi),
+    ):
+        raw_toks = [words[k].w.strip().strip(_STAT_STRIP) for k in range(s_k, e_k + 1)]
+        while raw_toks and raw_toks[0] in _INSIGHT_WEAK_EDGE_CKB:
+            raw_toks.pop(0)
+        while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
+            raw_toks.pop()
+        if 2 <= len(raw_toks) <= 4 and not any(t.isdigit() for t in raw_toks):
+            joined = " ".join(raw_toks)
+            if 10 <= len(joined) <= 32:
+                return raw_toks
+    return []
 
 
 def extract_kurdish_insight_callouts(
@@ -657,7 +631,14 @@ def extract_kurdish_insight_callouts(
     max_cards: int = 1,
     min_spacing_ms: int = 9_500,
 ) -> tuple[VisualInterrupt, ...]:
-    """Extract 1–2 verbatim Kurdish Editorial Insight callouts during long visual droughts."""
+    """Extract 1–2 verbatim Kurdish Editorial Insight callouts during long visual droughts.
+
+    Uses two-tier topic-agnostic extraction:
+    1. General Sorani emphasis/thesis/conclusion markers (`CKB_INSIGHT_ANCHORS`).
+    2. Domain-agnostic substantive-phrase salience fallback (high-density multi-word Sorani
+       content phrases) so unseen topics (sports, medicine, history, politics) still receive
+       clean verbatim callouts.
+    """
     if not words or duration_ms < 22_000 or max_cards <= 0:
         return ()
 
@@ -665,55 +646,38 @@ def extract_kurdish_insight_callouts(
         *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
         *occupied_broll_ms,
     ]
-    n = len(words)
     candidates: list[tuple[int, int, str]] = []  # (score, start_ms, "خاڵی سەرەکی | PHRASE")
+    fallback_candidates: list[tuple[int, int, str]] = []
     for idx, w in enumerate(words):
         t_ms = w.start_ms
         if t_ms < 11_000 or t_ms > duration_ms - 4_600:
             continue
         tok = w.w.strip().strip(_STAT_STRIP)
-        if tok not in _INSIGHT_ANCHOR_CKB:
+        if not tok:
             continue
-        # Extract a clean, verbatim 2..4 word Kurdish phrase centered around the anchor.
-        lo = max(0, idx - 2)
-        hi = min(n - 1, idx + 2)
-        # Never cross a >450 ms sentence/turn break inside the phrase.
-        for k in range(idx, lo, -1):
-            if words[k].start_ms - words[k - 1].end_ms > 450:
-                lo = k
-                break
-        for k in range(idx, hi):
-            if words[k + 1].start_ms - words[k].end_ms > 450:
-                hi = k
-                break
-        # Prefer [idx-1..idx+1] or [idx-2..idx] up to 4 tokens and <= 32 chars.
-        best_slice: list[str] = []
-        for s_k, e_k in (
-            (max(lo, idx - 1), min(hi, idx + 2)),
-            (max(lo, idx - 2), min(hi, idx + 1)),
-            (max(lo, idx - 1), min(hi, idx + 1)),
-            (lo, hi),
-        ):
-            raw_toks = [words[k].w.strip().strip(_STAT_STRIP) for k in range(s_k, e_k + 1)]
-            while raw_toks and raw_toks[0] in _INSIGHT_WEAK_EDGE_CKB:
-                raw_toks.pop(0)
-            while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
-                raw_toks.pop()
-            if 2 <= len(raw_toks) <= 4 and not any(t.isdigit() for t in raw_toks):
-                joined = " ".join(raw_toks)
-                if 10 <= len(joined) <= 32:
-                    best_slice = raw_toks
-                    break
+        is_anchor = tok in _INSIGHT_ANCHOR_CKB
+        if not is_anchor and (tok in _INSIGHT_WEAK_EDGE_CKB or len(tok) < 5 or tok.isdigit()):
+            continue
+        best_slice = _extract_clean_ckb_phrase(words, idx)
         if not best_slice:
             continue
         phrase = " ".join(best_slice)
-        # Prefer phrases containing multiple substantive Kurdish content words.
-        score = sum(2 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
-        candidates.append((score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+        if is_anchor:
+            score = sum(3 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
+            candidates.append((score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+        else:
+            substantive = sum(
+                1 for t in best_slice if t not in _INSIGHT_WEAK_EDGE_CKB and len(t) >= 4
+            )
+            if substantive >= 2:
+                # Score by substantive word count + total lexical weight (topic-agnostic).
+                fb_score = substantive * 10 + min(24, len(phrase))
+                fallback_candidates.append((fb_score, t_ms, f"خاڵی سەرەکی | {phrase}"))
 
-    candidates.sort(key=lambda item: (-item[0], item[1]))
+    ranked = candidates if candidates else fallback_candidates
+    ranked.sort(key=lambda item: (-item[0], item[1]))
     chosen: list[VisualInterrupt] = []
-    for _score, anchor_ms, text_ckb in candidates:
+    for _score, anchor_ms, text_ckb in ranked:
         if len(chosen) >= max_cards:
             break
         s_ms = max(11_000, anchor_ms)

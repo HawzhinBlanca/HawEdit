@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import stat
 from pathlib import Path
@@ -19,8 +20,18 @@ __all__ = [
     "is_reparse_point",
     "read_bound_file",
     "rename_directory_noreplace",
+    "sha256_file",
     "write_text_atomic",
 ]
+
+
+def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
+    """Compute the hex SHA-256 digest of ``path`` using bounded streaming reads."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(chunk_size):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def is_reparse_point(info: os.stat_result) -> bool:

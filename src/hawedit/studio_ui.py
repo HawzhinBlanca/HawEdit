@@ -778,6 +778,37 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </select>
               <p id="localModelInfo" class="muted" dir="auto" hidden></p>
             </div>
+            <div class="settings-grid">
+              <div class="field">
+                <label for="optStoryMode">شێوازی چیرۆک — Story Planner</label>
+                <select id="optStoryMode">
+                  <option value="auto" selected>Auto (Default)</option>
+                  <option value="semantic-multicut">Pro Multi-Cut (DOM)</option>
+                  <option value="legacy">Single Continuous Arc</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optLocalModality">شێوازی مۆدێلی ناوخۆیی — Local Modality</label>
+                <select id="optLocalModality">
+                  <option value="">Auto</option>
+                  <option value="text">Text Only (Transcript)</option>
+                  <option value="vision">Vision (Frames)</option>
+                  <option value="omni">Omni (Audio + Frames)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="optDirectorModel">مۆدێلی دەرهێنەر — Director Model (Optional)</label>
+              <input
+                id="optDirectorModel"
+                type="text"
+                dir="ltr"
+                list="localModelList"
+                placeholder="auto"
+                maxlength="160"
+              />
+              <datalist id="localModelList"></datalist>
+            </div>
             <div class="field">
               <label for="optSubEngine">بزوێنەری ژێرنووس — Subtitles</label>
               <select id="optSubEngine">
@@ -812,6 +843,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           <label class="checkbox">
             <input id="optColdOpen" type="checkbox" checked />
             پێشەکیی سەرنجڕاکێش — Cold-Open Hook
+          </label>
+          <label class="checkbox">
+            <input id="optAllowWebStock" type="checkbox" />
+            بڕگەی بینراوی سەلامەتی بازرگانی — Commercial-Safe Web Stock B-Roll
           </label>
           <details id="clientBrandKit">
             <summary>کیتی براندی کڕیار — Client Brand Kit</summary>
@@ -1094,6 +1129,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         stylePreset: 'viral_gold',
         presets: [],
         localOmniReady: false,
+        localOmniModels: [],
         hyperframesReady: false,
         previewController: null,
         eventSource: null,
@@ -1418,7 +1454,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             const val = $(id).value.trim();
             return val || null;
           };
-          return {
+          const v8Result = {
             engine: 'v8',
             style_preset: state.stylePreset || 'viral_gold',
             director: $('optDirector').value,
@@ -1438,6 +1474,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             end_card_handle: trimOrNull('optEndCardHandle'),
             use_omni_asr: true,
           };
+          const storyMode = $('optStoryMode').value;
+          if (storyMode && storyMode !== 'auto') v8Result.story_mode = storyMode;
+          const localModality = $('optLocalModality').value;
+          if (localModality) v8Result.local_modality = localModality;
+          const directorModel = trimOrNull('optDirectorModel');
+          if (directorModel) v8Result.director_model = directorModel;
+          if ($('optAllowWebStock').checked) v8Result.allow_web_stock = true;
+          return v8Result;
         }
         const result = {
           preset: $('optPreset').value,
@@ -1457,6 +1501,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             'engine',
             'style_preset',
             'director',
+            'director_model',
+            'local_modality',
+            'story_mode',
+            'allow_web_stock',
             'sub_engine',
             'music_mood',
             'condense',
@@ -1484,6 +1532,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               'broadcast_news',
             ].includes(value.style_preset) &&
             ['offline', 'gemini', 'local-omni'].includes(value.director) &&
+            optText(value.director_model, 160) &&
+            (value.local_modality === undefined ||
+              value.local_modality === null ||
+              ['omni', 'vision', 'text'].includes(value.local_modality)) &&
+            (value.story_mode === undefined ||
+              value.story_mode === null ||
+              ['auto', 'semantic-multicut', 'legacy'].includes(value.story_mode)) &&
+            (value.allow_web_stock === undefined || typeof value.allow_web_stock === 'boolean') &&
             ['skia', 'libass', 'hyperframes'].includes(value.sub_engine) &&
             (value.music_mood === undefined ||
               ['none', 'curious', 'cinematic', 'energetic'].includes(value.music_mood)) &&
@@ -1523,6 +1579,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('optEngine').value = 'v8';
           state.stylePreset = value.style_preset || 'viral_gold';
           $('optDirector').value = value.director || 'offline';
+          $('optStoryMode').value = value.story_mode || 'auto';
+          $('optLocalModality').value = value.local_modality || '';
+          $('optDirectorModel').value = value.director_model || '';
+          $('optAllowWebStock').checked = value.allow_web_stock === true;
           $('optSubEngine').value = value.sub_engine || 'skia';
           $('optMusicMood').value = value.music_mood || 'none';
           $('optCondense').checked = value.condense !== false;
@@ -1797,7 +1857,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             jobId + ' · ' + recordedDate(job.created_at);
           let label = statusLabels[job.status] || unknown;
           if (job.historical && job.status === 'completed' && job.publication_verified !== true)
-            label = statusLabels['unverified-historical'];
+            label = job.v8_verified === true
+              ? 'تەواوبوو — پێشبینینی پشتڕاستکراو'
+              : statusLabels['unverified-historical'];
           message(
             'jobMessage',
             (job.historical ? 'مێژووی کار · ' : '') +
@@ -2006,7 +2068,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           item.dir = 'auto';
           let label = statusLabels[job.status] || unknown;
           if (job.status === 'completed' && job.publication_verified !== true)
-            label = statusLabels['unverified-historical'];
+            label = job.v8_verified === true
+              ? 'تەواوبوو — پێشبینینی پشتڕاستکراو'
+              : statusLabels['unverified-historical'];
           item.textContent = [
             job.job_id,
             recordedDate(job.created_at),
@@ -2133,13 +2197,21 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           omniCheck && omniCheck.details && Array.isArray(omniCheck.details.models)
             ? omniCheck.details.models.filter((m) => typeof m === 'string' && m)
             : [];
+        state.localOmniModels = omniModels;
+        const modelList = $('localModelList');
+        modelList.replaceChildren();
+        for (const mid of omniModels) {
+          const opt = document.createElement('option');
+          opt.value = mid;
+          modelList.append(opt);
+        }
         const modelInfo = $('localModelInfo');
         modelInfo.replaceChildren();
         if (omniModels.length) {
           modelInfo.append('مۆدێلی ئامادە: ');
           const tag = document.createElement('bdi');
           tag.dir = 'ltr';
-          tag.textContent = omniModels[0];
+          tag.textContent = omniModels.join(' · ');
           modelInfo.append(tag);
           modelInfo.hidden = false;
         } else {
@@ -2372,17 +2444,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (state.busy || state.requestUncertain) return;
         $('optEngine').value = 'v8';
         state.stylePreset = 'viral_gold';
-        $('optSubEngine').value = 'hyperframes';
+        $('optSubEngine').value = state.hyperframesReady ? 'hyperframes' : 'skia';
         $('optMusicMood').value = 'curious';
         $('optCondense').checked = true;
         $('optColdOpen').checked = true;
-        if (state.localOmniReady) $('optDirector').value = 'local-omni';
+        $('optStoryMode').value = 'semantic-multicut';
+        if (state.localOmniReady) {
+          $('optDirector').value = 'local-omni';
+          if (state.localOmniModels.length && !$('optDirectorModel').value.trim()) {
+            const firstModel = state.localOmniModels[0];
+            $('optDirectorModel').value = firstModel;
+            if (!/(?:omni|vl|vision)/i.test(firstModel) && !$('optLocalModality').value) {
+              $('optLocalModality').value = 'text';
+            }
+          }
+        }
         syncEngineVisibility();
         renderPresets();
         save('options', options());
         message(
           'proPresetHint',
-          'شێوازی پڕۆ V13 چالاک کرا؛ بزوێنەری HyperFrames و مۆسیقای پۆدکاست و پێشەکی ئامادەن.',
+          'شێوازی پڕۆ V13 چالاک کرا؛ پلانی فرە-بڕگە، HyperFrames و مۆسیقای پۆدکاست ئامادەن.',
         );
         controls();
       });

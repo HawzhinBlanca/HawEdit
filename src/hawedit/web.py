@@ -23,10 +23,10 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import IO, Any, Final
 from urllib.parse import quote, unquote, urlparse
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import sha256_file, write_text_atomic
 from hawedit.cli import use_utf8_streams
 from hawedit.studio_artifacts import (
     ArtifactError,
@@ -51,6 +51,8 @@ _V8_STYLE_PRESETS: Final[frozenset[str]] = frozenset(
 _V8_DIRECTORS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
 _V8_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
 _V8_MUSIC_MOODS: Final[frozenset[str]] = frozenset({"none", "curious", "cinematic", "energetic"})
+_V8_LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
+_V8_STORY_MODES: Final[frozenset[str]] = frozenset({"auto", "semantic-multicut", "legacy"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _SOURCE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{32}\Z")
 _CLIENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}\Z")
@@ -60,6 +62,10 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "engine",
         "style_preset",
         "director",
+        "director_model",
+        "local_modality",
+        "story_mode",
+        "allow_web_stock",
         "sub_engine",
         "condense",
         "cold_open",
@@ -112,7 +118,24 @@ _V8_ETAG_LOCK = threading.Lock()
 _V8_ETAG_CACHE: OrderedDict[tuple[int, int, int, int], str] = OrderedDict()
 _MAX_IN_MEMORY_COMPLETED_JOBS: Final[int] = 100
 _MAX_ACTIVE_HTTP_JOBS: Final[int] = 2
+_MAX_ASR_CACHE_ENTRIES: Final[int] = 128
 _SSE_KEEPALIVE_INTERVAL_S: Final[float] = 15.0
+_STUDIO_HTML_CSP: Final[str] = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "media-src 'self' blob:; font-src 'self'; connect-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+)
+_ARTIFACT_HTML_CSP: Final[str] = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+    "media-src 'self' blob:; font-src 'self' data:; connect-src 'none'; "
+    "frame-ancestors 'none'; form-action 'none'"
+)
+
+
+class JobQueueFullError(RuntimeError):
+    """Raised atomically when submitting a job would exceed the active queue limit."""
 
 
 def _validate_bounded_opt_text(value: object, name: str, *, max_len: int) -> str | None:
@@ -249,6 +272,34 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
             f"Unsupported music_mood {music_mood!r}; choose one of {sorted(_V8_MUSIC_MOODS)}"
         )
 
+    director_model = _validate_bounded_opt_text(
+        merged.get("director_model"), "director_model", max_len=160
+    )
+    raw_local_modality = merged.get("local_modality")
+    if raw_local_modality is None or raw_local_modality == "" or raw_local_modality == "auto":
+        local_modality: str | None = None
+    elif isinstance(raw_local_modality, str) and raw_local_modality in _V8_LOCAL_MODALITIES:
+        local_modality = raw_local_modality
+    else:
+        raise ValueError(
+            f"Unsupported local_modality {raw_local_modality!r}; "
+            f"choose one of {sorted(_V8_LOCAL_MODALITIES)}"
+        )
+
+    raw_story_mode = merged.get("story_mode", "auto")
+    if raw_story_mode is None or raw_story_mode == "":
+        story_mode = "auto"
+    elif isinstance(raw_story_mode, str) and raw_story_mode in _V8_STORY_MODES:
+        story_mode = raw_story_mode
+    else:
+        raise ValueError(
+            f"Unsupported story_mode {raw_story_mode!r}; choose one of {sorted(_V8_STORY_MODES)}"
+        )
+
+    allow_web_stock = merged.get("allow_web_stock", False)
+    if type(allow_web_stock) is not bool:
+        raise ValueError("allow_web_stock must be a boolean")
+
     normalized: dict[str, Any] = {
         "engine": "v8",
         "style_preset": style_preset,
@@ -265,6 +316,14 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         "end_card_handle": end_card_handle,
         "use_omni_asr": use_omni_asr,
     }
+    if director_model is not None:
+        normalized["director_model"] = director_model
+    if local_modality is not None:
+        normalized["local_modality"] = local_modality
+    if story_mode != "auto":
+        normalized["story_mode"] = story_mode
+    if allow_web_stock:
+        normalized["allow_web_stock"] = True
     corrections = merged.get("transcript_corrections", [])
     if not isinstance(corrections, list) or len(corrections) > 32:
         raise ValueError("Expected at most 32 transcript corrections")
@@ -406,11 +465,7 @@ def _job_relative_parts(job_dir: Path, path_value: object) -> tuple[str, ...] | 
 
 
 def _sha256_file(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            hasher.update(chunk)
-    return hasher.hexdigest()
+    return sha256_file(path)
 
 
 def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
@@ -426,6 +481,10 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "style_preset": str(opts.get("style_preset", "viral_gold")),
         "director": str(opts.get("director", "offline")),
         "director_backend": str(opts.get("director", "offline")),
+        "director_model": opts.get("director_model"),
+        "local_modality": opts.get("local_modality"),
+        "story_mode": str(opts.get("story_mode") or "auto"),
+        "allow_web_stock": bool(opts.get("allow_web_stock", False)),
         "sub_engine": str(opts.get("sub_engine", "skia")),
         "condense": bool(opts.get("condense", True)),
         "cold_open": bool(opts.get("cold_open", True)),
@@ -491,9 +550,10 @@ class JobInfo:
     error: str | None = None
     client_token: str | None = None
     options: dict[str, Any] = field(default_factory=dict)
+    stages: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "job_id": self.job_id,
             "source": self.source,
             "status": self.status,
@@ -508,6 +568,9 @@ class JobInfo:
             "client_token": self.client_token,
             "options": self.options,
         }
+        if self.stages:
+            payload["stages"] = [dict(row) for row in self.stages]
+        return payload
 
 
 def _read_measured_summary(path: Path) -> tuple[float, str]:
@@ -540,9 +603,12 @@ class JobManager:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._exec_lock = threading.Lock()
+        self._save_locks_guard = threading.Lock()
+        self._save_locks: dict[str, threading.Lock] = {}
         self._jobs: dict[str, JobInfo] = {}
         self._live_jobs: set[str] = set()
         self._desktop_jobs: set[str] = set()
+        self._source_integrity: dict[str, tuple[str, bool]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
         self._stages: dict[str, list[dict[str, str]]] = {}
         self._jobs_dir = jobs_dir or (ROOT / "work" / "jobs")
@@ -561,14 +627,36 @@ class JobManager:
                     if not job.error:
                         job.error = "Interrupted by studio server restart"
                 self._jobs[job.job_id] = job
+                if job.stages:
+                    self._stages[job.job_id] = [dict(row) for row in job.stages]
             except (OSError, ValueError, TypeError):
                 continue
 
+    def _job_save_lock(self, job_id: str) -> threading.Lock:
+        with self._save_locks_guard:
+            lock = self._save_locks.get(job_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._save_locks[job_id] = lock
+            return lock
+
+    def _snapshot_job_locked(self, job: JobInfo) -> tuple[str, str]:
+        """Serialize ``job`` while ``self._lock`` is held so disk writes happen lock-free."""
+        stages = self._stages.get(job.job_id)
+        if stages:
+            job.stages = [dict(row) for row in stages]
+        return job.job_id, json.dumps(job.to_dict(), indent=2)
+
+    def _persist_job_snapshot(self, job_id: str, payload: str) -> None:
+        with self._job_save_lock(job_id):
+            job_folder = self._jobs_dir / job_id
+            job_folder.mkdir(parents=True, exist_ok=True)
+            target_file = job_folder / "job.json"
+            write_text_atomic(target_file, payload)
+
     def _save_job(self, job: JobInfo) -> None:
-        job_folder = self._jobs_dir / job.job_id
-        job_folder.mkdir(parents=True, exist_ok=True)
-        target_file = job_folder / "job.json"
-        write_text_atomic(target_file, json.dumps(job.to_dict(), indent=2))
+        job_id, payload = self._snapshot_job_locked(job)
+        self._persist_job_snapshot(job_id, payload)
 
     def _prune_completed_locked(self) -> None:
         completed_ids = [
@@ -582,8 +670,11 @@ class JobManager:
             self._jobs.pop(stale_id, None)
             self._live_jobs.discard(stale_id)
             self._desktop_jobs.discard(stale_id)
+            self._source_integrity.pop(stale_id, None)
             self._events.pop(stale_id, None)
             self._stages.pop(stale_id, None)
+            with self._save_locks_guard:
+                self._save_locks.pop(stale_id, None)
 
     def _append_event_locked(self, job_id: str, event_name: str, data: dict[str, Any]) -> None:
         bucket = self._events.setdefault(job_id, [])
@@ -690,8 +781,10 @@ class JobManager:
             job.updated_at = time.time()
             if job.clips:
                 job.clips[0]["headline"] = headline
-            self._save_job(job)
-            return job.to_dict()
+            snap = self._snapshot_job_locked(job)
+            result = job.to_dict()
+        self._persist_job_snapshot(*snap)
+        return result
 
     def _start_worker(self, job_id: str) -> None:
         thread = threading.Thread(
@@ -709,12 +802,22 @@ class JobManager:
         *,
         start_worker: bool = True,
         desktop_mode: bool = False,
+        max_active: int | None = None,
+        source_sha256: str | None = None,
+        source_hash_verified: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if client_token:
                 for existing in self._jobs.values():
                     if existing.client_token == client_token:
                         return existing.to_dict()
+            if max_active is not None:
+                active = sum(1 for j in self._jobs.values() if j.status in {"queued", "running"})
+                if active >= max_active:
+                    raise JobQueueFullError(
+                        "Studio already has active or queued renders; wait for "
+                        "them to finish before starting another."
+                    )
             job_id = f"job-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
             now = time.time()
             source_p = Path(source)
@@ -728,7 +831,7 @@ class JobManager:
                         "headline": f"«شۆرت لە {source_p.name}»",
                         "video_url": f"/media/{source_p.stem}-clip-01.mp4",
                         "poster_url": "",
-                        "virality_score": 0.0,
+                        "virality_score": None,
                         "label": "١. شۆرتی هەڵبژێردراو",
                     },
                     {
@@ -737,7 +840,7 @@ class JobManager:
                         "headline": f"«بڕگەی دووەم لە {source_p.name}»",
                         "video_url": f"/media/{source_p.stem}-clip-02.mp4",
                         "poster_url": "",
-                        "virality_score": 0.0,
+                        "virality_score": None,
                         "label": "٢. بڕگەی دووەم",
                     },
                 ]
@@ -761,6 +864,8 @@ class JobManager:
             self._live_jobs.add(job_id)
             if desktop_mode:
                 self._desktop_jobs.add(job_id)
+            if source_sha256:
+                self._source_integrity[job_id] = (source_sha256, bool(source_hash_verified))
             self._stages[job_id] = []
             self._append_event_locked(
                 job_id,
@@ -772,10 +877,12 @@ class JobManager:
                     "progress_percent": 0,
                 },
             )
-            self._save_job(job)
+            snap = self._snapshot_job_locked(job)
+            result = job.to_dict()
+        self._persist_job_snapshot(*snap)
         if start_worker:
             self._start_worker(job_id)
-        return job.to_dict()
+        return result
 
     def _run_job_stages(self, job_id: str) -> None:
         with self._exec_lock:
@@ -811,6 +918,8 @@ class JobManager:
             except Exception as exc:
                 probe_error = f"Failed to probe video stream: {exc}"
 
+        failed_snap: tuple[str, str] | None = None
+        running_snap: tuple[str, str] | None = None
         with self._lock:
             if job_id not in self._jobs:
                 return
@@ -827,26 +936,30 @@ class JobManager:
                         "error": self._jobs[job_id].error,
                     },
                 )
-                self._save_job(self._jobs[job_id])
+                failed_snap = self._snapshot_job_locked(self._jobs[job_id])
                 self._prune_completed_locked()
-                return
-
-            self._jobs[job_id].status = "running"
-            self._jobs[job_id].updated_at = time.time()
-            for clip in self._jobs[job_id].clips:
-                if clip["duration_s"] == 0.0 or clip["duration_s"] > source_duration_s:
-                    clip["duration_s"] = source_duration_s
-            self._append_event_locked(
-                job_id,
-                "stage",
-                {
-                    "job_id": job_id,
-                    "stage": "ingest",
-                    "state": "started",
-                    "progress_percent": 0,
-                },
-            )
-            self._save_job(self._jobs[job_id])
+            else:
+                self._jobs[job_id].status = "running"
+                self._jobs[job_id].updated_at = time.time()
+                for clip in self._jobs[job_id].clips:
+                    if clip["duration_s"] == 0.0 or clip["duration_s"] > source_duration_s:
+                        clip["duration_s"] = source_duration_s
+                self._append_event_locked(
+                    job_id,
+                    "stage",
+                    {
+                        "job_id": job_id,
+                        "stage": "ingest",
+                        "state": "started",
+                        "progress_percent": 0,
+                    },
+                )
+                running_snap = self._snapshot_job_locked(self._jobs[job_id])
+        if failed_snap is not None:
+            self._persist_job_snapshot(*failed_snap)
+            return
+        if running_snap is not None:
+            self._persist_job_snapshot(*running_snap)
 
         job_work_dir = self._jobs_dir / job_id
         job_work_dir.mkdir(parents=True, exist_ok=True)
@@ -881,6 +994,7 @@ class JobManager:
         ]
 
         def on_event(event: Any) -> None:
+            snap: tuple[str, str] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -917,7 +1031,9 @@ class JobManager:
                             "reason": getattr(event, "reason", None),
                         },
                     )
-                    self._save_job(self._jobs[job_id])
+                    snap = self._snapshot_job_locked(self._jobs[job_id])
+            if snap is not None:
+                self._persist_job_snapshot(*snap)
 
         try:
             from hawedit.captions import CaptionStyle
@@ -976,96 +1092,96 @@ class JobManager:
 
                 run = run_pipeline(**pipeline_kwargs)
 
-            with self._lock:
-                if job_id not in self._jobs:
-                    return
-                is_delivered = isinstance(run.delivery, Delivery)
-                render_res = run.render if isinstance(run.render, RenderResult) else None
-                is_rendered = render_res is not None and Path(render_res.path).is_file()
-                has_ep_clips = bool(run.episode_manifest and run.episode_manifest.clips)
+            is_delivered = isinstance(run.delivery, Delivery)
+            render_res = run.render if isinstance(run.render, RenderResult) else None
+            is_rendered = render_res is not None and Path(render_res.path).is_file()
+            has_ep_clips = bool(run.episode_manifest and run.episode_manifest.clips)
 
-                write_text_atomic(
-                    job_work_dir / "report.json",
-                    json.dumps(run.to_dict(), ensure_ascii=False, indent=2),
-                )
+            write_text_atomic(
+                job_work_dir / "report.json",
+                json.dumps(run.to_dict(), ensure_ascii=False, indent=2),
+            )
 
-                if is_delivered or is_rendered or has_ep_clips:
-                    clips_data: list[dict[str, Any]] = []
-                    if has_ep_clips:
-                        assert run.episode_manifest is not None
-                        for idx, clip_sum in enumerate(run.episode_manifest.clips, 1):
-                            cid = clip_sum.clip_id
-                            meas_path = (
-                                job_work_dir / clip_sum.delivery_dir / f"{cid}.measured.json"
-                            )
-                            meas_dur, sha256 = _read_measured_summary(meas_path)
-                            dur = meas_dur or round(clip_sum.duration_ms / 1000.0, 2)
-                            h = clip_sum.title_ckb or f"«شۆرتی ژمارە {idx}»"
-                            score = (
-                                round(clip_sum.hook_score * 100.0, 1)
-                                if clip_sum.hook_score > 0
-                                else 92.0 + min(idx, 5)
-                            )
-                            clips_data.append(
-                                {
-                                    "clip_id": cid,
-                                    "duration_s": dur,
-                                    "headline": h,
-                                    "video_url": f"/media/{cid}.mp4",
-                                    "preview_url": f"/api/jobs/{job_id}/clips/{cid}/preview",
-                                    "preview_verified": bool(sha256 and dur > 0),
-                                    "poster_url": "",
-                                    "virality_score": score,
-                                    "label": f"{idx}. {h[:24]}",
-                                    "sha256": sha256,
-                                }
-                            )
-                    if not clips_data:
-                        measured_path = (
-                            Path(run.delivery.measured_path)
-                            if isinstance(run.delivery, Delivery)
-                            else (
-                                Path(render_res.path).with_suffix(".mp4.measured.json")
-                                if render_res is not None
-                                else Path("")
-                            )
-                        )
-                        duration_s, sha256 = _read_measured_summary(measured_path)
-                        if duration_s == 0.0 and render_res is not None:
-                            try:
-                                from hawedit.ingest import probe_duration_ms
-
-                                duration_s = round(
-                                    probe_duration_ms(Path(render_res.path)) / 1000.0, 2
-                                )
-                            except Exception:
-                                duration_s = 45.0
-                        clip_id = run.clip.clip_id if run.clip else f"{source_file.stem}-clip-01"
-                        headline = (
-                            run.clip.output.title_ckb
-                            if run.clip and run.clip.output and run.clip.output.title_ckb
-                            else f"«شۆرت لە {source_file.name}»"
-                        )
-                        virality_score = (
-                            float(run.clip.editorial.hook_score * 100.0)
-                            if run.clip and run.clip.editorial and run.clip.editorial.hook_score
-                            else 90.0
+            clips_data: list[dict[str, Any]] = []
+            if is_delivered or is_rendered or has_ep_clips:
+                if has_ep_clips:
+                    assert run.episode_manifest is not None
+                    for idx, clip_sum in enumerate(run.episode_manifest.clips, 1):
+                        cid = clip_sum.clip_id
+                        meas_path = job_work_dir / clip_sum.delivery_dir / f"{cid}.measured.json"
+                        meas_dur, sha256 = _read_measured_summary(meas_path)
+                        dur = meas_dur or round(clip_sum.duration_ms / 1000.0, 2)
+                        h = clip_sum.title_ckb or f"«شۆرتی ژمارە {idx}»"
+                        score = (
+                            round(clip_sum.hook_score * 100.0, 1)
+                            if clip_sum.hook_score > 0
+                            else None
                         )
                         clips_data.append(
                             {
-                                "clip_id": clip_id,
-                                "duration_s": duration_s,
-                                "headline": headline,
-                                "video_url": f"/media/{clip_id}.mp4",
-                                "preview_url": f"/api/jobs/{job_id}/clips/{clip_id}/preview",
-                                "preview_verified": bool(sha256 and duration_s > 0),
+                                "clip_id": cid,
+                                "duration_s": dur,
+                                "headline": h,
+                                "video_url": f"/media/{cid}.mp4",
+                                "preview_url": f"/api/jobs/{job_id}/clips/{cid}/preview",
+                                "preview_verified": bool(sha256 and dur > 0),
                                 "poster_url": "",
-                                "virality_score": virality_score,
-                                "label": "١. شۆرتی پەسەندکراو",
+                                "virality_score": score,
+                                "label": f"{idx}. {h[:24]}",
                                 "sha256": sha256,
                             }
                         )
+                if not clips_data:
+                    measured_path = (
+                        Path(run.delivery.measured_path)
+                        if isinstance(run.delivery, Delivery)
+                        else (
+                            Path(render_res.path).with_suffix(".mp4.measured.json")
+                            if render_res is not None
+                            else Path("")
+                        )
+                    )
+                    duration_s, sha256 = _read_measured_summary(measured_path)
+                    if duration_s == 0.0 and render_res is not None:
+                        from hawedit.ingest import probe_duration_ms
 
+                        probed_ms = probe_duration_ms(Path(render_res.path))
+                        if probed_ms <= 0:
+                            raise RuntimeError(
+                                f"Rendered clip has non-positive probed duration: {render_res.path}"
+                            )
+                        duration_s = round(probed_ms / 1000.0, 2)
+                    clip_id = run.clip.clip_id if run.clip else f"{source_file.stem}-clip-01"
+                    headline = (
+                        run.clip.output.title_ckb
+                        if run.clip and run.clip.output and run.clip.output.title_ckb
+                        else f"«شۆرت لە {source_file.name}»"
+                    )
+                    virality_score = (
+                        float(run.clip.editorial.hook_score * 100.0)
+                        if run.clip and run.clip.editorial and run.clip.editorial.hook_score
+                        else None
+                    )
+                    clips_data.append(
+                        {
+                            "clip_id": clip_id,
+                            "duration_s": duration_s,
+                            "headline": headline,
+                            "video_url": f"/media/{clip_id}.mp4",
+                            "preview_url": f"/api/jobs/{job_id}/clips/{clip_id}/preview",
+                            "preview_verified": bool(sha256 and duration_s > 0),
+                            "poster_url": "",
+                            "virality_score": virality_score,
+                            "label": "١. شۆرتی پەسەندکراو",
+                            "sha256": sha256,
+                        }
+                    )
+
+            done_snap: tuple[str, str] | None = None
+            with self._lock:
+                if job_id not in self._jobs:
+                    return
+                if is_delivered or is_rendered or has_ep_clips:
                     self._jobs[job_id].clips = clips_data
                     self._jobs[job_id].headline = clips_data[0]["headline"]
                     self._jobs[job_id].status = "completed"
@@ -1097,9 +1213,12 @@ class JobManager:
                         "clips": self._jobs[job_id].clips,
                     },
                 )
-                self._save_job(self._jobs[job_id])
+                done_snap = self._snapshot_job_locked(self._jobs[job_id])
                 self._prune_completed_locked()
+            if done_snap is not None:
+                self._persist_job_snapshot(*done_snap)
         except Exception as exc:
+            err_snap: tuple[str, str] | None = None
             with self._lock:
                 if job_id in self._jobs:
                     self._jobs[job_id].status = "failed"
@@ -1114,8 +1233,10 @@ class JobManager:
                             "error": self._jobs[job_id].error,
                         },
                     )
-                    self._save_job(self._jobs[job_id])
+                    err_snap = self._snapshot_job_locked(self._jobs[job_id])
                     self._prune_completed_locked()
+            if err_snap is not None:
+                self._persist_job_snapshot(*err_snap)
 
     def _v8_asr_cache_dir(self) -> Path:
         return self._jobs_dir.parent / "v8-asr-cache"
@@ -1190,6 +1311,38 @@ class JobManager:
         cache_dir = self._v8_asr_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(cache_dir / f"{source_sha256}.json", json.dumps(payload, indent=2) + "\n")
+        self.prune_asr_cache()
+
+    def prune_asr_cache(self, *, max_entries: int = _MAX_ASR_CACHE_ENTRIES) -> int:
+        """Evict broken or oldest V8 ASR cache manifests beyond ``max_entries``."""
+        cache_dir = self._v8_asr_cache_dir()
+        if not cache_dir.is_dir():
+            return 0
+        removed = 0
+        valid_entries: list[tuple[float, Path]] = []
+        for entry in list(cache_dir.glob("*.json")):
+            if entry.is_symlink():
+                continue
+            try:
+                doc = json.loads(entry.read_text(encoding="utf-8"))
+                t_rel = doc.get("transcript_rel") if isinstance(doc, dict) else None
+                if not isinstance(t_rel, str) or not (self._jobs_dir / t_rel).is_file():
+                    entry.unlink(missing_ok=True)
+                    removed += 1
+                    continue
+                valid_entries.append((entry.stat().st_mtime, entry))
+            except (OSError, ValueError, UnicodeError):
+                entry.unlink(missing_ok=True)
+                removed += 1
+        if len(valid_entries) > max_entries:
+            valid_entries.sort(key=lambda item: item[0])
+            for _, stale in valid_entries[: len(valid_entries) - max_entries]:
+                try:
+                    stale.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    continue
+        return removed
 
     def _run_v8_episode_job(
         self,
@@ -1201,6 +1354,7 @@ class JobManager:
         """Execute a V8 Lean Director multi-reel episode compile job (D-392)."""
 
         def _record_stage(stage: str, state: str, progress: int, stage_index: int) -> None:
+            snap: tuple[str, str] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -1228,7 +1382,9 @@ class JobManager:
                         "progress_percent": progress,
                     },
                 )
-                self._save_job(self._jobs[job_id])
+                snap = self._snapshot_job_locked(self._jobs[job_id])
+            if snap is not None:
+                self._persist_job_snapshot(*snap)
 
         try:
             _record_stage("stage0_ingest", "completed", 15, 0)
@@ -1243,8 +1399,26 @@ class JobManager:
             ep_config = _build_v8_episode_config(v8_config_cls, opts)
 
             use_omni_asr = bool(opts.get("use_omni_asr", True))
-            source_sha256 = _sha256_file(source_file) if use_omni_asr else ""
-            cached_asr = self._load_cached_v8_asr(source_sha256) if source_sha256 else None
+            with self._lock:
+                integrity = self._source_integrity.get(job_id)
+            if integrity is not None:
+                expected_sha256, already_verified = integrity
+                if not already_verified:
+                    actual_sha256 = _sha256_file(source_file)
+                    if actual_sha256 != expected_sha256:
+                        raise RuntimeError(
+                            "Source bytes changed after upload; refusing to run V8 compile"
+                        )
+                    source_sha256 = actual_sha256
+                else:
+                    source_sha256 = expected_sha256
+            else:
+                source_sha256 = _sha256_file(source_file) if use_omni_asr else ""
+            cached_asr = (
+                self._load_cached_v8_asr(source_sha256)
+                if (use_omni_asr and source_sha256)
+                else None
+            )
             compile_kwargs: dict[str, Any] = {
                 "transcript_path": cached_asr[0] if cached_asr is not None else None,
                 "use_omni_asr": False if cached_asr is not None else use_omni_asr,
@@ -1445,6 +1619,7 @@ class JobManager:
 
             _record_stage("v8_episode_compile", "completed", 95, 6)
 
+            v8_done_snap: tuple[str, str] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -1472,9 +1647,12 @@ class JobManager:
                         "clips": self._jobs[job_id].clips,
                     },
                 )
-                self._save_job(self._jobs[job_id])
+                v8_done_snap = self._snapshot_job_locked(self._jobs[job_id])
                 self._prune_completed_locked()
+            if v8_done_snap is not None:
+                self._persist_job_snapshot(*v8_done_snap)
         except Exception as exc:
+            v8_err_snap: tuple[str, str] | None = None
             with self._lock:
                 if job_id in self._jobs:
                     self._jobs[job_id].status = "failed"
@@ -1489,8 +1667,10 @@ class JobManager:
                             "error": self._jobs[job_id].error,
                         },
                     )
-                    self._save_job(self._jobs[job_id])
+                    v8_err_snap = self._snapshot_job_locked(self._jobs[job_id])
                     self._prune_completed_locked()
+            if v8_err_snap is not None:
+                self._persist_job_snapshot(*v8_err_snap)
 
     def run_job_sync(self, job_id: str) -> None:
         """Run job stages synchronously for testing or direct CLI invocation."""
@@ -1667,7 +1847,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 engine = _extract_repurpose_engine(payload)
                 if engine == "v8":
                     source_id, client_token, v8_opts = _parse_v8_repurpose_payload(payload)
-                    source_path = _upload_store().source(source_id)
+                    store = _upload_store()
+                    if "source" in getattr(store, "__dict__", {}):
+                        source_path = store.source(source_id)
+                        source_sha256: str | None = None
+                        hash_verified = False
+                    else:
+                        source_path, source_sha256, hash_verified = store.source_for_job(source_id)
                     if protected_studio_enabled():
                         self._json_reply(
                             503,
@@ -1681,26 +1867,19 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                             },
                         )
                         return
-                    if JOB_MANAGER.active_queue_depth(client_token=client_token) >= (
-                        _MAX_ACTIVE_HTTP_JOBS
-                    ):
-                        self._json_reply(
-                            409,
-                            {
-                                "code": "studio_busy",
-                                "error": (
-                                    "Studio already has active or queued renders; wait for "
-                                    "them to finish before starting another."
-                                ),
-                            },
+                    try:
+                        job = JOB_MANAGER.submit_job(
+                            str(source_path),
+                            client_token=client_token,
+                            options={**v8_opts, "episode_source_id": source_id},
+                            desktop_mode=True,
+                            max_active=_MAX_ACTIVE_HTTP_JOBS,
+                            source_sha256=source_sha256,
+                            source_hash_verified=hash_verified,
                         )
+                    except JobQueueFullError as exc:
+                        self._json_reply(409, {"code": "studio_busy", "error": str(exc)})
                         return
-                    job = JOB_MANAGER.submit_job(
-                        str(source_path),
-                        client_token=client_token,
-                        options={**v8_opts, "episode_source_id": source_id},
-                        desktop_mode=True,
-                    )
                     self._json_reply(
                         202,
                         {
@@ -1733,26 +1912,17 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                         },
                     )
                     return
-                if JOB_MANAGER.active_queue_depth(client_token=request.client_token) >= (
-                    _MAX_ACTIVE_HTTP_JOBS
-                ):
-                    self._json_reply(
-                        409,
-                        {
-                            "code": "studio_busy",
-                            "error": (
-                                "Studio already has active or queued renders; wait for "
-                                "them to finish before starting another."
-                            ),
-                        },
+                try:
+                    job = JOB_MANAGER.submit_job(
+                        str(source_path),
+                        client_token=request.client_token,
+                        options=dict(request.options),
+                        desktop_mode=True,
+                        max_active=_MAX_ACTIVE_HTTP_JOBS,
                     )
+                except JobQueueFullError as exc:
+                    self._json_reply(409, {"code": "studio_busy", "error": str(exc)})
                     return
-                job = JOB_MANAGER.submit_job(
-                    str(source_path),
-                    client_token=request.client_token,
-                    options=dict(request.options),
-                    desktop_mode=True,
-                )
                 self._json_reply(
                     202,
                     {
@@ -1841,6 +2011,70 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         v8_ep = doc.get("v8_episode")
         return dict(v8_ep) if isinstance(v8_ep, dict) else None
 
+    def _send_security_headers(self, *, csp: str | None = None) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if csp:
+            self.send_header("Content-Security-Policy", csp)
+
+    def _stream_opened_range(
+        self,
+        stream: IO[bytes],
+        size: int,
+        *,
+        etag: str,
+        content_type: str,
+        as_preview: bool = False,
+        download_name: str | None = None,
+    ) -> None:
+        range_header = self.headers.get("Range")
+        if self.command == "HEAD" or len(self.headers.get_all("Range", [])) != 1:
+            range_header = None
+        validators = self.headers.get_all("If-Range", [])
+        if validators and (len(validators) != 1 or validators[0] != etag):
+            range_header = None
+        try:
+            selected = byte_range(range_header, size)
+        except UnsatisfiableRange:
+            self.send_response(416)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            if as_preview:
+                self.send_header("X-HawEdit-Artifact-State", "private-preview")
+            self.end_headers()
+            return
+        start, end = selected if selected is not None else (0, size - 1)
+        self.send_response(206 if selected is not None else 200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "no-store")
+        self._send_security_headers()
+        if as_preview:
+            self.send_header("X-HawEdit-Artifact-State", "private-preview")
+        if download_name:
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+        if selected is not None:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        if self.command != "HEAD":
+            if isinstance(self.connection, socket.socket):
+                self.connection.settimeout(60)
+            stream.seek(start)
+            remaining = end - start + 1
+            while remaining:
+                chunk = stream.read(min(65536, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
     def _stream_safe_v8_artifact(
         self,
         job_id: str,
@@ -1886,55 +2120,14 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                         _V8_ETAG_CACHE.move_to_end(cache_key)
                         while len(_V8_ETAG_CACHE) > _V8_ETAG_CACHE_MAX:
                             _V8_ETAG_CACHE.popitem(last=False)
-                etag = cached_etag
-
-                range_header = self.headers.get("Range")
-                if self.command == "HEAD" or len(self.headers.get_all("Range", [])) != 1:
-                    range_header = None
-                validators = self.headers.get_all("If-Range", [])
-                if validators and (len(validators) != 1 or validators[0] != etag):
-                    range_header = None
-                try:
-                    selected = byte_range(range_header, size)
-                except UnsatisfiableRange:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{size}")
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-store")
-                    if as_preview:
-                        self.send_header("X-HawEdit-Artifact-State", "private-preview")
-                    self.end_headers()
-                    return
-                start, end = selected if selected is not None else (0, size - 1)
-                self.send_response(206 if selected is not None else 200)
-                self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(end - start + 1))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                if as_preview:
-                    self.send_header("X-HawEdit-Artifact-State", "private-preview")
-                if download_name:
-                    self.send_header(
-                        "Content-Disposition", f'attachment; filename="{download_name}"'
-                    )
-                if selected is not None:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-                self.end_headers()
-                if self.command != "HEAD":
-                    if isinstance(self.connection, socket.socket):
-                        self.connection.settimeout(60)
-                    stream.seek(start)
-                    remaining = end - start + 1
-                    while remaining:
-                        chunk = stream.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
+                self._stream_opened_range(
+                    stream,
+                    size,
+                    etag=cached_etag,
+                    content_type=content_type,
+                    as_preview=as_preview,
+                    download_name=download_name,
+                )
         except (ConnectionResetError, BrokenPipeError, TimeoutError):
             return
         except ArtifactError as exc:
@@ -1957,7 +2150,8 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("ETag", f'"{etag_hex}"')
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
+        csp = _ARTIFACT_HTML_CSP if content_type.startswith("text/html") else None
+        self._send_security_headers(csp=csp)
         if download_name:
             self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
         self.end_headers()
@@ -2102,46 +2296,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             return
         try:
             with open_preview(JOB_MANAGER._jobs_dir, job_id, clip_id) as preview:
-                etag = f'"{preview.sha256}"'
-                range_header = self.headers.get("Range")
-                if self.command == "HEAD" or len(self.headers.get_all("Range", [])) != 1:
-                    range_header = None
-                validators = self.headers.get_all("If-Range", [])
-                if validators and (len(validators) != 1 or validators[0] != etag):
-                    range_header = None
-                try:
-                    selected = byte_range(range_header, preview.size)
-                except UnsatisfiableRange:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{preview.size}")
-                    self.send_header("Content-Length", "0")
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-HawEdit-Artifact-State", "private-preview")
-                    self.end_headers()
-                    return
-                start, end = selected if selected is not None else (0, preview.size - 1)
-                self.send_response(206 if selected is not None else 200)
-                self.send_header("Content-Type", "video/mp4")
-                self.send_header("Content-Length", str(end - start + 1))
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("ETag", etag)
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("X-HawEdit-Artifact-State", "private-preview")
-                if selected is not None:
-                    self.send_header("Content-Range", f"bytes {start}-{end}/{preview.size}")
-                self.end_headers()
-                if self.command != "HEAD":
-                    if isinstance(self.connection, socket.socket):
-                        self.connection.settimeout(60)
-                    preview.stream.seek(start)
-                    remaining = end - start + 1
-                    while remaining:
-                        chunk = preview.stream.read(min(65536, remaining))
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
+                self._stream_opened_range(
+                    preview.stream,
+                    preview.size,
+                    etag=f'"{preview.sha256}"',
+                    content_type="video/mp4",
+                    as_preview=True,
+                )
         except (ConnectionResetError, BrokenPipeError, TimeoutError):
             return
         except ArtifactError as exc:
@@ -2254,7 +2415,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
+            self._send_security_headers(csp=_STUDIO_HTML_CSP)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(data)
@@ -2440,8 +2601,10 @@ def run_web_server(
             uploads.path,
             max_bytes=int(os.environ.get("HAWEDIT_UPLOAD_MAX_BYTES", str(DEFAULT_MAX_BYTES))),
         )
+        UPLOAD_STORE.prune_expired_tickets()
         if JOB_MANAGER._jobs_dir == ROOT / "work" / "jobs":
             JOB_MANAGER = JobManager(private_root.child("jobs", create=True).path)
+            JOB_MANAGER.prune_asr_cache()
     use_utf8_streams()
     server_address = (host, port)
     with ThreadingTCPServer(server_address, HawEditWebHandler) as httpd:
