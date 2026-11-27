@@ -2382,7 +2382,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         save('options', options());
         message(
           'proPresetHint',
-          'شێوازی پڕۆ V11 چالاک کرا؛ بزوێنەری HyperFrames و مۆسیقای پۆدکاست و پێشەکی ئامادەن.',
+          'شێوازی پڕۆ V13 چالاک کرا؛ بزوێنەری HyperFrames و مۆسیقای پۆدکاست و پێشەکی ئامادەن.',
         );
         controls();
       });

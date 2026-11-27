@@ -108,6 +108,8 @@ _CAPTION_NON_TRAILING: Final[frozenset[str]] = KURDISH_PROCLITICS | frozenset(
         "نەک",
         "بەڵام",
         "بێ",
+        "یا",
+        "یان",
     }
 )
 
