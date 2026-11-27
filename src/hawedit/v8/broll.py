@@ -757,6 +757,23 @@ def search_local_broll(broll_dir: Path, query_en: str) -> BRollAsset | None:
     )
 
 
+_WIKIMEDIA_ALLOWED_HOSTS: Final[tuple[str, ...]] = ("upload.wikimedia.org", "commons.wikimedia.org")
+_PEXELS_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pexels.com", "pexels.com")
+
+
+def _is_allowed_https_url(
+    url: str, *, exact: tuple[str, ...] = (), suffixes: tuple[str, ...] = ()
+) -> bool:
+    """Refuse non-HTTPS or unexpected hosts in API-returned media download URLs (SSRF guard)."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    if host in exact:
+        return True
+    return any(host == s.lstrip(".") or (s.startswith(".") and host.endswith(s)) for s in suffixes)
+
+
 def _cache_key(provider: str, query_en: str, layout: str) -> str:
     norm = " ".join(_TOKEN_RE.findall(query_en.lower()))
     return hashlib.sha256(f"{provider}|{layout}|{norm}".encode()).hexdigest()[:16]
@@ -851,7 +868,7 @@ def _search_wikimedia_candidates(
         ):
             continue
         img_url = str(info.get("thumburl") or info.get("url") or "").strip()
-        if not img_url.startswith("https://"):
+        if not _is_allowed_https_url(img_url, exact=_WIKIMEDIA_ALLOWED_HOSTS):
             continue
         img_status, img_bytes = tx(img_url, None, {})
         if img_status != 200 or len(img_bytes) < 4096:
@@ -946,7 +963,7 @@ def search_pexels_broll(
         if not hd:
             continue
         link = str(hd[0].get("link", "")).strip()
-        if not link.startswith("https://"):
+        if not _is_allowed_https_url(link, suffixes=_PEXELS_ALLOWED_HOST_SUFFIXES):
             continue
         v_status, v_bytes = tx(link, None, {})
         if v_status != 200 or len(v_bytes) < 16_384:

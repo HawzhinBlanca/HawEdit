@@ -188,6 +188,7 @@ class UploadStore:
         self.reservation_seconds = reservation_seconds
         self._lock = threading.Lock()
         self._active: set[str] = set()
+        self._last_prune_monotonic: float = 0.0
         self._terminal_ticket_cache: OrderedDict[str, tuple[int, int, int, int, int]] = (
             OrderedDict()
         )
@@ -356,6 +357,9 @@ class UploadStore:
         suffix = _filename_suffix(filename)
         if type(size) is not int or not 0 < size <= self.max_bytes:
             raise UploadError(f"Declared size must be between 1 and {self.max_bytes} bytes")
+        if time.monotonic() - self._last_prune_monotonic >= 3600.0:
+            self._last_prune_monotonic = time.monotonic()
+            self.prune_expired_tickets()
         with self._lock:
             if size + self._reserved() + self.reserve_bytes > shutil.disk_usage(self.root).free:
                 raise UploadError("Insufficient free storage space for this upload")
@@ -392,6 +396,7 @@ class UploadStore:
         target = self.root / "sources" / upload_id
         stage: PrivateDirectory | None = None
         owned: dict[str, tuple[int, int, int]] = {}
+        published = False
         try:
             self._verify()
             stage = self._containers["incoming"].child(upload_id, create=True, exclusive=True)
@@ -443,17 +448,19 @@ class UploadStore:
             stage.verify()
             self._verify()
             rename_directory_noreplace(staging, target)
+            published = True
             self._containers["sources"].sync()
             self._verify()
             with self._lock:
                 self._write(record)
             return self.describe(upload_id)
         except BaseException:
-            with self._lock:
-                record["state"] = "failed"
-                self._write(record)
+            if not published:
+                with self._lock:
+                    record["state"] = "failed"
+                    self._write(record)
             # A moved/published/lost namespace is not permission to clean a replacement.
-            if stage is not None:
+            if stage is not None and not published:
                 try:
                     self._verify()
                     stage.verify()

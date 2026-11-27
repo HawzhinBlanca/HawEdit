@@ -119,6 +119,9 @@ _V8_ETAG_CACHE: OrderedDict[tuple[int, int, int, int], str] = OrderedDict()
 _MAX_IN_MEMORY_COMPLETED_JOBS: Final[int] = 100
 _MAX_ACTIVE_HTTP_JOBS: Final[int] = 2
 _MAX_ASR_CACHE_ENTRIES: Final[int] = 128
+_MAX_JOB_EVENTS: Final[int] = 256
+_MAX_SSE_STREAMS: Final[int] = 16
+_SSE_STREAM_SLOTS = threading.BoundedSemaphore(_MAX_SSE_STREAMS)
 _SSE_KEEPALIVE_INTERVAL_S: Final[float] = 15.0
 _STUDIO_HTML_CSP: Final[str] = (
     "default-src 'self'; script-src 'self' 'unsafe-inline'; "
@@ -606,10 +609,11 @@ class JobManager:
         self._save_locks_guard = threading.Lock()
         self._save_locks: dict[str, threading.Lock] = {}
         self._jobs: dict[str, JobInfo] = {}
-        self._live_jobs: set[str] = set()
+        self._live_jobs: dict[str, None] = {}
         self._desktop_jobs: set[str] = set()
         self._source_integrity: dict[str, tuple[str, bool]] = {}
         self._events: dict[str, list[dict[str, Any]]] = {}
+        self._event_seq: dict[str, int] = {}
         self._stages: dict[str, list[dict[str, str]]] = {}
         self._jobs_dir = jobs_dir or (ROOT / "work" / "jobs")
         if create_dir:
@@ -668,17 +672,22 @@ class JobManager:
         evict_count = len(completed_ids) - _MAX_IN_MEMORY_COMPLETED_JOBS
         for stale_id in completed_ids[:evict_count]:
             self._jobs.pop(stale_id, None)
-            self._live_jobs.discard(stale_id)
+            self._live_jobs.pop(stale_id, None)
             self._desktop_jobs.discard(stale_id)
             self._source_integrity.pop(stale_id, None)
             self._events.pop(stale_id, None)
+            self._event_seq.pop(stale_id, None)
             self._stages.pop(stale_id, None)
             with self._save_locks_guard:
                 self._save_locks.pop(stale_id, None)
 
     def _append_event_locked(self, job_id: str, event_name: str, data: dict[str, Any]) -> None:
         bucket = self._events.setdefault(job_id, [])
-        bucket.append({"seq": len(bucket) + 1, "event": event_name, "data": data})
+        seq = self._event_seq.get(job_id, 0) + 1
+        self._event_seq[job_id] = seq
+        bucket.append({"seq": seq, "event": event_name, "data": data})
+        if len(bucket) > _MAX_JOB_EVENTS:
+            del bucket[: len(bucket) - _MAX_JOB_EVENTS]
         self._cond.notify_all()
 
     def is_live_job(self, job_id: str) -> bool:
@@ -714,45 +723,56 @@ class JobManager:
 
     def active_job(self) -> dict[str, Any] | None:
         with self._lock:
-            for job_id in reversed(list(self._live_jobs)):
-                job = self._jobs.get(job_id)
-                if job is not None and job.status in {"queued", "running"}:
-                    return {
-                        "job_id": job.job_id,
-                        "status": job.status,
-                        "stage": job.stage,
-                        "progress_percent": job.progress_percent,
-                    }
-            return None
+            live = [
+                self._jobs[jid]
+                for jid in self._live_jobs
+                if jid in self._jobs and self._jobs[jid].status in {"queued", "running"}
+            ]
+            if not live:
+                return None
+            newest = max(live, key=lambda j: (j.updated_at, j.created_at))
+            return {
+                "job_id": newest.job_id,
+                "status": newest.status,
+                "stage": newest.stage,
+                "progress_percent": newest.progress_percent,
+            }
 
     def latest_completed_reel(self) -> dict[str, Any] | None:
         with self._lock:
-            for job_id in reversed(list(self._live_jobs)):
-                job = self._jobs.get(job_id)
-                if job is not None and job.status == "completed" and job.clips:
-                    clip = job.clips[0]
-                    return {
-                        "job_id": job.job_id,
-                        "clip_id": clip.get("clip_id"),
-                        "preview_url": clip.get("preview_url"),
-                        "headline": clip.get("headline"),
-                    }
-            return None
+            completed = [
+                self._jobs[jid]
+                for jid in self._live_jobs
+                if jid in self._jobs
+                and self._jobs[jid].status == "completed"
+                and self._jobs[jid].clips
+            ]
+            if not completed:
+                return None
+            newest = max(completed, key=lambda j: (j.updated_at, j.created_at))
+            clip = newest.clips[0]
+            return {
+                "job_id": newest.job_id,
+                "clip_id": clip.get("clip_id"),
+                "preview_url": clip.get("preview_url"),
+                "headline": clip.get("headline"),
+            }
 
     def read_events_since(
         self, job_id: str, after_seq: int, *, timeout: float = 1.0
     ) -> tuple[list[dict[str, Any]], bool]:
         """Return (new_events, is_terminal) waiting up to timeout while job is active."""
         with self._cond:
-            bucket = self._events.get(job_id, [])
+            bucket = self._events.get(job_id)
+            cur_seq = max(self._event_seq.get(job_id, 0), int(bucket[-1]["seq"]) if bucket else 0)
             job = self._jobs.get(job_id)
-            if len(bucket) <= after_seq and (
-                job is not None and job.status in {"queued", "running"}
-            ):
+            if cur_seq <= after_seq and (job is not None and job.status in {"queued", "running"}):
                 self._cond.wait(timeout=timeout)
-                bucket = self._events.get(job_id, [])
                 job = self._jobs.get(job_id)
-            events = [dict(item) for item in bucket[after_seq:]]
+                bucket = self._events.get(job_id)
+            events = (
+                [dict(item) for item in bucket if int(item["seq"]) > after_seq] if bucket else []
+            )
             terminal = job is None or job.status not in {"queued", "running"}
             return events, terminal
 
@@ -861,7 +881,7 @@ class JobManager:
                 options=options or {},
             )
             self._jobs[job_id] = job
-            self._live_jobs.add(job_id)
+            self._live_jobs[job_id] = None
             if desktop_mode:
                 self._desktop_jobs.add(job_id)
             if source_sha256:
@@ -2524,47 +2544,53 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 self._json_reply(exc.status, {"error": str(exc), "code": exc.code})
                 return
 
-        self.close_connection = True
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        if self.command == "HEAD":
+        if not _SSE_STREAM_SLOTS.acquire(blocking=False):
+            self._json_reply(429, {"error": "Too many active event streams; close idle tabs"})
             return
-
         try:
-            if not is_live and hist is not None:
-                frame = (
-                    f"id: 1\nevent: {hist['status']}\n"
-                    f"data: {json.dumps(hist, ensure_ascii=False)}\n\n"
-                ).encode()
-                self.wfile.write(frame)
-                self.wfile.flush()
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "HEAD":
                 return
 
-            cursor = 0
-            last_write = time.monotonic()
-            while True:
-                events, terminal = JOB_MANAGER.read_events_since(job_id, cursor, timeout=1.0)
-                for item in events:
+            try:
+                if not is_live and hist is not None:
                     frame = (
-                        f"id: {item['seq']}\nevent: {item['event']}\n"
-                        f"data: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+                        f"id: 1\nevent: {hist['status']}\n"
+                        f"data: {json.dumps(hist, ensure_ascii=False)}\n\n"
                     ).encode()
                     self.wfile.write(frame)
                     self.wfile.flush()
-                    cursor = int(item["seq"])
-                    last_write = time.monotonic()
-                if terminal:
-                    break
-                if not events and (time.monotonic() - last_write) >= _SSE_KEEPALIVE_INTERVAL_S:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-                    last_write = time.monotonic()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
-            return
+                    return
+
+                cursor = 0
+                last_write = time.monotonic()
+                while True:
+                    events, terminal = JOB_MANAGER.read_events_since(job_id, cursor, timeout=1.0)
+                    for item in events:
+                        frame = (
+                            f"id: {item['seq']}\nevent: {item['event']}\n"
+                            f"data: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+                        ).encode()
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                        cursor = int(item["seq"])
+                        last_write = time.monotonic()
+                    if terminal:
+                        break
+                    if not events and (time.monotonic() - last_write) >= _SSE_KEEPALIVE_INTERVAL_S:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        last_write = time.monotonic()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                return
+        finally:
+            _SSE_STREAM_SLOTS.release()
 
 
 class ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):

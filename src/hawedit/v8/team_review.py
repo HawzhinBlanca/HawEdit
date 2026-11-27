@@ -31,6 +31,11 @@ from hawedit.v8.blind_review import _CRITERIA
 _MAX_REVIEW_MEDIA_BYTES = 512 * 1024 * 1024
 _MAX_REVIEW_TEXT_BYTES = 2 * 1024 * 1024
 _TLS_HANDSHAKE_TIMEOUT_S = 15.0
+_REVIEW_HTML_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; media-src 'self'; connect-src 'self'; "
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+)
 
 
 def _read_bounded_zip_member(archive: zipfile.ZipFile, name: str, max_bytes: int) -> bytes:
@@ -309,6 +314,9 @@ def review_handler(
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            if mime.startswith("text/html"):
+                self.send_header("Content-Security-Policy", _REVIEW_HTML_CSP)
             self.end_headers()
             if self.command != "HEAD":
                 self.wfile.write(body)
@@ -365,6 +373,7 @@ def review_handler(
                 self.send_response(206 if span else 200)
                 self.send_header("Content-Type", "application/zip" if is_pack else "video/mp4")
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(end - start + 1))
                 if span:
@@ -376,20 +385,26 @@ def review_handler(
                 self.end_headers()
                 if self.command == "HEAD":
                     return
+                if isinstance(self.connection, socket.socket):
+                    self.connection.settimeout(60)
                 stream.seek(start)
                 remaining = end - start + 1
-                while remaining:
-                    chunk = stream.read(min(remaining, 1024 * 1024))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+                try:
+                    while remaining:
+                        chunk = stream.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                    return
 
         def do_POST(self) -> None:
             member = self.identity()
             if member is None:
                 return
-            kind, _, key = self.path.rpartition("/")
+            route = self.path.split("?", 1)[0]
+            kind, _, key = route.rpartition("/")
             if kind != "/ballot" or key not in clips:
                 self.reply(404, b"Unknown candidate")
                 return

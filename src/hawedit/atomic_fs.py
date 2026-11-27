@@ -13,6 +13,8 @@ import errno
 import hashlib
 import os
 import stat
+import time
+import uuid
 from pathlib import Path
 
 __all__ = [
@@ -113,10 +115,20 @@ def write_text_atomic(path: Path, text: str) -> None:
     shaped, while `proposals.py`'s revision records and `durable_workflow.py`'s `report.json`
     are single files. Two different primitives, and this module already owns the other. D-A26.
     """
-    staging = path.with_name(f".{path.name}.tmp")
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        staging.write_text(text, encoding="utf-8")
-        staging.replace(path)
+        with staging.open("w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(8):
+            try:
+                staging.replace(path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
     except OSError:
         # Otherwise a failed write leaves a dotfile that looks exactly like the partial state
         # this function exists to prevent.
