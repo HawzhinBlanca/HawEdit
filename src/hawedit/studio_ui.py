@@ -387,6 +387,35 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         border: 1px solid var(--border);
         background: var(--bg);
       }
+      .preset-preview {
+        display: grid;
+        gap: 10px;
+        padding: 12px 14px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+      }
+      .preset-preview-bar {
+        block-size: 4px;
+        inline-size: 46%;
+        border-radius: 999px;
+        background: var(--gold);
+      }
+      .preset-preview-line {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        align-items: center;
+        gap: 8px;
+        font-size: 18px;
+        font-weight: 700;
+        color: var(--text);
+      }
+      .preset-preview-pill {
+        padding: 2px 10px;
+        border-radius: 8px;
+        font-weight: 800;
+      }
       .stage-row {
         display: flex;
         justify-content: space-between;
@@ -714,11 +743,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <fieldset id="v8Controls" class="v8-panel stack">
           <div class="pro-preset-bar">
             <button id="applyProBtn" type="button" class="pro-btn">
-              <span>شێوازی پڕۆ V11</span>
-              <span class="pro-tag" dir="ltr">HyperFrames · Rhodes · Cold-Open</span>
+              <span>شێوازی پڕۆ V13</span>
+              <span class="pro-tag" dir="ltr">HyperFrames V13 · Rhodes · Cold-Open</span>
             </button>
             <p id="proPresetHint" role="status" aria-live="polite" class="muted">
-              یەک کرتە بۆ چالاککردنی ڕێکخستنی تەواوی ئاژانسی V11.
+              یەک کرتە بۆ چالاککردنی ڕێکخستنی تەواوی ئاژانسی V13.
             </p>
           </div>
           <div class="field">
@@ -729,6 +758,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               role="group"
               aria-label="Client Style Presets"
             ></div>
+            <div id="presetPreviewBox" class="preset-preview" aria-live="polite" hidden>
+              <div id="presetPreviewBar" class="preset-preview-bar"></div>
+              <div class="preset-preview-line" dir="rtl" lang="ckb">
+                <span id="presetPreviewActive" class="preset-preview-pill">قبووڵی</span>
+                <span>نەکەین</span>
+                <span id="presetPreviewPower" class="preset-preview-pill">کارەساتە</span>
+              </div>
+            </div>
             <p id="presetStatus" class="muted">بارکردنی شێوازەکان…</p>
           </div>
           <div class="stack">
@@ -2189,6 +2226,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           });
           grid.append(btn);
         }
+        renderPresetPreview();
+      }
+      function renderPresetPreview() {
+        const box = $('presetPreviewBox');
+        const active = state.presets.find((p) => p && p.name === state.stylePreset);
+        if (!active) {
+          box.hidden = true;
+          return;
+        }
+        const customHex = $('optBrandAccent').value.trim();
+        const hexOk = /^#[0-9A-Fa-f]{6}$/.test(customHex);
+        const pillBg = hexOk ? customHex : active.active_pill_hex || '#FFD700';
+        const pillFg = active.active_text_hex || '#0B0B0F';
+        const powerBg = active.power_pill_hex || '#B8FF2E';
+        const powerFg = active.power_text_hex || '#0B0B0F';
+        const barBg = hexOk ? customHex : active.progress_bar_hex || pillBg;
+        $('presetPreviewBar').style.background = barBg;
+        const aEl = $('presetPreviewActive');
+        aEl.style.background = pillBg;
+        aEl.style.color = pillFg;
+        const pEl = $('presetPreviewPower');
+        pEl.style.background = powerBg;
+        pEl.style.color = powerFg;
+        box.hidden = false;
       }
       async function loadPresets() {
         const epoch = ++state.presetsEpoch;
@@ -2461,6 +2522,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           await importYouTube(pendingUrl, true);
         }
       }
+      $('optBrandAccent').addEventListener('input', renderPresetPreview);
       initialize();
     </script>
   </body>

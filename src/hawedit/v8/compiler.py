@@ -58,6 +58,7 @@ from hawedit.v8.asd import (
 )
 from hawedit.v8.broll import (
     DEFAULT_BROLL_CACHE_DIR,
+    extract_kurdish_insight_callouts,
     extract_kurdish_stat_interrupts,
     resolve_visual_cues_to_broll,
 )
@@ -790,6 +791,7 @@ class DefaultV8SubtitleRenderer:
         self._style_preset = style_preset
         self._speaker_bio = speaker_bio
         self._end_card = end_card
+        self._hyperframes_end_card = end_card
         self._progress_bar = progress_bar
 
     def protect_outro_faces(
@@ -801,28 +803,34 @@ class DefaultV8SubtitleRenderer:
         split_windows: Sequence[tuple[int, int]],
     ) -> None:
         """Leave a crowded or untracked outro clear; delivery includes the CTA in post.txt."""
-        if self._end_card is None:
+        if self._end_card is None and self._hyperframes_end_card is None:
             return
         start = max(0, duration_ms - END_CARD_DURATION_MS)
         covered = start
         cw, ch = vertical_crop_size(source_width, source_height, self._width, self._height)
+        hf_header_clear = True
         for crop in crops:
             if crop.end_ms <= start or crop.start_ms >= duration_ms:
                 continue
             if crop.start_ms > covered or crop.face_height_px <= 0:
                 self._end_card = None
+                self._hyperframes_end_card = None
                 return
             _, height, top = vertical_framing(
                 source_height, cw, ch, crop.face_center_y_px, crop.face_height_px
             )
             face_top = (crop.face_center_y_px - crop.face_height_px / 2 - top) / height
             face_bottom = (crop.face_center_y_px + crop.face_height_px / 2 - top) / height
+            if face_top < 0.14:
+                hf_header_clear = False
             if face_top < 0.72 and face_bottom > 0.13:
                 self._end_card = None
-                return
             covered = max(covered, crop.end_ms)
         if covered < duration_ms or any(s < duration_ms and e > start for s, e in split_windows):
             self._end_card = None
+            self._hyperframes_end_card = None
+        elif not hf_header_clear:
+            self._hyperframes_end_card = None
 
     def set_hook_y_top_px(self, hook_y_top_px: float) -> None:
         self._hook_y_top_px = hook_y_top_px
@@ -909,7 +917,7 @@ class DefaultV8SubtitleRenderer:
                     visual_interrupts=vis_interrupts,
                     style_preset=self._style_preset,
                     speaker_bio=self._speaker_bio,
-                    end_card=self._end_card,
+                    end_card=self._hyperframes_end_card,
                     cold_open_end_ms=getattr(self, "_cold_open_end_ms", None),
                     progress_bar=self._progress_bar,
                 )
@@ -2740,6 +2748,30 @@ def compile_v8_clip(
                 else:
                     routed_stats.append(svi)
             auto_stat_interrupts = tuple(routed_stats)
+            if (
+                active_cfg.sub_engine == "hyperframes"
+                and effective_duration_ms >= 22_000
+                and len(script.visual_interrupts)
+                + len(cue_stat_interrupts)
+                + len(auto_stat_interrupts)
+                < 2
+            ):
+                raw_insights = extract_kurdish_insight_callouts(
+                    effective_words,
+                    duration_ms=effective_duration_ms,
+                    existing_interrupts=(
+                        *script.visual_interrupts,
+                        *cue_stat_interrupts,
+                        *auto_stat_interrupts,
+                    ),
+                    occupied_broll_ms=tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
+                    ),
+                    max_cards=1,
+                    min_spacing_ms=9_500,
+                )
+                if raw_insights:
+                    auto_stat_interrupts = (*auto_stat_interrupts, *raw_insights)
 
         all_extra_stats = tuple(
             sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms)

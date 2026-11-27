@@ -95,6 +95,21 @@ POWER_PILL_HEX: Final = "#B8FF2E"
 ACTIVE_DARK_TEXT_HEX: Final = "#0B0B0F"
 INACTIVE_TEXT_HEX: Final = "#FFFFFF"
 KURDISH_PROCLITICS: Final[frozenset[str]] = frozenset({"و", "لە", "بە", "بۆ", "کە", "ئەم", "ئەو"})
+_CAPTION_NON_TRAILING: Final[frozenset[str]] = KURDISH_PROCLITICS | frozenset(
+    {
+        "وەکو",
+        "لەسەر",
+        "بەسەر",
+        "لەناو",
+        "لەگەڵ",
+        "بەتایبەتی",
+        "چونکە",
+        "ئەگەر",
+        "نەک",
+        "بەڵام",
+        "بێ",
+    }
+)
 
 _EDGE_PUNCT_RE: Final = re.compile(
     r"^[«»\"'“”‘’()\[\]{}،,.;:!؟?…\-–—\s]+|[«»\"'“”‘’()\[\]{}،,.;:!؟?…\-–—\s]+$"
@@ -180,12 +195,33 @@ def chunk_viral_kurdish_words(
     if not words:
         return ()
 
+    def _crosses_break(end_ms: int, start_ms: int) -> bool:
+        return any(end_ms <= br + 40 and start_ms >= br - 40 for br in hard_breaks_ms)
+
     items: list[ViralCaptionWord] = []
     for idx, w in enumerate(words):
         raw = w.w.strip()
         is_pw = idx in power_word_indices
         parts = raw.split()
         if len(parts) <= 1:
+            # Fuse bare ASR ezafe 'ی' onto the preceding token (e.g. '20' + 'ی' -> '20ی').
+            if (
+                raw == "ی"
+                and items
+                and not _ends_sentence(items[-1].text)
+                and not _crosses_break(items[-1].end_ms, w.start_ms)
+                and (w.start_ms - items[-1].end_ms) <= 180
+                and len(items[-1].text) <= 12
+            ):
+                prev = items[-1]
+                items[-1] = ViralCaptionWord(
+                    prev.index,
+                    f"{prev.text}ی",
+                    prev.start_ms,
+                    max(prev.end_ms, w.end_ms),
+                    prev.is_power_word or is_pw,
+                )
+                continue
             items.append(ViralCaptionWord(idx, raw, w.start_ms, w.end_ms, is_pw))
             continue
         # Expand space-separated multi-word ASR repairs (e.g. 'جوابت ئەیاتەوە') proportionally
@@ -207,9 +243,6 @@ def chunk_viral_kurdish_words(
 
     def is_solo(pos: int) -> bool:
         return items[pos].is_power_word or len(_clean(items[pos].text)) >= long_word_chars
-
-    def _crosses_break(end_ms: int, start_ms: int) -> bool:
-        return any(end_ms <= br + 40 and start_ms >= br - 40 for br in hard_breaks_ms)
 
     def can_pair(a: int, b: int) -> bool:
         return (
@@ -233,11 +266,17 @@ def chunk_viral_kurdish_words(
                 and len(f"{items[i].text} {items[i + 1].text} {items[i + 2].text}")
                 <= max_short_3_chars
             )
-            if _clean(items[i + 1].text) in KURDISH_PROCLITICS:
+            if _clean(items[i + 1].text) in _CAPTION_NON_TRAILING:
+                has_next_after_2 = (
+                    i + 2 < n
+                    and not _ends_sentence(items[i + 1].text)
+                    and not _crosses_break(items[i + 1].end_ms, items[i + 2].start_ms)
+                    and (items[i + 2].start_ms - items[i + 1].end_ms) <= pause_split_ms
+                )
                 if can_third:
                     group = (items[i], items[i + 1], items[i + 2])
-                elif can_pair(i + 1, i + 2):
-                    group = (items[i],)  # avoid dangling proclitic at chunk end
+                elif has_next_after_2:
+                    group = (items[i],)  # avoid dangling proclitic/connector at chunk end
                 else:
                     group = (items[i], items[i + 1])
             elif can_third:
@@ -247,8 +286,14 @@ def chunk_viral_kurdish_words(
                     or is_solo(i + 3)
                     or (items[i + 3].start_ms - items[i + 2].end_ms) > pause_split_ms
                 )
-                dangles = _clean(items[i + 2].text) in KURDISH_PROCLITICS and can_pair(i + 2, i + 3)
-                leads_proc = _clean(items[i].text) in KURDISH_PROCLITICS and (
+                has_next_after_3 = (
+                    i + 3 < n
+                    and not _ends_sentence(items[i + 2].text)
+                    and not _crosses_break(items[i + 2].end_ms, items[i + 3].start_ms)
+                    and (items[i + 3].start_ms - items[i + 2].end_ms) <= pause_split_ms
+                )
+                dangles = _clean(items[i + 2].text) in _CAPTION_NON_TRAILING and has_next_after_3
+                leads_proc = _clean(items[i].text) in _CAPTION_NON_TRAILING and (
                     ends_clause or can_pair(i + 3, i + 4)
                 )
                 group = (
@@ -283,20 +328,34 @@ def pace_viral_captions(
     )
     target_ms = 650
     merged: list[ViralCaptionChunk] = []
-    for chunk in groups:
+    for g_idx, chunk in enumerate(groups):
         if merged:
             prior = merged[-1]
             combined = prior.words + chunk.words
             crosses_hard = any(
                 prior.end_ms <= br + 40 and chunk.start_ms >= br - 40 for br in hard_breaks_ms
             )
-            if (
+            has_next_close = (
+                g_idx + 1 < len(groups) and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 350
+            )
+            dangles_end = has_next_close and _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
+            prior_is_dangling_proc = (
+                len(prior.words) == 1
+                and _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
+                and len(combined) <= 3
+                and len(prior.text) + len(chunk.text) + 1 <= 28
+                and chunk.start_ms - prior.end_ms <= 260
+                and not crosses_hard
+                and not _ends_sentence(prior.words[-1].text)
+            )
+            if prior_is_dangling_proc or (
                 min(prior.end_ms - prior.start_ms, chunk.end_ms - chunk.start_ms) < target_ms
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 28
                 and chunk.start_ms - prior.end_ms <= 140
                 and chunk.end_ms - prior.start_ms <= 1450
                 and not crosses_hard
+                and not dangles_end
                 and not _ends_sentence(prior.words[-1].text)
             ):
                 merged[-1] = replace(

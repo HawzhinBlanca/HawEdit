@@ -57,6 +57,7 @@ __all__ = [
     "BRollAsset",
     "BRollError",
     "cosine_similarity",
+    "extract_kurdish_insight_callouts",
     "extract_kurdish_stat_interrupts",
     "generate_bespoke_broll_image",
     "resolve_visual_cues_to_broll",
@@ -579,6 +580,156 @@ def extract_kurdish_stat_interrupts(
                 end_ms=e_ms,
                 text_ckb=text_ckb,
                 position="top",
+            )
+        )
+    chosen.sort(key=lambda vi: vi.start_ms)
+    return tuple(chosen)
+
+
+_INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "گرینگە",
+        "گرنگە",
+        "پێویستییەکی",
+        "پێویستیەکی",
+        "پێویستە",
+        "زەروور",
+        "زەڕوور",
+        "سەرەکی",
+        "کێشەیە",
+        "زانستی",
+        "واتسئەپ",
+        "تەلێگرام",
+        "داتاکانت",
+        "چاتەکانت",
+        "باشترین",
+        "داهاتوو",
+        "ئاگادار",
+        "سەرکەوتن",
+        "نهێنی",
+        "ڕاستی",
+        "پێشخستنی",
+        "خستنی",
+        "مەوعید",
+    }
+)
+_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "و",
+        "کە",
+        "لە",
+        "بە",
+        "بۆ",
+        "ئەو",
+        "ئەم",
+        "ئەوەی",
+        "ی",
+        "هەم",
+        "هەمیش",
+        "وەکو",
+        "نەک",
+        "دەبێ",
+        "ئەبێ",
+        "بڵێم",
+        "ڕەنگە",
+        "ئەگەر",
+        "زۆر",
+        "بەڵام",
+        "چونکە",
+        "لەناو",
+        "لەسەر",
+        "بەسەر",
+        "ئەوە",
+        "هیچ",
+        "دەتوانم",
+        "ئەتوانێ",
+        "دەتوانێت",
+    }
+)
+
+
+def extract_kurdish_insight_callouts(
+    words: Sequence[Word],
+    *,
+    duration_ms: int,
+    existing_interrupts: Sequence[VisualInterrupt] = (),
+    occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    max_cards: int = 1,
+    min_spacing_ms: int = 9_500,
+) -> tuple[VisualInterrupt, ...]:
+    """Extract 1–2 verbatim Kurdish Editorial Insight callouts during long visual droughts."""
+    if not words or duration_ms < 22_000 or max_cards <= 0:
+        return ()
+
+    occupied = [
+        *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
+        *occupied_broll_ms,
+    ]
+    n = len(words)
+    candidates: list[tuple[int, int, str]] = []  # (score, start_ms, "خاڵی سەرەکی | PHRASE")
+    for idx, w in enumerate(words):
+        t_ms = w.start_ms
+        if t_ms < 11_000 or t_ms > duration_ms - 4_600:
+            continue
+        tok = w.w.strip().strip(_STAT_STRIP)
+        if tok not in _INSIGHT_ANCHOR_CKB:
+            continue
+        # Extract a clean, verbatim 2..4 word Kurdish phrase centered around the anchor.
+        lo = max(0, idx - 2)
+        hi = min(n - 1, idx + 2)
+        # Never cross a >450 ms sentence/turn break inside the phrase.
+        for k in range(idx, lo, -1):
+            if words[k].start_ms - words[k - 1].end_ms > 450:
+                lo = k
+                break
+        for k in range(idx, hi):
+            if words[k + 1].start_ms - words[k].end_ms > 450:
+                hi = k
+                break
+        # Prefer [idx-1..idx+1] or [idx-2..idx] up to 4 tokens and <= 32 chars.
+        best_slice: list[str] = []
+        for s_k, e_k in (
+            (max(lo, idx - 1), min(hi, idx + 2)),
+            (max(lo, idx - 2), min(hi, idx + 1)),
+            (max(lo, idx - 1), min(hi, idx + 1)),
+            (lo, hi),
+        ):
+            raw_toks = [words[k].w.strip().strip(_STAT_STRIP) for k in range(s_k, e_k + 1)]
+            while raw_toks and raw_toks[0] in _INSIGHT_WEAK_EDGE_CKB:
+                raw_toks.pop(0)
+            while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
+                raw_toks.pop()
+            if 2 <= len(raw_toks) <= 4 and not any(t.isdigit() for t in raw_toks):
+                joined = " ".join(raw_toks)
+                if 10 <= len(joined) <= 32:
+                    best_slice = raw_toks
+                    break
+        if not best_slice:
+            continue
+        phrase = " ".join(best_slice)
+        # Prefer phrases containing multiple substantive Kurdish content words.
+        score = sum(2 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
+        candidates.append((score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[VisualInterrupt] = []
+    for _score, anchor_ms, text_ckb in candidates:
+        if len(chosen) >= max_cards:
+            break
+        s_ms = max(11_000, anchor_ms)
+        e_ms = min(duration_ms - 3_200, s_ms + 2_600)
+        if e_ms - s_ms < 1_800:
+            continue
+        if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):
+            continue
+        if any(abs(s_ms - c.start_ms) < min_spacing_ms for c in chosen):
+            continue
+        chosen.append(
+            VisualInterrupt(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                text_ckb=text_ckb,
+                position="chest",
             )
         )
     chosen.sort(key=lambda vi: vi.start_ms)

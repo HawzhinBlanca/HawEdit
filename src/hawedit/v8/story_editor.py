@@ -3309,6 +3309,23 @@ def _detect_spoken_filler_indices(
                     found.add(i)
                 elif (
                     nxt
+                    and len(tok) >= 5
+                    and tok not in _NON_STUMBLE_FUNC_WORDS
+                    and len(nxt) >= len(tok) + 2
+                    and tok[:2] == nxt[:2]
+                ):
+                    # Aborted near-prefix self-correction (e.g. 'پێداوی پێویستییەکی').
+                    matched_chars = 0
+                    scan_pos = 0
+                    for ch in tok:
+                        hit_pos = nxt.find(ch, scan_pos)
+                        if hit_pos != -1:
+                            matched_chars += 1
+                            scan_pos = hit_pos + 1
+                    if matched_chars / len(tok) >= 0.65:
+                        found.add(i)
+                elif (
+                    nxt
                     and len(nxt) >= 2
                     and nxt not in _NON_STUMBLE_FUNC_WORDS
                     and tok.endswith(nxt)

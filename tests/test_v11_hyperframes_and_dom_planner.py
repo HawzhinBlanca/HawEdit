@@ -804,3 +804,126 @@ def test_hyperframes_retries_once_on_transient_windows_crash(
             cli_path=fake_cli,
         )
     assert calls == [1]
+
+
+def test_v13_stutter_ezafe_insight_endcard_and_studio_preview(tmp_path: Path) -> None:
+    """V13: near-prefix stutter surgery, ezafe/dangling-prep captions, SVG graphics & Studio UI."""
+    from hawedit.sound_design import write_cinema_sfx_wav
+    from hawedit.v8.broll import extract_kurdish_insight_callouts
+    from hawedit.v8.compiler import DefaultV8SubtitleRenderer, LockedCropWindow
+    from hawedit.v8.delivery_pack import ClientDeliveryPack, write_client_review_html
+    from hawedit.v8.hyperframes_subs import build_hyperframes_overlay_html
+    from hawedit.v8.story_editor import WordSpan, _detect_spoken_filler_indices
+    from hawedit.web import DASHBOARD_HTML
+
+    # 1. Near-prefix Sorani stutter ('پێداوی' before 'پێویستیەکی') excised cleanly.
+    stut_words = [
+        Word("بابەتی", 0, 300, 0.95),
+        Word("زانستی", 320, 620, 0.95),
+        Word("هەم", 640, 820, 0.95),
+        Word("پێداوی", 840, 1_120, 0.95),
+        Word("پێویستیەکی", 1_320, 1_850, 0.95),
+        Word("گرینگە", 1_880, 2_250, 0.95),
+    ]
+    dropped = _detect_spoken_filler_indices(stut_words, (WordSpan(0, 5, "setup"),))
+    assert 3 in dropped and 4 not in dropped
+
+    # 2. Bare ezafe ('20' + 'ی' -> '20ی') fused & dangling 'بە' never ends a paced caption chunk.
+    cap_words = [
+        Word("بۆ", 0, 200, 0.95),
+        Word("20", 220, 480, 0.95),
+        Word("ی", 510, 600, 0.95),
+        Word("کۆمەڵگا", 640, 980, 0.95),
+        Word("زۆر", 1_020, 1_220, 0.95),
+        Word("زۆر", 1_240, 1_440, 0.95),
+        Word("بە", 1_470, 1_590, 0.95),
+        Word("پێچەوانەوە", 1_610, 2_120, 0.95),
+    ]
+    paced = pace_viral_captions(cap_words, duration_ms=2_400)
+    assert any("20ی" in ch.text for ch in paced)
+    assert all(ch.words[-1].text != "بە" for ch in paced[:-1])
+
+    # 3. Verbatim Kurdish Editorial Insight Callout extracted during visual drought.
+    long_words = [
+        Word("سەرەتا", 1_000, 1_400, 0.95),
+        Word("بابەتی", 18_000, 18_450, 0.95),
+        Word("زانستی", 18_480, 18_950, 0.95),
+        Word("پێویستییەکی", 18_980, 19_550, 0.95),
+        Word("گرینگە", 19_580, 20_100, 0.95),
+        Word("بۆ", 20_130, 20_300, 0.95),
+        Word("کۆمەڵگا", 20_330, 20_900, 0.95),
+    ]
+    insights = extract_kurdish_insight_callouts(long_words, duration_ms=34_000, max_cards=1)
+    assert len(insights) == 1
+    assert insights[0].text_ckb.startswith("خاڵی سەرەکی | ")
+    assert "زانستی" in insights[0].text_ckb
+
+    # 4. HyperFrames V13 HTML carries SVG radial ring, insight mode, and top-safe End Card.
+    hf_html = build_hyperframes_overlay_html(
+        paced,
+        duration_ms=30_000,
+        visual_interrupts=(
+            (6_000, 8_600, "15–20% | ڕێژەی نوخبە", "chest"),
+            (18_000, 20_600, insights[0].text_ckb, "chest"),
+        ),
+        end_card=("پۆدکاستی زار", None, "@zarpodcast"),
+    )
+    assert "stat-ring-fg" in hf_html
+    assert "mode-insight" in hf_html
+    assert "endcard-dot" in hf_html
+    assert '"card_kind": "pct"' in hf_html
+    assert '"card_kind": "insight"' in hf_html
+
+    # 5. protect_outro_faces keeps HyperFrames top-safe End Card when face sits below top band.
+    rnd = DefaultV8SubtitleRenderer(end_card=("پۆدکاستی زار", None, "@zarpodcast"))
+    rnd.protect_outro_faces([LockedCropWindow(0, 8_000, 960, 500, 430)], 1920, 1080, 8_000, [])
+    assert rnd._end_card is None
+    assert rnd._hyperframes_end_card is not None
+
+    # 6. Studio live preview + Client Review interactive cue strip + V13 broadcast chime/sub-drop.
+    assert 'id="presetPreviewBox"' in DASHBOARD_HTML
+    djs = tmp_path / "c.director.json"
+    djs.write_text(
+        '{"visual_interrupts":[{"start_ms":8000,"text_ckb":"15–20% | نوخبە"}],'
+        '"camera_moves":[{"start_ms":21200,"kind":"slow_push"}]}',
+        encoding="utf-8",
+    )
+    mp4 = tmp_path / "c.v8.mp4"
+    mp4.write_bytes(b"mp4")
+    srt = tmp_path / "c.v8.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nسڵاو\n", encoding="utf-8")
+    edl = tmp_path / "c.v8.edl"
+    edl.write_text("TITLE: t\n", encoding="utf-8")
+    otio = tmp_path / "c.v8.otio"
+    otio.write_text('{"OTIO_SCHEMA":"Timeline.1"}', encoding="utf-8")
+    cov = tmp_path / "c.v8.cover.png"
+    cov.write_bytes(b"png")
+    pack = ClientDeliveryPack(
+        clip_id="c",
+        mp4_path=mp4,
+        srt_path=srt,
+        edl_path=edl,
+        otio_path=otio,
+        cover_png_path=cov,
+        director_json_path=djs,
+        grill_json_path=None,
+        duration_ms=34_000,
+        face_share=1.0,
+        hook_title_ckb="قبووڵی نەکەین کارەساتە",
+        grill_passed=True,
+        grill_summary="PASSED",
+        loudness_lufs=-14.0,
+        true_peak_dbtp=-4.2,
+    )
+    rev = write_client_review_html([pack], tmp_path / "client-review.html").read_text(
+        encoding="utf-8"
+    )
+    assert 'class="cue-strip"' in rev and 'data-seek="8.00"' in rev
+    sfx = write_cinema_sfx_wav(
+        tmp_path / "v13.wav",
+        duration_ms=8_000,
+        pop_ms=(4_000,),
+        riser_ms=(2_600,),
+        music_mood="curious",
+    )
+    assert sfx.is_file() and sfx.stat().st_size > 100_000

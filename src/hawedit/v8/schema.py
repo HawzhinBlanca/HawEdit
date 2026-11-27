@@ -65,8 +65,8 @@ _MIN_SNAPPED_PUNCH_MS: Final[int] = 250
 _CUT_ALIGN_TOLERANCE_MS: Final[int] = 50
 
 STUDIO_GRADE_FILTER: Final[str] = (
-    "eq=contrast=1.04:saturation=1.08:brightness=0.01,"
-    "unsharp=3:3:0.30:3:3:0.0,vignette=PI/8:eval=init"
+    "eq=contrast=1.07:saturation=1.10:gamma=0.98:brightness=0.005,"
+    "unsharp=5:5:0.42:5:5:0.0,vignette=PI/6.5:eval=init"
 )
 
 

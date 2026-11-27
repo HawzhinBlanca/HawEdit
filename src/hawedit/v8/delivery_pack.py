@@ -793,6 +793,35 @@ def write_client_review_html(
             grill_href = _rel_href(base_dir, pack.grill_json_path)
             links.append(f'<a class="dl-btn" href="{grill_href}" download>Grill JSON</a>')
 
+        cue_buttons: list[str] = []
+        try:
+            d_raw = json.loads(pack.director_json_path.read_text(encoding="utf-8"))
+            if isinstance(d_raw, dict):
+                for vi in d_raw.get("visual_interrupts") or []:
+                    if isinstance(vi, dict) and isinstance(vi.get("start_ms"), int | float):
+                        t_s = max(0.0, float(vi["start_ms"]) / 1000.0)
+                        lbl = html.escape(str(vi.get("text_ckb") or "Card")[:36], quote=True)
+                        cue_buttons.append(
+                            f'<button type="button" class="cue-btn" data-seek="{t_s:.2f}">'
+                            f'<span dir="ltr">{t_s:.1f}s</span> · <span dir="rtl">{lbl}</span>'
+                            "</button>"
+                        )
+                for cm in d_raw.get("camera_moves") or []:
+                    if isinstance(cm, dict) and isinstance(cm.get("start_ms"), int | float):
+                        t_s = max(0.0, float(cm["start_ms"]) / 1000.0)
+                        kind = html.escape(str(cm.get("kind") or "cam"), quote=True)
+                        cue_buttons.append(
+                            f'<button type="button" class="cue-btn cue-cam" data-seek="{t_s:.2f}">'
+                            f'<span dir="ltr">{t_s:.1f}s · {kind}</span></button>'
+                        )
+        except (OSError, ValueError, TypeError):
+            cue_buttons = []
+        cue_strip_html = (
+            f'<div class="cue-strip" aria-label="Motion Graphics Cues">{"".join(cue_buttons)}</div>'
+            if cue_buttons
+            else ""
+        )
+
         cards_html.append(
             f"""
       <article class="reel-card">
@@ -836,6 +865,7 @@ def write_client_review_html(
           </div>
         </div>
         <div class="grill-note">{summary_esc}</div>
+        {cue_strip_html}
         <div class="dl-row">{"".join(links)}</div>
       </article>"""
         )
@@ -1011,6 +1041,19 @@ def write_client_review_html(
       display: block; font-size: 0.9rem; font-weight: 700; color: var(--text); margin-top: 2px;
     }}
     .grill-note {{ font-size: 0.78rem; color: var(--muted); }}
+    .cue-strip {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+    .cue-btn {{
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      cursor: pointer;
+    }}
+    .cue-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
+    .cue-cam {{ color: var(--muted); }}
     .dl-row {{ display: flex; flex-wrap: wrap; gap: 7px; padding-top: 4px; }}
     .dl-btn {{
       text-decoration: none;
@@ -1048,6 +1091,19 @@ def write_client_review_html(
     <main class="gallery">{"".join(cards_html)}
     </main>
   </div>
+  <script>
+    document.addEventListener("click", (ev) => {{
+      const btn = ev.target.closest(".cue-btn");
+      if (!btn) return;
+      const card = btn.closest(".reel-card");
+      const vid = card && card.querySelector("video");
+      const t = parseFloat(btn.getAttribute("data-seek") || "0");
+      if (vid && Number.isFinite(t)) {{
+        vid.currentTime = t;
+        vid.play().catch(() => {{}});
+      }}
+    }});
+  </script>
 </body>
 </html>
 """

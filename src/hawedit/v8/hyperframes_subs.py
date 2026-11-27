@@ -99,6 +99,12 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     bar_pct: float | None = (
         max(6.0, min(100.0, target_val)) if (is_pct and target_val is not None) else None
     )
+    if bar_pct is not None:
+        card_kind = "pct"
+    elif nums:
+        card_kind = "rank"
+    else:
+        card_kind = "insight"
     return {
         "hero": hero,
         "label": label,
@@ -106,6 +112,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         "is_pct": is_pct,
         "nums": nums,
         "bar_pct": bar_pct,
+        "card_kind": card_kind,
     }
 
 
@@ -191,11 +198,12 @@ def _build_overlay_payload(
 
     end_card_data: dict[str, Any] | None = None
     if end_card and end_card[0] and end_card[0].strip() and duration_ms >= END_CARD_DURATION_MS:
+        end_dur = min(duration_ms, max(END_CARD_DURATION_MS, 2_400))
         end_card_data = {
             "title": end_card[0].strip(),
             "subtitle": (end_card[1] or "").strip(),
             "handle": (end_card[2] or "").strip(),
-            "start_ms": max(0, duration_ms - END_CARD_DURATION_MS),
+            "start_ms": max(0, duration_ms - end_dur),
             "end_ms": duration_ms,
         }
 
@@ -461,6 +469,42 @@ def build_hyperframes_overlay_html(
         border-radius: 4px;
         background: linear-gradient(90deg, transparent, var(--accent), transparent);
       }}
+      #stat-hero-row {{
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 24px;
+        direction: ltr;
+      }}
+      #stat-ring-svg {{
+        width: 112px;
+        height: 112px;
+        flex-shrink: 0;
+        display: none;
+        filter: drop-shadow(0 0 14px rgba(255, 229, 0, 0.45));
+      }}
+      #stat-ring-bg {{
+        fill: none;
+        stroke: rgba(255, 255, 255, 0.14);
+        stroke-width: 10;
+      }}
+      #stat-ring-fg {{
+        fill: none;
+        stroke: var(--accent);
+        stroke-width: 10;
+        stroke-linecap: round;
+        stroke-dasharray: 289.03;
+        stroke-dashoffset: 289.03;
+        transform: rotate(-90deg);
+        transform-origin: 60px 60px;
+      }}
+      #stat-spark-svg {{
+        width: 58px;
+        height: 58px;
+        flex-shrink: 0;
+        display: none;
+        filter: drop-shadow(0 0 14px rgba(255, 229, 0, 0.65));
+      }}
       #stat-hero {{
         direction: ltr;
         unicode-bidi: isolate;
@@ -470,6 +514,55 @@ def build_hyperframes_overlay_html(
         letter-spacing: -0.02em;
         color: var(--accent);
         text-shadow: 0 4px 24px rgba(255, 229, 0, 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
+      }}
+      #stat-card.mode-insight {{
+        min-width: 520px;
+        max-width: 920px;
+        padding: 20px 36px 22px;
+        border-radius: 24px;
+        text-align: right;
+        display: flex;
+        align-items: center;
+        gap: 20px;
+      }}
+      #stat-card.mode-insight #stat-hero-row {{
+        display: none;
+      }}
+      #stat-insight-icon {{
+        width: 52px;
+        height: 52px;
+        border-radius: 14px;
+        background: rgba(255, 229, 0, 0.14);
+        border: 1.5px solid rgba(255, 229, 0, 0.52);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 0 20px rgba(255, 229, 0, 0.28);
+      }}
+      #stat-card.mode-insight #stat-insight-icon {{
+        display: flex;
+      }}
+      #stat-insight-body {{
+        display: none;
+        flex-direction: column;
+        gap: 4px;
+      }}
+      #stat-card.mode-insight #stat-insight-body {{
+        display: flex;
+      }}
+      #stat-insight-kicker {{
+        font-size: 28px;
+        font-weight: 800;
+        color: var(--accent);
+        letter-spacing: 0.02em;
+      }}
+      #stat-insight-text {{
+        font-size: 46px;
+        font-weight: 800;
+        line-height: 1.28;
+        color: #ffffff;
+        text-shadow: 0 3px 12px rgba(0, 0, 0, 0.7);
       }}
       #stat-bar-track {{
         width: 100%;
@@ -593,24 +686,26 @@ def build_hyperframes_overlay_html(
       }}
       .cap-word.active {{
         color: var(--accent);
-        background: rgba(10, 14, 24, 0.68);
+        background: linear-gradient(135deg, rgba(255, 229, 0, 0.22), rgba(10, 14, 24, 0.82));
         box-shadow:
-          0 8px 24px rgba(0, 0, 0, 0.48),
-          inset 0 0 0 2px rgba(255, 229, 0, 0.42);
+          0 10px 28px rgba(0, 0, 0, 0.56),
+          0 0 22px rgba(255, 229, 0, 0.22),
+          inset 0 0 0 2px rgba(255, 229, 0, 0.72);
         text-shadow:
           0 6px 0 #090b10,
-          0 0 26px rgba(255, 229, 0, 0.55),
+          0 0 28px rgba(255, 229, 0, 0.62),
           0 12px 28px rgba(0, 0, 0, 0.85);
       }}
       .cap-word.power-active {{
         color: var(--power);
-        background: rgba(10, 18, 14, 0.72);
+        background: linear-gradient(135deg, rgba(184, 255, 46, 0.24), rgba(10, 18, 14, 0.84));
         box-shadow:
-          0 8px 26px rgba(0, 0, 0, 0.52),
-          inset 0 0 0 2px rgba(184, 255, 46, 0.48);
+          0 10px 30px rgba(0, 0, 0, 0.58),
+          0 0 24px rgba(184, 255, 46, 0.26),
+          inset 0 0 0 2px rgba(184, 255, 46, 0.74);
         text-shadow:
           0 6px 0 #090b10,
-          0 0 30px rgba(184, 255, 46, 0.60),
+          0 0 32px rgba(184, 255, 46, 0.66),
           0 12px 28px rgba(0, 0, 0, 0.85);
       }}
       .cap-word.power {{
@@ -620,39 +715,55 @@ def build_hyperframes_overlay_html(
           0 0 24px rgba(184, 255, 46, 0.52),
           0 12px 26px rgba(0, 0, 0, 0.82);
       }}
-      /* 5. Branded End Card */
+      /* 5. Compact Top-Safe Branded End Card Follow Pill (clear of faces & captions) */
       #endcard-wrap {{
         position: absolute;
-        left: 80px;
-        right: 80px;
-        bottom: 180px;
+        left: 64px;
+        right: 64px;
+        top: 148px;
         display: flex;
         justify-content: center;
         pointer-events: none;
         opacity: 0;
         will-change: transform, opacity;
+        z-index: 30;
       }}
       #endcard-pill {{
-        padding: 22px 44px;
-        border-radius: 26px;
-        background: linear-gradient(135deg, rgba(12, 15, 24, 0.92), rgba(26, 30, 46, 0.88));
+        position: relative;
+        overflow: hidden;
+        display: inline-flex;
+        align-items: center;
+        gap: 20px;
+        padding: 18px 34px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, rgba(10, 14, 24, 0.92), rgba(24, 30, 48, 0.88));
         border: 2px solid var(--glass-border);
-        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.62);
-        text-align: center;
+        box-shadow: 0 20px 52px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      }}
+      #endcard-dot {{
+        width: 18px;
+        height: 18px;
+        border-radius: 999px;
+        background: var(--accent);
+        box-shadow: 0 0 18px rgba(255, 229, 0, 0.9);
+        flex-shrink: 0;
       }}
       #endcard-title {{
         color: #ffffff;
-        font-size: 48px;
+        font-size: 40px;
         font-weight: 800;
-        line-height: 1.25;
+        line-height: 1.2;
       }}
       #endcard-handle {{
         direction: ltr;
         unicode-bidi: isolate;
-        color: var(--accent);
-        font-size: 36px;
-        font-weight: 700;
-        margin-top: 6px;
+        color: #0b0e14;
+        background: linear-gradient(135deg, var(--accent), #ff9f1c);
+        font-size: 30px;
+        font-weight: 800;
+        padding: 6px 20px;
+        border-radius: 999px;
+        box-shadow: 0 4px 16px rgba(255, 229, 0, 0.35);
       }}
     </style>
   </head>
@@ -684,10 +795,31 @@ def build_hyperframes_overlay_html(
         <div id="stat-card">
           <div id="stat-sheen" class="card-sheen"></div>
           <div id="stat-top-glow"></div>
-          <div id="stat-hero"></div>
+          <div id="stat-hero-row">
+            <svg id="stat-ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+              <circle id="stat-ring-bg" cx="60" cy="60" r="46"></circle>
+              <circle id="stat-ring-fg" cx="60" cy="60" r="46"></circle>
+            </svg>
+            <svg id="stat-spark-svg" viewBox="0 0 48 48" aria-hidden="true">
+              <path
+                fill="{accent}"
+                d="M24 3l4.8 14.2L43 22l-14.2 4.8L24 41l-4.8-14.2L5 22l14.2-4.8z"
+              ></path>
+            </svg>
+            <div id="stat-hero"></div>
+          </div>
           <div id="stat-bar-track"><div id="stat-bar-fill"></div></div>
           <div id="stat-divider"></div>
           <div id="stat-label"></div>
+          <div id="stat-insight-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none">
+              <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="{accent}"></path>
+            </svg>
+          </div>
+          <div id="stat-insight-body">
+            <div id="stat-insight-kicker"></div>
+            <div id="stat-insight-text"></div>
+          </div>
         </div>
       </div>
 
@@ -712,6 +844,8 @@ def build_hyperframes_overlay_html(
 
       <div id="endcard-wrap" class="clip" data-start="0" data-duration="{duration_s}">
         <div id="endcard-pill">
+          <div id="endcard-sheen" class="card-sheen"></div>
+          <div id="endcard-dot"></div>
           <div id="endcard-title"></div>
           <div id="endcard-handle"></div>
         </div>
@@ -728,12 +862,18 @@ def build_hyperframes_overlay_html(
       const hookSheen = document.getElementById("hook-sheen");
       const hookText = document.getElementById("hook-text");
       const statWrap = document.getElementById("stat-wrap");
+      const statCard = document.getElementById("stat-card");
       const statSheen = document.getElementById("stat-sheen");
+      const statRingSvg = document.getElementById("stat-ring-svg");
+      const statRingFg = document.getElementById("stat-ring-fg");
+      const statSparkSvg = document.getElementById("stat-spark-svg");
       const statHero = document.getElementById("stat-hero");
       const statBarTrack = document.getElementById("stat-bar-track");
       const statBarFill = document.getElementById("stat-bar-fill");
       const statDivider = document.getElementById("stat-divider");
       const statLabel = document.getElementById("stat-label");
+      const statInsightKicker = document.getElementById("stat-insight-kicker");
+      const statInsightText = document.getElementById("stat-insight-text");
       const bioWrap = document.getElementById("bio-wrap");
       const bioName = document.getElementById("bio-name");
       const bioRole = document.getElementById("bio-role");
@@ -741,6 +881,7 @@ def build_hyperframes_overlay_html(
       const capWrap = document.getElementById("caption-wrap");
       const capLine = document.getElementById("caption-line");
       const endWrap = document.getElementById("endcard-wrap");
+      const endSheen = document.getElementById("endcard-sheen");
       const endTitle = document.getElementById("endcard-title");
       const endHandle = document.getElementById("endcard-handle");
 
@@ -845,24 +986,43 @@ def build_hyperframes_overlay_html(
           const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
           const scale = 0.88 + 0.12 * easeOutBack(inP);
           const dy = (1 - easeOutCubic(inP)) * 28;
-          const topPx = isSplit ? 1520 : activeIv.position === "chest" ? 900 : 210;
+          const isInsight = activeIv.card_kind === "insight";
+          const singleTop = isInsight ? 980 : activeIv.position === "chest" ? 880 : 210;
+          const topPx = isSplit ? 1520 : singleTop;
           statWrap.style.top = topPx + "px";
           statWrap.style.opacity = alpha.toFixed(4);
           statWrap.style.transform =
             "translateY(" + dy.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
           const sSheenP = clamp01((tMs - activeIv.start_ms - 100) / 620);
           statSheen.style.left = (-60 + sSheenP * 220).toFixed(1) + "%";
-          statHero.textContent = formatAnimatedHero(activeIv, countP);
-          statLabel.textContent = activeIv.label || "";
-          statLabel.style.display = activeIv.label ? "block" : "none";
-          if (activeIv.bar_pct !== null && activeIv.bar_pct !== undefined) {{
-            statBarTrack.style.display = "block";
-            statBarFill.style.width = (activeIv.bar_pct * countP).toFixed(2) + "%";
-            statDivider.style.display = "none";
-          }} else {{
+          if (isInsight) {{
+            statCard.className = "mode-insight";
             statBarTrack.style.display = "none";
-            statDivider.style.display = activeIv.label ? "block" : "none";
-            statDivider.style.width = Math.round(180 * countP) + "px";
+            statDivider.style.display = "none";
+            statLabel.style.display = "none";
+            statInsightKicker.textContent = activeIv.label ? activeIv.hero : "خاڵی سەرەکی";
+            statInsightText.textContent = activeIv.label || activeIv.hero;
+          }} else {{
+            statCard.className = "";
+            statHero.textContent = formatAnimatedHero(activeIv, countP);
+            statLabel.textContent = activeIv.label || "";
+            statLabel.style.display = activeIv.label ? "block" : "none";
+            if (activeIv.bar_pct !== null && activeIv.bar_pct !== undefined) {{
+              statRingSvg.style.display = "block";
+              statSparkSvg.style.display = "none";
+              const ringCirc = 289.03;
+              const fillFrac = clamp01((activeIv.bar_pct / 100.0) * countP);
+              statRingFg.style.strokeDashoffset = (ringCirc * (1.0 - fillFrac)).toFixed(2);
+              statBarTrack.style.display = "block";
+              statBarFill.style.width = (activeIv.bar_pct * countP).toFixed(2) + "%";
+              statDivider.style.display = "none";
+            }} else {{
+              statRingSvg.style.display = "none";
+              statSparkSvg.style.display = "block";
+              statBarTrack.style.display = "none";
+              statDivider.style.display = activeIv.label ? "block" : "none";
+              statDivider.style.width = Math.round(180 * countP) + "px";
+            }}
           }}
         }} else {{
           statWrap.style.opacity = "0";
@@ -936,18 +1096,19 @@ def build_hyperframes_overlay_html(
             const isAct = tMs >= w.start_ms && tMs < w.end_ms;
             if (isAct) {{
               const wP = clamp01((tMs - w.start_ms) / 90);
-              const wScale = 1.0 + 0.08 * easeOutBack(wP);
+              const boost = w.is_power ? 0.11 : 0.08;
+              const wScale = 1.0 + boost * easeOutBack(wP);
               el.className = w.is_power ? "cap-word power-active" : "cap-word active";
               el.style.transform = "scale(" + wScale.toFixed(4) + ")";
               el.style.opacity = "1";
             }} else if (tMs >= w.end_ms) {{
               el.className = w.is_power ? "cap-word power" : "cap-word";
               el.style.transform = "scale(1)";
-              el.style.opacity = "0.96";
+              el.style.opacity = "0.95";
             }} else {{
               el.className = "cap-word";
               el.style.transform = "scale(1)";
-              el.style.opacity = "0.86";
+              el.style.opacity = "0.80";
             }}
           }}
         }} else {{
@@ -955,12 +1116,14 @@ def build_hyperframes_overlay_html(
           captionScrim.style.opacity = "0";
         }}
 
-        // 5. Branded End Card
+        // 5. Compact Top-Safe Branded End Card Follow Pill
         if (DATA.end_card && tMs >= DATA.end_card.start_ms && tMs <= DATA.end_card.end_ms) {{
-          const inP = clamp01((tMs - DATA.end_card.start_ms) / 320);
-          const dy = (1 - easeOutCubic(inP)) * 28;
+          const inP = clamp01((tMs - DATA.end_card.start_ms) / 300);
+          const dy = (1 - easeOutBack(inP)) * -26;
           endWrap.style.opacity = easeOutCubic(inP).toFixed(4);
           endWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
+          const eSheenP = clamp01((tMs - DATA.end_card.start_ms - 120) / 680);
+          endSheen.style.left = (-60 + eSheenP * 220).toFixed(1) + "%";
         }} else {{
           endWrap.style.opacity = "0";
         }}

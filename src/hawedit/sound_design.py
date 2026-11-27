@@ -201,26 +201,34 @@ def write_cinema_sfx_wav(
             lp2 += alpha * (lp1 - lp2)
             buf[idx] += (_WHOOSH_GAIN * 2.2) * env * lp2
 
-    # 3. Crisp tactile pops for animated stat cards & visual interrupts (55 ms warm pitch drop)
-    pop_n = round(0.055 * sample_rate)
+    # 3. Crystalline broadcast chime-pop for Stat Cards & Insight Callouts (115 ms dual-layer)
+    pop_n = round(0.115 * sample_rate)
     pop_att = max(1, round(0.004 * sample_rate))
     for pop_t_ms in select_sfx_transitions_ms(
         pop_ms, duration_ms, min_spacing_ms=2_500, max_count=8
     ):
         start = round(pop_t_ms * sample_rate / 1000.0)
         phase = 0.0
+        bell1 = 0.0
+        bell2 = 0.0
         for j in range(pop_n):
             idx = start + j
             if idx < 0 or idx >= total_samples:
                 continue
             p = j / max(1, pop_n - 1)
-            freq = 240.0 + 300.0 * math.exp(-7.5 * p)
+            freq = 250.0 + 320.0 * math.exp(-8.0 * p)
             phase += _TWO_PI * freq / sample_rate
-            env = (j / pop_att) if j < pop_att else math.exp(-6.5 * (j - pop_att) / pop_n)
-            buf[idx] += 0.065 * env * math.sin(phase)
+            bell1 += _TWO_PI * 1046.50 / sample_rate  # C6 glassy chime overtone
+            bell2 += _TWO_PI * 1567.98 / sample_rate  # G6 harmonic air shimmer
+            pop_env = (j / pop_att) if j < pop_att else math.exp(-9.0 * (j - pop_att) / pop_n)
+            bell_env = (j / pop_att) if j < pop_att else math.exp(-5.2 * (j - pop_att) / pop_n)
+            buf[idx] += 0.082 * pop_env * math.sin(phase) + 0.026 * bell_env * (
+                math.sin(bell1) + 0.55 * math.sin(bell2)
+            )
 
-    # 4. Silky 350 ms upward filtered cold-open transition risers leading into beat-0 -> body cuts
-    riser_n = round(0.350 * sample_rate)
+    # 4. Silky 360 ms upward filtered cold-open transition risers + tight 130 ms velvety sub-drop
+    riser_n = round(0.360 * sample_rate)
+    drop_n = round(0.130 * sample_rate)
     r_state = 0xC01D_09E4
     for r_t_ms in select_sfx_transitions_ms(
         riser_ms, duration_ms, min_spacing_ms=3_000, max_count=3
@@ -240,12 +248,23 @@ def write_cinema_sfx_wav(
             env = (p * p) * taper
             r_state = (1664525 * r_state + 1013904223) & 0xFFFFFFFF
             noise = (r_state / 2147483648.0) - 1.0
-            cutoff = 220.0 + 1630.0 * (p * p)
+            cutoff = 220.0 + 1980.0 * (p * p)
             alpha = min(0.95, (_TWO_PI * cutoff) / (_TWO_PI * cutoff + sample_rate))
             r_lp1 += alpha * (noise - r_lp1)
             r_lp2 += alpha * (r_lp1 - r_lp2)
-            r_phase += _TWO_PI * (140.0 + 280.0 * p) / sample_rate
-            buf[idx] += env * (0.095 * r_lp2 + 0.025 * math.sin(r_phase))
+            r_phase += _TWO_PI * (150.0 + 310.0 * p) / sample_rate
+            buf[idx] += env * (0.125 * r_lp2 + 0.032 * math.sin(r_phase))
+        d_phase = 0.0
+        d_att = max(1, round(0.008 * sample_rate))
+        for j in range(drop_n):
+            idx = end_idx + j
+            if idx < 0 or idx >= total_samples:
+                continue
+            p = j / max(1, drop_n - 1)
+            d_freq = 38.0 + 32.0 * math.exp(-6.0 * p)
+            d_phase += _TWO_PI * d_freq / sample_rate
+            d_env = (j / d_att) if j < d_att else math.exp(-5.0 * (j - d_att) / drop_n)
+            buf[idx] += 0.068 * d_env * math.sin(d_phase)
 
     pcm = array.array("h")
     for s in buf:
