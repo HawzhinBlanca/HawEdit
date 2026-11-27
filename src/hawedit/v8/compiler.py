@@ -3082,7 +3082,12 @@ def compile_v8_clip(
                         cold_open_span_ms=effective_script.cold_open_span_ms,
                     )
             repaired = apply_word_repairs(effective_words, effective_script.word_repairs)
-            if use_real_media and director is None:
+            polish_owns_hook = bool(
+                editorial_polish_res is not None
+                and editorial_polish_res.hook_synthesized
+                and effective_script.hook_title_ckb.strip()
+            )
+            if use_real_media and director is None and not polish_owns_hook:
                 hook_words = tuple(
                     word
                     for word in repaired

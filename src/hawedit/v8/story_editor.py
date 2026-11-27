@@ -1709,16 +1709,15 @@ def plan_local_block_multicut_stories(
         # Trim excess trailing blocks so Shorts/Reels stay within max_duration_ms at clean ends.
         runs, keeps = _blocks_to_keeps(clean_ids)
         est_dur = _estimate_kept_duration_ms(words, keeps, ())
+        min_raw_dur = max(18_000, int(min_duration_ms * 0.90))
         while len(clean_ids) > 1 and est_dur > int(max_duration_ms * 1.04):
             trimmed_ids = clean_ids[:-1]
             t_runs, t_keeps = _blocks_to_keeps(trimmed_ids)
             t_dur = _estimate_kept_duration_ms(words, t_keeps, ())
-            if t_dur < max(18_000, int(min_duration_ms * 0.72)):
+            if t_dur < min_raw_dur:
                 break
             clean_ids, runs, keeps, est_dur = trimmed_ids, t_runs, t_keeps, t_dur
-        if est_dur < max(18_000, int(min_duration_ms * 0.72)) or est_dur > int(
-            max_duration_ms * 1.15
-        ):
+        if est_dur < min_raw_dur or est_dur > int(max_duration_ms * 1.15):
             continue
 
         co_span: WordSpan | None = None

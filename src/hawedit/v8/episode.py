@@ -1232,6 +1232,25 @@ def compile_v8_episode(
                     audio_wav=resolved_wav_path,
                     source_duration_ms=src_dur_ms,
                 )
+                min_compacted_ms = int(cfg.min_duration_ms * 0.78)
+                has_fuller_reserve = any(
+                    sum(
+                        words[sp.end_word_idx].end_ms - words[sp.start_word_idx].start_ms
+                        for sp in rem.keep_spans
+                    )
+                    >= min_compacted_ms
+                    for rem in recipes[cand_idx:]
+                )
+                if (
+                    clip_compiler is None
+                    and cfg.min_duration_ms >= 24_000
+                    and compiled.total_duration_ms < min_compacted_ms
+                    and has_fuller_reserve
+                ):
+                    raise V8CompileError(
+                        f"Compiled story compacted to {compiled.total_duration_ms / 1000.0:.1f}s "
+                        f"(< {min_compacted_ms / 1000.0:.1f}s floor); promoting fuller reserve"
+                    )
                 clip_in_ms = min(sp.source_in_ms for sp in compiled.assembly_spans)
                 clip_out_ms = max(sp.source_out_ms for sp in compiled.assembly_spans)
                 co_tag = (

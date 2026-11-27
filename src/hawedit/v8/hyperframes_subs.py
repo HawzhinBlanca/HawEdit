@@ -43,7 +43,22 @@ __all__ = [
 ]
 
 HYPERFRAMES_BIN_ENV: Final[str] = "HAWEDIT_HYPERFRAMES_BIN"
+HYPERFRAMES_WORKERS_ENV: Final[str] = "HAWEDIT_HYPERFRAMES_WORKERS"
 DEFAULT_HYPERFRAMES_TIMEOUT_S: Final[float] = 240.0
+
+
+def _optimal_hyperframes_workers() -> int:
+    """Choose parallel Chromium render workers (overrideable via HAWEDIT_HYPERFRAMES_WORKERS)."""
+    raw = os.environ.get(HYPERFRAMES_WORKERS_ENV, "").strip()
+    if raw:
+        try:
+            return max(1, min(16, int(raw)))
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 4
+    return min(12, max(4, cpus // 4))
+
+
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _DEFAULT_HYPERFRAMES_DIR: Final[Path] = _REPO_ROOT / "tools" / "hyperframes"
 _NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?)")
@@ -150,10 +165,64 @@ def find_hyperframes_chrome() -> Path | None:
     return None
 
 
+def _detect_content_icon(text: str) -> str:
+    """Pick a semantic vector icon kind from Sorani/English topic cues."""
+    low = text.lower()
+    tokens = set(re.findall(r"[\u0600-\u06FF\u0750-\u077Fa-z0-9]+", low))
+    if "؟" in low or "?" in low or bool(tokens & {"چییە", "بۆچی", "چۆن", "کێ", "کام", "کێیە"}):
+        return "question"
+    if any(k in low for k in ("کێشە", "خراپ", "مەترسی", "هەڵە", "ناتەوان", "ناکرێ", "زیان")):
+        return "alert"
+    if (
+        any(
+            k in low
+            for k in ("ژیری", "دەستکرد", "گووگەڵ", "مێشک", "درایڤ", "تەکنەلۆژیا", "کۆمپیوتەر")
+        )
+        or "ai" in tokens
+    ):
+        return "brain"
+    if any(k in low for k in ("%", "٪", "ڕێژە", "ئامار", "ژمارە", "بەراورد")):
+        return "chart"
+    if any(k in low for k in ("نهێنی", "گرنگ", "باشترین", "سەرنج", "یەکەم", "خێرا", "نوخبە")):
+        return "flame"
+    return "sparkle"
+
+
 def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
-    """Parse ``'HERO | LABEL'`` into structured hero numeral, bar percentage, and Sorani label."""
-    parts = [p.strip() for p in text_ckb.split("|", 1)]
-    hero = parts[0] if parts else text_ckb.strip()
+    """Parse ``'HERO | LABEL'``, ``'LIST:TITLE | a ;; b'``, or ``'VS:TITLE | a ;; b'``."""
+    stripped = text_ckb.strip()
+    if stripped.startswith("LIST:") and "|" in stripped:
+        head, body = stripped[5:].split("|", 1)
+        items = [it.strip() for it in body.split(";;") if it.strip()][:3]
+        if len(items) >= 2:
+            return {
+                "hero": head.strip() or "خاڵە گرنگەکان",
+                "label": "",
+                "is_stat": False,
+                "is_pct": False,
+                "nums": [],
+                "bar_pct": None,
+                "card_kind": "checklist",
+                "items": items,
+                "icon_kind": "check",
+            }
+    if stripped.startswith("VS:") and "|" in stripped:
+        head, body = stripped[3:].split("|", 1)
+        items = [it.strip() for it in body.split(";;") if it.strip()][:2]
+        if len(items) == 2:
+            return {
+                "hero": head.strip() or "بەراورد",
+                "label": "",
+                "is_stat": False,
+                "is_pct": False,
+                "nums": [],
+                "bar_pct": None,
+                "card_kind": "vs",
+                "items": items,
+                "icon_kind": "chart",
+            }
+    parts = [p.strip() for p in stripped.split("|", 1)]
+    hero = parts[0] if parts else stripped
     label = parts[1] if len(parts) > 1 else ""
     nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
     is_pct = "%" in hero or "٪" in hero
@@ -177,6 +246,8 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         "nums": nums,
         "bar_pct": bar_pct,
         "card_kind": card_kind,
+        "items": [],
+        "icon_kind": _detect_content_icon(stripped),
     }
 
 
@@ -277,16 +348,21 @@ def _build_overlay_payload(
         if e_ms <= s_ms or not text_ckb.strip():
             continue
         parsed = _parse_stat_card(text_ckb)
-        is_insight = parsed["card_kind"] == "insight"
-        card_h = 152 if is_insight else 258
+        kind = str(parsed["card_kind"])
+        is_chest_card = kind in ("insight", "checklist", "vs")
+        card_h = (
+            248
+            if kind == "checklist"
+            else (214 if kind == "vs" else (152 if kind == "insight" else 258))
+        )
         pos_norm = "chest" if pos == "chest" else "top"
-        default_y = 980 if is_insight else (920 if pos_norm == "chest" else 190)
+        default_y = 950 if is_chest_card else (920 if pos_norm == "chest" else 190)
         iv_y = _compute_face_safe_card_y(
             face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
             card_height_px=card_h,
             y_center_px=y_center_px,
             canvas_height=height,
-            preferred_zone="chest" if (is_insight or pos_norm == "chest") else "top",
+            preferred_zone="chest" if (is_chest_card or pos_norm == "chest") else "top",
             default_y=default_y,
         )
         interrupt_items.append(
@@ -324,6 +400,7 @@ def _build_overlay_payload(
             "start_ms": 0,
             "end_ms": hook_end_ms,
             "y_top_px": resolved_hook_y,
+            "icon_kind": _detect_content_icon(hook_title_ckb),
         }
 
     bio_data: dict[str, Any] | None = None
@@ -583,6 +660,18 @@ def build_hyperframes_overlay_html(
         box-shadow: 0 0 18px rgba(255, 229, 0, 0.55);
         flex-shrink: 0;
       }}
+      #hook-icon {{
+        width: 48px;
+        height: 48px;
+        border-radius: 14px;
+        background: rgba(255, 229, 0, 0.16);
+        border: 1.5px solid rgba(255, 229, 0, 0.58);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 0 18px rgba(255, 229, 0, 0.34);
+      }}
       #hook-text {{
         color: #ffffff;
         font-size: 56px;
@@ -718,6 +807,107 @@ def build_hyperframes_overlay_html(
         line-height: 1.28;
         color: #ffffff;
         text-shadow: 0 3px 12px rgba(0, 0, 0, 0.7);
+      }}
+      /* 2b. Animated Kinetic Checklist & VS Comparison Cards */
+      #stat-card.mode-checklist,
+      #stat-card.mode-vs {{
+        min-width: 680px;
+        max-width: 920px;
+        padding: 22px 34px 26px;
+        border-radius: 26px;
+        text-align: right;
+      }}
+      #stat-card.mode-checklist #stat-hero-row,
+      #stat-card.mode-vs #stat-hero-row {{
+        display: none;
+      }}
+      #stat-checklist {{
+        display: none;
+        flex-direction: column;
+        gap: 14px;
+      }}
+      #stat-card.mode-checklist #stat-checklist {{
+        display: flex;
+      }}
+      #stat-list-kicker,
+      #stat-vs-kicker {{
+        font-size: 28px;
+        font-weight: 800;
+        color: var(--accent);
+        letter-spacing: 0.02em;
+        margin-bottom: 2px;
+      }}
+      .chk-row {{
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 10px 18px;
+        border-radius: 16px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        will-change: transform, opacity;
+      }}
+      .chk-badge {{
+        width: 38px;
+        height: 38px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, var(--power), #4ade80);
+        color: #090b10;
+        font-size: 24px;
+        font-weight: 900;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 0 16px rgba(184, 255, 46, 0.5);
+      }}
+      .chk-text {{
+        font-size: 38px;
+        font-weight: 800;
+        color: #ffffff;
+        line-height: 1.25;
+      }}
+      #stat-vs {{
+        display: none;
+        flex-direction: column;
+        gap: 14px;
+      }}
+      #stat-card.mode-vs #stat-vs {{
+        display: flex;
+      }}
+      #stat-vs-grid {{
+        display: grid;
+        grid-template-columns: 1fr auto 1fr;
+        align-items: center;
+        gap: 16px;
+      }}
+      .vs-side {{
+        padding: 16px 20px;
+        border-radius: 18px;
+        background: rgba(255, 255, 255, 0.07);
+        border: 1.5px solid rgba(255, 229, 0, 0.45);
+        text-align: center;
+        font-size: 36px;
+        font-weight: 800;
+        color: #ffffff;
+        line-height: 1.28;
+      }}
+      .vs-side.vs-right {{
+        border-color: rgba(184, 255, 46, 0.5);
+      }}
+      .vs-pill {{
+        width: 64px;
+        height: 64px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, var(--accent), #ff9f1c);
+        color: #090b10;
+        font-size: 26px;
+        font-weight: 900;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-shadow: 0 0 22px rgba(255, 229, 0, 0.55);
+        direction: ltr;
       }}
       #stat-bar-track {{
         width: 100%;
@@ -938,6 +1128,7 @@ def build_hyperframes_overlay_html(
         <div id="hook-card">
           <div id="hook-sheen" class="card-sheen"></div>
           <div id="hook-rail"></div>
+          <div id="hook-icon" aria-hidden="true"></div>
           <div id="hook-text"></div>
         </div>
       </div>
@@ -970,6 +1161,18 @@ def build_hyperframes_overlay_html(
           <div id="stat-insight-body">
             <div id="stat-insight-kicker"></div>
             <div id="stat-insight-text"></div>
+          </div>
+          <div id="stat-checklist">
+            <div id="stat-list-kicker"></div>
+            <div id="stat-list-rows"></div>
+          </div>
+          <div id="stat-vs">
+            <div id="stat-vs-kicker"></div>
+            <div id="stat-vs-grid">
+              <div id="stat-vs-a" class="vs-side"></div>
+              <div id="stat-vs-pill" class="vs-pill">VS</div>
+              <div id="stat-vs-b" class="vs-side vs-right"></div>
+            </div>
           </div>
         </div>
       </div>
@@ -1011,6 +1214,7 @@ def build_hyperframes_overlay_html(
       const cutFlash = document.getElementById("cut-flash");
       const hookWrap = document.getElementById("hook-wrap");
       const hookSheen = document.getElementById("hook-sheen");
+      const hookIcon = document.getElementById("hook-icon");
       const hookText = document.getElementById("hook-text");
       const statWrap = document.getElementById("stat-wrap");
       const statCard = document.getElementById("stat-card");
@@ -1023,8 +1227,52 @@ def build_hyperframes_overlay_html(
       const statBarFill = document.getElementById("stat-bar-fill");
       const statDivider = document.getElementById("stat-divider");
       const statLabel = document.getElementById("stat-label");
+      const statInsightIcon = document.getElementById("stat-insight-icon");
       const statInsightKicker = document.getElementById("stat-insight-kicker");
       const statInsightText = document.getElementById("stat-insight-text");
+      const statListKicker = document.getElementById("stat-list-kicker");
+      const statListRows = document.getElementById("stat-list-rows");
+      const statVsKicker = document.getElementById("stat-vs-kicker");
+      const statVsA = document.getElementById("stat-vs-a");
+      const statVsPill = document.getElementById("stat-vs-pill");
+      const statVsB = document.getElementById("stat-vs-b");
+
+      const ICON_SVGS = {{
+        question:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M9.5 9a2.8 2.8 0 0 1 5.3 1c0 1.8-2.3 2.3-2.3 4m0 3.5h.01" ' +
+          'stroke="{accent}" stroke-width="2.6" stroke-linecap="round" ' +
+          'stroke-linejoin="round"/></svg>',
+        alert:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M12 3L2.5 19.5h19L12 3z" stroke="{accent}" stroke-width="2.2" ' +
+          'stroke-linejoin="round"/><path d="M12 9.5v4.2m0 2.8h.01" stroke="{accent}" ' +
+          'stroke-width="2.4" stroke-linecap="round"/></svg>',
+        brain:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<circle cx="12" cy="12" r="3.5" fill="{accent}"/>' +
+          '<path d="M12 3v3m0 12v3M3 12h3m12 0h3M5.6 5.6l2.2 2.2m8.4 8.4l2.2 2.2' +
+          'm0-12.8l-2.2 2.2M7.8 16.2l-2.2 2.2" stroke="{accent}" stroke-width="2.2" ' +
+          'stroke-linecap="round"/></svg>',
+        chart:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M5 19V11m7 8V5m7 14v-6" stroke="{accent}" stroke-width="2.8" ' +
+          'stroke-linecap="round"/></svg>',
+        flame:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M12.5 2.5C15 6 18 8.2 18 13a6 6 0 1 1-12 0c0-2.7 1.6-5.2 3.3-6.7' +
+          '.2 1.8 1.2 2.9 2.2 3.2-.6-2.2.1-4.9 1-7z" fill="{accent}"/></svg>',
+        check:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M5 13l4.2 4.2L19 7.5" stroke="{accent}" stroke-width="2.8" ' +
+          'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        sparkle:
+          '<svg width="26" height="26" viewBox="0 0 24 24" fill="none">' +
+          '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="{accent}"/></svg>',
+      }};
+      function iconHtml(kind) {{
+        return ICON_SVGS[kind] || ICON_SVGS.sparkle;
+      }}
       const bioWrap = document.getElementById("bio-wrap");
       const bioName = document.getElementById("bio-name");
       const bioRole = document.getElementById("bio-role");
@@ -1040,6 +1288,7 @@ def build_hyperframes_overlay_html(
 
       if (DATA.hook) {{
         hookText.textContent = DATA.hook.text;
+        hookIcon.innerHTML = iconHtml(DATA.hook.icon_kind || "sparkle");
         hookWrap.style.top = DATA.hook.y_top_px + "px";
       }}
       if (DATA.speaker_bio) {{
@@ -1084,6 +1333,8 @@ def build_hyperframes_overlay_html(
 
       let lastChunkIdx = -1;
       let wordEls = [];
+      let lastChecklistKey = "";
+      let checklistRowEls = [];
 
       function renderAtMs(tMs) {{
         const isSplit = inSplitScreen(tMs);
@@ -1138,7 +1389,10 @@ def build_hyperframes_overlay_html(
           const scale = 0.88 + 0.12 * easeOutBack(inP);
           const dy = (1 - easeOutCubic(inP)) * 28;
           const isInsight = activeIv.card_kind === "insight";
-          const fallbackTop = isInsight ? 980 : activeIv.position === "chest" ? 920 : 210;
+          const isChecklist = activeIv.card_kind === "checklist";
+          const isVs = activeIv.card_kind === "vs";
+          const fallbackTop =
+            isInsight || isChecklist || isVs ? 950 : activeIv.position === "chest" ? 920 : 210;
           const singleTop =
             typeof activeIv.y_top_px === "number" ? activeIv.y_top_px : fallbackTop;
           const topPx = isSplit ? 1520 : singleTop;
@@ -1148,11 +1402,65 @@ def build_hyperframes_overlay_html(
             "translateY(" + dy.toFixed(1) + "px) scale(" + scale.toFixed(4) + ")";
           const sSheenP = clamp01((tMs - activeIv.start_ms - 100) / 620);
           statSheen.style.left = (-60 + sSheenP * 220).toFixed(1) + "%";
-          if (isInsight) {{
+          if (isChecklist) {{
+            statCard.className = "mode-checklist";
+            statBarTrack.style.display = "none";
+            statDivider.style.display = "none";
+            statLabel.style.display = "none";
+            statListKicker.textContent = activeIv.hero || "خاڵە گرنگەکان";
+            const items = activeIv.items || [];
+            const key = activeIv.start_ms + ":" + items.join("|");
+            if (key !== lastChecklistKey) {{
+              lastChecklistKey = key;
+              statListRows.innerHTML = "";
+              checklistRowEls = [];
+              for (let r = 0; r < items.length; r++) {{
+                const row = document.createElement("div");
+                row.className = "chk-row";
+                const badge = document.createElement("span");
+                badge.className = "chk-badge";
+                badge.textContent = "✓";
+                const txt = document.createElement("span");
+                txt.className = "chk-text";
+                txt.textContent = items[r];
+                row.appendChild(badge);
+                row.appendChild(txt);
+                statListRows.appendChild(row);
+                checklistRowEls.push(row);
+              }}
+            }}
+            for (let r = 0; r < checklistRowEls.length; r++) {{
+              const rP = clamp01((tMs - activeIv.start_ms - r * 360) / 240);
+              const rScale = 0.88 + 0.12 * easeOutBack(rP);
+              const rX = (1 - easeOutCubic(rP)) * 28;
+              checklistRowEls[r].style.opacity = easeOutCubic(rP).toFixed(4);
+              checklistRowEls[r].style.transform =
+                "translateX(" + rX.toFixed(1) + "px) scale(" + rScale.toFixed(4) + ")";
+            }}
+          }} else if (isVs) {{
+            statCard.className = "mode-vs";
+            statBarTrack.style.display = "none";
+            statDivider.style.display = "none";
+            statLabel.style.display = "none";
+            statVsKicker.textContent = activeIv.hero || "بەراورد";
+            const vsItems = activeIv.items || [];
+            statVsA.textContent = vsItems[0] || "";
+            statVsB.textContent = vsItems[1] || "";
+            const pA = clamp01((tMs - activeIv.start_ms) / 260);
+            const pB = clamp01((tMs - activeIv.start_ms - 220) / 260);
+            const dxA = ((1 - easeOutCubic(pA)) * 26).toFixed(1);
+            const dxB = ((1 - easeOutCubic(pB)) * -26).toFixed(1);
+            statVsA.style.opacity = easeOutCubic(pA).toFixed(4);
+            statVsA.style.transform = "translateX(" + dxA + "px)";
+            statVsB.style.opacity = easeOutCubic(pB).toFixed(4);
+            statVsB.style.transform = "translateX(" + dxB + "px)";
+            statVsPill.style.transform = "scale(" + (0.7 + 0.3 * easeOutBack(pA)).toFixed(4) + ")";
+          }} else if (isInsight) {{
             statCard.className = "mode-insight";
             statBarTrack.style.display = "none";
             statDivider.style.display = "none";
             statLabel.style.display = "none";
+            statInsightIcon.innerHTML = iconHtml(activeIv.icon_kind || "sparkle");
             statInsightKicker.textContent = activeIv.label ? activeIv.hero : "خاڵی سەرەکی";
             statInsightText.textContent = activeIv.label || activeIv.hero;
           }} else {{
@@ -1402,7 +1710,7 @@ def render_hyperframes_overlay_video(
                 "--fps",
                 fps_str,
                 "--workers",
-                "4",
+                str(_optimal_hyperframes_workers()),
                 "--quiet",
                 "--no-best-effort",
                 "-o",

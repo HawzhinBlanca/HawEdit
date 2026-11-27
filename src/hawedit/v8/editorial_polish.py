@@ -72,6 +72,7 @@ class EditorialPolishResult:
     word_repairs: tuple[WordRepair, ...]
     insight_interrupts: tuple[VisualInterrupt, ...]
     visual_cues: tuple[VisualCue, ...]
+    hook_synthesized: bool = False
 
 
 EDITORIAL_POLISH_SCHEMA: Final[dict[str, Any]] = {
@@ -97,11 +98,20 @@ EDITORIAL_POLISH_SCHEMA: Final[dict[str, Any]] = {
                 "type": "object",
                 "properties": {
                     "anchor_word_idx": {"type": "integer"},
+                    "card_type": {"type": "string"},
                     "kicker_ckb": {"type": "string"},
                     "headline_ckb": {"type": "string"},
                     "stat_hero": {"type": "string"},
+                    "bullets_ckb": {"type": "array", "items": {"type": "string"}},
                 },
-                "required": ["anchor_word_idx", "kicker_ckb", "headline_ckb", "stat_hero"],
+                "required": [
+                    "anchor_word_idx",
+                    "card_type",
+                    "kicker_ckb",
+                    "headline_ckb",
+                    "stat_hero",
+                    "bullets_ckb",
+                ],
             },
         },
         "visual_cues": {
@@ -135,18 +145,31 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "'شناوەکەن'->'ناو بنووسن' only if single word, otherwise skip!). "
     "STRICT RULE: `repaired` MUST be ONE single Sorani word (no spaces) matching the spoken word's "
     "meaning, NEVER invent new facts, NEVER rewrite normal valid colloquial Sorani words.\n"
-    "3. `insight_cards`: 1 to 2 punchy, GRAMMATICALLY COMPLETE Sorani key-takeaway callout cards "
-    "anchored after word index >= 18 and before the last 10 words, spaced >= 25 words apart:\n"
-    "   - `kicker_ckb`: short 2-word label (e.g. 'خاڵی سەرەکی', 'ئاماری گرنگ', 'پوختە').\n"
-    "   - `headline_ckb`: 2 to 5 COMPLETE Sorani words (<= 30 chars). NEVER end on an unclosed "
-    "indefinite ezafe ('پێویستییەکی', 'ڕێژەیەکی') or dangling preposition.\n"
-    "   - `stat_hero`: if the speaker cites a concrete number/percentage/rank right there (e.g. "
-    "'15–20%', '#1', '80%'), put that compact figure here; otherwise empty string ''.\n"
+    "3. `insight_cards`: 1 to 2 punchy, GRAMMATICALLY COMPLETE Sorani visual motion cards "
+    "anchored after word index >= 14 and before the last 8 words, spaced >= 22 words apart:\n"
+    "   - `card_type`: choose the BEST visual format for what the speaker is saying:\n"
+    "     * 'checklist' when the speaker lists 2–3 concrete capabilities/steps/tips (put 2–3 "
+    "short 2–4 word Sorani items in `bullets_ckb`, e.g. ['وەڵامدانەوەی خێرا', 'دانانی مەوعید', "
+    "'دەرهێنانی داتای درایڤ']).\n"
+    "     * 'vs' when the speaker contrasts two numbers or opposing sides (put EXACTLY 2 short "
+    "Sorani sides in `bullets_ckb`, e.g. ['٢٠٪ نوخبەی کارا', '٨٠٪ دیکەی کۆمەڵگا']).\n"
+    "     * 'stat' when highlighting ONE striking number/percentage/rank (put it in `stat_hero`).\n"
+    "     * 'insight' for a single bold key takeaway (`bullets_ckb`: []).\n"
+    "   - `kicker_ckb`: short 1–2 word label "
+    "(e.g. 'خاڵی سەرەکی', 'ئاماری گرنگ', 'تواناکان', 'بەراورد').\n"
+    "   - `headline_ckb`: 2 to 5 COMPLETE Sorani words (<= 32 chars). NEVER copy garbled ASR "
+    "non-words and NEVER end on an unclosed indefinite ezafe ('پێویستییەکی', 'ڕێژەیەکی').\n"
+    "   - `stat_hero`: compact figure ('15–20%', '#1', '80%') for 'stat' cards, else ''.\n"
     "4. `visual_cues`: 2 to 3 concrete, filmable English B-roll photo/video search queries "
     "(3–5 words, e.g. 'modern medical clinic reception desk', 'galaxy stars night sky telescope', "
     "'chef cooking spices cast iron pan') anchored near spoken visual concepts or cut transitions, "
     "with `layout` = 'broll_pip' or 'broll_fullscreen' and `duration_ms` = 2400..3000.\n"
     "Respond with JSON ONLY."
+)
+
+
+_INSIGHT_FILLER_TOKENS: Final[frozenset[str]] = frozenset(
+    {"بڵێین", "بڵێم", "یانی", "یەعنی", "وەڵا", "وەڵڵا", "ئینجا", "ئاخر"}
 )
 
 
@@ -302,6 +325,33 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
     return any(ch.isdigit() for ch in orig) == any(ch.isdigit() for ch in rep)
 
 
+def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:
+    """Ensure a synthesized Sorani hook shares at least one substantive stem with the clip."""
+    clip_stems: set[str] = set()
+    for w in words:
+        tok = w.w.strip(_STRIP_EDGE)
+        if len(tok) >= 3 and tok not in _BAD_HOOK_ENDINGS:
+            clip_stems.add(tok)
+            if len(tok) >= 4:
+                clip_stems.add(tok[:4])
+    if not clip_stems:
+        return True
+    for raw_t in hook_ckb.split():
+        tok = raw_t.strip(_STRIP_EDGE)
+        if len(tok) < 3 or tok in _BAD_HOOK_ENDINGS:
+            continue
+        if tok in clip_stems or (len(tok) >= 4 and tok[:4] in clip_stems):
+            return True
+    return False
+
+
+def _contains_broken_asr_token(text: str, repaired_originals: set[str]) -> bool:
+    """Return True if ``text`` copies a raw ASR token that was just flagged as garbled."""
+    if not repaired_originals:
+        return False
+    return any(tok.strip(_STRIP_EDGE) in repaired_originals for tok in text.split())
+
+
 def polish_clip_editorial_ckb(
     words: Sequence[Word],
     *,
@@ -313,7 +363,7 @@ def polish_clip_editorial_ckb(
     base_url: str | None = None,
     transport: Transport | None = None,
 ) -> EditorialPolishResult:
-    """Synthesize a clean Sorani hook, insight cards, conservative ASR fixes, and B-roll cues."""
+    """Synthesize a Sorani hook, rich motion cards, conservative ASR fixes, and B-roll cues."""
     if not words or duration_ms <= 0:
         raise EditorialPolishError("Cannot polish an empty clip transcript")
 
@@ -332,21 +382,7 @@ def polish_clip_editorial_ckb(
         transport=transport,
     )
 
-    # 1. Validate hook_title_ckb
-    raw_hook = str(payload.get("hook_title_ckb") or "").strip().strip('"«»')
-    hook_tokens = raw_hook.split()
-    if (
-        raw_hook
-        and _KURDISH_SCRIPT_RE.search(raw_hook) is not None
-        and 2 <= len(hook_tokens) <= 7
-        and len(raw_hook) <= 52
-        and not has_unclosed_sorani_ezafe(raw_hook)
-    ):
-        clean_hook = raw_hook
-    else:
-        clean_hook = current_hook_ckb.strip()
-
-    # 2. Validate conservative 1:1 ASR word repairs
+    # 1. Validate conservative 1:1 ASR word repairs first so hook/cards never copy garbled tokens.
     repairs: list[WordRepair] = []
     seen_indices: set[int] = set()
     raw_repairs = payload.get("word_repairs")
@@ -374,8 +410,27 @@ def polish_clip_editorial_ckb(
                     reason=reason or "asr_polish",
                 )
             )
+    garbled_originals = {r.original.strip(_STRIP_EDGE) for r in repairs}
 
-    # 3. Validate grammatically complete Sorani insight / stat callout cards
+    # 2. Validate hook_title_ckb (grammatically complete, topically grounded, non-garbled)
+    raw_hook = str(payload.get("hook_title_ckb") or "").strip().strip('"«»')
+    hook_tokens = raw_hook.split()
+    hook_synthesized = False
+    if (
+        raw_hook
+        and _KURDISH_SCRIPT_RE.search(raw_hook) is not None
+        and 2 <= len(hook_tokens) <= 7
+        and len(raw_hook) <= 52
+        and not has_unclosed_sorani_ezafe(raw_hook)
+        and not _contains_broken_asr_token(raw_hook, garbled_originals)
+        and _is_topically_grounded_hook(raw_hook, words)
+    ):
+        clean_hook = raw_hook
+        hook_synthesized = True
+    else:
+        clean_hook = current_hook_ckb.strip()
+
+    # 3. Validate grammatically complete Sorani insight / stat / checklist / VS motion cards
     interrupts: list[VisualInterrupt] = []
     raw_cards = payload.get("insight_cards")
     if isinstance(raw_cards, list):
@@ -385,23 +440,54 @@ def polish_clip_editorial_ckb(
             aidx = card.get("anchor_word_idx")
             if type(aidx) is not int or not (0 <= aidx < len(words)):
                 continue
+            card_type = str(card.get("card_type") or "insight").strip().lower()
             kicker = str(card.get("kicker_ckb") or "خاڵی سەرەکی").strip()[:24]
             headline = str(card.get("headline_ckb") or "").strip().strip('"«»')
             stat_hero = str(card.get("stat_hero") or "").strip()[:16]
-            if (
-                not headline
-                or _KURDISH_SCRIPT_RE.search(headline) is None
-                or len(headline) > 36
-                or has_unclosed_sorani_ezafe(headline)
-            ):
-                continue
-            s_ms = max(4_500, words[aidx].start_ms)
-            e_ms = min(duration_ms - 2_800, s_ms + 2_700)
+            raw_bullets = card.get("bullets_ckb")
+            clean_bullets: list[str] = []
+            if isinstance(raw_bullets, list):
+                for b in raw_bullets:
+                    bt = str(b or "").strip().strip('"«»•-✓ ')
+                    if (
+                        bt
+                        and len(bt) <= 30
+                        and _KURDISH_SCRIPT_RE.search(bt) is not None
+                        and not has_unclosed_sorani_ezafe(bt)
+                        and not _contains_broken_asr_token(bt, garbled_originals)
+                    ):
+                        clean_bullets.append(bt)
+
+            s_ms = max(4_200, words[aidx].start_ms)
+            card_dur = 3_400 if card_type in ("checklist", "vs") else 2_700
+            e_ms = min(duration_ms - 2_600, s_ms + card_dur)
             if e_ms - s_ms < 1_800:
                 continue
-            if any(abs(s_ms - ex.start_ms) < 8_000 for ex in interrupts):
+            if any(abs(s_ms - ex.start_ms) < 7_500 for ex in interrupts):
                 continue
-            text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
+
+            text_ckb = ""
+            if card_type == "checklist" and len(clean_bullets) >= 2:
+                title_part = kicker or "خاڵە گرنگەکان"
+                text_ckb = f"LIST:{title_part} | " + " ;; ".join(clean_bullets[:3])
+            elif card_type == "vs" and len(clean_bullets) >= 2:
+                title_part = kicker or "بەراورد"
+                text_ckb = f"VS:{title_part} | {clean_bullets[0]} ;; {clean_bullets[1]}"
+            else:
+                hl_toks = {t.strip(_STRIP_EDGE) for t in headline.split() if t.strip(_STRIP_EDGE)}
+                if (
+                    not headline
+                    or _KURDISH_SCRIPT_RE.search(headline) is None
+                    or len(headline) > 36
+                    or has_unclosed_sorani_ezafe(headline)
+                    or _contains_broken_asr_token(headline, garbled_originals)
+                    or bool(hl_toks & _INSIGHT_FILLER_TOKENS)
+                ):
+                    continue
+                if not stat_hero and "ئامار" in kicker:
+                    kicker = "خاڵی سەرەکی"
+                text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
+
             interrupts.append(
                 VisualInterrupt(
                     start_ms=s_ms,
@@ -451,4 +537,5 @@ def polish_clip_editorial_ckb(
         word_repairs=tuple(repairs),
         insight_interrupts=tuple(interrupts),
         visual_cues=tuple(cues),
+        hook_synthesized=hook_synthesized,
     )

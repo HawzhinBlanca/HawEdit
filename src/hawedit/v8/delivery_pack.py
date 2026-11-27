@@ -800,7 +800,12 @@ def write_client_review_html(
                 for vi in d_raw.get("visual_interrupts") or []:
                     if isinstance(vi, dict) and isinstance(vi.get("start_ms"), int | float):
                         t_s = max(0.0, float(vi["start_ms"]) / 1000.0)
-                        lbl = html.escape(str(vi.get("text_ckb") or "Card")[:36], quote=True)
+                        raw_txt = str(vi.get("text_ckb") or "Card")
+                        if raw_txt.startswith("LIST:") and "|" in raw_txt:
+                            raw_txt = "✓ " + raw_txt[5:].split("|", 1)[0].strip()
+                        elif raw_txt.startswith("VS:") and "|" in raw_txt:
+                            raw_txt = "VS · " + raw_txt[3:].split("|", 1)[0].strip()
+                        lbl = html.escape(raw_txt[:36], quote=True)
                         cue_buttons.append(
                             f'<button type="button" class="cue-btn" data-seek="{t_s:.2f}">'
                             f'<span dir="ltr">{t_s:.1f}s</span> · <span dir="rtl">{lbl}</span>'
@@ -822,6 +827,14 @@ def write_client_review_html(
             else ""
         )
 
+        copy_post_txt = html.escape(
+            f"{pack.hook_title_ckb or pack.clip_id}\n\n#Kurdish #Kurdistan #پۆدکاست #کوردی",
+            quote=True,
+        )
+        links.append(
+            f'<button type="button" class="dl-btn copy-post-btn" data-copy="{copy_post_txt}">'
+            "Copy Post</button>"
+        )
         cards_html.append(
             f"""
       <article class="reel-card">
@@ -1092,15 +1105,44 @@ def write_client_review_html(
     </main>
   </div>
   <script>
+    let activeVideo = document.querySelector(".reel-card video");
     document.addEventListener("click", (ev) => {{
+      const copyBtn = ev.target.closest(".copy-post-btn");
+      if (copyBtn) {{
+        const txt = copyBtn.getAttribute("data-copy") || "";
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(txt).then(() => {{
+            const prev = copyBtn.textContent;
+            copyBtn.textContent = "کۆپی کرا ✓";
+            setTimeout(() => {{ copyBtn.textContent = prev; }}, 1400);
+          }}).catch(() => {{}});
+        }}
+        return;
+      }}
       const btn = ev.target.closest(".cue-btn");
       if (!btn) return;
       const card = btn.closest(".reel-card");
       const vid = card && card.querySelector("video");
       const t = parseFloat(btn.getAttribute("data-seek") || "0");
       if (vid && Number.isFinite(t)) {{
+        activeVideo = vid;
         vid.currentTime = t;
         vid.play().catch(() => {{}});
+      }}
+    }});
+    document.addEventListener("play", (ev) => {{
+      if (ev.target && ev.target.tagName === "VIDEO") activeVideo = ev.target;
+    }}, true);
+    document.addEventListener("keydown", (ev) => {{
+      const tag = (ev.target || {{}}).tagName;
+      if (!activeVideo || ["INPUT", "TEXTAREA", "BUTTON"].includes(tag)) return;
+      if (ev.code === "Space") {{
+        ev.preventDefault();
+        if (activeVideo.paused) activeVideo.play().catch(() => {{}}); else activeVideo.pause();
+      }} else if (ev.key === "j" || ev.key === "J") {{
+        activeVideo.currentTime = Math.max(0, activeVideo.currentTime - 5);
+      }} else if (ev.key === "l" || ev.key === "L") {{
+        activeVideo.currentTime = Math.min(activeVideo.duration || 0, activeVideo.currentTime + 5);
       }}
     }});
   </script>
