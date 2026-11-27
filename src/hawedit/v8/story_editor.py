@@ -1669,6 +1669,27 @@ def plan_local_block_multicut_stories(
         clean_ids = sorted({int(b) for b in raw_ids if type(b) is int and 0 <= b < n_blocks})
         if not clean_ids:
             continue
+        # Coherence Bridge Guard: never drop a single connecting block (gap == 1) that carries
+        # [STAT] (e.g. '80%' between '15–20%' and 'بە پێچەوانەوە') or precedes a contrastive opener.
+        contrastive_openers = (
+            "بە پێچەوانەوە",
+            "بۆیە",
+            "لەبەر ئەوە",
+            "ئەمەش",
+            "ئەوەش",
+            "هەروەها",
+            "کەواتە",
+        )
+        bridged_ids: list[int] = [clean_ids[0]]
+        for bid in clean_ids[1:]:
+            prev_bid = bridged_ids[-1]
+            if bid - prev_bid == 2:
+                mid = prev_bid + 1
+                next_txt = blocks[bid].text.strip()
+                if blocks[mid].has_stat or next_txt.startswith(contrastive_openers):
+                    bridged_ids.append(mid)
+            bridged_ids.append(bid)
+        clean_ids = bridged_ids
         # Merge contiguous block IDs into non-contiguous WordSpan beats.
         runs: list[list[int]] = [[clean_ids[0]]]
         for bid in clean_ids[1:]:
@@ -2982,8 +3003,34 @@ def _snap_keep_spans_to_clause_bounds(
                 s = new_s
 
     # 1a. Trim headless relative/conditional opening stub when the introducer ('ئەوەی'/'ئەگەر')
-    #     was dropped right before `s` and a clear pause (>= 650 ms) opens the real subject clause.
+    #     was dropped right before `s` and a clear pause (>= 650 ms) opens the real subject clause,
+    #     or recover/advance past a dependent predicate opener ('دەری دەخات کە...').
     if s > 0 and (first.end_word_idx - s) >= 16:
+        cur_open = words[s].w.strip().strip(_STRIP_PUNCT_FILLER)
+        nxt_open = words[s + 1].w.strip().strip(_STRIP_PUNCT_FILLER) if s + 1 < n_words else ""
+        is_dep_opener = (cur_open == "دەری" and nxt_open == "دەخات") or cur_open in {
+            "دەردەخات",
+            "نیشاندەدات",
+        }
+        if is_dep_opener:
+            # Advance past the dependent relative clause ('دەری دەخات کە... دڵخۆشییە') to the
+            # next independent topic clause after a >= 500ms pause when available.
+            for probe in range(s + 3, min(first.end_word_idx - 12, s + 16)):
+                if (words[probe + 1].start_ms - words[probe].end_ms) >= 500:
+                    cand_s = probe + 1
+                    while (
+                        cand_s < first.end_word_idx - 10
+                        and words[cand_s].w.strip(_HOOK_EDGE) in _WEAK_OPENING_TAILS
+                    ):
+                        cand_s += 1
+                    spans[0] = WordSpan(
+                        start_word_idx=cand_s,
+                        end_word_idx=first.end_word_idx,
+                        role=first.role,
+                    )
+                    first = spans[0]
+                    s = cand_s
+                    break
         prev_intro = words[s - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
         if prev_intro in {"ئەوەی", "ئەمەی", "ئەگەر", "کە", "چونکە", "بۆیە"}:
             for probe in range(s, min(first.end_word_idx - 10, s + 6)):

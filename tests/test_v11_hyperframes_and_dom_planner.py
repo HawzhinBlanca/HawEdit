@@ -639,3 +639,66 @@ def test_v12_end_bleed_guard_ablative_guard_loudness_and_studio_pro(tmp_path: Pa
     assert "hyperframes: 'HyperFrames'" in DASHBOARD_HTML
     assert 'class="lang-fieldset"' in DASHBOARD_HTML
     assert 'class="yt-row"' in DASHBOARD_HTML
+    assert 'id="localModelInfo"' in DASHBOARD_HTML
+    assert "seekBtn.className = 'quote-seek-btn'" in DASHBOARD_HTML
+    assert 'class="telemetry-grid"' in DASHBOARD_HTML
+
+    # 5. V12.1 Coherence Bridge Guard (keeps single skipped [STAT] / contrastive bridge block)
+    #    & Dependent Predicate Opening Guard ('دەری دەخات کە...') & ASR bigram fixes.
+    from hawedit.caption_polish import repair_kurdish_asr_orthography
+    from hawedit.v8.story_editor import _snap_keep_spans_to_clause_bounds
+
+    dep_toks = [
+        "پرسیار",
+        "دەری",
+        "دەخات",
+        "کە",
+        "پاشخانێکی",
+        "زۆر",
+        "باشی",
+        "هەیە",
+        "وە",
+        "نوخبەکەش",
+        "هەر",
+        "بە",
+        "تەنها",
+        "نوخبە",
+        "نییە",
+        "دەتوانم",
+        "بڵێم",
+        "ڕێژەیەکی",
+        "باشی",
+        "کۆمەڵگایە",
+        "ئەگەر",
+        "ڕێژەی",
+        "بدەمێ",
+        "سەتا",
+        "20",
+        "هەیە",
+    ]
+    dep_words: list[Word] = []
+    t = 1_000
+    for i, tok in enumerate(dep_toks):
+        if i == 8:
+            t += 700
+        dep_words.append(Word(w=tok, start_ms=t, end_ms=t + 260, conf=0.95))
+        t += 300
+    snapped_dep = _snap_keep_spans_to_clause_bounds(
+        dep_words, (WordSpan(1, len(dep_words) - 1, "hook"),)
+    )
+    assert dep_words[snapped_dep[0].start_word_idx].w == "نوخبەکەش"
+
+    from hawedit.sentences import Sentence
+
+    bi_sent = Sentence(
+        words=(
+            Word(w="کا", start_ms=0, end_ms=200, conf=0.9),
+            Word(w="لەسەر", start_ms=220, end_ms=500, conf=0.9),
+            Word(w="ئیشانەیەکەم", start_ms=520, end_ms=800, conf=0.9),
+            Word(w="شە", start_ms=820, end_ms=980, conf=0.9),
+        ),
+        complete=True,
+    )
+    repaired_sents, repaired_cnt = repair_kurdish_asr_orthography((bi_sent,))
+    assert repaired_cnt == 3
+    assert [w.w for w in repaired_sents[0].words] == ["کار", "لەسەر", "ئیشانە", "یەکەم"]

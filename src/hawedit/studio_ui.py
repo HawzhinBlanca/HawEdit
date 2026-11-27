@@ -363,14 +363,88 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         background: #1b1e23;
       }
       .pro-btn {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        justify-content: space-between;
         border-color: var(--gold);
         color: var(--gold);
         background: var(--surface);
         font-weight: 700;
+        text-align: start;
       }
       .pro-btn:not(:disabled):hover {
         background: #272c33;
         border-color: var(--accent);
+      }
+      .pro-tag {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--accent);
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+      }
+      .stage-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 12px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        background: var(--surface);
+        margin-block-end: 8px;
+        list-style: none;
+      }
+      .stage-pill {
+        font-size: 12px;
+        font-weight: 700;
+        padding: 2px 8px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        color: var(--muted);
+      }
+      .stage-pill[data-state='completed'] {
+        border-color: var(--ok);
+        color: var(--ok);
+      }
+      .stage-pill[data-state='started'] {
+        border-color: var(--gold);
+        color: var(--gold);
+      }
+      .stage-pill[data-state='failed'],
+      .stage-pill[data-state='refused'] {
+        border-color: var(--error);
+        color: var(--error);
+      }
+      .quote-item {
+        display: grid;
+        gap: 6px;
+        padding-block: 8px;
+        border-block-end: 1px solid var(--border);
+      }
+      .quote-head {
+        display: flex;
+        gap: 10px;
+        align-items: baseline;
+        flex-wrap: wrap;
+      }
+      .quote-seek-btn {
+        min-block-size: 32px;
+        padding: 4px 10px;
+        font-size: 12px;
+        color: var(--accent);
+        border-color: var(--border);
+        background: var(--bg);
+      }
+      .telemetry-grid {
+        padding: 12px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
       }
       .lang-fieldset {
         border: 1px solid var(--border);
@@ -640,10 +714,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <fieldset id="v8Controls" class="v8-panel stack">
           <div class="pro-preset-bar">
             <button id="applyProBtn" type="button" class="pro-btn">
-              پڕۆ V11 — &#x2066;HyperFrames + Rhodes + Cold-Open&#x2069;
+              <span>شێوازی پڕۆ V11</span>
+              <span class="pro-tag" dir="ltr">HyperFrames · Rhodes · Cold-Open</span>
             </button>
             <p id="proPresetHint" role="status" aria-live="polite" class="muted">
-              یەک کرتە بۆ ئاژانسی V11 (&#x2066;HyperFrames RTL · Rhodes · Cold-Open&#x2069;).
+              یەک کرتە بۆ چالاککردنی ڕێکخستنی تەواوی ئاژانسی V11.
             </p>
           </div>
           <div class="field">
@@ -664,6 +739,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <option value="gemini">Gemini Video Director</option>
                 <option value="local-omni">Local Qwen-Omni (GPU)</option>
               </select>
+              <p id="localModelInfo" class="muted" dir="auto" hidden></p>
             </div>
             <div class="field">
               <label for="optSubEngine">بزوێنەری ژێرنووس — Subtitles</label>
@@ -903,7 +979,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <button id="retryPreviewBtn" type="button" hidden>
                   دووبارە پشکنینی پێشبینین
                 </button>
-                <dl>
+                <dl class="telemetry-grid">
                   <dt>ماوەی پێوانەکراو</dt>
                   <dd id="measuredDuration">نەزانراو</dd>
                   <dt>هەڵسەنگاندنی ناوەڕۆک</dt>
@@ -1640,9 +1716,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         };
         for (const row of rows) {
           const item = document.createElement('li');
+          item.className = 'stage-row';
           item.dir = 'auto';
-          item.textContent =
-            (row.stage || unknown) + ' · ' + (labels[row.state] || unknown);
+          const name = document.createElement('span');
+          name.textContent = row.stage || unknown;
+          const pill = document.createElement('span');
+          pill.className = 'stage-pill';
+          const st = typeof row.state === 'string' ? row.state : '';
+          if (st) pill.dataset.state = st;
+          pill.textContent = labels[st] || unknown;
+          item.append(name, pill);
           $('stageList').append(item);
         }
         const finished = rows.filter((row) =>
@@ -1752,10 +1835,33 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const quotes = Array.isArray(clip.source_quotes) ? clip.source_quotes : [];
         $('sourceQuotes').hidden = !quotes.length;
         $('selectReason').textContent = clip.editorial_reason || '';
+        let relCursorMs = 0;
         $('quoteList').replaceChildren(...quotes.map(part => {
           const row = document.createElement('li');
-          row.textContent = (part.in_ms / 1000).toFixed(1) + '–' +
-            (part.out_ms / 1000).toFixed(1) + ' s · ' + part.quote;
+          row.className = 'quote-item';
+          const head = document.createElement('div');
+          head.className = 'quote-head';
+          const seekSec = relCursorMs / 1000;
+          relCursorMs += Math.max(0, (part.out_ms || 0) - (part.in_ms || 0));
+          const seekBtn = document.createElement('button');
+          seekBtn.type = 'button';
+          seekBtn.className = 'quote-seek-btn';
+          seekBtn.dir = 'ltr';
+          seekBtn.textContent =
+            (part.in_ms / 1000).toFixed(1) + '–' + (part.out_ms / 1000).toFixed(1) + ' s';
+          seekBtn.addEventListener('click', () => {
+            const player = $('player');
+            if (!player.hidden && player.hasAttribute('src')) {
+              const dur = Number.isFinite(player.duration) ? player.duration : Infinity;
+              player.currentTime = Math.min(Math.max(0, seekSec), dur);
+              player.play().catch(() => {});
+            }
+          });
+          const text = document.createElement('span');
+          text.dir = 'auto';
+          text.textContent = part.quote || '';
+          head.append(seekBtn, text);
+          row.append(head);
           const id = state.job?.options?.episode_source_id;
           if (id && state.source?.source_id === id &&
               Array.isArray(part.words) && part.words.length)
@@ -1985,6 +2091,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         state.hyperframesReady = checks.some(
           (c) => c && c.name === 'hyperframes' && c.status === 'ok',
         );
+        const omniCheck = checks.find((c) => c && c.name === 'local_omni_director');
+        const omniModels =
+          omniCheck && omniCheck.details && Array.isArray(omniCheck.details.models)
+            ? omniCheck.details.models.filter((m) => typeof m === 'string' && m)
+            : [];
+        const modelInfo = $('localModelInfo');
+        modelInfo.replaceChildren();
+        if (omniModels.length) {
+          modelInfo.append('مۆدێلی ئامادە: ');
+          const tag = document.createElement('bdi');
+          tag.dir = 'ltr';
+          tag.textContent = omniModels[0];
+          modelInfo.append(tag);
+          modelInfo.hidden = false;
+        } else {
+          modelInfo.hidden = true;
+        }
         if (!checks.length) {
           const pill = document.createElement('span');
           pill.className = 'health-pill';
@@ -2198,9 +2321,19 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         save('options', options());
         message(
           'proPresetHint',
-          'ڕێکخستنی پڕۆ V11 چالاک کرا (\u2066HyperFrames + Rhodes + Cold-Open\u2069).',
+          'شێوازی پڕۆ V11 چالاک کرا؛ بزوێنەری HyperFrames و مۆسیقای پۆدکاست و پێشەکی ئامادەن.',
         );
         controls();
+      });
+      document.addEventListener('keydown', (event) => {
+        if (event.code !== 'Space' || event.altKey || event.ctrlKey || event.metaKey) return;
+        const tag = event.target && event.target.tagName;
+        if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY'].includes(tag)) return;
+        const player = $('player');
+        if (player.hidden || !player.hasAttribute('src')) return;
+        event.preventDefault();
+        if (player.paused) player.play().catch(() => {});
+        else player.pause();
       });
       $('uploadBtn').addEventListener('click', upload);
       $('recoverUploadBtn').addEventListener('click', recoverUpload);

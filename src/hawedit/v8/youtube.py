@@ -63,12 +63,22 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
     with tempfile.TemporaryDirectory(dir=library) as staging:
         bundle = Path(staging) / video_id
         bundle.mkdir()
+        ffmpeg_args: list[str] = []
+        try:
+            from hawedit.captions import find_ffmpeg
+
+            ff = find_ffmpeg()
+            if ff is not None and ff.is_file():
+                ffmpeg_args = ["--ffmpeg-location", str(ff.parent)]
+        except Exception:
+            pass
         cmd = [
             executable,
             "--ignore-config",
             "--no-playlist",
             "--no-progress",
             "--write-info-json",
+            *ffmpeg_args,
             "-f",
             "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]",
             "--merge-output-format",
@@ -78,9 +88,19 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
             "--",
             "https://www.youtube.com/watch?v=" + video_id,
         ]
-        result = subprocess.run(cmd, cwd=bundle, check=False, timeout=3 * 60 * 60)
+        result = subprocess.run(
+            cmd,
+            cwd=bundle,
+            check=False,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=3 * 60 * 60,
+        )
         if result.returncode or _archived_movie(bundle / info_name, video_id) is None:
-            raise ValueError("YouTube download failed to produce a matching MP4")
+            err_lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()]
+            detail = f": {err_lines[-1][:200]}" if err_lines else ""
+            raise ValueError(f"YouTube download failed to produce a matching MP4{detail}")
         try:
             bundle.rename(cached)
         except OSError:
