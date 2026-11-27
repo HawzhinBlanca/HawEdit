@@ -18,7 +18,7 @@ from typing import Any, Final, NoReturn, Protocol
 
 from hawedit.credentials import CredentialError
 from hawedit.discovery import MergedCandidate
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import read_bounded_response
 
 TYPESAFE_API_KEY_ENV: Final[str] = "TYPESAFE_API_KEY"
 TYPESAFE_API_URL: Final[str] = "https://api.typesafe.ai/v1/systemone"
@@ -87,11 +87,13 @@ def _response(data: bytes) -> dict[str, Any]:
 
 
 def _http_response(request: urllib.request.Request) -> bytes:
-    with open_without_redirects(request, timeout=30) as response:
-        data: bytes = response.read(_MAX_RESPONSE_BYTES + 1)
-    if len(data) > _MAX_RESPONSE_BYTES:
-        raise ValueError("Screener HTTP response exceeds its byte bound")
-    return data
+    return read_bounded_response(
+        request,
+        timeout=30,
+        max_bytes=_MAX_RESPONSE_BYTES,
+        error_cls=ValueError,
+        error_message="Screener HTTP response exceeds its byte bound",
+    )
 
 
 def _inputs(candidates: Sequence[tuple[MergedCandidate, str]], top_k: int) -> set[str]:

@@ -21,7 +21,7 @@ from enum import Enum
 from typing import Any, Final, Protocol
 
 from hawedit.credentials import CredentialError
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import read_bounded_response
 from hawedit.screener import TYPESAFE_API_KEY_ENV, TYPESAFE_API_URL
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.silence import KURDISH_FILLER_TOKENS
@@ -186,11 +186,13 @@ class GeminiStoryEvaluator:
 
     @staticmethod
     def _default_transport(req: urllib.request.Request) -> bytes:
-        with open_without_redirects(req, timeout=30) as resp:
-            data: bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
-        if len(data) > _MAX_HTTP_RESPONSE_BYTES:
-            raise StoryCondensationError("Gemini evaluation response exceeds byte bound")
-        return data
+        return read_bounded_response(
+            req,
+            timeout=30,
+            max_bytes=_MAX_HTTP_RESPONSE_BYTES,
+            error_cls=StoryCondensationError,
+            error_message="Gemini evaluation response exceeds byte bound",
+        )
 
     def evaluate_story(
         self,
@@ -357,11 +359,13 @@ class JevStoryEvaluator:
 
     @staticmethod
     def _default_transport(req: urllib.request.Request) -> bytes:
-        with open_without_redirects(req, timeout=30) as resp:
-            data: bytes = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
-        if len(data) > _MAX_HTTP_RESPONSE_BYTES:
-            raise StoryCondensationError("Gemini evaluation response exceeds byte bound")
-        return data
+        return read_bounded_response(
+            req,
+            timeout=30,
+            max_bytes=_MAX_HTTP_RESPONSE_BYTES,
+            error_cls=StoryCondensationError,
+            error_message="Gemini evaluation response exceeds byte bound",
+        )
 
     def evaluate_story(
         self,

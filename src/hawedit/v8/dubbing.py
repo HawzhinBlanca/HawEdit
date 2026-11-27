@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import hmac
 import json
 import re
@@ -15,14 +14,12 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
+from hawedit.atomic_fs import sha256_file
 from hawedit.captions import find_ffmpeg
 from hawedit.delivery import parse_srt_times
 from hawedit.ingest import probe_duration_ms
 
-
-def file_digest(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+file_digest = sha256_file
 
 
 def verify_voice_consent(receipt: Path, reference: Path, movie: Path, language: str) -> None:

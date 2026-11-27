@@ -213,14 +213,13 @@ def test_upload_receive_does_not_verify_acls_per_chunk_and_large_source_skips_ht
     # Force fast-path threshold below fixture size to verify the >64 MiB HTTP path cleanly.
     monkeypatch.setattr(studio_uploads, "_FAST_SOURCE_HASH_THRESHOLD_BYTES", 1024)
     full_hash_calls = 0
-    orig_sha = studio_uploads._sha256
 
     def _counted_sha(path: Path) -> str:
         nonlocal full_hash_calls
         full_hash_calls += 1
-        return orig_sha(path)
+        return sha256_file(path)
 
-    monkeypatch.setattr(studio_uploads, "_sha256", _counted_sha)
+    monkeypatch.setattr(studio_uploads, "sha256_file", _counted_sha)
     path, digest, full_verified = store.source_for_job(source["source_id"])
     assert path.is_file()
     assert digest == source["sha256"]
@@ -504,15 +503,14 @@ def test_v8_worker_reuses_verified_sha256_and_catches_post_enqueue_tampering(
     real_sha = sha256_file(src)
 
     hash_calls = 0
-    orig_sha = web._sha256_file
 
     def _spy_sha(path: Path) -> str:
         nonlocal hash_calls
         if path.resolve() == src.resolve():
             hash_calls += 1
-        return orig_sha(path)
+        return sha256_file(path)
 
-    monkeypatch.setattr(web, "_sha256_file", _spy_sha)
+    monkeypatch.setattr(web, "sha256_file", _spy_sha)
 
     stub_ep = types.ModuleType("hawedit.v8.episode")
     stub_ep.V8EpisodeConfig = V8EpisodeConfig  # type: ignore[attr-defined]

@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any, Final
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-__all__ = ["open_without_redirects"]
+__all__ = ["open_without_redirects", "read_bounded_response"]
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -24,3 +24,19 @@ _NO_REDIRECT_OPENER: Final = build_opener(_RejectRedirects())
 def open_without_redirects(request: Request, *, timeout: float) -> Any:
     """Open `request` without ever contacting a redirect target."""
     return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+
+
+def read_bounded_response(
+    request: Request,
+    *,
+    timeout: float,
+    max_bytes: int,
+    error_cls: type[Exception] = ValueError,
+    error_message: str = "HTTP response exceeds byte bound",
+) -> bytes:
+    """Fetch `request` without following redirects and refuse responses larger than `max_bytes`."""
+    with open_without_redirects(request, timeout=timeout) as response:
+        data: bytes = response.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise error_cls(error_message)
+    return data

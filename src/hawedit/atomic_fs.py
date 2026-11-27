@@ -11,20 +11,63 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import json
 import os
 import stat
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 __all__ = [
+    "canonical_json_bytes",
     "file_identity",
     "is_reparse_point",
     "read_bound_file",
+    "reject_duplicate_json_keys",
     "rename_directory_noreplace",
     "sha256_file",
+    "strict_json_object",
     "write_text_atomic",
 ]
+
+
+def canonical_json_bytes(document: Mapping[str, Any], *, compact: bool = False) -> bytes:
+    """Serialize `document` to deterministic UTF-8 JSON bytes with a trailing newline."""
+    if compact:
+        text = json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    else:
+        text = json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True)
+    return (text + "\n").encode("utf-8")
+
+
+def reject_duplicate_json_keys(
+    pairs: list[tuple[str, Any]],
+    *,
+    error_cls: type[Exception] = ValueError,
+    label: str = "duplicate JSON key",
+) -> dict[str, Any]:
+    """`json.loads(..., object_pairs_hook=...)` helper that refuses duplicate keys."""
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise error_cls(f"{label} {key!r}")
+        result[key] = value
+    return result
+
+
+def strict_json_object(
+    value: object,
+    field: str,
+    *,
+    error_cls: type[Exception] = ValueError,
+    article: str = "a",
+) -> dict[str, Any]:
+    """Validate that `value` is a JSON object with string keys."""
+    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
+        raise error_cls(f"{field} must be {article} JSON object")
+    return value
 
 
 def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:

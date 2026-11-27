@@ -30,7 +30,16 @@ from typing import Final
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
 from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 
 __all__ = [
@@ -151,23 +160,14 @@ class _Candidate:
     tag: str
 
 
-def _canonical_json(document: Mapping[str, object]) -> bytes:
-    return (json.dumps(document, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode()
-
-
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    document: dict[str, object] = {}
-    for key, value in pairs:
-        if key in document:
-            raise ReleaseApprovalError(f"duplicate JSON field {key!r}")
-        document[key] = value
-    return document
+    return _shared_reject_duplicate_keys(
+        pairs, error_cls=ReleaseApprovalError, label="duplicate JSON field"
+    )
 
 
 def _strict_object(value: object, label: str) -> dict[str, object]:
-    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
-        raise ReleaseApprovalError(f"{label} must be one JSON object")
-    return value
+    return _shared_strict_object(value, label, error_cls=ReleaseApprovalError, article="one")
 
 
 def _exact_keys(document: Mapping[str, object], expected: set[str], label: str) -> None:

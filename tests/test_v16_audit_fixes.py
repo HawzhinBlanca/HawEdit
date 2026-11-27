@@ -279,3 +279,42 @@ def test_upload_store_post_commit_error_preserves_published_source(
     t2 = store.begin("clip2.mp4", 32)
     assert t2["upload_id"]
     assert store._last_prune_monotonic > 0.0
+
+
+def test_shared_strict_json_and_bounded_http_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hawedit.http_transport as ht
+    from hawedit.atomic_fs import (
+        canonical_json_bytes,
+        reject_duplicate_json_keys,
+        strict_json_object,
+    )
+
+    assert canonical_json_bytes({"b": 1, "a": 2}, compact=True) == b'{"a":2,"b":1}\n'
+    assert strict_json_object({"k": 1}, "doc") == {"k": 1}
+    with pytest.raises(ValueError, match="must be a JSON object"):
+        strict_json_object([1, 2], "doc")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        reject_duplicate_json_keys([("a", 1), ("a", 2)])
+
+    class _FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self._buf = io.BytesIO(payload)
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+    req = urllib.request.Request("https://example.invalid/test")
+    monkeypatch.setattr(ht, "open_without_redirects", lambda _r, *, timeout: _FakeResp(b"ok"))
+    assert ht.read_bounded_response(req, timeout=1.0, max_bytes=4) == b"ok"
+
+    monkeypatch.setattr(ht, "open_without_redirects", lambda _r, *, timeout: _FakeResp(b"12345"))
+    with pytest.raises(RuntimeError, match="too big"):
+        ht.read_bounded_response(
+            req, timeout=1.0, max_bytes=4, error_cls=RuntimeError, error_message="too big"
+        )

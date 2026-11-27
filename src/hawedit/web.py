@@ -467,10 +467,6 @@ def _job_relative_parts(job_dir: Path, path_value: object) -> tuple[str, ...] | 
         return None
 
 
-def _sha256_file(path: Path) -> str:
-    return sha256_file(path)
-
-
 def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
     """Construct V8EpisodeConfig matching its declared fields without silent drops."""
     speaker_name = opts.get("speaker_name_ckb")
@@ -1273,7 +1269,7 @@ class JobManager:
             or not resolved.is_file()
         ):
             return None
-        return resolved if _sha256_file(resolved) == expected_sha256 else None
+        return resolved if sha256_file(resolved) == expected_sha256 else None
 
     def _load_cached_v8_asr(self, source_sha256: str) -> tuple[Path, Path | None] | None:
         if not re.fullmatch(r"[a-f0-9]{64}", source_sha256):
@@ -1318,14 +1314,14 @@ class JobManager:
         payload: dict[str, str] = {
             "source_sha256": source_sha256,
             "transcript_rel": t_res.relative_to(jobs_root).as_posix(),
-            "transcript_sha256": _sha256_file(t_res),
+            "transcript_sha256": sha256_file(t_res),
         }
         if audio_wav_path is not None and not audio_wav_path.is_symlink():
             try:
                 a_res = audio_wav_path.resolve(strict=True)
                 if a_res.is_relative_to(jobs_root) and a_res.is_file():
                     payload["audio_rel"] = a_res.relative_to(jobs_root).as_posix()
-                    payload["audio_sha256"] = _sha256_file(a_res)
+                    payload["audio_sha256"] = sha256_file(a_res)
             except OSError:
                 pass
         cache_dir = self._v8_asr_cache_dir()
@@ -1424,7 +1420,7 @@ class JobManager:
             if integrity is not None:
                 expected_sha256, already_verified = integrity
                 if not already_verified:
-                    actual_sha256 = _sha256_file(source_file)
+                    actual_sha256 = sha256_file(source_file)
                     if actual_sha256 != expected_sha256:
                         raise RuntimeError(
                             "Source bytes changed after upload; refusing to run V8 compile"
@@ -1433,7 +1429,7 @@ class JobManager:
                 else:
                     source_sha256 = expected_sha256
             else:
-                source_sha256 = _sha256_file(source_file) if use_omni_asr else ""
+                source_sha256 = sha256_file(source_file) if use_omni_asr else ""
             cached_asr = (
                 self._load_cached_v8_asr(source_sha256)
                 if (use_omni_asr and source_sha256)
@@ -1506,7 +1502,7 @@ class JobManager:
 
                 mp4_path_obj = Path(str(pack.mp4_path)) if getattr(pack, "mp4_path", None) else None
                 mp4_sha256 = (
-                    _sha256_file(mp4_path_obj)
+                    sha256_file(mp4_path_obj)
                     if mp4_path_obj is not None and mp4_path_obj.is_file()
                     else ""
                 )

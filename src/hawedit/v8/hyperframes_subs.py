@@ -514,7 +514,21 @@ def build_hyperframes_overlay_html(
     accent = html.escape(payload["accent_hex"], quote=True)
     power = html.escape(payload["power_hex"], quote=True)
 
-    return f"""<!doctype html>
+    return _HYPERFRAMES_OVERLAY_TEMPLATE.format(
+        width=width,
+        height=height,
+        safe_gsap=safe_gsap,
+        safe_font=safe_font,
+        accent=accent,
+        power=power,
+        y_center_px=y_center_px,
+        duration_s=duration_s,
+        fps=fps,
+        data_json=data_json,
+    )
+
+
+_HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
 <html lang="ckb" dir="rtl">
   <head>
     <meta charset="UTF-8" />

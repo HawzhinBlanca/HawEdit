@@ -26,6 +26,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
 from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
     file_identity as _identity,
 )
 from hawedit.atomic_fs import (
@@ -34,7 +37,13 @@ from hawedit.atomic_fs import (
 from hawedit.atomic_fs import (
     read_bound_file as _shared_read_bound_file,
 )
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
 from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.corpus import Corpus, CorpusItem, Provenance
 
@@ -97,9 +106,7 @@ def _sha256(value: object, field: str) -> str:
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise CorpusAcceptanceError(f"{field} must be a JSON object")
-    return value
+    return _shared_strict_object(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
@@ -113,12 +120,7 @@ def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> N
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise CorpusAcceptanceError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
+    return _shared_reject_duplicate_keys(pairs, error_cls=CorpusAcceptanceError)
 
 
 def _read_bound_file(path: Path, label: str, *, max_bytes: int | None) -> bytes:
@@ -265,12 +267,6 @@ def _validate_corpus_item_json(document: Mapping[str, Any]) -> None:
             or not math.isfinite(float(confidence))
         ):
             raise CorpusAcceptanceError("corpus reference word confidence must be finite numeric")
-
-
-def _canonical_json(document: Mapping[str, Any]) -> bytes:
-    return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
 
 
 def _item_digest(item: CorpusItem) -> str:

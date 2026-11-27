@@ -29,6 +29,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Final, Protocol
 
 from hawedit.atomic_fs import (
+    canonical_json_bytes as _shared_canonical_json,
+)
+from hawedit.atomic_fs import (
     file_identity as _identity,
 )
 from hawedit.atomic_fs import (
@@ -37,7 +40,13 @@ from hawedit.atomic_fs import (
 from hawedit.atomic_fs import (
     read_bound_file as _shared_read_bound_file,
 )
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
 from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.gemini import Governance, VertexGeminiJudge
 from hawedit.http_transport import open_without_redirects
@@ -160,9 +169,7 @@ def _timestamp(value: object, field_name: str) -> str:
 
 
 def _strict_object(value: object, field_name: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise VertexAcceptanceError(f"{field_name} must be a JSON object")
-    return value
+    return _shared_strict_object(value, field_name, error_cls=VertexAcceptanceError)
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field_name: str) -> None:
@@ -181,18 +188,11 @@ def _array(value: object, field_name: str) -> list[object]:
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise VertexAcceptanceError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
+    return _shared_reject_duplicate_keys(pairs, error_cls=VertexAcceptanceError)
 
 
 def _canonical_json(document: Mapping[str, Any]) -> bytes:
-    return (
-        json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
-    ).encode("utf-8")
+    return _shared_canonical_json(document, compact=True)
 
 
 def _read_bound_file(path: Path, label: str, maximum: int | None) -> bytes:

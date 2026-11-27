@@ -149,10 +149,6 @@ def _probe(media: Path) -> dict[str, int]:
         ) from exc
 
 
-def _sha256(path: Path) -> str:
-    return sha256_file(path)
-
-
 def _edge_sha256(path: Path, size: int) -> str:
     """Fast O(1) edge fingerprint (size + first 1 MiB + last 1 MiB) for >64 MiB sources."""
     digest = hashlib.sha256()
@@ -585,7 +581,7 @@ class UploadStore:
                 if _edge_sha256(path, info.st_size) != record["edge_sha256"]:
                     raise UploadError("Source bytes changed after upload; upload it again")
             else:
-                if _sha256(path) != record["sha256"]:
+                if sha256_file(path) != record["sha256"]:
                     raise UploadError("Source bytes changed after upload; upload it again")
                 full_verified = True
             if directory.member_identity(path.name) != before:
