@@ -2372,6 +2372,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           }
           links.push(anchor);
         }
+        const postTitle = (clip && (clip.hook_title_ckb || clip.headline)) || '';
+        if (postTitle) {
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'download-chip copy-post-btn';
+          copyBtn.textContent = 'کۆپی پۆست';
+          copyBtn.addEventListener('click', () => {
+            const payload = postTitle + '\n\n#Kurdish #Kurdistan #پۆدکاست #کوردی';
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(payload).then(() => {
+                copyBtn.textContent = 'کۆپی کرا ✓';
+                setTimeout(() => { copyBtn.textContent = 'کۆپی پۆست'; }, 1400);
+              }).catch(() => {});
+            }
+          });
+          links.push(copyBtn);
+        }
         bar.hidden = !links.length;
         for (const anchor of links) bar.append(anchor);
       }
@@ -2469,14 +2486,23 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         controls();
       });
       document.addEventListener('keydown', (event) => {
-        if (event.code !== 'Space' || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (event.altKey || event.ctrlKey || event.metaKey) return;
         const tag = event.target && event.target.tagName;
         if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A', 'SUMMARY'].includes(tag)) return;
         const player = $('player');
         if (player.hidden || !player.hasAttribute('src')) return;
-        event.preventDefault();
-        if (player.paused) player.play().catch(() => {});
-        else player.pause();
+        if (event.code === 'Space') {
+          event.preventDefault();
+          if (player.paused) player.play().catch(() => {});
+          else player.pause();
+        } else if (event.key === 'j' || event.key === 'J') {
+          event.preventDefault();
+          player.currentTime = Math.max(0, (player.currentTime || 0) - 5);
+        } else if (event.key === 'l' || event.key === 'L') {
+          event.preventDefault();
+          const dur = Number.isFinite(player.duration) ? player.duration : Infinity;
+          player.currentTime = Math.min(dur, (player.currentTime || 0) + 5);
+        }
       });
       $('uploadBtn').addEventListener('click', upload);
       $('recoverUploadBtn').addEventListener('click', recoverUpload);

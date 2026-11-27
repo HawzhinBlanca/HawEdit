@@ -593,6 +593,9 @@ def extract_kurdish_stat_interrupts(
 
 _INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
 _INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS
+_INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
+    {"با", "بڵێین", "بڵێم", "یانی", "یەعنی", "وەڵا", "وەڵڵا", "ئینجا", "ئاخر", "ئێستا"}
+)
 
 
 def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
@@ -619,7 +622,11 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             raw_toks.pop(0)
         while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
             raw_toks.pop()
-        if 2 <= len(raw_toks) <= 4 and not any(t.isdigit() for t in raw_toks):
+        if (
+            2 <= len(raw_toks) <= 4
+            and not any(t.isdigit() for t in raw_toks)
+            and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
+        ):
             joined = " ".join(raw_toks)
             if 10 <= len(joined) <= 32 and not has_unclosed_sorani_ezafe(joined):
                 # Also refuse truncating a Sorani ezafe chain when a modifier follows immediately.

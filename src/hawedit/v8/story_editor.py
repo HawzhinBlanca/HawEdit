@@ -1482,6 +1482,7 @@ def _cure_local_story_boundaries_word_level(
     ):
         while co_s < co_e and words[co_s].w.strip(_HOOK_EDGE) in _COLD_OPEN_WEAK_STARTS:
             co_s += 1
+        co_s = _trim_cold_open_leading_orphan(words, co_s, co_e)
         while co_e > co_s and words[co_e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
             co_e -= 1
         co_dur = words[co_e].end_ms - words[co_s].start_ms
@@ -1732,6 +1733,7 @@ def plan_local_block_multicut_stories(
             cs, ce = blk.start_word_idx, blk.end_word_idx
             while cs < ce and words[cs].w.strip(_HOOK_EDGE) in _COLD_OPEN_WEAK_STARTS:
                 cs += 1
+            cs = _trim_cold_open_leading_orphan(words, cs, ce)
             while ce > cs and words[ce].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
                 ce -= 1
             # Extend up to +3 words within the story if needed to reach the closing Sorani verb.
@@ -2684,12 +2686,28 @@ _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | froz
     }
 )
 _TRAILING_TURN_OPENERS: Final[frozenset[str]] = frozenset(
-    {"جا", "پێش", "باشە", "ئەی", "ئێستا", "کەواتە", "تایبەت", "بۆنمە"}
+    {"جا", "پێش", "باشە", "ئەی", "ئێستا", "کەواتە", "تایبەت", "بۆنمە", "ئیتر"}
+)
+_TRAILING_CATAPHORIC_VERBS: Final[frozenset[str]] = frozenset(
+    {"دەگەڕێتەوە", "ئەگەڕێتەوە", "پەیوەستە", "دەوەستێتە", "دەچێتەوە", "ئەچێتەوە"}
 )
 _NON_CLOSING_MODALS: Final[frozenset[str]] = frozenset(
     {"بتوانێت", "ئەتوانێت", "دەتوانێت", "بتوانم", "ئەتوانم", "دەتوانم", "دەبێ", "ئەبێ"}
 )
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
+
+
+def _trim_cold_open_leading_orphan(words: Sequence[Word], s_idx: int, e_idx: int) -> int:
+    """Skip an isolated 1-2 word leading stub separated from the hook by a >= 420 ms pause."""
+    cur = s_idx
+    for _ in range(2):
+        if cur + 3 >= e_idx:
+            break
+        if words[cur + 1].start_ms - words[cur].end_ms >= 420:
+            cur += 1
+        else:
+            break
+    return cur
 
 
 _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = (
@@ -2814,6 +2832,9 @@ def synthesize_cold_open_span(
                 or _is_kurdish_clause_closer(words[s_idx - 1].w)
             )
             if not at_clause_start:
+                continue
+            # Never open a cold-open teaser on an isolated 1-word stub before a >= 420 ms gap.
+            if s_idx + 1 < n_words and (words[s_idx + 1].start_ms - words[s_idx].end_ms) >= 420:
                 continue
             for end_pos in range(start_pos + 3, min(len(surviving), start_pos + 13)):
                 e_idx = surviving[end_pos]
@@ -3075,7 +3096,22 @@ def _snap_keep_spans_to_clause_bounds(
     last = spans[-1]
     e = last.end_word_idx
     trimmed_trailing_turn = False
-    if e - last.start_word_idx >= 12:
+    tail_is_cataphoric = words[e].w.strip(_HOOK_EDGE) in _TRAILING_CATAPHORIC_VERBS
+    if tail_is_cataphoric and e - last.start_word_idx >= 5:
+        for cut_cand in range(e - 1, max(last.start_word_idx + 2, e - 12) - 1, -1):
+            nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
+            if nxt_tok not in _TRAILING_TURN_OPENERS:
+                continue
+            if words[cut_cand].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+                continue
+            spans[-1] = WordSpan(
+                start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
+            )
+            last = spans[-1]
+            e = cut_cand
+            trimmed_trailing_turn = True
+            break
+    if not trimmed_trailing_turn and e - last.start_word_idx >= 12:
         scan_lo = max(last.start_word_idx + 8, e - 22)
         meta_cut: int | None = None
         for idx_m in range(max(last.start_word_idx + 8, e - 16), e + 1):
@@ -3118,16 +3154,24 @@ def _snap_keep_spans_to_clause_bounds(
                     trimmed_trailing_turn = True
                     break
         else:
+            tail_is_cataphoric = words[e].w.strip(_HOOK_EDGE) in _TRAILING_CATAPHORIC_VERBS
             for cut_cand in range(e - 1, max(last.start_word_idx + 8, e - 16) - 1, -1):
                 gap_after = words[cut_cand + 1].start_ms - words[cut_cand].end_ms
-                if gap_after < 380:
+                nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
+                min_gap = 60 if (tail_is_cataphoric and nxt_tok in _TRAILING_TURN_OPENERS) else 380
+                if gap_after < min_gap:
                     continue
                 if not (
                     _is_kurdish_clause_closer(words[cut_cand].w)
                     or _closes_with_copula_complement(words, cut_cand, last.start_word_idx)
+                    or (
+                        tail_is_cataphoric
+                        and nxt_tok in _TRAILING_TURN_OPENERS
+                        and words[cut_cand].w.strip(_HOOK_EDGE) not in _DANGLING_ENDING_TAILS
+                    )
                 ):
                     continue
-                if words[cut_cand + 1].w.strip(_HOOK_EDGE) in _TRAILING_TURN_OPENERS:
+                if nxt_tok in _TRAILING_TURN_OPENERS:
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
                     )
@@ -3175,6 +3219,8 @@ def _snap_keep_spans_to_clause_bounds(
                     gap_prev > 1_000
                     or c_tok in _DOM_META_MARKERS
                     or c_tok in _UNANSWERED_QUESTION_ENDINGS
+                    or c_tok == "ئیتر"
+                    or c_tok in _TRAILING_CATAPHORIC_VERBS
                     or (gap_prev >= 320 and c_tok in _TRAILING_TURN_OPENERS)
                 ):
                     break

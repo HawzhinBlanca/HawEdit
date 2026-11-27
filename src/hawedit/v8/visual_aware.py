@@ -149,13 +149,25 @@ def compute_two_person_split_crops(
 
     # Target pane aspect ratio is 1080 / 960 = 9 / 8 = 1.125.
     target_ar = 9.0 / 8.0
+    # Prevent horizontal overlap between left & right panes when two speakers sit apart.
+    horiz_sep = abs(right_cx - left_cx)
+    max_pane_w = (
+        max(int(round(source_height * 0.34 * target_ar)), int(round(horiz_sep * 0.92)))
+        if horiz_sep >= source_width * 0.18
+        else source_width
+    )
+    # Harmonize vertical scale so neither speaker looks tiny next to a close-up partner.
+    raw_h_l = max(source_height * 0.34, min(source_height, max(1.0, left_h) / 0.34))
+    raw_h_r = max(source_height * 0.34, min(source_height, max(1.0, right_h) / 0.34))
+    min_h = min(raw_h_l, raw_h_r)
+    balanced_h_l = min(raw_h_l, min_h * 1.25)
+    balanced_h_r = min(raw_h_r, min_h * 1.25)
 
-    def _one_crop(cx: float, cy: float, fh: float) -> tuple[int, int, int, int]:
-        # Frame face height at ~34% of the half-screen pane for flattering studio portraits.
-        desired_h = int(round(max(source_height * 0.45, min(source_height, fh / 0.34))))
+    def _one_crop(cx: float, cy: float, target_h: float) -> tuple[int, int, int, int]:
+        desired_h = int(round(max(source_height * 0.34, min(source_height, target_h))))
         desired_w = int(round(desired_h * target_ar))
-        if desired_w > source_width:
-            desired_w = source_width
+        if desired_w > min(source_width, max_pane_w):
+            desired_w = min(source_width, max_pane_w)
             desired_h = int(round(desired_w / target_ar))
         crop_w = max(2, min(source_width, desired_w - (desired_w % 2)))
         crop_h = max(2, min(source_height, desired_h - (desired_h % 2)))
@@ -165,8 +177,8 @@ def compute_two_person_split_crops(
         return (x, y, crop_w, crop_h)
 
     return (
-        _one_crop(left_cx, left_cy, max(1.0, left_h)),
-        _one_crop(right_cx, right_cy, max(1.0, right_h)),
+        _one_crop(left_cx, left_cy, balanced_h_l),
+        _one_crop(right_cx, right_cy, balanced_h_r),
     )
 
 

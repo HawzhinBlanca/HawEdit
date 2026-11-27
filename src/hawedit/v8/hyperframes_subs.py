@@ -438,7 +438,17 @@ def _build_overlay_payload(
         }
 
     accent_hex = style.active_pill_hex or "#FFE500"
+    active_ink_hex = style.active_text_hex or "#090B10"
     power_hex = style.power_pill_hex or "#B8FF2E"
+    power_ink_hex = style.power_text_hex or "#070B0A"
+    inactive_ink_hex = style.inactive_text_hex or "#FFFFFF"
+    inactive_outline_hex = style.inactive_outline_hex or "#07090F"
+    progress_hex = style.progress_bar_hex or accent_hex
+    pill_border_hex = style.active_pill_border_hex or accent_hex
+    beat_markers_pct = [
+        round(max(2.0, min(98.0, (iv["start_ms"] / float(max(1, duration_ms))) * 100.0)), 2)
+        for iv in interrupt_items
+    ]
     return {
         "duration_ms": int(duration_ms),
         "fps": float(fps),
@@ -446,7 +456,14 @@ def _build_overlay_payload(
         "height": int(height),
         "y_center_px": int(y_center_px),
         "accent_hex": accent_hex,
+        "active_ink_hex": active_ink_hex,
         "power_hex": power_hex,
+        "power_ink_hex": power_ink_hex,
+        "inactive_ink_hex": inactive_ink_hex,
+        "inactive_outline_hex": inactive_outline_hex,
+        "progress_hex": progress_hex,
+        "pill_border_hex": pill_border_hex,
+        "beat_markers_pct": beat_markers_pct,
         "chunks": chunk_items,
         "interrupts": interrupt_items,
         "hook": hook_data,
@@ -512,7 +529,13 @@ def build_hyperframes_overlay_html(
     safe_font = html.escape(font_filename, quote=True)
     safe_gsap = html.escape(gsap_filename, quote=True)
     accent = html.escape(payload["accent_hex"], quote=True)
+    active_ink = html.escape(payload["active_ink_hex"], quote=True)
     power = html.escape(payload["power_hex"], quote=True)
+    power_ink = html.escape(payload["power_ink_hex"], quote=True)
+    inactive_ink = html.escape(payload["inactive_ink_hex"], quote=True)
+    inactive_outline = html.escape(payload["inactive_outline_hex"], quote=True)
+    progress_hex = html.escape(payload["progress_hex"], quote=True)
+    pill_border = html.escape(payload["pill_border_hex"], quote=True)
 
     return _HYPERFRAMES_OVERLAY_TEMPLATE.format(
         width=width,
@@ -520,7 +543,13 @@ def build_hyperframes_overlay_html(
         safe_gsap=safe_gsap,
         safe_font=safe_font,
         accent=accent,
+        active_ink=active_ink,
         power=power,
+        power_ink=power_ink,
+        inactive_ink=inactive_ink,
+        inactive_outline=inactive_outline,
+        progress_hex=progress_hex,
+        pill_border=pill_border,
         y_center_px=y_center_px,
         duration_s=duration_s,
         fps=fps,
@@ -544,9 +573,14 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       }}
       :root {{
         --accent: {accent};
+        --active-ink: {active_ink};
         --power: {power};
-        --ink: #ffffff;
-        --glass: rgba(12, 16, 24, 0.84);
+        --power-ink: {power_ink};
+        --ink: {inactive_ink};
+        --ink-outline: {inactive_outline};
+        --progress: {progress_hex};
+        --pill-border: {pill_border};
+        --glass: rgba(10, 14, 22, 0.88);
         --glass-border: rgba(255, 229, 0, 0.58);
       }}
       * {{
@@ -587,8 +621,38 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 100%;
         width: 0%;
         border-radius: 0 999px 999px 0;
-        background: linear-gradient(90deg, #ff9f1c, var(--accent));
+        background: linear-gradient(90deg, var(--progress), var(--accent));
         box-shadow: 0 0 18px rgba(255, 229, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.55);
+      }}
+      .beat-marker {{
+        position: absolute;
+        top: 50%;
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        transform: translate(-50%, -50%);
+        background: rgba(255, 255, 255, 0.72);
+        box-shadow: 0 0 8px rgba(0, 0, 0, 0.65);
+        pointer-events: none;
+      }}
+      #split-scrim {{
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 50%;
+        height: 320px;
+        transform: translateY(-50%);
+        background: linear-gradient(
+          to bottom,
+          rgba(6, 10, 18, 0) 0%,
+          rgba(6, 10, 18, 0.56) 36%,
+          rgba(6, 10, 18, 0.60) 50%,
+          rgba(6, 10, 18, 0.56) 64%,
+          rgba(6, 10, 18, 0) 100%
+        );
+        pointer-events: none;
+        opacity: 0;
+        z-index: 6;
       }}
       #caption-scrim {{
         position: absolute;
@@ -646,11 +710,21 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         align-items: center;
         gap: 18px;
         max-width: 940px;
-        padding: 20px 34px;
+        padding: 20px 36px 24px;
         border-radius: 24px;
-        background: linear-gradient(135deg, rgba(12, 15, 24, 0.90), rgba(24, 28, 42, 0.84));
-        border: 2px solid var(--glass-border);
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        background: linear-gradient(135deg, rgba(10, 13, 22, 0.94), rgba(22, 27, 42, 0.88));
+        border: 2px solid var(--pill-border);
+        box-shadow: 0 20px 54px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      }}
+      #hook-underline {{
+        position: absolute;
+        bottom: 0;
+        right: 0;
+        height: 5px;
+        width: 0%;
+        background: linear-gradient(270deg, var(--progress), var(--accent));
+        box-shadow: 0 0 16px rgba(255, 229, 0, 0.72);
+        pointer-events: none;
       }}
       .card-sheen {{
         position: absolute;
@@ -774,12 +848,13 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         text-shadow: 0 4px 24px rgba(255, 229, 0, 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
       }}
       #stat-card.mode-insight {{
-        min-width: 520px;
+        min-width: 0;
+        width: fit-content;
         max-width: 920px;
-        padding: 20px 36px 22px;
+        padding: 20px 32px 22px 38px;
         border-radius: 24px;
         text-align: right;
-        display: flex;
+        display: inline-flex;
         align-items: center;
         gap: 20px;
       }}
@@ -1018,6 +1093,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         pointer-events: none;
         opacity: 0;
         will-change: transform, opacity;
+        z-index: 20;
       }}
       #caption-line {{
         display: inline-flex;
@@ -1033,34 +1109,35 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         display: inline-block;
         font-size: 102px;
         font-weight: 900;
-        color: #ffffff;
+        color: var(--ink);
         padding: 4px 18px;
         border-radius: 22px;
-        -webkit-text-stroke: 4px #090b10;
+        -webkit-text-stroke: 11px var(--ink-outline);
         paint-order: stroke fill;
         text-shadow:
-          0 6px 0 #090b10,
-          0 12px 26px rgba(0, 0, 0, 0.78);
+          0 6px 0 var(--ink-outline),
+          0 12px 28px rgba(0, 0, 0, 0.86);
         transform-origin: center 70%;
       }}
       .cap-word.active {{
-        color: #090b10;
-        background: linear-gradient(135deg, var(--accent), #ffbe0b);
+        color: var(--active-ink);
+        background: linear-gradient(135deg, var(--accent), var(--progress));
+        border: 2px solid var(--pill-border);
         -webkit-text-stroke: 0;
         box-shadow:
-          0 10px 30px rgba(255, 215, 0, 0.42),
-          0 6px 18px rgba(0, 0, 0, 0.62),
-          inset 0 1px 0 rgba(255, 255, 255, 0.45);
+          0 10px 30px rgba(0, 0, 0, 0.45),
+          0 6px 18px rgba(0, 0, 0, 0.64),
+          inset 0 1px 0 rgba(255, 255, 255, 0.35);
         text-shadow: none;
       }}
       .cap-word.power-active {{
-        color: #070b0a;
-        background: linear-gradient(135deg, var(--power), #7ce600);
+        color: var(--power-ink);
+        background: linear-gradient(135deg, var(--power), var(--power));
         -webkit-text-stroke: 0;
         box-shadow:
-          0 10px 32px rgba(184, 255, 46, 0.46),
-          0 6px 18px rgba(0, 0, 0, 0.64),
-          inset 0 1px 0 rgba(255, 255, 255, 0.45);
+          0 12px 34px rgba(184, 255, 46, 0.46),
+          0 6px 18px rgba(0, 0, 0, 0.66),
+          inset 0 1px 0 rgba(255, 255, 255, 0.42);
         text-shadow: none;
       }}
       .cap-word.power {{
@@ -1136,6 +1213,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         <div id="progress-fill"></div>
       </div>
       <div id="caption-scrim" class="clip" data-start="0" data-duration="{duration_s}"></div>
+      <div id="split-scrim" class="clip" data-start="0" data-duration="{duration_s}"></div>
       <div id="cut-flash" class="clip" data-start="0" data-duration="{duration_s}"></div>
 
       <div id="hook-wrap" class="clip" data-start="0" data-duration="{duration_s}">
@@ -1144,6 +1222,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           <div id="hook-rail"></div>
           <div id="hook-icon" aria-hidden="true"></div>
           <div id="hook-text"></div>
+          <div id="hook-underline"></div>
         </div>
       </div>
 
@@ -1225,11 +1304,13 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       const progressTrack = document.getElementById("progress-track");
       const progressFill = document.getElementById("progress-fill");
       const captionScrim = document.getElementById("caption-scrim");
+      const splitScrim = document.getElementById("split-scrim");
       const cutFlash = document.getElementById("cut-flash");
       const hookWrap = document.getElementById("hook-wrap");
       const hookSheen = document.getElementById("hook-sheen");
       const hookIcon = document.getElementById("hook-icon");
       const hookText = document.getElementById("hook-text");
+      const hookUnderline = document.getElementById("hook-underline");
       const statWrap = document.getElementById("stat-wrap");
       const statCard = document.getElementById("stat-card");
       const statSheen = document.getElementById("stat-sheen");
@@ -1299,6 +1380,14 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       const endHandle = document.getElementById("endcard-handle");
 
       progressTrack.style.display = DATA.progress_bar ? "block" : "none";
+      if (DATA.progress_bar && Array.isArray(DATA.beat_markers_pct)) {{
+        for (let m = 0; m < DATA.beat_markers_pct.length; m++) {{
+          const dot = document.createElement("div");
+          dot.className = "beat-marker";
+          dot.style.left = DATA.beat_markers_pct[m] + "%";
+          progressTrack.appendChild(dot);
+        }}
+      }}
 
       if (DATA.hook) {{
         hookText.textContent = DATA.hook.text;
@@ -1382,6 +1471,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           hookWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
           const sheenP = clamp01((tMs - DATA.hook.start_ms - 80) / 620);
           hookSheen.style.left = (-60 + sheenP * 220).toFixed(1) + "%";
+          const lineP = easeOutCubic(clamp01((tMs - DATA.hook.start_ms - 60) / 460));
+          hookUnderline.style.width = (lineP * 100.0).toFixed(1) + "%";
         }} else {{
           hookWrap.style.opacity = "0";
         }}
@@ -1565,6 +1656,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           capWrap.style.transform =
             "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
           captionScrim.style.opacity = isSplit ? "0" : easeOutCubic(enterP).toFixed(4);
+          splitScrim.style.opacity = isSplit ? easeOutCubic(enterP).toFixed(4) : "0";
           for (let j = 0; j < ch.words.length; j++) {{
             const w = ch.words[j];
             const el = wordEls[j];
@@ -1573,22 +1665,26 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
               const wP = clamp01((tMs - w.start_ms) / 90);
               const boost = w.is_power ? 0.11 : 0.08;
               const wScale = 1.0 + boost * easeOutBack(wP);
+              const liftPx = (-3.0 * easeOutCubic(wP)).toFixed(1);
+              const tilt = w.is_power ? " rotate(-1.2deg)" : "";
               el.className = w.is_power ? "cap-word power-active" : "cap-word active";
-              el.style.transform = "scale(" + wScale.toFixed(4) + ")";
+              el.style.transform =
+                "translateY(" + liftPx + "px) scale(" + wScale.toFixed(4) + ")" + tilt;
               el.style.opacity = "1";
             }} else if (tMs >= w.end_ms) {{
               el.className = w.is_power ? "cap-word power" : "cap-word";
               el.style.transform = "scale(1)";
-              el.style.opacity = "0.95";
+              el.style.opacity = "0.98";
             }} else {{
               el.className = "cap-word";
               el.style.transform = "scale(1)";
-              el.style.opacity = "0.80";
+              el.style.opacity = "0.94";
             }}
           }}
         }} else {{
           capWrap.style.opacity = "0";
           captionScrim.style.opacity = "0";
+          splitScrim.style.opacity = "0";
         }}
 
         // 5. Face-Safe Branded End Card Follow Pill

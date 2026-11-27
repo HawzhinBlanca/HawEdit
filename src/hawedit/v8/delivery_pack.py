@@ -1065,7 +1065,11 @@ def write_client_review_html(
       font-weight: 600;
       cursor: pointer;
     }}
-    .cue-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
+    .cue-btn:hover, .cue-btn.is-active {{ border-color: var(--accent); color: var(--accent); }}
+    .cue-btn.is-active {{
+      background: rgba(255, 215, 0, 0.14);
+      box-shadow: 0 0 0 1px rgba(255, 215, 0, 0.35);
+    }}
     .cue-cam {{ color: var(--muted); }}
     .dl-row {{ display: flex; flex-wrap: wrap; gap: 7px; padding-top: 4px; }}
     .dl-btn {{
@@ -1132,6 +1136,17 @@ def write_client_review_html(
     }});
     document.addEventListener("play", (ev) => {{
       if (ev.target && ev.target.tagName === "VIDEO") activeVideo = ev.target;
+    }}, true);
+    document.addEventListener("timeupdate", (ev) => {{
+      const vid = ev.target;
+      if (!vid || vid.tagName !== "VIDEO") return;
+      const card = vid.closest(".reel-card");
+      if (!card) return;
+      const t = vid.currentTime || 0;
+      for (const btn of card.querySelectorAll(".cue-btn")) {{
+        const s = parseFloat(btn.getAttribute("data-seek") || "-1");
+        btn.classList.toggle("is-active", Number.isFinite(s) && t >= s && t <= s + 3.0);
+      }}
     }}, true);
     document.addEventListener("keydown", (ev) => {{
       const tag = (ev.target || {{}}).tagName;

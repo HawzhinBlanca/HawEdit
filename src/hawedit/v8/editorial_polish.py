@@ -168,8 +168,21 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
 )
 
 
+_DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
 _INSIGHT_FILLER_TOKENS: Final[frozenset[str]] = frozenset(
-    {"بڵێین", "بڵێم", "یانی", "یەعنی", "وەڵا", "وەڵڵا", "ئینجا", "ئاخر"}
+    {
+        "با",
+        "بڵێین",
+        "بڵێم",
+        "یانی",
+        "یەعنی",
+        "وەڵا",
+        "وەڵڵا",
+        "ئینجا",
+        "ئاخر",
+        "ئێستا",
+        "ئەوەیە",
+    }
 )
 
 
@@ -455,8 +468,17 @@ def polish_clip_editorial_ckb(
                         and _KURDISH_SCRIPT_RE.search(bt) is not None
                         and not has_unclosed_sorani_ezafe(bt)
                         and not _contains_broken_asr_token(bt, garbled_originals)
+                        and not (
+                            {t.strip(_STRIP_EDGE) for t in bt.split()} & _INSIGHT_FILLER_TOKENS
+                        )
                     ):
                         clean_bullets.append(bt)
+
+            # A 'stat' card MUST carry a genuine numeric figure; never badge plain prose as a stat.
+            if stat_hero and _DIGIT_RE.search(stat_hero) is None:
+                stat_hero = ""
+            if card_type == "stat" and not stat_hero:
+                card_type = "insight"
 
             s_ms = max(4_200, words[aidx].start_ms)
             card_dur = 3_400 if card_type in ("checklist", "vs") else 2_700
@@ -484,7 +506,7 @@ def polish_clip_editorial_ckb(
                     or bool(hl_toks & _INSIGHT_FILLER_TOKENS)
                 ):
                     continue
-                if not stat_hero and "ئامار" in kicker:
+                if not stat_hero and any(m in kicker for m in ("ئامار", "ژمارە", "ڕێژە")):
                     kicker = "خاڵی سەرەکی"
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
 
