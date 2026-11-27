@@ -46,6 +46,7 @@ from hawedit.v8.director import (
     _openai_strict_schema,
     _strip_json_wrappers,
 )
+from hawedit.v8.editorial_polish import has_unclosed_sorani_ezafe
 from hawedit.v8.schema import VisualInterrupt
 from hawedit.v8.story_editor import VisualCue
 
@@ -89,7 +90,10 @@ _COMMERCIAL_SAFE_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE,
 )
 _WIKIMEDIA_CLUTTER_TITLE_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:book|cover|poster|flyer|brochure|logo|icon|diagram|chart|graph|slide|pdf|scan|page|text|campaign|title)",
+    r"(?:book|cover|poster|flyer|brochure|logo|icon|diagram|chart|graph|slide|pdf|scan|"
+    r"page|text|campaign|title|ebay|pda|screenshot|webpage|browser|newspaper|magazine|"
+    r"advertisement|advert|screen|interface|desktop|software|windows|linux|map|flag|"
+    r"coat_of_arms|signature|stamp|tablet|mockup|menu|receipt|invoice|label|barcode)",
     re.IGNORECASE,
 )
 _TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
@@ -617,8 +621,16 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             raw_toks.pop()
         if 2 <= len(raw_toks) <= 4 and not any(t.isdigit() for t in raw_toks):
             joined = " ".join(raw_toks)
-            if 10 <= len(joined) <= 32:
-                return raw_toks
+            if 10 <= len(joined) <= 32 and not has_unclosed_sorani_ezafe(joined):
+                # Also refuse truncating a Sorani ezafe chain when a modifier follows immediately.
+                last_tok = raw_toks[-1]
+                if not (
+                    last_tok.endswith("ی")
+                    and e_k + 1 < n
+                    and (words[e_k + 1].start_ms - words[e_k].end_ms) <= 320
+                    and words[e_k + 1].w.strip().strip(_STAT_STRIP) not in _INSIGHT_WEAK_EDGE_CKB
+                ):
+                    return raw_toks
     return []
 
 
@@ -823,7 +835,10 @@ def _search_wikimedia_candidates(
             continue
         width = int(info.get("width", 0) or 0)
         height = int(info.get("height", 0) or 0)
-        if width < 640 or height < 480:
+        if width < 800 or height < 540:
+            continue
+        aspect = width / float(height)
+        if aspect < 0.5 or aspect > 2.4:
             continue
         meta = info.get("extmetadata", {})
         lic_short = (
@@ -1112,7 +1127,8 @@ def resolve_visual_cues_to_broll(
         anchor_ms = word_idx_to_output_ms.get(cue.anchor_word_idx)
         if anchor_ms is None:
             continue
-        start_ms = max(2_800, min(duration_ms - 2_400, anchor_ms))
+        min_start = 2_800 if cue.layout in ("stat_card", "quote_card") else 4_000
+        start_ms = max(min_start, min(duration_ms - 2_400, anchor_ms))
         end_ms = min(duration_ms - 1_200, start_ms + cue.duration_ms)
         if end_ms - start_ms < 1_200:
             continue
@@ -1149,12 +1165,12 @@ def resolve_visual_cues_to_broll(
             )
             if px is not None:
                 asset = _verify_candidate(px, cue.query_en)
-            if asset is None:
+            if asset is None and (verify_with_gemini or verify_with_local_vision):
                 wm_cands = _search_wikimedia_candidates(
                     cue.query_en,
                     cache_dir,
                     layout=cue.layout,
-                    max_candidates=3 if (verify_with_gemini or verify_with_local_vision) else 1,
+                    max_candidates=3,
                     transport=transport,
                 )
                 for wm in wm_cands:

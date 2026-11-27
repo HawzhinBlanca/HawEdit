@@ -110,6 +110,7 @@ _CAPTION_NON_TRAILING: Final[frozenset[str]] = KURDISH_PROCLITICS | frozenset(
         "بێ",
         "یا",
         "یان",
+        "پێش",
     }
 )
 
@@ -369,14 +370,29 @@ def pace_viral_captions(
                 continue
         merged.append(chunk)
 
-    paced = []
+    paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
+        prev_end = paced[-1].end_ms if paced else 0
+        start = max(chunk.start_ms, prev_end)
         next_start = merged[index + 1].start_ms if index + 1 < len(merged) else duration_ms
+        # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
+        ceiling = min(next_start, duration_ms)
+        base_end = min(chunk.end_ms, ceiling) if ceiling > start else max(start + 1, chunk.end_ms)
         end = max(
-            chunk.end_ms,
-            min(chunk.start_ms + target_ms, chunk.end_ms + 240, next_start, duration_ms),
+            base_end,
+            min(start + target_ms, chunk.end_ms + 240, ceiling),
         )
-        paced.append(replace(chunk, end_ms=end))
+        if end < start:
+            end = start
+        clamped_words = tuple(
+            replace(
+                w,
+                start_ms=max(start, min(w.start_ms, end)),
+                end_ms=max(max(start, min(w.start_ms, end)), min(w.end_ms, end)),
+            )
+            for w in chunk.words
+        )
+        paced.append(replace(chunk, words=clamped_words, start_ms=start, end_ms=end))
     return tuple(paced)
 
 

@@ -298,6 +298,15 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
     story_mode: Any = (
         "semantic-multicut" if (args.pro and args.story_mode == "auto") else args.story_mode
     )
+    # In --pro mode, cap default max_duration_ms at 58s (true <60s Shorts/Reels) unless overridden.
+    explicit_max_dur = any(
+        tok == "--max-duration-ms" or tok.startswith("--max-duration-ms=") for tok in argv
+    )
+    max_duration_ms = (
+        min(args.max_duration_ms, 58_000)
+        if (args.pro and not explicit_max_dur)
+        else args.max_duration_ms
+    )
 
     try:
         source = (
@@ -313,7 +322,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             sub_engine=sub_engine,
             max_clips=args.max_clips,
             min_duration_ms=args.min_duration_ms,
-            max_duration_ms=args.max_duration_ms,
+            max_duration_ms=max_duration_ms,
             min_separation_ms=args.min_separation_ms,
             condense=condense,
             cold_open=cold_open,

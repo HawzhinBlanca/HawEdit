@@ -180,6 +180,61 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     }
 
 
+def _face_envelope_in_window(
+    face_boxes_ms: Sequence[tuple[int, int, int, int]],
+    start_ms: int,
+    end_ms: int,
+) -> tuple[int, int] | None:
+    """Return ``(min_face_top_px, max_face_bottom_px)`` overlapping ``[start_ms, end_ms]``."""
+    tops: list[int] = []
+    bottoms: list[int] = []
+    for fs, fe, ftop, fbot in face_boxes_ms:
+        if fe > start_ms and fs < end_ms and fbot > ftop:
+            tops.append(int(ftop))
+            bottoms.append(int(fbot))
+    if not tops:
+        return None
+    return min(tops), max(bottoms)
+
+
+def _compute_face_safe_card_y(
+    *,
+    face_envelope: tuple[int, int] | None,
+    card_height_px: int,
+    y_center_px: int,
+    canvas_height: int,
+    preferred_zone: str,
+    default_y: int,
+) -> int:
+    """Choose a Y top coordinate strictly outside the speaker's face box and caption band."""
+    if face_envelope is None:
+        return default_y
+    face_top, face_bottom = face_envelope
+    cap_y = max(y_center_px, 1420)
+    cap_top = cap_y - 150
+    cap_bottom = cap_y + 135
+    top_safe_y = face_top - card_height_px - 28
+    chest_safe_y = face_bottom + 42
+    lower_safe_y = min(canvas_height - card_height_px - 64, cap_bottom + 24)
+
+    top_fits = top_safe_y >= 44
+    chest_fits = chest_safe_y + card_height_px <= cap_top - 20
+
+    if preferred_zone == "top":
+        if top_fits:
+            return max(44, min(148, top_safe_y))
+        if chest_fits:
+            return chest_safe_y
+        return lower_safe_y
+
+    # Preferred chest/mid zone: below chin first, then top headroom, then lower safe band.
+    if chest_fits:
+        return chest_safe_y
+    if top_fits:
+        return max(48, min(210, top_safe_y))
+    return lower_safe_y
+
+
 def _build_overlay_payload(
     chunks: Sequence[ViralCaptionChunk],
     *,
@@ -195,6 +250,7 @@ def _build_overlay_payload(
     y_center_px: int,
     hook_y_top_px: float,
     split_screen_windows_ms: Sequence[tuple[int, int]],
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None,
     progress_bar: bool = True,
 ) -> dict[str, Any]:
@@ -221,12 +277,25 @@ def _build_overlay_payload(
         if e_ms <= s_ms or not text_ckb.strip():
             continue
         parsed = _parse_stat_card(text_ckb)
+        is_insight = parsed["card_kind"] == "insight"
+        card_h = 152 if is_insight else 258
+        pos_norm = "chest" if pos == "chest" else "top"
+        default_y = 980 if is_insight else (920 if pos_norm == "chest" else 190)
+        iv_y = _compute_face_safe_card_y(
+            face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
+            card_height_px=card_h,
+            y_center_px=y_center_px,
+            canvas_height=height,
+            preferred_zone="chest" if (is_insight or pos_norm == "chest") else "top",
+            default_y=default_y,
+        )
         interrupt_items.append(
             {
                 "start_ms": int(s_ms),
                 "end_ms": int(e_ms),
                 "text": text_ckb.strip(),
-                "position": "chest" if pos == "chest" else "top",
+                "position": pos_norm,
+                "y_top_px": int(iv_y),
                 **parsed,
             }
         )
@@ -235,16 +304,26 @@ def _build_overlay_payload(
     hook_end_ms = 0
     hook_data: dict[str, Any] | None = None
     if hook_title_ckb and hook_title_ckb.strip():
-        # Keep the HookTitle cleanly in the upper safe band so it never collides with cold-open
-        # captions or the speaker's face, holding through the cold-open cut into Beat 1.
         hook_end_ms = (
             min(duration_ms, max(2_800, co_end + 1_100)) if co_end else min(duration_ms, 3_000)
         )
+        hook_env = _face_envelope_in_window(face_boxes_ms, 0, hook_end_ms)
+        if hook_env is not None:
+            resolved_hook_y = _compute_face_safe_card_y(
+                face_envelope=hook_env,
+                card_height_px=132,
+                y_center_px=y_center_px,
+                canvas_height=height,
+                preferred_zone="top",
+                default_y=int(min(max(76.0, hook_y_top_px), 1080.0)),
+            )
+        else:
+            resolved_hook_y = 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), 1080.0))
         hook_data = {
             "text": hook_title_ckb.strip(),
             "start_ms": 0,
             "end_ms": hook_end_ms,
-            "y_top_px": 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), 260.0)),
+            "y_top_px": resolved_hook_y,
         }
 
     bio_data: dict[str, Any] | None = None
@@ -263,12 +342,22 @@ def _build_overlay_payload(
     end_card_data: dict[str, Any] | None = None
     if end_card and end_card[0] and end_card[0].strip() and duration_ms >= END_CARD_DURATION_MS:
         end_dur = min(duration_ms, max(END_CARD_DURATION_MS, 2_400))
+        end_start = max(0, duration_ms - end_dur)
+        end_y = _compute_face_safe_card_y(
+            face_envelope=_face_envelope_in_window(face_boxes_ms, end_start, duration_ms),
+            card_height_px=116,
+            y_center_px=y_center_px,
+            canvas_height=height,
+            preferred_zone="top",
+            default_y=120,
+        )
         end_card_data = {
             "title": end_card[0].strip(),
             "subtitle": (end_card[1] or "").strip(),
             "handle": (end_card[2] or "").strip(),
-            "start_ms": max(0, duration_ms - end_dur),
+            "start_ms": end_start,
             "end_ms": duration_ms,
+            "y_top_px": int(end_y),
         }
 
     accent_hex = style.active_pill_hex or "#FFE500"
@@ -309,6 +398,7 @@ def build_hyperframes_overlay_html(
     y_center_px: int = DEFAULT_Y_CENTER_PX,
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
 ) -> str:
@@ -335,6 +425,7 @@ def build_hyperframes_overlay_html(
         y_center_px=y_center_px,
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
+        face_boxes_ms=face_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
     )
@@ -749,28 +840,24 @@ def build_hyperframes_overlay_html(
         transform-origin: center 70%;
       }}
       .cap-word.active {{
-        color: var(--accent);
-        background: linear-gradient(135deg, rgba(255, 229, 0, 0.22), rgba(10, 14, 24, 0.82));
+        color: #090b10;
+        background: linear-gradient(135deg, var(--accent), #ffbe0b);
+        -webkit-text-stroke: 0;
         box-shadow:
-          0 10px 28px rgba(0, 0, 0, 0.56),
-          0 0 22px rgba(255, 229, 0, 0.22),
-          inset 0 0 0 2px rgba(255, 229, 0, 0.72);
-        text-shadow:
-          0 6px 0 #090b10,
-          0 0 28px rgba(255, 229, 0, 0.62),
-          0 12px 28px rgba(0, 0, 0, 0.85);
+          0 10px 30px rgba(255, 215, 0, 0.42),
+          0 6px 18px rgba(0, 0, 0, 0.62),
+          inset 0 1px 0 rgba(255, 255, 255, 0.45);
+        text-shadow: none;
       }}
       .cap-word.power-active {{
-        color: var(--power);
-        background: linear-gradient(135deg, rgba(184, 255, 46, 0.24), rgba(10, 18, 14, 0.84));
+        color: #070b0a;
+        background: linear-gradient(135deg, var(--power), #7ce600);
+        -webkit-text-stroke: 0;
         box-shadow:
-          0 10px 30px rgba(0, 0, 0, 0.58),
-          0 0 24px rgba(184, 255, 46, 0.26),
-          inset 0 0 0 2px rgba(184, 255, 46, 0.74);
-        text-shadow:
-          0 6px 0 #090b10,
-          0 0 32px rgba(184, 255, 46, 0.66),
-          0 12px 28px rgba(0, 0, 0, 0.85);
+          0 10px 32px rgba(184, 255, 46, 0.46),
+          0 6px 18px rgba(0, 0, 0, 0.64),
+          inset 0 1px 0 rgba(255, 255, 255, 0.45);
+        text-shadow: none;
       }}
       .cap-word.power {{
         color: var(--power);
@@ -1051,7 +1138,9 @@ def build_hyperframes_overlay_html(
           const scale = 0.88 + 0.12 * easeOutBack(inP);
           const dy = (1 - easeOutCubic(inP)) * 28;
           const isInsight = activeIv.card_kind === "insight";
-          const singleTop = isInsight ? 980 : activeIv.position === "chest" ? 880 : 210;
+          const fallbackTop = isInsight ? 980 : activeIv.position === "chest" ? 920 : 210;
+          const singleTop =
+            typeof activeIv.y_top_px === "number" ? activeIv.y_top_px : fallbackTop;
           const topPx = isSplit ? 1520 : singleTop;
           statWrap.style.top = topPx + "px";
           statWrap.style.opacity = alpha.toFixed(4);
@@ -1180,10 +1269,13 @@ def build_hyperframes_overlay_html(
           captionScrim.style.opacity = "0";
         }}
 
-        // 5. Compact Top-Safe Branded End Card Follow Pill
+        // 5. Face-Safe Branded End Card Follow Pill
         if (DATA.end_card && tMs >= DATA.end_card.start_ms && tMs <= DATA.end_card.end_ms) {{
           const inP = clamp01((tMs - DATA.end_card.start_ms) / 300);
           const dy = (1 - easeOutBack(inP)) * -26;
+          if (typeof DATA.end_card.y_top_px === "number") {{
+            endWrap.style.top = DATA.end_card.y_top_px + "px";
+          }}
           endWrap.style.opacity = easeOutCubic(inP).toFixed(4);
           endWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
           const eSheenP = clamp01((tMs - DATA.end_card.start_ms - 120) / 680);
@@ -1233,6 +1325,7 @@ def render_hyperframes_overlay_video(
     y_center_px: int = DEFAULT_Y_CENTER_PX,
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
     cli_path: Path | None = None,
@@ -1280,6 +1373,7 @@ def render_hyperframes_overlay_video(
         y_center_px=y_center_px,
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
+        face_boxes_ms=face_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
     )

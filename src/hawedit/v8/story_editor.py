@@ -1463,7 +1463,7 @@ def _cure_local_story_boundaries_word_level(
             clamped[0] = WordSpan(new_s, max(new_s, clamped[0].end_word_idx), clamped[0].role)
             clamped[-1] = WordSpan(min(new_e, clamped[-1].start_word_idx), new_e, clamped[-1].role)
         est = _estimate_kept_duration_ms(words, clamped, ())
-        if max(22_000, int(min_duration_ms * 0.78)) <= est <= int(max_duration_ms * 1.25):
+        if max(22_000, int(min_duration_ms * 0.78)) <= est <= int(max_duration_ms * 1.08):
             updated_spans = clamped
 
     snapped_spans = _snap_keep_spans_to_clause_bounds(words, updated_spans)
@@ -1675,33 +1675,49 @@ def plan_local_block_multicut_stories(
                     bridged_ids.append(mid)
             bridged_ids.append(bid)
         clean_ids = bridged_ids
-        # Merge contiguous block IDs into non-contiguous WordSpan beats.
-        runs: list[list[int]] = [[clean_ids[0]]]
-        for bid in clean_ids[1:]:
-            if bid == runs[-1][-1] + 1:
-                runs[-1].append(bid)
-            else:
-                runs.append([bid])
 
-        keeps: list[WordSpan] = []
-        for r_idx, run in enumerate(runs):
-            role: StoryBeatRole = (
-                "hook"
-                if r_idx == 0
-                else (
-                    "payoff" if r_idx == len(runs) - 1 else "setup" if r_idx == 1 else "escalation"
+        # Merge contiguous block IDs into non-contiguous WordSpan beats.
+        def _blocks_to_keeps(b_ids: list[int]) -> tuple[list[list[int]], list[WordSpan]]:
+            b_runs: list[list[int]] = [[b_ids[0]]]
+            for bid in b_ids[1:]:
+                if bid == b_runs[-1][-1] + 1:
+                    b_runs[-1].append(bid)
+                else:
+                    b_runs.append([bid])
+            b_keeps: list[WordSpan] = []
+            for r_idx, run in enumerate(b_runs):
+                role: StoryBeatRole = (
+                    "hook"
+                    if r_idx == 0
+                    else (
+                        "payoff"
+                        if r_idx == len(b_runs) - 1
+                        else "setup"
+                        if r_idx == 1
+                        else "escalation"
+                    )
                 )
-            )
-            keeps.append(
-                WordSpan(
-                    start_word_idx=blocks[run[0]].start_word_idx,
-                    end_word_idx=blocks[run[-1]].end_word_idx,
-                    role=role,
+                b_keeps.append(
+                    WordSpan(
+                        start_word_idx=blocks[run[0]].start_word_idx,
+                        end_word_idx=blocks[run[-1]].end_word_idx,
+                        role=role,
+                    )
                 )
-            )
+            return b_runs, b_keeps
+
+        # Trim excess trailing blocks so Shorts/Reels stay within max_duration_ms at clean ends.
+        runs, keeps = _blocks_to_keeps(clean_ids)
         est_dur = _estimate_kept_duration_ms(words, keeps, ())
+        while len(clean_ids) > 1 and est_dur > int(max_duration_ms * 1.04):
+            trimmed_ids = clean_ids[:-1]
+            t_runs, t_keeps = _blocks_to_keeps(trimmed_ids)
+            t_dur = _estimate_kept_duration_ms(words, t_keeps, ())
+            if t_dur < max(18_000, int(min_duration_ms * 0.72)):
+                break
+            clean_ids, runs, keeps, est_dur = trimmed_ids, t_runs, t_keeps, t_dur
         if est_dur < max(18_000, int(min_duration_ms * 0.72)) or est_dur > int(
-            max_duration_ms * 1.65
+            max_duration_ms * 1.15
         ):
             continue
 
@@ -2778,10 +2794,14 @@ def synthesize_cold_open_span(
             if s_idx == first_body_start:
                 continue
             s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if not s_tok or s_tok in _COLD_OPEN_WEAK_STARTS:
+            if not s_tok or s_tok in _COLD_OPEN_WEAK_STARTS or s_tok in _NON_CLOSING_MODALS:
                 continue
-            # Never split a prepositional phrase ('بچێتە ناو درایڤەوە' -> 'درایڤەوە').
-            if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS:
+            if s_tok in {"نابێ", "نابێت", "دەتوانین", "ئەتوانین"}:
+                continue
+            # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...').
+            if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in (
+                _PREPOSITION_OBJECT_INTROS | frozenset({"ئەم", "ئەو", "لەم", "لەو", "بەم", "بەو"})
+            ):
                 continue
             if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
                 continue
@@ -2868,6 +2888,11 @@ def _is_kurdish_clause_closer(raw_word: str) -> bool:
     return (
         tok in _HOOK_PREDICATES
         or tok in _COPULA_PREDICATES_CKB
+        or (
+            len(tok) >= 5
+            and tok not in _DANGLING_ENDING_TAILS
+            and tok.endswith(("ییە", "ێکە", "ەکەیە"))
+        )
         or (
             not is_possessive_noun
             and tok.startswith(_HOOK_VERB_PREFIXES)
@@ -3609,7 +3634,7 @@ def compile_story_to_assembly_spans(
                     continue
         seam_i += 1
 
-    # Never terminate a reel mid-thought on a dangling Kurdish conjunction/pronoun/tail.
+    # Never terminate a reel mid-thought on a dangling Kurdish conjunction/pronoun/ezafe stub.
     while raw_runs and len(raw_runs[-1][0]) > 1:
         last_tok = eff_src_words[raw_runs[-1][0][-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
         if last_tok in _DANGLING_ENDING_TAILS:
@@ -3617,6 +3642,61 @@ def compile_story_to_assembly_spans(
             dropped_word_count += 1
         else:
             break
+
+    def _is_incomplete_trailing_run(run_ids: Sequence[int]) -> bool:
+        if not run_ids:
+            return True
+        r_first, r_last = run_ids[0], run_ids[-1]
+        r_word = eff_src_words[r_last].w
+        r_tok = r_word.strip().strip(_STRIP_PUNCT_FILLER)
+        r_prev = (
+            eff_src_words[run_ids[-2]].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if len(run_ids) >= 2
+            else ""
+        )
+        if r_tok.endswith(("ییەکی", "یەکی", "ێکی", "ەکی")):
+            return True
+        if (
+            r_tok.endswith("ی")
+            and r_prev in _PREPOSITION_OBJECT_INTROS
+            and not _is_kurdish_clause_closer(r_word)
+        ):
+            return True
+        if _ends_on_unclosed_conditional(eff_src_words, r_first, r_last) is not None:
+            return True
+        return not (
+            _is_kurdish_clause_closer(r_word)
+            or _closes_with_copula_complement(eff_src_words, r_last, r_first)
+        )
+
+    # Scan backwards over up to 3 short incomplete trailing stub runs (e.g. unclosed conditional
+    # + unclosed ezafe tail) and snap back to the nearest cleanly-closed prior body sentence.
+    if (
+        len(raw_runs) >= 2
+        and raw_runs[-1][1] != "cold_open"
+        and len(raw_runs[-1][0]) <= 14
+        and _is_incomplete_trailing_run(raw_runs[-1][0])
+    ):
+        total_body_w = sum(len(r[0]) for r in raw_runs[body_start_pos:])
+        dropped_tail_w = 0
+        snap_idx: int | None = None
+        for back in range(1, min(4, len(raw_runs) - body_start_pos)):
+            cand_drop = raw_runs[-back][0]
+            if len(cand_drop) > 14 or not _is_incomplete_trailing_run(cand_drop):
+                break
+            dropped_tail_w += len(cand_drop)
+            if dropped_tail_w > 24 or (total_body_w - dropped_tail_w) < 12:
+                break
+            prior_pos = len(raw_runs) - back - 1
+            if prior_pos < body_start_pos:
+                break
+            if not _is_incomplete_trailing_run(raw_runs[prior_pos][0]):
+                snap_idx = prior_pos
+                break
+        if snap_idx is not None:
+            while len(raw_runs) - 1 > snap_idx:
+                dropped_word_count += len(raw_runs[-1][0])
+                raw_runs.pop()
 
     assembly_spans: list[AssemblySpan] = []
     remapped_words: list[Word] = []

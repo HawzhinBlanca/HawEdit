@@ -786,6 +786,7 @@ class DefaultV8SubtitleRenderer:
         self._y_center_px = y_center_px
         self._hook_y_top_px = 135.0
         self._split_screen_windows_ms: tuple[tuple[int, int], ...] = ()
+        self._face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._hard_breaks_ms: tuple[int, ...] = ()
         self._ffmpeg = ffmpeg
         self._style_preset = style_preset
@@ -837,6 +838,34 @@ class DefaultV8SubtitleRenderer:
 
     def set_split_screen_windows(self, windows_ms: Sequence[tuple[int, int]]) -> None:
         self._split_screen_windows_ms = tuple((int(s), int(e)) for s, e in windows_ms if e > s)
+
+    def set_face_boxes(
+        self,
+        crops: Sequence[LockedCropWindow],
+        source_width: int,
+        source_height: int,
+    ) -> None:
+        """Project locked crop face bounding boxes into 1080x1920 vertical canvas coordinates."""
+        if not crops or source_width <= 0 or source_height <= 0:
+            self._face_boxes_ms = ()
+            return
+        cw, ch = vertical_crop_size(source_width, source_height, self._width, self._height)
+        boxes: list[tuple[int, int, int, int]] = []
+        for crop in crops:
+            if crop.end_ms <= crop.start_ms or crop.face_height_px <= 0:
+                continue
+            _, height, top = vertical_framing(
+                source_height, cw, ch, crop.face_center_y_px, crop.face_height_px
+            )
+            if height <= 0:
+                continue
+            # Include forehead/hair headroom (~0.45*face_h) and chin margin (~0.15*face_h).
+            f_top_norm = (crop.face_center_y_px - crop.face_height_px * 0.95 - top) / float(height)
+            f_bot_norm = (crop.face_center_y_px + crop.face_height_px * 0.65 - top) / float(height)
+            f_top_px = max(0, min(self._height, int(round(f_top_norm * self._height))))
+            f_bot_px = max(f_top_px, min(self._height, int(round(f_bot_norm * self._height))))
+            boxes.append((int(crop.start_ms), int(crop.end_ms), f_top_px, f_bot_px))
+        self._face_boxes_ms = tuple(boxes)
 
     def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
         self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
@@ -914,6 +943,7 @@ class DefaultV8SubtitleRenderer:
                     y_center_px=self._y_center_px,
                     hook_y_top_px=self._hook_y_top_px,
                     split_screen_windows_ms=self._split_screen_windows_ms,
+                    face_boxes_ms=self._face_boxes_ms,
                     visual_interrupts=vis_interrupts,
                     style_preset=self._style_preset,
                     speaker_bio=self._speaker_bio,
@@ -2558,28 +2588,73 @@ def compile_v8_clip(
                 visual_groundings,
             )
 
+        # V15 Contextual LLM Sorani Editorial Polish: synthesizes punchy complete Kurdish
+        # HookTitle, ezafe-safe insight callouts, conservative 1:1 ASR repairs, and B-roll cues.
+        editorial_polish_res: Any = None
+        if (
+            use_real_media
+            and director is None
+            and active_cfg.director_backend in {"local-omni", "gemini"}
+            and effective_words
+        ):
+            from hawedit.v8.editorial_polish import EditorialPolishError, polish_clip_editorial_ckb
+
+            polish_backend: Literal["local-omni", "gemini"] = (
+                "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
+            )
+            try:
+                editorial_polish_res = polish_clip_editorial_ckb(
+                    effective_words,
+                    duration_ms=effective_duration_ms,
+                    backend=polish_backend,
+                    cut_times_ms=tuple(int(t) for t, _ in semantic_cut_times_ms),
+                    current_hook_ckb=semantic_hook_title_ckb or "",
+                    model_id=active_cfg.director_model,
+                    base_url=active_cfg.omni_url,
+                )
+            except EditorialPolishError as exc:
+                raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
+
+        effective_visual_cues = list(semantic_visual_cues)
+        effective_word_idx_to_ms = dict(semantic_word_idx_to_ms) if semantic_word_idx_to_ms else {}
+        if editorial_polish_res is not None and editorial_polish_res.visual_cues:
+            # Offset polished cue indices cleanly alongside source-indexed semantic cues.
+            idx_offset = (max(effective_word_idx_to_ms) + 1) if effective_word_idx_to_ms else 0
+            for vc in editorial_polish_res.visual_cues:
+                if 0 <= vc.anchor_word_idx < len(effective_words):
+                    target_ms = effective_words[vc.anchor_word_idx].start_ms
+                    if any(
+                        abs(target_ms - effective_word_idx_to_ms.get(ex.anchor_word_idx, -99_999))
+                        < 6_500
+                        for ex in effective_visual_cues
+                    ):
+                        continue
+                    mapped_idx = idx_offset + vc.anchor_word_idx
+                    effective_word_idx_to_ms[mapped_idx] = target_ms
+                    effective_visual_cues.append(replace(vc, anchor_word_idx=mapped_idx))
+
         resolved_broll: tuple[BRollItem, ...] = ()
         cue_stat_interrupts: tuple[VisualInterrupt, ...] = ()
         if (
             use_real_media
             and active_cfg.enable_broll
-            and semantic_visual_cues
-            and semantic_word_idx_to_ms
+            and effective_visual_cues
+            and effective_word_idx_to_ms
         ):
             cover_actions = protect_visual_gestures_in_cuts(
                 choreograph_cut_covers(
                     semantic_cut_times_ms,
                     shot_profiles,
-                    semantic_visual_cues,
-                    semantic_word_idx_to_ms,
+                    effective_visual_cues,
+                    effective_word_idx_to_ms,
                     duration_ms=effective_duration_ms,
                     existing_shot_cuts_ms=effective_shot_cuts,
                 ),
                 visual_groundings,
             )
             # Align B-roll cues chosen as cut-covers & downgrade cues overlapping TimeLens2 peaks.
-            aligned_map = dict(semantic_word_idx_to_ms)
-            protected_cues = list(semantic_visual_cues)
+            aligned_map = dict(effective_word_idx_to_ms)
+            protected_cues = list(effective_visual_cues)
             for act in cover_actions:
                 if act.cue_index is not None and act.cue_index < len(protected_cues):
                     orig_cue = protected_cues[act.cue_index]
@@ -2603,16 +2678,32 @@ def compile_v8_clip(
                 local_vision_model=active_cfg.director_model,
                 ffmpeg=active_cfg.ffmpeg,
             )
-            # Never overlay floating top_pip (y=150) across a closeup speaker's face/eyes.
-            if resolved_broll and shot_profiles:
+            # Never overlay floating top_pip (y=150) across a closeup speaker's face/eyes
+            # or across a dual-speaker split-screen window (covers the top speaker's head).
+            if resolved_broll and (shot_profiles or active_cfg.enable_banter_split):
+                banter_ranges = (
+                    tuple(
+                        (p.start_ms, p.end_ms)
+                        for p in shot_profiles
+                        if p.dual_active_banter and p.split_crops is not None
+                    )
+                    if active_cfg.enable_banter_split and shot_profiles
+                    else ()
+                )
                 resolved_broll = tuple(
                     bi
                     for bi in resolved_broll
                     if bi.position != "top_pip"
-                    or not any(
-                        p.shot_scale == "closeup"
-                        and p.start_ms <= (bi.start_ms + bi.duration_ms // 2) < p.end_ms
-                        for p in shot_profiles
+                    or (
+                        not any(
+                            p.shot_scale == "closeup"
+                            and p.start_ms <= (bi.start_ms + bi.duration_ms // 2) < p.end_ms
+                            for p in shot_profiles
+                        )
+                        and not any(
+                            bs < (bi.start_ms + bi.duration_ms) and be > bi.start_ms
+                            for bs, be in banter_ranges
+                        )
                     )
                 )
 
@@ -2642,6 +2733,7 @@ def compile_v8_clip(
                 effective_duration_ms,
                 split_timings,
             )
+            active_sub.set_face_boxes(locked_crops, prepared.source_width, prepared.source_height)
             active_sub.set_split_screen_windows(split_timings)
             if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
                 active_sub.set_hook_y_top_px(76.0)
@@ -2702,15 +2794,20 @@ def compile_v8_clip(
                 f"V8 director failed ({active_cfg.director_backend}): {exc}"
             ) from exc
 
-        # Prefer Story Architect's full-episode Kurdish hook title when supplied in Kurdish script.
+        # Prefer V15 LLM Editorial Polish hook title, falling back to Story Architect's hook.
+        chosen_hook_ckb = (
+            editorial_polish_res.hook_title_ckb
+            if editorial_polish_res is not None and editorial_polish_res.hook_title_ckb
+            else semantic_hook_title_ckb
+        )
         if (
-            semantic_hook_title_ckb
-            and semantic_hook_title_ckb.strip()
-            and _ARABIC_KURDISH_RE.search(semantic_hook_title_ckb) is not None
+            chosen_hook_ckb
+            and chosen_hook_ckb.strip()
+            and _ARABIC_KURDISH_RE.search(chosen_hook_ckb) is not None
         ):
             script = DirectorScript(
                 clip_id=script.clip_id,
-                hook_title_ckb=semantic_hook_title_ckb.strip(),
+                hook_title_ckb=chosen_hook_ckb.strip(),
                 word_repairs=script.word_repairs,
                 cuts=script.cuts,
                 camera_moves=script.camera_moves,
@@ -2718,16 +2815,31 @@ def compile_v8_clip(
                 visual_interrupts=script.visual_interrupts,
                 cold_open_span_ms=script.cold_open_span_ms,
             )
+        polish_interrupts: tuple[VisualInterrupt, ...] = (
+            tuple(editorial_polish_res.insight_interrupts)
+            if editorial_polish_res is not None
+            else ()
+        )
         auto_stat_interrupts: tuple[VisualInterrupt, ...] = ()
         if use_real_media and director is None and effective_words:
             raw_auto_stats = extract_kurdish_stat_interrupts(
                 effective_words,
                 duration_ms=effective_duration_ms,
-                existing_interrupts=(*script.visual_interrupts, *cue_stat_interrupts),
+                existing_interrupts=(
+                    *script.visual_interrupts,
+                    *cue_stat_interrupts,
+                    *polish_interrupts,
+                ),
                 occupied_broll_ms=tuple(
                     (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
                 ),
-                max_cards=max(0, 2 - len(script.visual_interrupts) - len(cue_stat_interrupts)),
+                max_cards=max(
+                    0,
+                    2
+                    - len(script.visual_interrupts)
+                    - len(cue_stat_interrupts)
+                    - len(polish_interrupts),
+                ),
                 min_spacing_ms=5_000,
             )
             routed_stats: list[VisualInterrupt] = []
@@ -2747,7 +2859,7 @@ def compile_v8_clip(
                     # Skip top Stat Card on closeup shots with active hand gestures (face-safe).
                 else:
                     routed_stats.append(svi)
-            auto_stat_interrupts = tuple(routed_stats)
+            auto_stat_interrupts = (*polish_interrupts, *routed_stats)
             if (
                 active_cfg.sub_engine == "hyperframes"
                 and effective_duration_ms >= 22_000
@@ -2814,8 +2926,9 @@ def compile_v8_clip(
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
 
-        # Text-only local LLMs cannot hear the audio; drop speculative LLM word_repairs so
-        # they never corrupt valid Kurdish grammar ('کۆمەڵگەی' -> 'کۆمەڵگەکەی').
+        # Text-only local LLMs cannot hear the audio; drop speculative Director word_repairs so
+        # they never corrupt valid Kurdish grammar, then apply strictly validated V15 editorial
+        # polish conservative 1:1 ASR orthography repairs.
         if (
             use_real_media
             and director is None
@@ -2824,6 +2937,19 @@ def compile_v8_clip(
             and script.word_repairs
         ):
             script = replace(script, word_repairs=())
+
+        if editorial_polish_res is not None and editorial_polish_res.word_repairs:
+            existing_r = {r.word_index for r in script.word_repairs}
+            polish_repairs = [
+                r for r in editorial_polish_res.word_repairs if r.word_index not in existing_r
+            ]
+            if polish_repairs:
+                script = replace(
+                    script,
+                    word_repairs=tuple(
+                        sorted((*script.word_repairs, *polish_repairs), key=lambda r: r.word_index)
+                    ),
+                )
 
         # Augment multimodal Director repairs with deterministic Sorani ASR orthography fixes
         # on untouched word indices (Director's audio-grounded repairs always win on overlap).
