@@ -182,6 +182,8 @@ _INSIGHT_FILLER_TOKENS: Final[frozenset[str]] = frozenset(
         "ئەوەیە",
         "شناوە",
         "شناوەکەن",
+        "بات",
+        "باتەوە",
     }
 )
 
@@ -207,6 +209,7 @@ _BAD_CARD_START_TOKENS: Final[frozenset[str]] = frozenset(
         "ئەکات",
         "دەبێت",
         "بکەن",
+        "پێویستە",
     }
 )
 _INCOMPLETE_DIRECTIONAL_VERBS: Final[frozenset[str]] = frozenset(
@@ -412,7 +415,7 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
 
 
 def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:
-    """Ensure a synthesized Sorani hook shares at least one substantive stem with the clip."""
+    """Ensure a synthesized Sorani hook shares >= 2 substantive stems with the clip transcript."""
     clip_stems: set[str] = set()
     for w in words:
         tok = w.w.strip(_STRIP_EDGE)
@@ -422,13 +425,17 @@ def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:
                 clip_stems.add(tok[:4])
     if not clip_stems:
         return True
-    for raw_t in hook_ckb.split():
-        tok = raw_t.strip(_STRIP_EDGE)
-        if len(tok) < 3 or tok in _BAD_HOOK_ENDINGS:
-            continue
-        if tok in clip_stems or (len(tok) >= 4 and tok[:4] in clip_stems):
-            return True
-    return False
+    substantive = [
+        raw_t.strip(_STRIP_EDGE)
+        for raw_t in hook_ckb.split()
+        if len(raw_t.strip(_STRIP_EDGE)) >= 3 and raw_t.strip(_STRIP_EDGE) not in _BAD_HOOK_ENDINGS
+    ]
+    if not substantive:
+        return False
+    matched = sum(
+        1 for tok in substantive if tok in clip_stems or (len(tok) >= 4 and tok[:4] in clip_stems)
+    )
+    return matched >= min(2, len(substantive))
 
 
 def _contains_broken_asr_token(text: str, repaired_originals: set[str]) -> bool:

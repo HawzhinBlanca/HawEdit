@@ -323,6 +323,9 @@ def test_v17_hyperframes_preset_fidelity_split_scrim_and_fit_cards() -> None:
         )
         assert f"--active-ink: {preset.active_text_hex}" in html_doc
         assert f"--power-ink: {preset.power_text_hex}" in html_doc
+        assert "--accent-rgb:" in html_doc
+        assert "rgba(255, 229, 0," not in html_doc
+        assert "#ff9f1c" not in html_doc
         assert 'id="split-scrim"' in html_doc
         assert "splitScrimAlpha" in html_doc
         assert "z-index: 20;" in html_doc
@@ -482,3 +485,191 @@ def test_v17_local_director_sanitizes_overlapping_and_full_clip_visual_interrupt
     assert len(script.visual_interrupts) == 1
     assert script.visual_interrupts[0].start_ms == 15_000
     assert script.visual_interrupts[0].end_ms == 17_500
+
+
+def test_v17_spoken_restart_stutter_pruning_and_caption_beats_spread() -> None:
+    from hawedit.v8.compiler import _normalize_and_spread_caption_beats
+    from hawedit.v8.schema import CaptionBeat
+    from hawedit.v8.story_editor import _detect_spoken_filler_indices
+
+    # 1. Standalone preposition hesitation + 2-word self-repair restart + 1-char suffix stutter.
+    words = _mk_words(
+        [
+            "لە",
+            "بۆ",
+            "نموونە",
+            "لە",
+            "ساڵۆنێکدا",
+            "خەڵکەکان",
+            "بە",
+            "موعید",
+            "ئێ",
+            "شناوەکەن",
+            "بە",
+            "موعید",
+            "سەردان",
+            "دەکەن",
+            "بەڕێ",
+            "بەڕێی",
+            "من",
+            "باشتریش",
+            "ئەبێت",
+        ],
+        step_ms=340,
+    )
+    dropped = _detect_spoken_filler_indices(words, [WordSpan(0, len(words) - 1, "setup")])
+    kept_tokens = [w.w for i, w in enumerate(words) if i not in dropped]
+    assert kept_tokens == [
+        "بۆ",
+        "نموونە",
+        "لە",
+        "ساڵۆنێکدا",
+        "خەڵکەکان",
+        "بە",
+        "موعید",
+        "سەردان",
+        "دەکەن",
+        "بەڕێی",
+        "من",
+        "باشتریش",
+        "ئەبێت",
+    ]
+
+    # 2. Early-clustered caption_beats [0, 8] get supplemented with back-half Electric Lime beats.
+    long_tokens = [f"وشەیی{i}" if i % 5 == 0 else "لە" for i in range(90)]
+    long_tokens[0] = "بەرپرسیارێتی"
+    long_tokens[65] = "زانستییەکان"
+    long_tokens[80] = "ڕەسەنەکانەوە"
+    long_words = _mk_words(long_tokens, step_ms=400)
+    early_only = (
+        CaptionBeat(word_indices=(0,), power_word_index=0, accent_color="#FFFFFF"),
+        CaptionBeat(word_indices=(5,), power_word_index=5, accent_color="#FFFFFF"),
+    )
+    spread = _normalize_and_spread_caption_beats(early_only, long_words)
+    assert len(spread) >= 3
+    assert all(b.accent_color == "#B8FF2E" for b in spread)
+    assert any((b.power_word_index or 0) >= 50 for b in spread)
+
+    # 3. Colloquial bare verbs 'بات'/'باتەوە' are rejected from offline insight cards.
+    bat_words = _mk_words(
+        ["ئەمە"] * 18
+        + ["بیرۆکەی", "ناوەڕۆکت", "بات", "بزنسەکەت", "جوابت", "باتەوە"]
+        + ["تەواو"] * 12,
+        step_ms=800,
+    )
+    cards = extract_kurdish_insight_callouts(bat_words, duration_ms=30_000)
+    assert all("بات" not in c.text_ckb for c in cards)
+
+
+def test_v17_social_zip_post_txt_includes_highlights_and_hashtags(tmp_path: Path) -> None:
+    import zipfile
+
+    from hawedit.v8.compiler import SubtitleArtifact, V8CompileResult
+    from hawedit.v8.delivery_pack import write_client_delivery_pack
+    from hawedit.v8.schema import DirectorScript, VisualInterrupt
+
+    mp4 = tmp_path / "clip.v8.mp4"
+    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+    ass = tmp_path / "clip.v8.ass"
+    ass.write_text("[Script Info]\n", encoding="utf-8")
+    djson = tmp_path / "clip.director.json"
+    djson.write_text('{"clip_id": "c1"}', encoding="utf-8")
+    words = tuple(_mk_words(["ژیری", "دەستکرد", "سنووردارە", "لە", "کوردستان"], step_ms=600))
+    script = DirectorScript(
+        clip_id="c1",
+        hook_title_ckb="ژیری دەستکرد سنووردارە",
+        visual_interrupts=(
+            VisualInterrupt(
+                start_ms=1000,
+                end_ms=2500,
+                text_ckb="خاڵی سەرەکی | ورد و زانستی ڕاستەقینە",
+                position="chest",
+            ),
+        ),
+    )
+    res = V8CompileResult(
+        clip_id="c1",
+        output_mp4=mp4,
+        script=script,
+        script_path=djson,
+        repaired_words=words,
+        camera_filter="",
+        camera_jump_cuts_ms=(),
+        subtitles=SubtitleArtifact(engine="libass", ass_path=ass, chunk_count=1),
+        locked_crops=(),
+        critique=None,
+        critique_revisions=0,
+        director_backend="local-omni",
+        sub_engine="libass",
+        grill_report=None,
+    )
+
+    def _fake_cover(_mp4: Path, out_png: Path, _sec: float) -> Path:
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        return out_png
+
+    pack = write_client_delivery_pack(
+        res,
+        source_mp4=mp4,
+        clip_in_ms=0,
+        clip_out_ms=3000,
+        cover_extractor=_fake_cover,
+        loudness_lufs=-14.0,
+        true_peak_dbtp=-1.5,
+    )
+    assert pack.social_zip_path is not None
+    with zipfile.ZipFile(pack.social_zip_path) as zf:
+        post = zf.read("post.txt").decode("utf-8")
+    assert "ژیری دەستکرد سنووردارە" in post
+    assert "• ورد و زانستی ڕاستەقینە" in post
+    assert "#کوردی" in post
+
+    # Stat cards preserve numeric hero in post.txt ('10 سەعات — کاتی بیرکردنەوە') and
+    # _is_topically_grounded_hook rejects 1-stem hallucinated hooks ('سیستەمێکی نوێی هونەری').
+    from hawedit.v8.editorial_polish import _is_topically_grounded_hook
+
+    clip_w = _mk_words(["ژیری", "دەستکرد", "سیستەمەکە", "سنووردارە", "بەشداربووان"], step_ms=500)
+    assert _is_topically_grounded_hook("سیستەمێکی نوێی هونەری", clip_w) is False
+    assert _is_topically_grounded_hook("ژیری دەستکرد سنووردارە", clip_w) is True
+
+    stat_script = DirectorScript(
+        clip_id="c2",
+        hook_title_ckb="ژیری دەستکرد سنووردارە",
+        visual_interrupts=(
+            VisualInterrupt(
+                start_ms=1000,
+                end_ms=2500,
+                text_ckb="10 سەعات | کاتی بیرکردنەوە",
+                position="chest",
+            ),
+        ),
+    )
+    stat_res = V8CompileResult(
+        clip_id="c2",
+        output_mp4=mp4,
+        script=stat_script,
+        script_path=djson,
+        repaired_words=words,
+        camera_filter="",
+        camera_jump_cuts_ms=(),
+        subtitles=SubtitleArtifact(engine="libass", ass_path=ass, chunk_count=1),
+        locked_crops=(),
+        critique=None,
+        critique_revisions=0,
+        director_backend="local-omni",
+        sub_engine="libass",
+        grill_report=None,
+    )
+    stat_pack = write_client_delivery_pack(
+        stat_res,
+        source_mp4=mp4,
+        clip_in_ms=0,
+        clip_out_ms=3000,
+        cover_extractor=_fake_cover,
+        loudness_lufs=-14.0,
+        true_peak_dbtp=-1.5,
+    )
+    assert stat_pack.social_zip_path is not None
+    with zipfile.ZipFile(stat_pack.social_zip_path) as zf:
+        stat_post = zf.read("post.txt").decode("utf-8")
+    assert "• 10 سەعات — کاتی بیرکردنەوە" in stat_post

@@ -611,7 +611,27 @@ def write_client_delivery_pack(
         true_peak_dbtp=measured_tp,
     )
     verify_client_pack_complete(pack)
-    copy = "\n\n".join(part.strip() for part in (resolved_hook, *post_cta) if part and part.strip())
+    post_parts: list[str] = []
+    if resolved_hook.strip():
+        post_parts.append(resolved_hook.strip())
+    highlights: list[str] = []
+    for vi in result.script.visual_interrupts:
+        raw_t = vi.text_ckb.strip()
+        if " | " in raw_t:
+            left, right = (p.strip() for p in raw_t.split(" | ", 1))
+            raw_t = f"{left} — {right}" if any(ch.isdigit() for ch in left) and right else right
+        raw_t = raw_t.replace(" ;; ", " • ")
+        if raw_t and raw_t != resolved_hook.strip() and raw_t not in highlights:
+            highlights.append(raw_t)
+            if len(highlights) >= 2:
+                break
+    if highlights:
+        post_parts.append("\n".join(f"• {h}" for h in highlights))
+    for part in post_cta:
+        if part and part.strip():
+            post_parts.append(part.strip())
+    post_parts.append("#کوردی #پۆدکاست #ڕیلز")
+    copy = "\n\n".join(post_parts)
     variants = []
     for lang in dict.fromkeys((*subtitle_languages, *dub_languages)):
         try:

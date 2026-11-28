@@ -3318,22 +3318,43 @@ def _detect_spoken_filler_indices(
                 found.add(i)
                 i += 1
                 continue
-            # Immediate 2-word spoken restart (e.g. 'ئەگەر تۆ ئەگەر تۆ').
-            if i + 3 <= e_idx:
+            # Standalone preposition hesitation before 'بۆ نموونە' + same preposition
+            # (e.g. 'لە بۆ نموونە لە ساڵۆنێکدا' -> drop orphaned leading 'لە').
+            if (
+                i + 3 <= e_idx
+                and tok in {"لە", "بە", "بۆ"}
+                and words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER) == "بۆ"
+                and words[i + 2].w.strip().strip(_STRIP_PUNCT_FILLER) == "نموونە"
+                and words[i + 3].w.strip().strip(_STRIP_PUNCT_FILLER) == tok
+            ):
+                found.add(i)
+                i += 1
+                continue
+            # 2-word spoken self-repair restart across 0..2 stumbled/filler words
+            # (e.g. 'ئەگەر تۆ ئەگەر تۆ' or 'بە موعید ئێ شناوەکەن بە موعید').
+            matched_restart = False
+            for gap_toks in (0, 1, 2):
+                r_pos = i + 2 + gap_toks
+                if r_pos + 1 > e_idx:
+                    continue
                 t0 = tok
                 t1 = words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
-                t2 = words[i + 2].w.strip().strip(_STRIP_PUNCT_FILLER)
-                t3 = words[i + 3].w.strip().strip(_STRIP_PUNCT_FILLER)
+                t2 = words[r_pos].w.strip().strip(_STRIP_PUNCT_FILLER)
+                t3 = words[r_pos + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                max_span_ms = 400 if gap_toks == 0 else 3_200
                 if (
                     t0
                     and t1
                     and t0 == t2
                     and t1 == t3
-                    and (words[i + 2].start_ms - words[i + 1].end_ms) <= 400
+                    and (words[r_pos].start_ms - words[i + 1].end_ms) <= max_span_ms
                 ):
-                    found.update((i, i + 1))
-                    i += 2
-                    continue
+                    found.update(range(i, r_pos))
+                    i = r_pos
+                    matched_restart = True
+                    break
+            if matched_restart:
+                continue
             if i + 1 <= e_idx and tok and (words[i + 1].start_ms - words[i].end_ms) <= 350:
                 nxt = words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
                 if nxt and tok not in _KURDISH_EMPHATIC_DOUBLES and tok == nxt:
@@ -3344,9 +3365,9 @@ def _detect_spoken_filler_indices(
                     and len(tok) >= 2
                     and tok not in _NON_STUMBLE_FUNC_WORDS
                     and nxt.startswith(tok)
-                    and len(nxt) >= len(tok) + 2
+                    and (len(nxt) >= len(tok) + 2 or (len(tok) >= 3 and len(nxt) == len(tok) + 1))
                 ):
-                    # Prefix false-start stumble (e.g. 'پێ پێشکەشی' -> keep 'پێشکەشی').
+                    # Prefix false-start stumble (e.g. 'پێ پێشکەشی' or 'بەڕێ بەڕێی').
                     found.add(i)
                 elif (
                     nxt

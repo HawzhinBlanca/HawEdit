@@ -475,6 +475,17 @@ def _build_overlay_payload(
     }
 
 
+def _hex_to_rgb_triplet(hex_color: str, *, fallback: str = "255, 229, 0") -> str:
+    """Convert '#RRGGBB' into CSS 'R, G, B' triplet for preset-coherent rgba() glows."""
+    s = hex_color.strip().lstrip("#")
+    if len(s) == 6:
+        try:
+            return f"{int(s[0:2], 16)}, {int(s[2:4], 16)}, {int(s[4:6], 16)}"
+        except ValueError:
+            pass
+    return fallback
+
+
 def build_hyperframes_overlay_html(
     chunks: Sequence[ViralCaptionChunk],
     *,
@@ -529,8 +540,10 @@ def build_hyperframes_overlay_html(
     safe_font = html.escape(font_filename, quote=True)
     safe_gsap = html.escape(gsap_filename, quote=True)
     accent = html.escape(payload["accent_hex"], quote=True)
+    accent_rgb = _hex_to_rgb_triplet(payload["accent_hex"], fallback="255, 229, 0")
     active_ink = html.escape(payload["active_ink_hex"], quote=True)
     power = html.escape(payload["power_hex"], quote=True)
+    power_rgb = _hex_to_rgb_triplet(payload["power_hex"], fallback="184, 255, 46")
     power_ink = html.escape(payload["power_ink_hex"], quote=True)
     inactive_ink = html.escape(payload["inactive_ink_hex"], quote=True)
     inactive_outline = html.escape(payload["inactive_outline_hex"], quote=True)
@@ -543,8 +556,10 @@ def build_hyperframes_overlay_html(
         safe_gsap=safe_gsap,
         safe_font=safe_font,
         accent=accent,
+        accent_rgb=accent_rgb,
         active_ink=active_ink,
         power=power,
+        power_rgb=power_rgb,
         power_ink=power_ink,
         inactive_ink=inactive_ink,
         inactive_outline=inactive_outline,
@@ -573,15 +588,17 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       }}
       :root {{
         --accent: {accent};
+        --accent-rgb: {accent_rgb};
         --active-ink: {active_ink};
         --power: {power};
+        --power-rgb: {power_rgb};
         --power-ink: {power_ink};
         --ink: {inactive_ink};
         --ink-outline: {inactive_outline};
         --progress: {progress_hex};
         --pill-border: {pill_border};
         --glass: rgba(10, 14, 22, 0.88);
-        --glass-border: rgba(255, 229, 0, 0.58);
+        --glass-border: rgba(var(--accent-rgb), 0.58);
       }}
       * {{
         margin: 0;
@@ -622,7 +639,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: 0%;
         border-radius: 0 999px 999px 0;
         background: linear-gradient(90deg, var(--progress), var(--accent));
-        box-shadow: 0 0 18px rgba(255, 229, 0, 0.85), 0 2px 8px rgba(0, 0, 0, 0.55);
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.85), 0 2px 8px rgba(0, 0, 0, 0.55);
       }}
       .beat-marker {{
         position: absolute;
@@ -679,12 +696,12 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         background: linear-gradient(
           90deg,
           transparent 0%,
-          rgba(255, 229, 0, 0.95) 25%,
+          rgba(var(--accent-rgb), 0.95) 25%,
           rgba(255, 250, 220, 1.0) 50%,
-          rgba(255, 229, 0, 0.95) 75%,
+          rgba(var(--accent-rgb), 0.95) 75%,
           transparent 100%
         );
-        box-shadow: 0 0 28px rgba(255, 229, 0, 0.85), 0 4px 20px rgba(255, 248, 200, 0.45);
+        box-shadow: 0 0 28px rgba(var(--accent-rgb), 0.85), 0 4px 20px rgba(255, 248, 200, 0.45);
         pointer-events: none;
         opacity: 0;
         transform: scaleX(0.2);
@@ -723,7 +740,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 5px;
         width: 0%;
         background: linear-gradient(270deg, var(--progress), var(--accent));
-        box-shadow: 0 0 16px rgba(255, 229, 0, 0.72);
+        box-shadow: 0 0 16px rgba(var(--accent-rgb), 0.72);
         pointer-events: none;
       }}
       .card-sheen {{
@@ -744,21 +761,21 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: 8px;
         align-self: stretch;
         border-radius: 6px;
-        background: linear-gradient(180deg, var(--accent), #ff9f1c);
-        box-shadow: 0 0 18px rgba(255, 229, 0, 0.55);
+        background: linear-gradient(180deg, var(--accent), var(--progress));
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.55);
         flex-shrink: 0;
       }}
       #hook-icon {{
         width: 48px;
         height: 48px;
         border-radius: 14px;
-        background: rgba(255, 229, 0, 0.16);
-        border: 1.5px solid rgba(255, 229, 0, 0.58);
+        background: rgba(var(--accent-rgb), 0.16);
+        border: 1.5px solid rgba(var(--accent-rgb), 0.58);
         display: inline-flex;
         align-items: center;
         justify-content: center;
         flex-shrink: 0;
-        box-shadow: 0 0 18px rgba(255, 229, 0, 0.34);
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.34);
       }}
       #hook-text {{
         color: #ffffff;
@@ -813,7 +830,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 112px;
         flex-shrink: 0;
         display: none;
-        filter: drop-shadow(0 0 14px rgba(255, 229, 0, 0.45));
+        filter: drop-shadow(0 0 14px rgba(var(--accent-rgb), 0.45));
       }}
       #stat-ring-bg {{
         fill: none;
@@ -835,7 +852,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 58px;
         flex-shrink: 0;
         display: none;
-        filter: drop-shadow(0 0 14px rgba(255, 229, 0, 0.65));
+        filter: drop-shadow(0 0 14px rgba(var(--accent-rgb), 0.65));
       }}
       #stat-hero {{
         direction: ltr;
@@ -845,7 +862,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         line-height: 1.05;
         letter-spacing: -0.02em;
         color: var(--accent);
-        text-shadow: 0 4px 24px rgba(255, 229, 0, 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
+        text-shadow: 0 4px 24px rgba(var(--accent-rgb), 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
       }}
       #stat-card.mode-insight {{
         min-width: 0;
@@ -865,13 +882,13 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: 52px;
         height: 52px;
         border-radius: 14px;
-        background: rgba(255, 229, 0, 0.14);
-        border: 1.5px solid rgba(255, 229, 0, 0.52);
+        background: rgba(var(--accent-rgb), 0.14);
+        border: 1.5px solid rgba(var(--accent-rgb), 0.52);
         display: none;
         align-items: center;
         justify-content: center;
         flex-shrink: 0;
-        box-shadow: 0 0 20px rgba(255, 229, 0, 0.28);
+        box-shadow: 0 0 20px rgba(var(--accent-rgb), 0.28);
       }}
       #stat-card.mode-insight #stat-insight-icon {{
         display: flex;
@@ -948,7 +965,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         align-items: center;
         justify-content: center;
         flex-shrink: 0;
-        box-shadow: 0 0 16px rgba(184, 255, 46, 0.5);
+        box-shadow: 0 0 16px rgba(var(--power-rgb), 0.5);
       }}
       .chk-text {{
         font-size: 38px;
@@ -974,7 +991,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         padding: 16px 20px;
         border-radius: 18px;
         background: rgba(255, 255, 255, 0.07);
-        border: 1.5px solid rgba(255, 229, 0, 0.45);
+        border: 1.5px solid rgba(var(--accent-rgb), 0.45);
         text-align: center;
         font-size: 36px;
         font-weight: 800;
@@ -982,20 +999,20 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         line-height: 1.28;
       }}
       .vs-side.vs-right {{
-        border-color: rgba(184, 255, 46, 0.5);
+        border-color: rgba(var(--power-rgb), 0.5);
       }}
       .vs-pill {{
         width: 64px;
         height: 64px;
         border-radius: 999px;
-        background: linear-gradient(135deg, var(--accent), #ff9f1c);
+        background: linear-gradient(135deg, var(--accent), var(--progress));
         color: #090b10;
         font-size: 26px;
         font-weight: 900;
         display: flex;
         align-items: center;
         justify-content: center;
-        box-shadow: 0 0 22px rgba(255, 229, 0, 0.55);
+        box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.55);
         direction: ltr;
       }}
       #stat-bar-track {{
@@ -1011,8 +1028,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 100%;
         width: 0%;
         border-radius: 999px;
-        background: linear-gradient(90deg, var(--accent), #ff9f1c);
-        box-shadow: 0 0 18px rgba(255, 229, 0, 0.65);
+        background: linear-gradient(90deg, var(--accent), var(--progress));
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.65);
       }}
       #stat-divider {{
         width: 0px;
@@ -1020,7 +1037,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         margin: 14px auto 14px;
         border-radius: 999px;
         background: linear-gradient(90deg, transparent, var(--accent), transparent);
-        box-shadow: 0 0 14px rgba(255, 229, 0, 0.65);
+        box-shadow: 0 0 14px rgba(var(--accent-rgb), 0.65);
         display: none;
       }}
       #stat-label {{
@@ -1050,8 +1067,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: 7px;
         height: 76px;
         border-radius: 6px;
-        background: linear-gradient(180deg, var(--accent), #ff9f1c);
-        box-shadow: 0 0 14px rgba(255, 229, 0, 0.5);
+        background: linear-gradient(180deg, var(--accent), var(--progress));
+        box-shadow: 0 0 14px rgba(var(--accent-rgb), 0.5);
       }}
       #bio-name {{
         color: #ffffff;
@@ -1060,7 +1077,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         line-height: 1.15;
       }}
       #bio-role {{
-        color: rgba(255, 229, 0, 0.92);
+        color: rgba(var(--accent-rgb), 0.92);
         font-size: 32px;
         font-weight: 600;
         line-height: 1.25;
@@ -1077,8 +1094,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: 5px;
         height: 8px;
         border-radius: 4px;
-        background: linear-gradient(180deg, var(--accent), #ff9f1c);
-        box-shadow: 0 0 8px rgba(255, 229, 0, 0.45);
+        background: linear-gradient(180deg, var(--accent), var(--progress));
+        box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.45);
       }}
       /* 4. Spring-Pop Kinetic Kurdish Karaoke Captions */
       #caption-wrap {{
@@ -1135,7 +1152,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         background: linear-gradient(135deg, var(--power), var(--power));
         -webkit-text-stroke: 0;
         box-shadow:
-          0 12px 34px rgba(184, 255, 46, 0.46),
+          0 12px 34px rgba(var(--power-rgb), 0.46),
           0 6px 18px rgba(0, 0, 0, 0.66),
           inset 0 1px 0 rgba(255, 255, 255, 0.42);
         text-shadow: none;
@@ -1144,7 +1161,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         color: var(--power);
         text-shadow:
           0 6px 0 #090b10,
-          0 0 24px rgba(184, 255, 46, 0.52),
+          0 0 24px rgba(var(--power-rgb), 0.52),
           0 12px 26px rgba(0, 0, 0, 0.82);
       }}
       /* 5. Compact Top-Safe Branded End Card Follow Pill (clear of faces & captions) */
@@ -1177,7 +1194,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 18px;
         border-radius: 999px;
         background: var(--accent);
-        box-shadow: 0 0 18px rgba(255, 229, 0, 0.9);
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.9);
         flex-shrink: 0;
       }}
       #endcard-title {{
@@ -1190,12 +1207,12 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         direction: ltr;
         unicode-bidi: isolate;
         color: #0b0e14;
-        background: linear-gradient(135deg, var(--accent), #ff9f1c);
+        background: linear-gradient(135deg, var(--accent), var(--progress));
         font-size: 30px;
         font-weight: 800;
         padding: 6px 20px;
         border-radius: 999px;
-        box-shadow: 0 4px 16px rgba(255, 229, 0, 0.35);
+        box-shadow: 0 4px 16px rgba(var(--accent-rgb), 0.35);
       }}
     </style>
   </head>

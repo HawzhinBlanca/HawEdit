@@ -2326,6 +2326,113 @@ def _enforce_style_camera_restraint(
     return tuple(out)
 
 
+_CAPTION_BEAT_WEAK_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "و",
+        "لە",
+        "بە",
+        "بۆ",
+        "کە",
+        "ئەو",
+        "ئەم",
+        "ئەوەی",
+        "ئەمە",
+        "ئەوەیە",
+        "زۆر",
+        "هەیە",
+        "ئەبێ",
+        "بووە",
+        "دەبێ",
+        "ئێستا",
+        "چونکە",
+        "بۆیە",
+        "لەگەڵ",
+        "لەسەر",
+        "بەڵام",
+        "نموونە",
+        "ئەگەر",
+        "وەکو",
+        "دەتوانێ",
+        "ئەتوانێ",
+        "شناوە",
+        "شناوەکەن",
+        "توات",
+    }
+)
+
+
+def _normalize_and_spread_caption_beats(
+    beats: Sequence[CaptionBeat],
+    words: Sequence[Word],
+) -> tuple[CaptionBeat, ...]:
+    """Filter, re-tint, space out, and ensure full-clip coverage for Electric Lime power words."""
+    from hawedit.v8.ckb_lexicon import CKB_INSIGHT_ANCHORS
+
+    n = len(words)
+    if n == 0:
+        return ()
+    min_gap = max(8, n // 7)
+    chosen: list[CaptionBeat] = []
+    used_indices: list[int] = []
+    for b in sorted(
+        beats,
+        key=lambda cb: cb.power_word_index if cb.power_word_index is not None else 999_999,
+    ):
+        pwi = b.power_word_index
+        if pwi is None or not (0 <= pwi < n):
+            continue
+        tok = words[pwi].w.strip(".,،!؟? ")
+        if len(tok) < 4 or tok in _CAPTION_BEAT_WEAK_TOKENS:
+            continue
+        if any(abs(pwi - prev) < min_gap for prev in used_indices):
+            continue
+        accent = "#B8FF2E" if b.accent_color.upper() == "#FFFFFF" else b.accent_color
+        chosen.append(CaptionBeat(word_indices=(pwi,), power_word_index=pwi, accent_color=accent))
+        used_indices.append(pwi)
+        if len(chosen) >= 6:
+            break
+
+    # Supplement missing mid/late-clip emphasis beats so the back half of a 30-58s reel
+    # never runs dead without Electric Lime highlights.
+    target_count = min(5, max(2, n // 24))
+    has_late_beat = any(idx >= int(n * 0.55) for idx in used_indices)
+    if n >= 30 and (len(chosen) < target_count or not has_late_beat):
+        scored: list[tuple[int, int]] = []
+        for idx, w in enumerate(words):
+            if idx < 2 or idx >= n - 1:
+                continue
+            tok = w.w.strip(".,،!؟? ")
+            if len(tok) < 5 or tok in _CAPTION_BEAT_WEAK_TOKENS:
+                continue
+            score = (10 if tok in CKB_INSIGHT_ANCHORS else 0) + min(len(tok), 12)
+            scored.append((score, idx))
+        # Prioritize back half first if missing late emphasis, then overall highest salience.
+        if not has_late_beat:
+            late = [item for item in scored if item[1] >= int(n * 0.55)]
+            late.sort(key=lambda it: (-it[0], it[1]))
+            for _sc, idx in late:
+                if any(abs(idx - prev) < min_gap for prev in used_indices):
+                    continue
+                chosen.append(
+                    CaptionBeat(word_indices=(idx,), power_word_index=idx, accent_color="#B8FF2E")
+                )
+                used_indices.append(idx)
+                break
+        scored.sort(key=lambda it: (-it[0], it[1]))
+        for _sc, idx in scored:
+            if len(chosen) >= target_count:
+                break
+            if any(abs(idx - prev) < min_gap for prev in used_indices):
+                continue
+            chosen.append(
+                CaptionBeat(word_indices=(idx,), power_word_index=idx, accent_color="#B8FF2E")
+            )
+            used_indices.append(idx)
+
+    chosen.sort(key=lambda cb: cb.power_word_index if cb.power_word_index is not None else 0)
+    return tuple(chosen)
+
+
 def compile_v8_clip(
     *,
     source_mp4: Path,
@@ -2832,8 +2939,16 @@ def compile_v8_clip(
         )
         auto_stat_interrupts: tuple[VisualInterrupt, ...] = ()
         if use_real_media and director is None and effective_words:
+            # Extract stat/insight cards from orthography-repaired words so raw ASR typos
+            # (e.g. 'شوێنێکای' -> 'شوێنێکدا') never leak into rendered motion cards.
+            repaired_card_sents, _ = repair_kurdish_asr_orthography(
+                [Sentence(words=tuple(effective_words), complete=True)]
+            )
+            card_words = (
+                repaired_card_sents[0].words if repaired_card_sents else tuple(effective_words)
+            )
             raw_auto_stats = extract_kurdish_stat_interrupts(
-                effective_words,
+                card_words,
                 duration_ms=effective_duration_ms,
                 existing_interrupts=(
                     *script.visual_interrupts,
@@ -2879,7 +2994,7 @@ def compile_v8_clip(
                 < 2
             ):
                 raw_insights = extract_kurdish_insight_callouts(
-                    effective_words,
+                    card_words,
                     duration_ms=effective_duration_ms,
                     existing_interrupts=(
                         *script.visual_interrupts,
@@ -3004,40 +3119,20 @@ def compile_v8_clip(
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
 
-        # Normalize & space out text-only LLM caption_beats so Electric Lime power words never
-        # bunch in the first 15 s or render with washed-out '#FFFFFF' accent overrides.
+        # Normalize, space out, and guarantee full-clip coverage for text-only LLM caption_beats
+        # so Electric Lime power words never bunch in the first 5 s or wash out to '#FFFFFF'.
         if (
             use_real_media
             and director is None
             and active_cfg.director_backend == "local-omni"
             and active_cfg.local_modality == "text"
-            and script.caption_beats
             and effective_words
         ):
-            _weak_pw = frozenset(
-                {"و", "لە", "بە", "بۆ", "کە", "ئەو", "ئەم", "ئەوەی", "زۆر", "هەیە", "ئەبێ"}
+            normalized_beats = _normalize_and_spread_caption_beats(
+                script.caption_beats, effective_words
             )
-            spaced_beats: list[CaptionBeat] = []
-            last_pw = -99
-            for b in sorted(
-                script.caption_beats,
-                key=lambda cb: cb.power_word_index if cb.power_word_index is not None else 999_999,
-            ):
-                pwi = b.power_word_index
-                if pwi is None or not (0 <= pwi < len(effective_words)):
-                    continue
-                tok = effective_words[pwi].w.strip(".,،!؟? ")
-                if len(tok) < 4 or tok in _weak_pw or (pwi - last_pw) < 8:
-                    continue
-                accent = "#B8FF2E" if b.accent_color.upper() == "#FFFFFF" else b.accent_color
-                spaced_beats.append(
-                    CaptionBeat(word_indices=(pwi,), power_word_index=pwi, accent_color=accent)
-                )
-                last_pw = pwi
-                if len(spaced_beats) >= 6:
-                    break
-            if tuple(spaced_beats) != script.caption_beats:
-                script = replace(script, caption_beats=tuple(spaced_beats))
+            if normalized_beats != script.caption_beats:
+                script = replace(script, caption_beats=normalized_beats)
 
         # When a text-only LLM director emits zero camera moves on a motion-enabled style, add
         # restrained earned moves (>= 80% locked tripod, 1 payoff push + up to 2 jump-cut punches).

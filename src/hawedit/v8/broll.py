@@ -617,6 +617,8 @@ _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
         "شناوەکەن",
         "دەکەن",
         "ئەکەن",
+        "بات",
+        "باتەوە",
     }
 )
 
@@ -647,6 +649,7 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             raw_toks.pop()
         if (
             2 <= len(raw_toks) <= 4
+            and raw_toks[0] != "پێویستە"
             and not any(t.isdigit() for t in raw_toks)
             and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
         ):
