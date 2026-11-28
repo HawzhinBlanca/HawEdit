@@ -160,6 +160,9 @@ _SILENCE_END_RE: Final[re.Pattern[str]] = re.compile(r"silence_end:\s*([0-9]+(?:
 _FLAT_FACTOR_RE: Final[re.Pattern[str]] = re.compile(
     r"Flat factor:\s*([0-9]+(?:\.[0-9]+)?|nan|inf)", re.IGNORECASE
 )
+_PEAK_LEVEL_DB_RE: Final[re.Pattern[str]] = re.compile(
+    r"Peak level dB:\s*(-?[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE
+)
 _ARABIC_KURDISH_RE: Final[re.Pattern[str]] = re.compile(
     r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]"
 )
@@ -2123,6 +2126,7 @@ def grill_rendered_v8_video(
     long_silences: list[tuple[float, float]] = []
     open_start: float | None = None
     flat_factors: list[float] = []
+    peak_levels_db: list[float] = []
     for line in a_proc.stderr.splitlines():
         if (m_start := _SILENCE_START_RE.search(line)) is not None:
             open_start = float(m_start.group(1))
@@ -2136,10 +2140,16 @@ def grill_rendered_v8_video(
             raw_ff = m_flat.group(1).lower()
             if raw_ff not in ("nan", "inf"):
                 flat_factors.append(float(raw_ff))
+        if (m_peak := _PEAK_LEVEL_DB_RE.search(line)) is not None:
+            peak_levels_db.append(float(m_peak.group(1)))
     if open_start is not None and (duration_s - open_start) >= max_silence_s - 1e-3:
         long_silences.append((round(open_start, 3), round(duration_s, 3)))
 
     audio_flat_factor = max(flat_factors) if flat_factors else 0.0
+    max_peak_db = max(peak_levels_db) if peak_levels_db else None
+    # Sub-full-scale quantization plateaus (e.g. -5.9 dBFS) are not digital clipping; only flag
+    # Flat factor > 0 when Peak level dB is absent (synthetic stderr) or within 0.5 dB of 0 dBFS.
+    has_true_clipping = audio_flat_factor > 0.0 and (max_peak_db is None or max_peak_db >= -0.5)
 
     defects: list[str] = []
     if double_cuts:
@@ -2160,7 +2170,7 @@ def grill_rendered_v8_video(
             f"long_silences: {len(long_silences)} silence(s) >= {max_silence_s:.2f}s at -35 dB "
             f"({spans})"
         )
-    if audio_flat_factor > 0.0:
+    if has_true_clipping:
         defects.append(f"audio_clipping: Flat factor {audio_flat_factor:.6f} > 0.0")
     if expected_duration_ms is not None:
         tol_ms = max(500, int(round(expected_duration_ms * 0.05)))
@@ -2994,6 +3004,41 @@ def compile_v8_clip(
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
 
+        # Normalize & space out text-only LLM caption_beats so Electric Lime power words never
+        # bunch in the first 15 s or render with washed-out '#FFFFFF' accent overrides.
+        if (
+            use_real_media
+            and director is None
+            and active_cfg.director_backend == "local-omni"
+            and active_cfg.local_modality == "text"
+            and script.caption_beats
+            and effective_words
+        ):
+            _weak_pw = frozenset(
+                {"و", "لە", "بە", "بۆ", "کە", "ئەو", "ئەم", "ئەوەی", "زۆر", "هەیە", "ئەبێ"}
+            )
+            spaced_beats: list[CaptionBeat] = []
+            last_pw = -99
+            for b in sorted(
+                script.caption_beats,
+                key=lambda cb: cb.power_word_index if cb.power_word_index is not None else 999_999,
+            ):
+                pwi = b.power_word_index
+                if pwi is None or not (0 <= pwi < len(effective_words)):
+                    continue
+                tok = effective_words[pwi].w.strip(".,،!؟? ")
+                if len(tok) < 4 or tok in _weak_pw or (pwi - last_pw) < 8:
+                    continue
+                accent = "#B8FF2E" if b.accent_color.upper() == "#FFFFFF" else b.accent_color
+                spaced_beats.append(
+                    CaptionBeat(word_indices=(pwi,), power_word_index=pwi, accent_color=accent)
+                )
+                last_pw = pwi
+                if len(spaced_beats) >= 6:
+                    break
+            if tuple(spaced_beats) != script.caption_beats:
+                script = replace(script, caption_beats=tuple(spaced_beats))
+
         # When a text-only LLM director emits zero camera moves on a motion-enabled style, add
         # restrained earned moves (>= 80% locked tripod, 1 payoff push + up to 2 jump-cut punches).
         if (
@@ -3185,21 +3230,43 @@ def compile_v8_clip(
         ]:
             report = _grill(cur_mp4)
             if report is not None and not report.passed:
-                # Auto-repair camera-induced double/trailing cuts by locking to 1.00x tripod,
-                # reusing already-rendered subtitles/HyperFrames overlay so repair takes seconds.
+                # Auto-repair camera-induced double/trailing cuts: first drop punch_cut moves
+                # while keeping smooth slow_push payoff moves; fall back to 1.00x tripod if needed.
                 if cur_script.camera_moves and (report.double_cuts or report.trailing_cuts):
-                    repaired_script = apply_critique_patch(cur_script, {"camera_moves": []})
-                    if use_real_media and cur_mp4.is_file():
-                        cur_mp4.unlink()
-                    (
-                        cur_script,
-                        cur_repaired,
-                        cur_cam_flt,
-                        cur_cam_jumps,
-                        cur_subs,
-                        cur_mp4,
-                    ) = _run(repaired_script, reuse_subs=cur_subs)
-                    report = _grill(cur_mp4)
+                    defect_times_ms = [
+                        *(int(dc[0] * 1000.0) for dc in report.double_cuts),
+                        *(int(tc * 1000.0) for tc in report.trailing_cuts),
+                    ]
+                    smooth_only = [
+                        m.to_dict()
+                        for m in cur_script.camera_moves
+                        if m.kind == "slow_push"
+                        and not any(
+                            m.start_ms - 1_000 <= dt <= m.end_ms + 1_000 for dt in defect_times_ms
+                        )
+                    ]
+                    candidates_moves = (
+                        [smooth_only, []]
+                        if smooth_only and len(smooth_only) < len(cur_script.camera_moves)
+                        else [[]]
+                    )
+                    for next_moves in candidates_moves:
+                        repaired_script = apply_critique_patch(
+                            cur_script, {"camera_moves": next_moves}
+                        )
+                        if use_real_media and cur_mp4.is_file():
+                            cur_mp4.unlink()
+                        (
+                            cur_script,
+                            cur_repaired,
+                            cur_cam_flt,
+                            cur_cam_jumps,
+                            cur_subs,
+                            cur_mp4,
+                        ) = _run(repaired_script, reuse_subs=cur_subs)
+                        report = _grill(cur_mp4)
+                        if report is None or report.passed:
+                            break
                 if report is not None and not report.passed:
                     defect_msg = "; ".join(report.defects) if report.defects else "unspecified"
                     raise ReelQualityError(

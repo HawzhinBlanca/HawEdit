@@ -2697,6 +2697,9 @@ _NON_CLOSING_MODALS: Final[frozenset[str]] = frozenset(
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
 
 
+_COLD_OPEN_ANAPHORIC_CLITICS: Final[frozenset[str]] = frozenset({"لێی", "پێی", "تێی", "بۆی"})
+
+
 def _trim_cold_open_leading_orphan(words: Sequence[Word], s_idx: int, e_idx: int) -> int:
     """Skip an isolated 1-2 word leading stub separated from the hook by a >= 420 ms pause."""
     cur = s_idx
@@ -2860,6 +2863,12 @@ def synthesize_cold_open_span(
                     words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
                 ]
                 if any(bad in slice_toks for bad in ("بەڵێ",)):
+                    continue
+                # Short 4-5 word cold opens with unresolved anaphoric clitics ('لێی تێئەگا')
+                # leave viewers confused about what 'it' refers to; require >= 6 words or skip.
+                if len(slice_toks) < 6 and any(
+                    t in _COLD_OPEN_ANAPHORIC_CLITICS for t in slice_toks
+                ):
                     continue
                 hit_score = sum(
                     2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()
@@ -3096,21 +3105,27 @@ def _snap_keep_spans_to_clause_bounds(
     last = spans[-1]
     e = last.end_word_idx
     trimmed_trailing_turn = False
-    tail_is_cataphoric = words[e].w.strip(_HOOK_EDGE) in _TRAILING_CATAPHORIC_VERBS
-    if tail_is_cataphoric and e - last.start_word_idx >= 5:
-        for cut_cand in range(e - 1, max(last.start_word_idx + 2, e - 12) - 1, -1):
-            nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
-            if nxt_tok not in _TRAILING_TURN_OPENERS:
+    # Trim any trailing cataphoric handoff turn in the final 10 words
+    # (e.g. '...بینەرەکان [ئیتر ئەوی تریش دەگەڕێتەوە بە بینەر چۆن بڕیاری لەسەردان]').
+    if e - last.start_word_idx >= 5:
+        for cat_idx in range(e, max(last.start_word_idx + 3, e - 9) - 1, -1):
+            if words[cat_idx].w.strip(_HOOK_EDGE) not in _TRAILING_CATAPHORIC_VERBS:
                 continue
-            if words[cut_cand].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
-                continue
-            spans[-1] = WordSpan(
-                start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
-            )
-            last = spans[-1]
-            e = cut_cand
-            trimmed_trailing_turn = True
-            break
+            for cut_cand in range(cat_idx - 1, max(last.start_word_idx + 2, cat_idx - 6) - 1, -1):
+                nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
+                if nxt_tok not in _TRAILING_TURN_OPENERS:
+                    continue
+                if words[cut_cand].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+                    continue
+                spans[-1] = WordSpan(
+                    start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
+                )
+                last = spans[-1]
+                e = cut_cand
+                trimmed_trailing_turn = True
+                break
+            if trimmed_trailing_turn:
+                break
     if not trimmed_trailing_turn and e - last.start_word_idx >= 12:
         scan_lo = max(last.start_word_idx + 8, e - 22)
         meta_cut: int | None = None
@@ -3180,12 +3195,32 @@ def _snap_keep_spans_to_clause_bounds(
                     trimmed_trailing_turn = True
                     break
 
-    # 2b. Strip trailing dangling modifiers ('بۆ ئەو جۆرە', 'بتوانێت') before verb check.
-    while e > last.start_word_idx + 8 and words[e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+    # 2b. Strip trailing dangling modifiers ('بۆ ئەو جۆرە', 'بتوانێت', 'بە') before 2b-ii.
+    while e > last.start_word_idx + 3 and words[e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
         e -= 1
     if e < last.end_word_idx:
         spans[-1] = WordSpan(start_word_idx=last.start_word_idx, end_word_idx=e, role=last.role)
         last = spans[-1]
+
+    # 2b-ii. Re-check trailing cataphoric verbs after dangling modifiers ('بە') were stripped.
+    if (
+        not trimmed_trailing_turn
+        and words[e].w.strip(_HOOK_EDGE) in _TRAILING_CATAPHORIC_VERBS
+        and e - last.start_word_idx >= 5
+    ):
+        for cut_cand in range(e - 1, max(last.start_word_idx + 2, e - 12) - 1, -1):
+            nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
+            if nxt_tok not in _TRAILING_TURN_OPENERS:
+                continue
+            if words[cut_cand].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+                continue
+            spans[-1] = WordSpan(
+                start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
+            )
+            last = spans[-1]
+            e = cut_cand
+            trimmed_trailing_turn = True
+            break
 
     # 2c. Closing verb completion: extend up to 10 words to finish, or trim back to last verb.
     unclosed_cond = _ends_on_unclosed_conditional(words, last.start_word_idx, e)
@@ -3235,6 +3270,9 @@ def _snap_keep_spans_to_clause_bounds(
         if not extended and (e - last.start_word_idx) >= 12:
             for back in range(1, min(16, e - last.start_word_idx - 7)):
                 cand = e - back
+                c_tok = words[cand].w.strip(_HOOK_EDGE)
+                if c_tok in _TRAILING_CATAPHORIC_VERBS:
+                    continue
                 if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
                     words, cand, last.start_word_idx
                 ):

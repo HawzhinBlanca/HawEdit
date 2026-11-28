@@ -679,12 +679,46 @@ def _infer_duration_ms(
     return max(1, max(candidates))
 
 
+def _sanitize_local_visual_interrupts(
+    raw_items: object, *, duration_ms: int
+) -> list[dict[str, Any]]:
+    """Drop bogus full-clip (>8s) or overlapping visual_interrupts emitted by local LLMs."""
+    if not isinstance(raw_items, list):
+        return []
+    candidates: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        s_raw = item.get("start_ms")
+        e_raw = item.get("end_ms")
+        if type(s_raw) is not int or type(e_raw) is not int:
+            continue
+        if e_raw <= s_raw or (e_raw - s_raw) > 8_000:
+            continue
+        s_clamped = max(0, min(duration_ms, s_raw))
+        e_clamped = max(0, min(duration_ms, e_raw))
+        if e_clamped - s_clamped < 800:
+            continue
+        cleaned = {str(k): v for k, v in item.items()}
+        cleaned["start_ms"] = s_clamped
+        cleaned["end_ms"] = e_clamped
+        candidates.append(cleaned)
+    candidates.sort(key=lambda d: (int(d["start_ms"]), int(d["end_ms"])))
+    accepted: list[dict[str, Any]] = []
+    for cand in candidates:
+        if accepted and int(cand["start_ms"]) < int(accepted[-1]["end_ms"]):
+            continue
+        accepted.append(cand)
+    return accepted
+
+
 def _parse_director_script_json(
     raw_text: str,
     *,
     clip_id: str,
     duration_ms: int,
     words: Sequence[Word],
+    sanitize_visual_interrupts: bool = False,
 ) -> DirectorScript:
     cleaned = _strip_json_wrappers(raw_text)
     try:
@@ -697,6 +731,10 @@ def _parse_director_script_json(
         )
     merged = {str(k): v for k, v in parsed.items()}
     merged["clip_id"] = clip_id
+    if sanitize_visual_interrupts and "visual_interrupts" in merged:
+        merged["visual_interrupts"] = _sanitize_local_visual_interrupts(
+            merged["visual_interrupts"], duration_ms=duration_ms
+        )
     try:
         script = DirectorScript.from_dict(merged)
         if not script.hook_title_ckb.strip():
@@ -935,6 +973,7 @@ class GeminiVideoDirector:
             clip_id=clip_id,
             duration_ms=duration_ms,
             words=words,
+            sanitize_visual_interrupts=True,
         )
 
     def critique_clip(
@@ -1475,6 +1514,7 @@ class LocalOmniDirector:
             clip_id=clip_id,
             duration_ms=duration_ms,
             words=words,
+            sanitize_visual_interrupts=True,
         )
 
     def critique_clip(

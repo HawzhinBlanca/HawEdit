@@ -2481,14 +2481,14 @@ def render_clip(
                 f"{a_in}asplit=2[dia_mix][dia_sc];"
                 f"[music_in][dia_sc]{sc_filter}[ducked_music];"
                 f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
-                f"[a_mixed]{speech_af},alimiter=limit=-1.0dB:level=false[a_out]"
+                f"[a_mixed]{speech_af},alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
             )
         elif has_sfx and sfx_input_idx is not None:
             a_chain = (
                 f"[{sfx_input_idx}:a]aformat=channel_layouts=stereo[sfx_st];"
                 f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
                 f"[dia_norm][sfx_st]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                f"alimiter=limit=-1.0dB:level=false[a_out]"
+                f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
             )
         else:
             a_chain = f"{a_in}{speech_af}[a_out]"

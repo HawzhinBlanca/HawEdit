@@ -1424,6 +1424,17 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         }}
         return false;
       }}
+      function splitScrimAlpha(tMs) {{
+        for (let i = 0; i < DATA.split_windows.length; i++) {{
+          const w = DATA.split_windows[i];
+          if (tMs >= w[0] && tMs <= w[1]) {{
+            const fadeIn = clamp01((tMs - w[0]) / 140);
+            const fadeOut = clamp01((w[1] - tMs) / 140);
+            return Math.min(easeOutCubic(fadeIn), easeOutCubic(fadeOut));
+          }}
+        }}
+        return 0;
+      }}
       function formatAnimatedHero(iv, prog) {{
         if (!iv.nums || iv.nums.length === 0 || prog >= 0.999) return iv.hero;
         let idx = 0;
@@ -1441,6 +1452,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
 
       function renderAtMs(tMs) {{
         const isSplit = inSplitScreen(tMs);
+        splitScrim.style.opacity = splitScrimAlpha(tMs).toFixed(4);
 
         // 0a. Luminous top progress bar
         if (DATA.progress_bar) {{
@@ -1656,7 +1668,6 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           capWrap.style.transform =
             "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
           captionScrim.style.opacity = isSplit ? "0" : easeOutCubic(enterP).toFixed(4);
-          splitScrim.style.opacity = isSplit ? easeOutCubic(enterP).toFixed(4) : "0";
           for (let j = 0; j < ch.words.length; j++) {{
             const w = ch.words[j];
             const el = wordEls[j];
@@ -1684,7 +1695,6 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         }} else {{
           capWrap.style.opacity = "0";
           captionScrim.style.opacity = "0";
-          splitScrim.style.opacity = "0";
         }}
 
         // 5. Face-Safe Branded End Card Follow Pill

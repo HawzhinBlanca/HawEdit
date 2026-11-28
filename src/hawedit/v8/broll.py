@@ -594,7 +594,30 @@ def extract_kurdish_stat_interrupts(
 _INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
 _INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS
 _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
-    {"با", "بڵێین", "بڵێم", "یانی", "یەعنی", "وەڵا", "وەڵڵا", "ئینجا", "ئاخر", "ئێستا"}
+    {
+        "با",
+        "بڵێین",
+        "بڵێم",
+        "یانی",
+        "یەعنی",
+        "وەڵا",
+        "وەڵڵا",
+        "ئینجا",
+        "ئاخر",
+        "ئێستا",
+        "ئەیاتە",
+        "ئەیات",
+        "دەداتە",
+        "ئەبێ",
+        "ئەکات",
+        "ئەبمە",
+        "بچێتە",
+        "بکاتە",
+        "شناوە",
+        "شناوەکەن",
+        "دەکەن",
+        "ئەکەن",
+    }
 )
 
 

@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from hawedit.studio_ui import DASHBOARD_HTML
 from hawedit.transcripts import Word
@@ -81,6 +84,28 @@ def test_v17_cold_open_orphan_trim_and_cataphoric_tail_pruning() -> None:
     # Second snap pass must stay idempotent and never re-extend into 'ئیتر ... دەگەڕێتەوە'.
     snapped_twice = _snap_keep_spans_to_clause_bounds(short_tail, snapped_short)
     assert short_tail[snapped_twice[-1].end_word_idx].w == "بینەرەکان"
+    # Extra spillover ('بە بینەر چۆن بڕیاری لەسەردان') after 'دەگەڕێتەوە' still trims cleanly.
+    with_trailing_spill = _mk_words(
+        [
+            "بگوازمەوە",
+            "دەستی",
+            "بینەرەکان",
+            "ئیتر",
+            "ئەوی",
+            "تریش",
+            "دەگەڕێتەوە",
+            "بە",
+            "بینەر",
+            "چۆن",
+            "بڕیاری",
+            "لەسەردان",
+        ],
+        gaps={3: 80},
+    )
+    snapped_spill = _snap_keep_spans_to_clause_bounds(
+        with_trailing_spill, [WordSpan(0, len(with_trailing_spill) - 1, "payoff")]
+    )
+    assert with_trailing_spill[snapped_spill[-1].end_word_idx].w == "بینەرەکان"
 
 
 def test_v17_zero_garbage_stat_and_filler_rejection() -> None:
@@ -129,13 +154,150 @@ def test_v17_zero_garbage_stat_and_filler_rejection() -> None:
     assert len(res.insight_interrupts) == 1
     assert res.insight_interrupts[0].text_ckb == "خاڵی سەرەکی | کەسێکی گەورە"
 
-    # Offline insight extractor also refuses 'با بڵێین' filler phrases.
+    # Rejects 2-word generic hooks and refuses insight cards that duplicate hook_title_ckb.
+    def _dup_tx(url: str, body: bytes | None, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        _ = (url, body, headers)
+        content = json.dumps(
+            {
+                "hook_title_ckb": "ژیری دەستکرد",  # Too short (2 words) -> keep current_hook_ckb.
+                "word_repairs": [],
+                "insight_cards": [
+                    {
+                        "anchor_word_idx": 16,
+                        "card_type": "insight",
+                        "kicker_ckb": "خاڵی سەرەکی",
+                        "headline_ckb": "ژیری دەستکرد لە بازاڕدا",  # Duplicates current_hook_ckb!
+                        "stat_hero": "",
+                        "bullets_ckb": [],
+                    }
+                ],
+                "visual_cues": [],
+            },
+            ensure_ascii=False,
+        )
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+    res_dup = polish_clip_editorial_ckb(
+        words,
+        duration_ms=30_000,
+        backend="local-omni",
+        current_hook_ckb="ژیری دەستکرد لە بازاڕدا",
+        model_id="test-model",
+        transport=_dup_tx,
+    )
+    assert res_dup.hook_synthesized is False
+    assert res_dup.hook_title_ckb == "ژیری دەستکرد لە بازاڕدا"
+    assert res_dup.insight_interrupts == ()
+
+    # Rejects 1-word fragments, hanging prepositions, incomplete directional verbs, and ASR kickers.
+    def _bad_bullets_tx(
+        url: str, body: bytes | None, headers: Mapping[str, str]
+    ) -> tuple[int, bytes]:
+        _ = (url, body, headers)
+        content = json.dumps(
+            {
+                "hook_title_ckb": "چۆن ژیری دەستکرد کار دەکات؟",
+                "word_repairs": [],
+                "insight_cards": [
+                    {
+                        "anchor_word_idx": 16,
+                        "card_type": "vs",
+                        "kicker_ckb": "توات",
+                        "headline_ckb": "داتا بچێتە",
+                        "stat_hero": "",
+                        "bullets_ckb": ["بینەرەکانم", "لەسەر پشتی"],
+                    },
+                    {
+                        "anchor_word_idx": 28,
+                        "card_type": "checklist",
+                        "kicker_ckb": "دروست",
+                        "headline_ckb": "خاڵەکان",
+                        "stat_hero": "",
+                        "bullets_ckb": ["دانانی مەوعید", "وەڵامدانەوەی خێرا"],
+                    },
+                ],
+                "visual_cues": [],
+            },
+            ensure_ascii=False,
+        )
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+    res_bul = polish_clip_editorial_ckb(
+        words,
+        duration_ms=30_000,
+        backend="local-omni",
+        model_id="test-model",
+        transport=_bad_bullets_tx,
+    )
+    assert len(res_bul.insight_interrupts) == 1
+    assert (
+        res_bul.insight_interrupts[0].text_ckb
+        == "LIST:تواناکان | دانانی مەوعید ;; وەڵامدانەوەی خێرا"
+    )
+
+    # Demoted VS card drops 'بەراورد' kicker, duplicates are deduped, and short stubs rejected.
+    def _demote_dup_tx(
+        url: str, body: bytes | None, headers: Mapping[str, str]
+    ) -> tuple[int, bytes]:
+        _ = (url, body, headers)
+        content = json.dumps(
+            {
+                "hook_title_ckb": "ئەبمە کەسێکی گەورە ئەو گرنگە",  # Clause stitch -> keep draft.
+                "word_repairs": [],
+                "insight_cards": [
+                    {
+                        "anchor_word_idx": 14,
+                        "card_type": "vs",
+                        "kicker_ckb": "بەراورد",
+                        "headline_ckb": "کەسێکی گەورە",
+                        "stat_hero": "",
+                        "bullets_ckb": ["یەک"],  # Too few / 1-word -> demotes to insight!
+                    },
+                    {
+                        "anchor_word_idx": 28,
+                        "card_type": "insight",
+                        "kicker_ckb": "خاڵی سەرەکی",
+                        "headline_ckb": "کەسێکی گەورە",  # Duplicate -> must skip!
+                        "stat_hero": "",
+                        "bullets_ckb": [],
+                    },
+                    {
+                        "anchor_word_idx": 32,
+                        "card_type": "insight",
+                        "kicker_ckb": "خاڵی سەرەکی",
+                        "headline_ckb": "ناو بانگەکە",  # < 12 chars stub -> skip!
+                        "stat_hero": "",
+                        "bullets_ckb": [],
+                    },
+                ],
+                "visual_cues": [],
+            },
+            ensure_ascii=False,
+        )
+        return 200, json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+
+    res_demote = polish_clip_editorial_ckb(
+        words,
+        duration_ms=30_000,
+        backend="local-omni",
+        current_hook_ckb="بابەتی زانستی بە زمانی کوردی",
+        model_id="test-model",
+        transport=_demote_dup_tx,
+    )
+    assert res_demote.hook_synthesized is False
+    assert res_demote.hook_title_ckb == "بابەتی زانستی بە زمانی کوردی"
+    assert len(res_demote.insight_interrupts) == 1
+    assert res_demote.insight_interrupts[0].text_ckb == "خاڵی سەرەکی | کەسێکی گەورە"
+
+    # Offline insight extractor also refuses 'با بڵێین' and colloquial directional 'ئەیاتە'.
     filler_words = _mk_words(
-        ["ئەمە"] * 18 + ["دنیای", "با", "بڵێین", "گرنگە"] + ["تەواو"] * 15,
+        ["ئەمە"] * 18
+        + ["دنیای", "با", "بڵێین", "گرنگە", "شتەکان", "ئەیاتە", "کوردی"]
+        + ["تەواو"] * 15,
         step_ms=800,
     )
     offline_cards = extract_kurdish_insight_callouts(filler_words, duration_ms=30_000)
-    assert all("بڵێین" not in c.text_ckb for c in offline_cards)
+    assert all("بڵێین" not in c.text_ckb and "ئەیاتە" not in c.text_ckb for c in offline_cards)
 
 
 def test_v17_hyperframes_preset_fidelity_split_scrim_and_fit_cards() -> None:
@@ -162,6 +324,7 @@ def test_v17_hyperframes_preset_fidelity_split_scrim_and_fit_cards() -> None:
         assert f"--active-ink: {preset.active_text_hex}" in html_doc
         assert f"--power-ink: {preset.power_text_hex}" in html_doc
         assert 'id="split-scrim"' in html_doc
+        assert "splitScrimAlpha" in html_doc
         assert "z-index: 20;" in html_doc
         assert 'id="hook-underline"' in html_doc
         assert "width: fit-content;" in html_doc
@@ -240,3 +403,82 @@ def test_v17_studio_and_review_interactive_ux(tmp_path: Path) -> None:
     )
     assert "timeupdate" in review_html
     assert ".cue-btn.is-active" in review_html
+
+
+def test_v17_audio_grill_distinguishes_true_clipping_from_sub_scale_quantization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    import hawedit.v8.compiler as comp
+
+    mp4 = tmp_path / "sample.mp4"
+    mp4.write_bytes(b"\x00" * 64)
+    fake_frame = bytes([128] * (comp._GRILL_SCAN_W * comp._GRILL_SCAN_H * 4))
+
+    def _run_case(stderr_text: str) -> bool:
+        def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[Any]:
+            if any("rawvideo" in str(a) for a in cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=fake_frame, stderr=b"")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr_text)
+
+        monkeypatch.setattr(comp, "probe_duration_ms", lambda *_a, **_k: 5000)
+        monkeypatch.setattr(comp, "frame_rate", lambda *_a, **_k: 25.0)
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        rep = comp.grill_rendered_v8_video(mp4, ffmpeg=Path("ffmpeg"))
+        return rep.passed
+
+    # Sub-full-scale (-5.93 dBFS) quantization plateau is NOT digital clipping.
+    assert _run_case("Peak level dB: -5.931321\nFlat factor: 4.436975\n") is True
+    # Near-0 dBFS (-0.05 dBFS) flat plateau IS real digital clipping.
+    assert _run_case("Peak level dB: -0.050000\nFlat factor: 4.436975\n") is False
+
+
+def test_v17_local_director_sanitizes_overlapping_and_full_clip_visual_interrupts() -> None:
+    from hawedit.v8.director import _parse_director_script_json
+
+    words = _mk_words(
+        ["ئەمە", "بابەتێکی", "زانستی", "زۆر", "گرنگە", "بۆ", "بینەرەکان"], step_ms=600
+    )
+    raw = json.dumps(
+        {
+            "clip_id": "c1",
+            "hook_title_ckb": "بابەتی زانستی بە کوردی",
+            "word_repairs": [],
+            "cuts": [],
+            "camera_moves": [],
+            "caption_beats": [],
+            "visual_interrupts": [
+                {
+                    "start_ms": 0,
+                    "end_ms": 41303,
+                    "text_ckb": "هەموو ڤیدیۆکە",
+                    "position": "top",
+                },
+                {
+                    "start_ms": 15000,
+                    "end_ms": 17500,
+                    "text_ckb": "خاڵی گرنگ",
+                    "position": "chest",
+                },
+                {
+                    "start_ms": 16000,
+                    "end_ms": 18500,
+                    "text_ckb": "خاڵی دووبارە",
+                    "position": "chest",
+                },
+            ],
+            "cold_open_span_ms": None,
+        },
+        ensure_ascii=False,
+    )
+    script = _parse_director_script_json(
+        raw,
+        clip_id="c1",
+        duration_ms=41_303,
+        words=words,
+        sanitize_visual_interrupts=True,
+    )
+    assert len(script.visual_interrupts) == 1
+    assert script.visual_interrupts[0].start_ms == 15_000
+    assert script.visual_interrupts[0].end_ms == 17_500
