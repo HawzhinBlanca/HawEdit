@@ -650,6 +650,7 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
         if (
             2 <= len(raw_toks) <= 4
             and raw_toks[0] != "پێویستە"
+            and not ({"کە", "پێویستە"} <= set(raw_toks))
             and not any(t.isdigit() for t in raw_toks)
             and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
         ):

@@ -514,12 +514,18 @@ def polish_clip_editorial_ckb(
     raw_hook = str(payload.get("hook_title_ckb") or "").strip().strip('"«»')
     hook_tokens = raw_hook.split()
     hook_clean_toks = [t.strip(_STRIP_EDGE) for t in hook_tokens if t.strip(_STRIP_EDGE)]
-    # Reject 2-sentence cold-open stitches when a clean 3+ word draft hook already exists.
-    is_clause_stitch = (
-        len(current_hook_ckb.strip().split()) >= 3
-        and len(hook_clean_toks) >= 4
-        and hook_clean_toks[0] in {"ئەبمە", "دەبمە", "ئەکەم", "دەکەم", "ئەڵێم", "دەڵێم"}
-        and bool(set(hook_clean_toks[2:]) & {"ئەو", "ئەم", "ئەوەی"})
+    # Reject 2-sentence stitches or subjectless modal-verb hooks when a clean draft exists.
+    is_clause_stitch = len(current_hook_ckb.strip().split()) >= 3 and (
+        (
+            len(hook_clean_toks) >= 4
+            and hook_clean_toks[0] in {"ئەبمە", "دەبمە", "ئەکەم", "دەکەم", "ئەڵێم", "دەڵێم"}
+            and bool(set(hook_clean_toks[2:]) & {"ئەو", "ئەم", "ئەوەی"})
+        )
+        or (
+            hook_clean_toks
+            and hook_clean_toks[0] in {"ئەتوانێ", "دەتوانێ", "ئەتوانێت", "دەتوانێت"}
+            and bool(set(hook_clean_toks) & {"بات", "باتەوە"})
+        )
     )
     hook_synthesized = False
     if (

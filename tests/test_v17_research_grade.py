@@ -550,15 +550,26 @@ def test_v17_spoken_restart_stutter_pruning_and_caption_beats_spread() -> None:
     assert all(b.accent_color == "#B8FF2E" for b in spread)
     assert any((b.power_word_index or 0) >= 50 for b in spread)
 
-    # 3. Colloquial bare verbs 'بات'/'باتەوە' are rejected from offline insight cards.
+    # 3. Colloquial bare verbs 'بات'/'باتەوە' and truncated 'کە پێویستە' clauses are rejected.
     bat_words = _mk_words(
         ["ئەمە"] * 18
-        + ["بیرۆکەی", "ناوەڕۆکت", "بات", "بزنسەکەت", "جوابت", "باتەوە"]
+        + [
+            "بیرۆکەی",
+            "ناوەڕۆکت",
+            "بات",
+            "بزنسەکەت",
+            "جوابت",
+            "باتەوە",
+            "شوێنێکدا",
+            "کە",
+            "پێویستە",
+            "خەڵکەکان",
+        ]
         + ["تەواو"] * 12,
         step_ms=800,
     )
     cards = extract_kurdish_insight_callouts(bat_words, duration_ms=30_000)
-    assert all("بات" not in c.text_ckb for c in cards)
+    assert all("بات" not in c.text_ckb and "پێویستە" not in c.text_ckb for c in cards)
 
 
 def test_v17_social_zip_post_txt_includes_highlights_and_hashtags(tmp_path: Path) -> None:
