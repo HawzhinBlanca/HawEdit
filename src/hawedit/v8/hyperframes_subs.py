@@ -444,11 +444,14 @@ def _build_overlay_payload(
 
     pill_bg_hex = style.active_pill_hex or "#FFE500"
     # Keep dark-glass pills (luxury_minimal #161820, broadcast_news #102446) on active words,
-    # while guaranteeing a WCAG-AA luminous --accent on dark glass UI chrome (bio/cards/endcard).
-    accent_hex = (
-        pill_bg_hex
-        if wcag_contrast_ratio(pill_bg_hex, "#0E121B") >= 4.5
-        else (style.progress_bar_hex or style.hook_border_hex or "#FFD700")
+    # while guaranteeing a WCAG-AA (>= 4.5:1) luminous --accent on dark glass UI chrome.
+    accent_hex = next(
+        (
+            cand
+            for cand in (pill_bg_hex, style.progress_bar_hex, style.hook_border_hex, "#FFD700")
+            if cand and wcag_contrast_ratio(cand, "#0E121B") >= 4.5
+        ),
+        "#FFD700",
     )
     accent_ink_hex = pick_contrasting_ink(accent_hex, dark_hex="#090B10", light_hex="#FFFFFF")
     active_ink_hex = style.active_text_hex or "#090B10"

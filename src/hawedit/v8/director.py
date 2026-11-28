@@ -1846,11 +1846,17 @@ class OfflineRestrainedDirector:
             duration_ms=duration_ms,
         )
 
-        # 7. Concise 4-7 word Sorani hook title from repaired opening words.
+        # 7. Concise 3-5 word Sorani hook title from repaired opening words (no dangling edges).
+        _hook_weak = {"و", "لە", "بە", "بۆ", "کە", "یا", "یان", "ئێستا", "با", "بڵێین"}
         title_tokens = [
-            w.w.strip(_PUNCT_STRIP) for w in repaired_words[:6] if w.w.strip(_PUNCT_STRIP)
+            w.w.strip(_PUNCT_STRIP) for w in repaired_words[:8] if w.w.strip(_PUNCT_STRIP)
         ]
-        hook_title_ckb = " ".join(title_tokens[:6]) if title_tokens else repaired_words[0].w.strip()
+        while len(title_tokens) > 3 and title_tokens[0] in _hook_weak:
+            title_tokens.pop(0)
+        title_tokens = title_tokens[:5]
+        while len(title_tokens) > 2 and title_tokens[-1] in _hook_weak:
+            title_tokens.pop()
+        hook_title_ckb = " ".join(title_tokens) if title_tokens else repaired_words[0].w.strip()
 
         script = DirectorScript(
             clip_id=clip_id,

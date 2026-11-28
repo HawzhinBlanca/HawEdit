@@ -328,10 +328,18 @@ def test_v17_hyperframes_preset_fidelity_split_scrim_and_fit_cards() -> None:
         assert "--accent-ink:" in html_doc
         assert "rgba(255, 229, 0," not in html_doc
         assert "#ff9f1c" not in html_doc
-        # Dark-glass pills (luxury_minimal, broadcast_news) must use a WCAG-AA luminous --accent.
+        # Dark-glass pills (luxury_minimal, broadcast_news) must use a WCAG-AA (>= 4.5:1) --accent.
+        from hawedit.v8.styles import wcag_contrast_ratio
+
         if preset_name in ("luxury_minimal", "broadcast_news"):
             assert f"--pill-bg: {preset.active_pill_hex}" in html_doc
-            assert f"--accent: {preset.progress_bar_hex}" in html_doc
+            expected_accent = next(
+                c
+                for c in (preset.progress_bar_hex, preset.hook_border_hex, "#FFD700")
+                if wcag_contrast_ratio(c, "#0E121B") >= 4.5
+            )
+            assert f"--accent: {expected_accent}" in html_doc
+            assert wcag_contrast_ratio(expected_accent, "#0E121B") >= 4.5
         assert 'id="split-scrim"' in html_doc
         assert "splitScrimAlpha" in html_doc
         assert "z-index: 20;" in html_doc

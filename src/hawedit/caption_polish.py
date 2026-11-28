@@ -138,6 +138,8 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "عەیادەیەکای": "عەیادەیەکدا",
     "ساڵۆنێکای": "ساڵۆنێکدا",
     "شوێنێکای": "شوێنێکدا",
+    "سبەینە": "سبەینێ",
+    "ئاسای": "ئاسایی",
 }
 
 # D-381: General Sorani double-yaa orthography rule for nouns ending in consonant + vowel `ی`
