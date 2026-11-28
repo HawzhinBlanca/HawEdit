@@ -2056,13 +2056,36 @@ class OfflineRestrainedDirector:
                 if nxt_w.start_ms - phrase_words[-1].end_ms >= 350:
                     break
                 phrase_words.append(nxt_w)
-            _dangling = {"و", "لە", "بە", "بۆ", "کە", "یا", "یان", "ئەو", "ئەم", "تا"}
-            while len(phrase_words) > 2 and phrase_words[-1].w.strip(_PUNCT_STRIP) in _dangling:
+            _dangling = {
+                "و",
+                "لە",
+                "بە",
+                "بۆ",
+                "کە",
+                "یا",
+                "یان",
+                "ئەو",
+                "ئەم",
+                "تا",
+                "ئێستا",
+            }
+            _bad_start = _dangling | {"هەیە", "زۆر", "با", "بڵێین", "چونکە", "بۆیە"}
+            while len(phrase_words) > 1 and phrase_words[0].w.strip(_PUNCT_STRIP) in _bad_start:
+                phrase_words.pop(0)
+            while len(phrase_words) > 1 and phrase_words[-1].w.strip(_PUNCT_STRIP) in _dangling:
                 phrase_words.pop()
+            if len(phrase_words) < 2:
+                continue
             phrase = " ".join(
                 pw.w.strip(_PUNCT_STRIP) for pw in phrase_words if pw.w.strip(_PUNCT_STRIP)
             )
-            if not phrase:
+            last_tok = phrase_words[-1].w.strip(_PUNCT_STRIP)
+            _mid_fillers = {"با", "بڵێین", "بڵێم", "یانی", "یەعنی", "وەڵا", "وەڵڵا"}
+            if (
+                not phrase
+                or last_tok.endswith(("انەی", "یەکی", "ێکی"))
+                or any(pw.w.strip(_PUNCT_STRIP) in _mid_fillers for pw in phrase_words)
+            ):
                 continue
             end_ms = min(duration_ms - 400, w.start_ms + 2_400)
             if end_ms > w.start_ms + 600:

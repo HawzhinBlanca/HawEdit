@@ -324,8 +324,14 @@ def test_v17_hyperframes_preset_fidelity_split_scrim_and_fit_cards() -> None:
         assert f"--active-ink: {preset.active_text_hex}" in html_doc
         assert f"--power-ink: {preset.power_text_hex}" in html_doc
         assert "--accent-rgb:" in html_doc
+        assert "--pill-bg:" in html_doc
+        assert "--accent-ink:" in html_doc
         assert "rgba(255, 229, 0," not in html_doc
         assert "#ff9f1c" not in html_doc
+        # Dark-glass pills (luxury_minimal, broadcast_news) must use a WCAG-AA luminous --accent.
+        if preset_name in ("luxury_minimal", "broadcast_news"):
+            assert f"--pill-bg: {preset.active_pill_hex}" in html_doc
+            assert f"--accent: {preset.progress_bar_hex}" in html_doc
         assert 'id="split-scrim"' in html_doc
         assert "splitScrimAlpha" in html_doc
         assert "z-index: 20;" in html_doc
@@ -352,6 +358,52 @@ def test_v17_split_screen_matched_non_overlapping_portraits() -> None:
     # Heights are harmonized within 1.25x so neither speaker looks tiny beside a close-up.
     assert max(lh, rh) <= min(lh, rh) * 1.30
     assert lh < int(1080 * 0.45)
+
+    # Sequential single-speaker closeups (never co-existing in the same frame) must NOT trigger
+    # split-screen (prevents cropping studio plants/lamps across undetected shot cuts).
+    from hawedit.v8.asd import ActiveSpeakerScore, FaceDetectionFrame, LockedShotCrop
+    from hawedit.v8.visual_aware import analyze_shot_visual_profiles
+
+    seq_dets = [
+        FaceDetectionFrame(at_ms=t, track_id=1, cx=160.0, cy=140.0, w=60.0, h=80.0)
+        for t in range(0, 3000, 200)
+    ] + [
+        FaceDetectionFrame(at_ms=t, track_id=2, cx=480.0, cy=140.0, w=60.0, h=80.0)
+        for t in range(3000, 6000, 200)
+    ]
+    seq_scores = [
+        ActiveSpeakerScore(
+            at_ms=t, track_id=1, score=0.6, is_speaking=True, backend="light_asd_onnx"
+        )
+        for t in range(1800, 3000, 200)
+    ] + [
+        ActiveSpeakerScore(
+            at_ms=t, track_id=2, score=0.6, is_speaking=True, backend="light_asd_onnx"
+        )
+        for t in range(3000, 4200, 200)
+    ]
+    seq_crops = (
+        LockedShotCrop(
+            start_ms=0,
+            end_ms=6000,
+            focus_x_px=960,
+            face_center_y_px=420,
+            face_height_px=240,
+            active_track_id=1,
+        ),
+    )
+    seq_profiles = analyze_shot_visual_profiles(
+        seq_dets,
+        seq_scores,
+        seq_crops,
+        source_width=1920,
+        source_height=1080,
+        proxy_width=640,
+        proxy_height=360,
+    )
+    assert seq_profiles[0].shot_scale != "wide_2shot"
+    assert seq_profiles[0].dual_active_banter is False
+    assert seq_profiles[0].split_crops is None
 
 
 def test_v17_studio_and_review_interactive_ux(tmp_path: Path) -> None:
@@ -570,6 +622,22 @@ def test_v17_spoken_restart_stutter_pruning_and_caption_beats_spread() -> None:
     )
     cards = extract_kurdish_insight_callouts(bat_words, duration_ms=30_000)
     assert all("بات" not in c.text_ckb and "پێویستە" not in c.text_ckb for c in cards)
+
+    # 4. OfflineRestrainedDirector rejects filler ('دنیایە با بڵێین') & unclosed relative cards.
+    from hawedit.v8.director import OfflineRestrainedDirector
+
+    off_words = _mk_words(
+        ["ئەمە"] * 12
+        + ["دنیایە", "با", "بڵێین", "هەیە", "ئەو", "پرسیارانەی", "زانستی", "دروست", "گرنگە"]
+        + ["تەواو"] * 18,
+        step_ms=800,
+    )
+    off_cards = OfflineRestrainedDirector._plan_visual_interrupts(
+        repaired_words=off_words,
+        chosen_power=[12, 15, 18],
+        duration_ms=32_000,
+    )
+    assert all("بڵێین" not in c.text_ckb and "پرسیارانەی" not in c.text_ckb for c in off_cards)
 
 
 def test_v17_social_zip_post_txt_includes_highlights_and_hashtags(tmp_path: Path) -> None:

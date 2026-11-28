@@ -24,7 +24,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
+from hawedit.v8.styles import (
+    ClientStylePreset,
+    pick_contrasting_ink,
+    resolve_client_style_preset,
+    wcag_contrast_ratio,
+)
 from hawedit.v8.tiktok_subs import (
     DEFAULT_Y_CENTER_PX,
     END_CARD_DURATION_MS,
@@ -437,7 +442,15 @@ def _build_overlay_payload(
             "y_top_px": int(end_y),
         }
 
-    accent_hex = style.active_pill_hex or "#FFE500"
+    pill_bg_hex = style.active_pill_hex or "#FFE500"
+    # Keep dark-glass pills (luxury_minimal #161820, broadcast_news #102446) on active words,
+    # while guaranteeing a WCAG-AA luminous --accent on dark glass UI chrome (bio/cards/endcard).
+    accent_hex = (
+        pill_bg_hex
+        if wcag_contrast_ratio(pill_bg_hex, "#0E121B") >= 4.5
+        else (style.progress_bar_hex or style.hook_border_hex or "#FFD700")
+    )
+    accent_ink_hex = pick_contrasting_ink(accent_hex, dark_hex="#090B10", light_hex="#FFFFFF")
     active_ink_hex = style.active_text_hex or "#090B10"
     power_hex = style.power_pill_hex or "#B8FF2E"
     power_ink_hex = style.power_text_hex or "#070B0A"
@@ -455,7 +468,9 @@ def _build_overlay_payload(
         "width": int(width),
         "height": int(height),
         "y_center_px": int(y_center_px),
+        "pill_bg_hex": pill_bg_hex,
         "accent_hex": accent_hex,
+        "accent_ink_hex": accent_ink_hex,
         "active_ink_hex": active_ink_hex,
         "power_hex": power_hex,
         "power_ink_hex": power_ink_hex,
@@ -539,8 +554,10 @@ def build_hyperframes_overlay_html(
     data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
     safe_font = html.escape(font_filename, quote=True)
     safe_gsap = html.escape(gsap_filename, quote=True)
+    pill_bg = html.escape(payload["pill_bg_hex"], quote=True)
     accent = html.escape(payload["accent_hex"], quote=True)
     accent_rgb = _hex_to_rgb_triplet(payload["accent_hex"], fallback="255, 229, 0")
+    accent_ink = html.escape(payload["accent_ink_hex"], quote=True)
     active_ink = html.escape(payload["active_ink_hex"], quote=True)
     power = html.escape(payload["power_hex"], quote=True)
     power_rgb = _hex_to_rgb_triplet(payload["power_hex"], fallback="184, 255, 46")
@@ -555,8 +572,10 @@ def build_hyperframes_overlay_html(
         height=height,
         safe_gsap=safe_gsap,
         safe_font=safe_font,
+        pill_bg=pill_bg,
         accent=accent,
         accent_rgb=accent_rgb,
+        accent_ink=accent_ink,
         active_ink=active_ink,
         power=power,
         power_rgb=power_rgb,
@@ -587,8 +606,10 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         font-display: block;
       }}
       :root {{
+        --pill-bg: {pill_bg};
         --accent: {accent};
         --accent-rgb: {accent_rgb};
+        --accent-ink: {accent_ink};
         --active-ink: {active_ink};
         --power: {power};
         --power-rgb: {power_rgb};
@@ -1006,7 +1027,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: 64px;
         border-radius: 999px;
         background: linear-gradient(135deg, var(--accent), var(--progress));
-        color: #090b10;
+        color: var(--accent-ink);
         font-size: 26px;
         font-weight: 900;
         display: flex;
@@ -1138,7 +1159,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       }}
       .cap-word.active {{
         color: var(--active-ink);
-        background: linear-gradient(135deg, var(--accent), var(--progress));
+        background: var(--pill-bg);
         border: 2px solid var(--pill-border);
         -webkit-text-stroke: 0;
         box-shadow:
@@ -1206,7 +1227,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       #endcard-handle {{
         direction: ltr;
         unicode-bidi: isolate;
-        color: #0b0e14;
+        color: var(--accent-ink);
         background: linear-gradient(135deg, var(--accent), var(--progress));
         font-size: 30px;
         font-weight: 800;

@@ -286,16 +286,49 @@ def analyze_shot_visual_profiles(
         shot_dets = [d for d in detections if crop.start_ms <= d.at_ms < crop.end_ms]
         shot_scores = [s for s in scores if crop.start_ms <= s.at_ms < crop.end_ms]
         track_counts: dict[int, int] = {}
+        dets_by_time: dict[int, set[int]] = {}
         for d in shot_dets:
             track_counts[d.track_id] = track_counts.get(d.track_id, 0) + 1
+            dets_by_time.setdefault(d.at_ms, set()).add(d.track_id)
         persistent_tracks = tuple(
             tid for tid, cnt in sorted(track_counts.items()) if cnt >= max(2, len(shot_dets) // 12)
         )
+        min_coexist = max(2, math.ceil(len(dets_by_time) * 0.60)) if dets_by_time else 2
+
+        def _is_true_coexisting_pair(
+            ta: int,
+            tb: int,
+            *,
+            _by_t: dict[int, set[int]] = dets_by_time,
+            _dets: list[FaceDetectionFrame] = shot_dets,
+            _min_c: int = min_coexist,
+        ) -> bool:
+            coexist = sum(1 for tids in _by_t.values() if ta in tids and tb in tids)
+            if coexist < _min_c:
+                return False
+            xs_a = [d.cx * sx for d in _dets if d.track_id == ta]
+            xs_b = [d.cx * sx for d in _dets if d.track_id == tb]
+            if not xs_a or not xs_b:
+                return False
+            return abs(float(np.median(xs_a)) - float(np.median(xs_b))) >= source_width * 0.22
+
+        # Only classify a window as wide_2shot when >= 2 tracks simultaneously co-exist in >= 60%
+        # of sampled frames on opposite sides of the frame — never across sequential 1-face cuts.
+        coexisting_pair: tuple[int, int] | None = None
+        for i_a in range(len(persistent_tracks)):
+            for i_b in range(i_a + 1, len(persistent_tracks)):
+                ta, tb = persistent_tracks[i_a], persistent_tracks[i_b]
+                if _is_true_coexisting_pair(ta, tb):
+                    coexisting_pair = (ta, tb)
+                    break
+            if coexisting_pair is not None:
+                break
+
         face_share = crop.face_height_px / float(max(1, source_height))
 
         if crop.face_height_px <= 0 and not persistent_tracks:
             shot_scale: ShotScale = "no_face"
-        elif len(persistent_tracks) >= 2:
+        elif coexisting_pair is not None:
             shot_scale = "wide_2shot"
         elif face_share >= _CLOSEUP_FACE_SHARE:
             shot_scale = "closeup"
@@ -312,12 +345,8 @@ def analyze_shot_visual_profiles(
             )
             crop_pair = (
                 pair
-                if (is_banter and pair is not None)
-                else (
-                    (persistent_tracks[0], persistent_tracks[1])
-                    if len(persistent_tracks) >= 2
-                    else None
-                )
+                if (is_banter and pair is not None and _is_true_coexisting_pair(pair[0], pair[1]))
+                else coexisting_pair
             )
             if crop_pair is not None:
                 ta, tb = crop_pair
