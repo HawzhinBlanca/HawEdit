@@ -1618,7 +1618,7 @@ def _cure_local_story_boundaries_word_level(
         and story_lo < co_s < co_e <= story_hi
         and (co_e - co_s + 1) >= 4
     ):
-        while co_s < co_e and words[co_s].w.strip(_HOOK_EDGE) in _COLD_OPEN_WEAK_STARTS:
+        while co_s < co_e and _is_cold_open_weak_start(words, co_s, co_e):
             co_s += 1
         co_s = _trim_cold_open_leading_orphan(words, co_s, co_e)
         while co_e > co_s and words[co_e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
@@ -2044,7 +2044,7 @@ def plan_local_block_multicut_stories(
         ):
             blk = blocks[co_bid]
             cs, ce = blk.start_word_idx, blk.end_word_idx
-            while cs < ce and words[cs].w.strip(_HOOK_EDGE) in _COLD_OPEN_WEAK_STARTS:
+            while cs < ce and _is_cold_open_weak_start(words, cs, ce):
                 cs += 1
             cs = _trim_cold_open_leading_orphan(words, cs, ce)
             while ce > cs and words[ce].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
@@ -3261,13 +3261,32 @@ def _cold_open_has_broken_subject(words: Sequence[Word], cs: int) -> bool:
     )
 
 
+def _is_cold_open_weak_start(words: Sequence[Word], idx: int, end_idx: int) -> bool:
+    """Return True if ``words[idx]`` is a weak cold-open starter, preserving 'ئەی ئای' ('AI')."""
+    tok = words[idx].w.strip(_HOOK_EDGE)
+    if not tok or tok not in _COLD_OPEN_WEAK_STARTS:
+        return False
+    if tok == "ئەی" and idx + 1 <= end_idx:
+        nxt = words[idx + 1].w.strip(_HOOK_EDGE)
+        if nxt.startswith("ئای"):
+            return False
+    return True
+
+
 def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
     """Return True when ``words[idx]`` cleanly closes a Sorani clause or copula complement."""
-    if _closes_with_copula_complement(words, idx, span_start):
-        return True
     tok = words[idx].w.strip(_HOOK_EDGE)
     if not tok or tok in _DANGLING_ENDING_TAILS:
         return False
+    if idx > span_start:
+        prev_tok = words[idx - 1].w.strip(_HOOK_EDGE)
+        # Demonstrative + possessive noun ('ئەم ناوەڕۆکەم') or unclosed duration ('کە زۆر دەمێکە').
+        if prev_tok in {"ئەم", "ئەو"} and tok.endswith(("ەم", "ەت", "ەمان", "ەتان")):
+            return False
+        if tok == "دەمێکە" and prev_tok == "زۆر":
+            return False
+    if _closes_with_copula_complement(words, idx, span_start):
+        return True
     return _is_kurdish_clause_closer(words[idx].w)
 
 
@@ -3381,7 +3400,11 @@ def synthesize_cold_open_span(
             if s_idx == first_body_start:
                 continue
             s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if not s_tok or s_tok in _COLD_OPEN_WEAK_STARTS or s_tok in _NON_CLOSING_MODALS:
+            if (
+                not s_tok
+                or _is_cold_open_weak_start(words, s_idx, min(sp.end_word_idx, n_words - 1))
+                or s_tok in _NON_CLOSING_MODALS
+            ):
                 continue
             if s_tok in {"نابێ", "نابێت", "دەتوانین", "ئەتوانین"}:
                 continue

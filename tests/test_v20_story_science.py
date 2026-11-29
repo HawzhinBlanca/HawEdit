@@ -448,3 +448,19 @@ def test_v20_retention_rubric_frozen_hashable_and_populated() -> None:
     assert strong_rub["closure_clean"] > weak_rub["closure_clean"]
     assert strong_rub["meta_free"] > weak_rub["meta_free"]
     assert strong_rub["composite"] > weak_rub["composite"]
+
+
+def test_v20_ai_cold_open_preserved_and_demonstrative_possessive_tail_trimmed() -> None:
+    """D-399 Pass 2: keep 'ئەی ئایەکە' intact in cold opens & trim 'ئەم ناوەڕۆکەم' tails."""
+    from hawedit.v8.story_editor import _is_clean_clause_end, _is_cold_open_weak_start
+
+    words = [
+        Word("ئەی", 0, 200, 0.95),
+        Word("ئایەکە", 220, 600, 0.95),
+        Word("دەبێت", 620, 1100, 0.95),
+        Word("ئەم", 1200, 1400, 0.95),
+        Word("ناوەڕۆکەم", 1420, 1900, 0.95),
+    ]
+    assert _is_cold_open_weak_start(words, 0, 2) is False
+    assert _is_clean_clause_end(words, 2, 0) is True
+    assert _is_clean_clause_end(words, 4, 0) is False

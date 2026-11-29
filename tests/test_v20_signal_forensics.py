@@ -382,3 +382,20 @@ def test_v20_client_review_html_renders_research_signal_badges(tmp_path: Path) -
         encoding="utf-8"
     )
     assert '<div class="research-pills"' not in html_plain
+
+
+def test_v20_seam_click_detector_ignores_smooth_loud_speech_burst() -> None:
+    """D-399 Pass 2: Dirac impulse isolation prevents false positives on 4 kHz speech oscillations."""
+    sr = 48_000
+    n = sr  # 1.0 s
+    t = np.arange(n, dtype=np.float64) / sr
+    # Quiet background with a smooth 3.5 kHz speech burst right near cut_ms=500ms.
+    pcm = 150.0 * np.sin(2.0 * math.pi * 220.0 * t)
+    burst_start = int(0.495 * sr)
+    burst_end = int(0.510 * sr)
+    bt = np.arange(burst_end - burst_start, dtype=np.float64) / sr
+    env = np.hanning(burst_end - burst_start)
+    pcm[burst_start:burst_end] += 15_000.0 * env * np.sin(2.0 * math.pi * 3500.0 * bt)
+    max_db, defects = measure_audio_seam_clicks_db(pcm, sr, (500,))
+    assert max_db is not None
+    assert defects == ()

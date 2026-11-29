@@ -2093,7 +2093,7 @@ def measure_audio_seam_clicks_db(
     if n < 2 or not cut_times_ms:
         return None, ()
 
-    seam_half = max(1, int(round(0.025 * sample_rate)))
+    seam_half = max(1, int(round(0.012 * sample_rate)))
     base_half = max(seam_half + 1, int(round(0.250 * sample_rate)))
     max_click_db: float | None = None
     defects: list[str] = []
@@ -2111,7 +2111,20 @@ def measure_audio_seam_clicks_db(
         s_hi = min(int(local_diffs.size), (cut_idx + seam_half) - b_lo + 1)
         if s_hi <= s_lo:
             continue
-        seam_peak = float(np.max(local_diffs[s_lo:s_hi]))
+        rel_peak = int(np.argmax(local_diffs[s_lo:s_hi]))
+        peak_pos = s_lo + rel_peak
+        seam_peak = float(local_diffs[peak_pos])
+
+        # Dirac impulse isolation: true digital step clicks spike sharply over their immediate
+        # +-3..16 sample neighbors (>= 6x), whereas smooth loud speech/plosives oscillate (~1.5-2.5x).
+        nbr_parts = []
+        if peak_pos - 3 > 0:
+            nbr_parts.append(local_diffs[max(0, peak_pos - 16) : peak_pos - 2])
+        if peak_pos + 3 < int(local_diffs.size):
+            nbr_parts.append(local_diffs[peak_pos + 3 : min(int(local_diffs.size), peak_pos + 17)])
+        nbr_diffs = np.concatenate(nbr_parts) if nbr_parts else local_diffs
+        nbr_median = max(float(np.median(nbr_diffs)), 1.0)
+        impulse_ratio = seam_peak / nbr_median
 
         outer_parts = []
         if s_lo > 0:
@@ -2124,10 +2137,14 @@ def measure_audio_seam_clicks_db(
         click_db = max(0.0, 20.0 * math.log10(seam_peak / baseline)) if seam_peak > 0.0 else 0.0
         if max_click_db is None or click_db > max_click_db:
             max_click_db = click_db
-        if click_db > _SEAM_CLICK_MIN_DB and seam_peak > _SEAM_CLICK_MIN_JUMP:
+        if (
+            click_db > _SEAM_CLICK_MIN_DB
+            and seam_peak > _SEAM_CLICK_MIN_JUMP
+            and impulse_ratio >= 6.0
+        ):
             defects.append(
                 f"seam_click: cut at {cut_ms / 1000.0:.3f}s spiked +{click_db:.1f} dB "
-                f"(jump={int(round(seam_peak))}/32767)"
+                f"(jump={int(round(seam_peak))}/32767, crest={impulse_ratio:.1f}x)"
             )
 
     return (round(max_click_db, 2) if max_click_db is not None else None), tuple(defects)
