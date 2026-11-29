@@ -42,6 +42,7 @@ from hawedit.v8.schema import VisualInterrupt, WordRepair
 from hawedit.v8.story_editor import VisualCue
 
 __all__ = [
+    "EDITORIAL_POLISH_CLEAN_SCHEMA",
     "EDITORIAL_POLISH_SCHEMA",
     "EditorialPolishError",
     "EditorialPolishResult",
@@ -130,6 +131,37 @@ EDITORIAL_POLISH_SCHEMA: Final[dict[str, Any]] = {
     },
     "required": ["hook_title_ckb", "word_repairs", "insight_cards", "visual_cues"],
 }
+
+EDITORIAL_POLISH_CLEAN_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "hook_title_ckb": {"type": "string"},
+        "word_repairs": EDITORIAL_POLISH_SCHEMA["properties"]["word_repairs"],
+    },
+    "required": ["hook_title_ckb", "word_repairs"],
+}
+
+_POLISH_CLEAN_SYSTEM_PROMPT: Final[str] = (
+    "You are a Top-1% Native Central Kurdish (Sorani, Arabic script) Copy-Editor & Viral Editor.\n"
+    "You receive a short reel's numbered words `[idx] word`.\n"
+    "Return ONE strict JSON object with ONLY 2 fields:\n"
+    "1. `hook_title_ckb`: A scroll-stopping, bold, GRAMMATICALLY COMPLETE 3 to 6 word Sorani "
+    "Kurdish title (<= 46 chars) capturing THIS clip's specific conflict, question, or core claim. "
+    "Write ONE clean Sorani clause (never glue two separate spoken sentences together). Use "
+    "authentic Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic 1-2 word topic "
+    "label and NEVER end on a dangling preposition or unclosed ezafe.\n"
+    "2. `word_repairs`: 0 to 8 precise 1:1 single-word Sorani ASR spelling/loanword fixes for "
+    "unmistakable speech-recognition corruptions (ONE single Kurdish-script word per repair, NO "
+    "spaces, NEVER change word count or numeric tokens, NEVER rewrite valid colloquial Sorani "
+    "like `ئەکا`, `ئەڵێم`, `یەعنی`, `هەنێ`). Check every word carefully for:\n"
+    "   - Phonetic Sorani/Arabic ASR slips: `مەستشانەی`->`مەسجانەی`, `جەگای`->`جێگای`, "
+    "`بەلاو`->`بەلاوە`, `ئەتوانە`->`ئەتوانێ`, `ئەگەزانی`->`ئەزانی`.\n"
+    "   - Missing Sorani double-yaa (`یی`): `دڵخۆشیە`->`دڵخۆشییە`, `زانیاریەکان`->`زانیارییەکان`.\n"
+    "   - Mangled English tech/brand loanwords (1:1 per token): `ئۆپنەی` (before `ئای`)->`ئۆپن`, "
+    "`نیورە` (before `لینک`)->`نیورا`, `کڵ` (before `ئەنترۆپیک`)->`کڵۆد`, `ڕیستیک`->`ڕیستریکت`, "
+    "`مۆدەڵە`->`مۆدێلە`.\n"
+    "Respond with strict JSON ONLY."
+)
 
 _POLISH_SYSTEM_PROMPT: Final[str] = (
     "You are a Top-1% Native Central Kurdish (Sorani, Arabic script) Short-Form Viral Editor.\n"
@@ -308,6 +340,9 @@ def _call_polish_llm(
     model_id: str | None,
     base_url: str | None,
     transport: Transport | None,
+    system_prompt: str = _POLISH_SYSTEM_PROMPT,
+    schema: Mapping[str, Any] = EDITORIAL_POLISH_SCHEMA,
+    max_tokens: int = 1600,
 ) -> dict[str, Any]:
     if backend == "gemini":
         key = read_credential(GEMINI_API_KEY)
@@ -316,15 +351,18 @@ def _call_polish_llm(
         tx = transport or _default_transport(DEFAULT_GEMINI_TIMEOUT_S)
         mid = (model_id or DEFAULT_GEMINI_DIRECTOR_MODEL).strip()
         url = f"{API_ROOT}/models/{mid}:generateContent"
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.2,
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+        }
+        if max_tokens < 1600:
+            gen_cfg["maxOutputTokens"] = max_tokens
         body = json.dumps(
             {
-                "systemInstruction": {"parts": [{"text": _POLISH_SYSTEM_PROMPT}]},
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                    "responseMimeType": "application/json",
-                    "responseSchema": EDITORIAL_POLISH_SCHEMA,
-                },
+                "generationConfig": gen_cfg,
             },
             ensure_ascii=False,
         ).encode("utf-8")
@@ -361,15 +399,15 @@ def _call_polish_llm(
         resolved_model = select_local_chat_model(
             m_doc.get("data"), endpoint=f"{resolved_url}/models"
         )
-    strict_schema = _openai_strict_schema(EDITORIAL_POLISH_SCHEMA)
+    strict_schema = _openai_strict_schema(schema)
     body = json.dumps(
         {
             "model": resolved_model,
             "temperature": 0.0,
-            "max_tokens": 1600,
+            "max_tokens": max_tokens,
             "reasoning_effort": "none",
             "messages": [
-                {"role": "system", "content": _POLISH_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
             "response_format": {
@@ -455,38 +493,52 @@ def polish_clip_editorial_ckb(
     model_id: str | None = None,
     base_url: str | None = None,
     transport: Transport | None = None,
+    include_cards: bool = True,
+    include_visual_cues: bool = True,
 ) -> EditorialPolishResult:
-    """Synthesize a Sorani hook, rich motion cards, conservative ASR fixes, and B-roll cues."""
+    """Synthesize a Sorani hook, conservative ASR fixes, and optional cards/B-roll cues."""
     if not words or duration_ms <= 0:
         raise EditorialPolishError("Cannot polish an empty clip transcript")
 
+    clean_mode = not include_cards and not include_visual_cues
     numbered = " ".join(f"[{idx}]{w.w}" for idx, w in enumerate(words))
-    cuts_str = ", ".join(f"{ms / 1000.0:.1f}s" for ms in cut_times_ms[:6]) or "none"
     draft_line = (
         f"Draft hook title: {current_hook_ckb.strip()}\n"
         if len(current_hook_ckb.strip().split()) >= 3
         else ""
     )
-    user_prompt = (
-        f"Clip duration: {duration_ms / 1000.0:.1f}s | Semantic jump cuts: {cuts_str}\n"
-        f"{draft_line}"
-        f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
-    )
+    if clean_mode:
+        user_prompt = (
+            f"Clip duration: {duration_ms / 1000.0:.1f}s\n"
+            f"{draft_line}"
+            f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
+        )
+    else:
+        cuts_str = ", ".join(f"{ms / 1000.0:.1f}s" for ms in cut_times_ms[:6]) or "none"
+        user_prompt = (
+            f"Clip duration: {duration_ms / 1000.0:.1f}s | Semantic jump cuts: {cuts_str}\n"
+            f"{draft_line}"
+            f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
+        )
     payload = _call_polish_llm(
         user_prompt,
         backend=backend,
         model_id=model_id,
         base_url=base_url,
         transport=transport,
+        system_prompt=_POLISH_CLEAN_SYSTEM_PROMPT if clean_mode else _POLISH_SYSTEM_PROMPT,
+        schema=EDITORIAL_POLISH_CLEAN_SCHEMA if clean_mode else EDITORIAL_POLISH_SCHEMA,
+        max_tokens=512 if clean_mode else 1600,
     )
 
     # 1. Validate conservative 1:1 ASR word repairs first so hook/cards never copy garbled tokens.
+    max_repairs = 8 if clean_mode else 6
     repairs: list[WordRepair] = []
     seen_indices: set[int] = set()
     raw_repairs = payload.get("word_repairs")
     if isinstance(raw_repairs, list):
         for item in raw_repairs:
-            if len(repairs) >= 6 or not isinstance(item, Mapping):
+            if len(repairs) >= max_repairs or not isinstance(item, Mapping):
                 continue
             widx = item.get("word_index")
             if type(widx) is not int or not (0 <= widx < len(words)) or widx in seen_indices:
@@ -548,7 +600,7 @@ def polish_clip_editorial_ckb(
     interrupts: list[VisualInterrupt] = []
     accepted_card_toks: list[set[str]] = []
     raw_cards = payload.get("insight_cards")
-    if isinstance(raw_cards, list):
+    if include_cards and isinstance(raw_cards, list):
         for card in raw_cards:
             if len(interrupts) >= 2 or not isinstance(card, Mapping):
                 continue
@@ -652,7 +704,7 @@ def polish_clip_editorial_ckb(
     # 4. Validate concrete English visual cues for commercial-safe B-roll
     cues: list[VisualCue] = []
     raw_cues = payload.get("visual_cues")
-    if isinstance(raw_cues, list):
+    if include_visual_cues and isinstance(raw_cues, list):
         for vc in raw_cues:
             if len(cues) >= 3 or not isinstance(vc, Mapping):
                 continue
