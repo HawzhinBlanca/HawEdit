@@ -34,6 +34,7 @@ __all__ = [
     "VisualInterruptPosition",
     "WordRepair",
     "compile_restrained_camera_filter",
+    "extract_native_punch_ins",
     "max_camera_moves_for_duration",
     "snap_camera_moves_to_cuts",
     "validate_director_script",
@@ -695,6 +696,30 @@ def _nearest_cut_within(t_ms: int, cuts: Sequence[int], window_ms: int) -> int |
     return best
 
 
+def _overlaps_forbidden(
+    start_ms: int, end_ms: int, forbidden_windows_ms: Sequence[tuple[int, int]]
+) -> bool:
+    return any(fs < end_ms and fe > start_ms for fs, fe in forbidden_windows_ms if fe > fs)
+
+
+def _next_cut_exit(
+    start_ms: int,
+    cuts: Sequence[int],
+    duration_ms: int,
+    *,
+    min_hold_ms: int = 1_200,
+    max_hold_ms: int = 8_000,
+    max_tail_to_end_ms: int = 6_000,
+) -> int | None:
+    """Find the first real cut (or clip end) that cleanly terminates a cut-to-cut punch."""
+    for c in cuts:
+        if c >= start_ms + min_hold_ms:
+            return c if c - start_ms <= max_hold_ms else None
+    if min_hold_ms <= duration_ms - start_ms <= max_tail_to_end_ms:
+        return duration_ms
+    return None
+
+
 def snap_camera_moves_to_cuts(
     moves: Sequence[CameraMove],
     shot_cuts_ms: Sequence[int],
@@ -702,16 +727,21 @@ def snap_camera_moves_to_cuts(
     duration_ms: int,
     *,
     snap_window_ms: int = CAMERA_CUT_SNAP_WINDOW_MS,
+    forbidden_windows_ms: Sequence[tuple[int, int]] = (),
+    require_cut_aligned_exit: bool = False,
 ) -> tuple[CameraMove, ...]:
-    """Align ``CameraMove`` boundaries onto nearby real shot/jump cuts (D-387).
+    """Align ``CameraMove`` boundaries onto nearby real shot/jump cuts (D-387, D-397).
 
     - ``punch_cut`` / ``wide_release``: snap ``start_ms`` and ``end_ms`` onto any real cut
       within ``<= snap_window_ms`` (default 700 ms) so a digital punch never double-fires
       half a second before a real camera cut, and normalize ``scale_start = scale_end`` so
-      it cuts instantaneously with zero ramp.
+      it cuts instantaneously with zero ramp. When ``require_cut_aligned_exit=True``, a punch
+      MUST exit on a real cut or clip end (never snap back to 1.00x mid-shot).
     - ``slow_push``: snap ``end_ms`` onto any cut within ``<= snap_window_ms`` for an
       invisible cut-aligned release (shifting ``start_ms`` forward if needed to keep the
-      ``<= 25%`` moving-camera budget intact).
+      ``<= 25%`` moving-camera budget intact). When ``require_cut_aligned_exit=True``, a
+      slow push MUST end on a real cut or clip end (zero mid-shot rubber-band zoom-out).
+    - ``forbidden_windows_ms``: drop any move overlapping a split-screen or closeup window.
     """
     _req_int(duration_ms, "duration_ms", min_value=1)
     _req_int(snap_window_ms, "snap_window_ms", min_value=0)
@@ -720,6 +750,7 @@ def snap_camera_moves_to_cuts(
         return ()
 
     cuts = sorted({int(c) for c in (*shot_cuts_ms, *jump_cuts_ms) if 0 < int(c) < duration_ms})
+    forbidden = tuple((int(s), int(e)) for s, e in forbidden_windows_ms if int(e) > int(s))
     snapped: list[CameraMove] = []
     prev_end = 0
 
@@ -729,11 +760,19 @@ def snap_camera_moves_to_cuts(
             new_end = move.end_ms
             if (snap_s := _nearest_cut_within(new_start, cuts, snap_window_ms)) is not None:
                 new_start = snap_s
-            if (snap_e := _nearest_cut_within(new_end, cuts, snap_window_ms)) is not None:
+            if require_cut_aligned_exit:
+                # Cut-to-cut cinema law (D-397): hold steady until the next real cut or clip end.
+                exit_cut = _next_cut_exit(new_start, cuts, duration_ms)
+                if exit_cut is None:
+                    continue
+                new_end = exit_cut
+            elif (snap_e := _nearest_cut_within(new_end, cuts, snap_window_ms)) is not None:
                 new_end = snap_e
             new_start = max(prev_end, min(duration_ms, new_start))
             new_end = max(0, min(duration_ms, new_end))
             if new_end <= new_start:
+                if require_cut_aligned_exit:
+                    continue
                 # Re-try keeping original end if snapping end collapsed onto snapped start.
                 fallback_end = min(duration_ms, move.end_ms)
                 if fallback_end - new_start >= _MIN_SNAPPED_PUNCH_MS:
@@ -741,6 +780,8 @@ def snap_camera_moves_to_cuts(
                 else:
                     continue
             if new_end - new_start < _MIN_SNAPPED_PUNCH_MS:
+                continue
+            if forbidden and _overlaps_forbidden(new_start, new_end, forbidden):
                 continue
             held_scale = float(move.scale_end)
             snapped.append(
@@ -766,8 +807,25 @@ def snap_camera_moves_to_cuts(
                 if snap_e - new_start > orig_dur:
                     new_start = max(prev_end, snap_e - orig_dur)
                 new_end = snap_e
+            elif require_cut_aligned_exit:
+                # Prefer landing on a real cut or clip end; drop orphaned mid-shot rubber-bands.
+                tail_targets = [
+                    *(c for c in cuts if c >= new_start + 1_500 and c - new_end <= 3_500),
+                    *(
+                        (duration_ms,)
+                        if duration_ms >= new_start + 1_500 and duration_ms - new_end <= 4_500
+                        else ()
+                    ),
+                ]
+                if not tail_targets:
+                    continue
+                target_end = min(tail_targets)
+                new_start = max(prev_end, target_end - orig_dur)
+                new_end = target_end
             new_end = min(duration_ms, new_end)
             if new_end <= new_start:
+                continue
+            if forbidden and _overlaps_forbidden(new_start, new_end, forbidden):
                 continue
             snapped.append(
                 CameraMove(
@@ -800,6 +858,35 @@ def snap_camera_moves_to_cuts(
     return _validate_camera_moves(snapped, duration_ms=duration_ms)
 
 
+def extract_native_punch_ins(
+    moves: Sequence[CameraMove],
+    duration_ms: int,
+) -> tuple[tuple[int, float], ...]:
+    """Convert constant-scale ``punch_cut`` moves into native-resolution ``crop_filter`` punch-ins.
+
+    Returns ``(at_ms, factor)`` schedule entries (sorted by timestamp) suitable for
+    ``hawedit.render.crop_filter(punch_ins=...)``, avoiding double-resampling through ``zoompan``.
+    """
+    _req_int(duration_ms, "duration_ms", min_value=1)
+    punches = sorted(
+        (
+            m
+            for m in moves
+            if m.kind in ("punch_cut", "wide_release") and m.scale_end > CAMERA_MIN_SCALE + 1e-4
+        ),
+        key=lambda m: (m.start_ms, m.end_ms),
+    )
+    if not punches:
+        return ()
+    schedule: dict[int, float] = {}
+    for idx, move in enumerate(punches):
+        schedule[move.start_ms] = round(float(move.scale_end), 4)
+        next_start = punches[idx + 1].start_ms if idx + 1 < len(punches) else None
+        if move.end_ms < duration_ms and (next_start is None or move.end_ms < next_start):
+            schedule[move.end_ms] = 1.0
+    return tuple(sorted(schedule.items(), key=lambda item: item[0]))
+
+
 def compile_restrained_camera_filter(
     duration_ms: int,
     camera_moves: Sequence[CameraMove],
@@ -807,32 +894,44 @@ def compile_restrained_camera_filter(
     fps: float = 25.0,
     width: int = 1080,
     height: int = 1920,
+    anchor_x: float = 0.5,
     anchor_y: float = 0.33,
     cinema_grade: bool = True,
     shot_cuts_ms: Sequence[int] = (),
     jump_cuts_ms: Sequence[int] = (),
     ease_out_ms: int = SLOW_PUSH_EASE_OUT_MS,
+    forbidden_windows_ms: Sequence[tuple[int, int]] = (),
+    require_cut_aligned_exit: bool = False,
+    supersample: bool = False,
+    emit_release_jumps: bool = True,
 ) -> tuple[str, tuple[int, ...]]:
-    """Compile validated ``CameraMove`` windows into a zero-sway FFmpeg filter (D-382, D-387).
+    """Compile validated ``CameraMove`` windows into a zero-sway FFmpeg filter (D-382/387/397).
 
     - Default is ``1.0000`` locked tripod with ``x='iw/2-(iw/zoom/2)'`` (zero ``sin(...)``).
     - Empty or all-``1.00×`` moves emit ONLY ``STUDIO_GRADE_FILTER`` with zero ``zoompan``.
     - ``punch_cut`` / ``wide_release`` cut **instantly** in 1 frame to ``scale_end`` and hold
       constant across ``[start_ms, end_ms]`` (zero ramp).
-    - ``slow_push`` eases smoothly via cosine S-curve; when ending mid-shot (not within 50 ms
-      of a real shot/jump cut, clip end, or adjacent move), appends a smooth ``ease_out_ms``
-      (default 450 ms) cosine ease-out back to ``1.0000`` so it never hard-snaps mid-shot.
+    - ``slow_push`` eases smoothly via cosine S-curve; when ``supersample=True``, evaluates on a
+      2× Lanczos canvas before downscaling to ``width×height`` to eliminate 1 px stair-step jitter.
     """
     if _req_float(fps, "fps") <= 0.0:
         raise DirectorScriptError(f"fps must be > 0, got {fps}")
     _req_int(width, "width", min_value=2)
     _req_int(height, "height", min_value=2)
+    _req_float(anchor_x, "anchor_x")
     _req_float(anchor_y, "anchor_y")
     _req_int(ease_out_ms, "ease_out_ms", min_value=0)
 
     sorted_moves = (
-        snap_camera_moves_to_cuts(camera_moves, shot_cuts_ms, jump_cuts_ms, duration_ms)
-        if (shot_cuts_ms or jump_cuts_ms)
+        snap_camera_moves_to_cuts(
+            camera_moves,
+            shot_cuts_ms,
+            jump_cuts_ms,
+            duration_ms,
+            forbidden_windows_ms=forbidden_windows_ms,
+            require_cut_aligned_exit=require_cut_aligned_exit,
+        )
+        if (shot_cuts_ms or jump_cuts_ms or forbidden_windows_ms or require_cut_aligned_exit)
         else _validate_camera_moves(camera_moves, duration_ms=duration_ms)
     )
     all_cuts = {int(c) for c in (*shot_cuts_ms, *jump_cuts_ms) if 0 < int(c) < duration_ms}
@@ -851,7 +950,12 @@ def compile_restrained_camera_filter(
         raw_segs.append((m.start_ms, m.end_ms, z0, z1))
         cursor = m.end_ms
 
-        if m.kind == "slow_push" and abs(z1 - 1.0) > CAMERA_MOTION_EPS and ease_out_ms > 0:
+        if (
+            m.kind == "slow_push"
+            and abs(z1 - 1.0) > CAMERA_MOTION_EPS
+            and ease_out_ms > 0
+            and not require_cut_aligned_exit
+        ):
             next_start = (
                 sorted_moves[idx + 1].start_ms if idx + 1 < len(sorted_moves) else duration_ms
             )
@@ -887,8 +991,14 @@ def compile_restrained_camera_filter(
     exprs: list[str] = []
     end_frames: list[int] = []
     for idx, (s0, s1, z0, z1) in enumerate(segments):
-        if idx > 0 and abs(z0 - segments[idx - 1][3]) >= _JUMP_CUT_DELTA_THRESHOLD:
-            jumps.append(s0)
+        if idx > 0:
+            delta = z0 - segments[idx - 1][3]
+            if (
+                abs(delta) >= _JUMP_CUT_DELTA_THRESHOLD
+                if emit_release_jumps
+                else delta >= _JUMP_CUT_DELTA_THRESHOLD
+            ):
+                jumps.append(s0)
         f0 = round(s0 * fps / 1000.0)
         f1 = max(f0 + 1, round(s1 * fps / 1000.0))
         dz = z1 - z0
@@ -906,9 +1016,14 @@ def compile_restrained_camera_filter(
     for ef, expr in reversed(list(zip(end_frames[:-1], exprs[:-1], strict=True))):
         z_expr = f"if(lt(in,{ef}),{expr},{z_expr})"
 
+    eff_x = max(0.30, min(0.70, float(anchor_x)))
     eff_y = max(0.24, min(0.46, float(anchor_y)))
+    x_expr = (
+        "iw/2-(iw/zoom/2)" if abs(eff_x - 0.5) < 1e-4 else f"iw*{eff_x:.3f}-(iw/zoom*{eff_x:.3f})"
+    )
+    ss_prefix = f"scale={width * 2}:{height * 2}:flags=lanczos," if supersample else ""
     zp = (
-        f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)'"
+        f"{ss_prefix}zoompan=z='{z_expr}':x='{x_expr}'"
         f":y='ih*{eff_y:.3f}-(ih/zoom*{eff_y:.3f})':d=1:s={width}x{height}:fps={fps:g},setsar=1"
     )
     return (f"{zp},{STUDIO_GRADE_FILTER}" if cinema_grade else zp), tuple(jumps)

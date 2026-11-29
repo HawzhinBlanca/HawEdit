@@ -82,6 +82,7 @@ from hawedit.v8.schema import (
     VisualInterrupt,
     WordRepair,
     compile_restrained_camera_filter,
+    extract_native_punch_ins,
     snap_camera_moves_to_cuts,
     validate_director_script,
 )
@@ -280,7 +281,9 @@ class V8CompileConfig:
     silence_threshold_ms: int = 420
     silence_target_gap_ms: int = 140
     excise_fillers: bool = True
-    progress_bar: bool = True
+    progress_bar: bool = False
+    show_hook_banner: bool = False
+    show_cards: bool = False
     deliverable: bool = True
     asd_onnx_path: Path | None = None
     fonts_dir: Path | None = None
@@ -780,7 +783,9 @@ class DefaultV8SubtitleRenderer:
         style_preset: ClientStylePreset | str | None = None,
         speaker_bio: tuple[str, str | None] | None = None,
         end_card: tuple[str, str | None, str | None] | None = None,
-        progress_bar: bool = True,
+        progress_bar: bool = False,
+        show_hook_banner: bool = False,
+        show_cards: bool = False,
     ) -> None:
         self._fonts_dir = fonts_dir
         self._fps = fps
@@ -797,6 +802,8 @@ class DefaultV8SubtitleRenderer:
         self._end_card = end_card
         self._hyperframes_end_card = end_card
         self._progress_bar = progress_bar
+        self._show_hook_banner = show_hook_banner
+        self._show_cards = show_cards
 
     def protect_outro_faces(
         self,
@@ -891,11 +898,21 @@ class DefaultV8SubtitleRenderer:
             for beat in script.caption_beats
             if beat.power_word_index is not None
         )
-        vis_interrupts = tuple(
-            (max(VISUAL_INTERRUPT_MIN_START_MS, vi.start_ms), vi.end_ms, vi.text_ckb, vi.position)
-            for vi in script.visual_interrupts
-            if vi.end_ms > max(VISUAL_INTERRUPT_MIN_START_MS, vi.start_ms)
+        vis_interrupts = (
+            tuple(
+                (
+                    max(VISUAL_INTERRUPT_MIN_START_MS, vi.start_ms),
+                    vi.end_ms,
+                    vi.text_ckb,
+                    vi.position,
+                )
+                for vi in script.visual_interrupts
+                if vi.end_ms > max(VISUAL_INTERRUPT_MIN_START_MS, vi.start_ms)
+            )
+            if self._show_cards
+            else ()
         )
+        eff_hook_title = (script.hook_title_ckb or None) if self._show_hook_banner else None
         try:
             chunks = pace_viral_captions(
                 words,
@@ -909,7 +926,7 @@ class DefaultV8SubtitleRenderer:
                 clip_duration_ms=clip_duration_ms,
                 play_res_x=self._width,
                 play_res_y=self._height,
-                hook_title_ckb=script.hook_title_ckb or None,
+                hook_title_ckb=eff_hook_title,
                 hook_y_top_px=min(self._hook_y_top_px, self._height - 1),
                 split_screen_windows_ms=self._split_screen_windows_ms,
                 visual_interrupts=vis_interrupts,
@@ -939,7 +956,7 @@ class DefaultV8SubtitleRenderer:
                     duration_ms=clip_duration_ms,
                     output_mov_or_webm=overlay_path,
                     font_path=font_path,
-                    hook_title_ckb=script.hook_title_ckb or None,
+                    hook_title_ckb=eff_hook_title,
                     fps=self._fps,
                     width=self._width,
                     height=self._height,
@@ -968,7 +985,7 @@ class DefaultV8SubtitleRenderer:
                 duration_ms=clip_duration_ms,
                 output_mov_or_mkv=overlay_path,
                 font_path=font_path,
-                hook_title_ckb=script.hook_title_ckb or None,
+                hook_title_ckb=eff_hook_title,
                 fps=self._fps,
                 width=self._width,
                 height=self._height,
@@ -1263,6 +1280,7 @@ class DefaultV8ClipRenderer:
         self._split_screen_windows: tuple[
             tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]], ...
         ] = ()
+        self._native_punch_ins: tuple[tuple[int, float], ...] = ()
 
     def set_visual_extras(
         self,
@@ -1276,6 +1294,10 @@ class DefaultV8ClipRenderer:
         self._b_roll = tuple(b_roll)
         self._assembly_crossfade_ms = max(0, int(assembly_crossfade_ms))
         self._split_screen_windows = tuple(split_screen_windows)
+
+    def set_native_punch_ins(self, punch_ins: Sequence[tuple[int, float]]) -> None:
+        """Supply native source-resolution cut-to-cut punch-ins (D-397, zero zoompan)."""
+        self._native_punch_ins = tuple((int(at), float(sc)) for at, sc in punch_ins)
 
     def render_clip_media(
         self,
@@ -1391,7 +1413,11 @@ class DefaultV8ClipRenderer:
         pop_events_ms = tuple(
             sorted(
                 {
-                    *(int(vi.start_ms) for vi in script.visual_interrupts if vi.start_ms > 0),
+                    *(
+                        (int(vi.start_ms) for vi in script.visual_interrupts if vi.start_ms > 0)
+                        if config.show_cards
+                        else ()
+                    ),
                     *(int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0),
                 }
             )
@@ -1420,6 +1446,7 @@ class DefaultV8ClipRenderer:
             focus_points=tuple(focus_points),
             ffmpeg=binary,
             reframe=reframe_mode,
+            punch_ins=self._native_punch_ins,
             fps=config.fps,
             deliverable=config.deliverable,
             speech_chain=True,
@@ -2565,6 +2592,8 @@ def compile_v8_clip(
                 speaker_bio=speaker_bio,
                 end_card=end_card,
                 progress_bar=active_cfg.progress_bar,
+                show_hook_banner=active_cfg.show_hook_banner,
+                show_cards=active_cfg.show_cards,
             )
         )
         if semantic_assembly_spans and isinstance(active_sub, DefaultV8SubtitleRenderer):
@@ -2824,6 +2853,15 @@ def compile_v8_clip(
                     )
                 )
 
+        # render_clip only composites split_screen_windows when not framed_before_silence
+        # (non-assembly silence_plan frames before trim); keep subtitle split_windows in lockstep
+        # so captions never jump to y=50% for a split-screen that was not rendered.
+        can_render_split = not (
+            prepared is not None
+            and prepared.silence_plan is not None
+            and prepared.silence_plan.total_removed_ms > 0
+            and prepared.assembly_spans is None
+        )
         split_windows: tuple[
             tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]], ...
         ] = (
@@ -2832,7 +2870,7 @@ def compile_v8_clip(
                 for p in shot_profiles
                 if p.dual_active_banter and p.split_crops is not None
             )
-            if active_cfg.enable_banter_split and shot_profiles
+            if active_cfg.enable_banter_split and shot_profiles and can_render_split
             else ()
         )
         if isinstance(active_rnd, DefaultV8ClipRenderer):
@@ -2934,11 +2972,11 @@ def compile_v8_clip(
             )
         polish_interrupts: tuple[VisualInterrupt, ...] = (
             tuple(editorial_polish_res.insight_interrupts)
-            if editorial_polish_res is not None
+            if (editorial_polish_res is not None and active_cfg.show_cards)
             else ()
         )
         auto_stat_interrupts: tuple[VisualInterrupt, ...] = ()
-        if use_real_media and director is None and effective_words:
+        if use_real_media and director is None and effective_words and active_cfg.show_cards:
             # Extract stat/insight cards from orthography-repaired words so raw ASR typos
             # (e.g. 'شوێنێکای' -> 'شوێنێکدا') never leak into rendered motion cards.
             repaired_card_sents, _ = repair_kurdish_asr_orthography(
@@ -3010,9 +3048,13 @@ def compile_v8_clip(
                 if raw_insights:
                     auto_stat_interrupts = (*auto_stat_interrupts, *raw_insights)
 
-        all_extra_stats = tuple(
-            sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms)
+        all_extra_stats = (
+            tuple(sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms))
+            if active_cfg.show_cards
+            else ()
         )
+        if not active_cfg.show_cards and use_real_media and script.visual_interrupts:
+            script = replace(script, visual_interrupts=())
         if all_extra_stats:
             merged_vis = sorted(script.visual_interrupts, key=lambda v: v.start_ms)
             for cvi in all_extra_stats:
@@ -3134,8 +3176,50 @@ def compile_v8_clip(
             if normalized_beats != script.caption_beats:
                 script = replace(script, caption_beats=normalized_beats)
 
+        # Build forbidden zoom windows (50/50 split-screen + tight closeups / no-face shots)
+        # and face-derived eye anchor so digital zooms never distort splits or chop foreheads.
+        forbidden_zoom_list: list[tuple[int, int]] = [(s, e) for s, e, _, _ in split_windows]
+        for prof in shot_profiles:
+            if prof.shot_scale in ("closeup", "no_face") and prof.end_ms > prof.start_ms:
+                forbidden_zoom_list.append((prof.start_ms, prof.end_ms))
+        if prepared is not None and prepared.source_height > 0:
+            src_h_f = float(prepared.source_height)
+            for lc in locked_crops:
+                if (
+                    lc.end_ms > lc.start_ms
+                    and lc.face_height_px > 0
+                    and (lc.face_height_px / src_h_f) >= 0.24
+                ):
+                    forbidden_zoom_list.append((lc.start_ms, lc.end_ms))
+        forbidden_zoom_windows = tuple(forbidden_zoom_list)
+
+        eff_anchor_y = active_cfg.anchor_y
+        if prepared is not None and locked_crops and prepared.source_height > 0:
+            cw_a, ch_a = vertical_crop_size(
+                prepared.source_width,
+                prepared.source_height,
+                active_cfg.width,
+                active_cfg.height,
+            )
+            eye_ys: list[float] = []
+            for lc in locked_crops:
+                if lc.face_height_px <= 0:
+                    continue
+                _, vh_a, top_a = vertical_framing(
+                    prepared.source_height, cw_a, ch_a, lc.face_center_y_px, lc.face_height_px
+                )
+                if vh_a > 0:
+                    # Eye line sits ~12% of face height above box center.
+                    eye_norm = (lc.face_center_y_px - lc.face_height_px * 0.12 - top_a) / float(
+                        vh_a
+                    )
+                    eye_ys.append(max(0.24, min(0.44, eye_norm)))
+            if eye_ys:
+                eye_ys.sort()
+                eff_anchor_y = eye_ys[len(eye_ys) // 2]
+
         # When a text-only LLM director emits zero camera moves on a motion-enabled style, add
-        # restrained earned moves (>= 80% locked tripod, 1 payoff push + up to 2 jump-cut punches).
+        # restrained earned moves (>= 80% locked tripod, cut-aligned punch + ending-aligned push).
         if (
             use_real_media
             and director is None
@@ -3158,6 +3242,8 @@ def compile_v8_clip(
                 duration_ms=effective_duration_ms,
                 shot_cuts_ms=effective_shot_cuts,
                 jump_cuts_ms=jump_pairs,
+                forbidden_windows_ms=forbidden_zoom_windows,
+                strict_cut_aligned=True,
             )
             if earned_moves:
                 script = replace(script, camera_moves=earned_moves)
@@ -3169,13 +3255,19 @@ def compile_v8_clip(
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
             validate_director_script(cur, duration_ms=effective_duration_ms, words=effective_words)
             effective_script = cur
+            auto_cinema_guards = use_real_media and director is None
+            active_forbidden = forbidden_zoom_windows if auto_cinema_guards else ()
             styled_moves = _enforce_style_camera_restraint(cur.camera_moves, resolved_style)
-            if styled_moves and (effective_shot_cuts or effective_jump_cuts):
+            if styled_moves and (
+                effective_shot_cuts or effective_jump_cuts or active_forbidden or auto_cinema_guards
+            ):
                 styled_moves = snap_camera_moves_to_cuts(
                     styled_moves,
                     effective_shot_cuts,
                     effective_jump_cuts,
                     effective_duration_ms,
+                    forbidden_windows_ms=active_forbidden,
+                    require_cut_aligned_exit=auto_cinema_guards,
                 )
             if styled_moves != cur.camera_moves:
                 effective_script = DirectorScript(
@@ -3240,20 +3332,81 @@ def compile_v8_clip(
                 )
                 if not grounded_hook:
                     grounded_hook = _source_quote_hook(effective_script.hook_title_ckb, hook_words)
-                if not grounded_hook:
+                if grounded_hook:
+                    effective_script = replace(effective_script, hook_title_ckb=grounded_hook)
+                elif active_cfg.show_hook_banner:
                     raise ReelQualityError(f"No complete grounded Sorani headline for {clip_id}")
-                effective_script = replace(effective_script, hook_title_ckb=grounded_hook)
-            cam_flt, cam_jumps = compile_restrained_camera_filter(
-                effective_duration_ms,
-                effective_script.camera_moves,
-                fps=active_cfg.fps,
-                width=active_cfg.width,
-                height=active_cfg.height,
-                anchor_y=active_cfg.anchor_y,
-                cinema_grade=active_cfg.cinema_grade,
-                shot_cuts_ms=effective_shot_cuts,
-                jump_cuts_ms=effective_jump_cuts,
+            # Route cut-to-cut punch_cut moves into native source-resolution crop_filter whenever
+            # framing runs on the 0-based post-cut timeline (all semantic assembly & uncut clips),
+            # keeping zoompan exclusively for rare supersampled slow_push moves (D-397).
+            can_native_punch = (
+                use_real_media
+                and isinstance(active_rnd, DefaultV8ClipRenderer)
+                and not (
+                    prepared is not None
+                    and prepared.silence_plan is not None
+                    and prepared.assembly_spans is None
+                )
             )
+            if can_native_punch and isinstance(active_rnd, DefaultV8ClipRenderer):
+                punch_moves = tuple(
+                    m
+                    for m in effective_script.camera_moves
+                    if m.kind in ("punch_cut", "wide_release")
+                )
+                zoompan_moves = tuple(
+                    m
+                    for m in effective_script.camera_moves
+                    if m.kind not in ("punch_cut", "wide_release")
+                )
+                active_rnd.set_native_punch_ins(
+                    extract_native_punch_ins(punch_moves, effective_duration_ms)
+                )
+                cam_flt, push_jumps = compile_restrained_camera_filter(
+                    effective_duration_ms,
+                    zoompan_moves,
+                    fps=active_cfg.fps,
+                    width=active_cfg.width,
+                    height=active_cfg.height,
+                    anchor_y=eff_anchor_y,
+                    cinema_grade=active_cfg.cinema_grade,
+                    shot_cuts_ms=effective_shot_cuts,
+                    jump_cuts_ms=effective_jump_cuts,
+                    forbidden_windows_ms=active_forbidden,
+                    require_cut_aligned_exit=auto_cinema_guards,
+                    supersample=True,
+                    emit_release_jumps=not auto_cinema_guards,
+                )
+                cam_jumps = tuple(
+                    sorted(
+                        {
+                            *(
+                                m.start_ms
+                                for m in punch_moves
+                                if m.start_ms > 0 and m.scale_end > CAMERA_MIN_SCALE + 1e-4
+                            ),
+                            *push_jumps,
+                        }
+                    )
+                )
+            else:
+                if isinstance(active_rnd, DefaultV8ClipRenderer):
+                    active_rnd.set_native_punch_ins(())
+                cam_flt, cam_jumps = compile_restrained_camera_filter(
+                    effective_duration_ms,
+                    effective_script.camera_moves,
+                    fps=active_cfg.fps,
+                    width=active_cfg.width,
+                    height=active_cfg.height,
+                    anchor_y=eff_anchor_y,
+                    cinema_grade=active_cfg.cinema_grade,
+                    shot_cuts_ms=effective_shot_cuts,
+                    jump_cuts_ms=effective_jump_cuts,
+                    forbidden_windows_ms=active_forbidden,
+                    require_cut_aligned_exit=auto_cinema_guards,
+                    supersample=use_real_media,
+                    emit_release_jumps=not auto_cinema_guards,
+                )
             sub_art = (
                 reuse_subs
                 if reuse_subs is not None

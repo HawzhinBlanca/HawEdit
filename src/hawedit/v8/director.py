@@ -177,21 +177,19 @@ DIRECTOR_SYSTEM_PROMPT: Final[str] = (
     '   - `repaired` MUST be a non-empty string (minLength 1) — NEVER emit empty `""` to delete '
     "a token; `original` MUST match `words[word_index]` character-for-character.\n"
     "   - Preserve authentic spoken Sorani dialect; never translate or invent missing words.\n\n"
-    "2. RESTRAIN CAMERA MOVEMENT (`camera_moves`, D-382):\n"
+    "2. RESTRAIN CAMERA MOVEMENT (`camera_moves`, D-382, D-397):\n"
     "   - Default framing is a ROCK-STEADY `1.00x` LOCKED TRIPOD. ZERO wobble, ZERO sway.\n"
-    "   - Emit ONLY 2-3 genuinely earned, strictly non-overlapping camera moves per 60 s clip "
-    "(each 2500-3500 ms, strictly inside `[0, duration_ms]`, total combined duration <= 18% of "
-    "`duration_ms` so >= 82% stays rock-steady 1.00x locked tripod — HARD REJECT above 25%):\n"
-    "     * `punch_cut` (`scale_start=1.00, scale_end=1.12`, span `end_ms >= start_ms + 2000`, "
-    "NEVER `end_ms == start_ms`): snaps immediately to `scale_end` at `start_ms` and holds "
-    "rock-steady for 2-5 s until `end_ms`, ONLY on real punchlines or major editorial jump-cuts "
-    "(>= 600 ms removed) — never on arbitrary timers.\n"
-    "     * `slow_push` (gentle S-curve `1.00 -> 1.08` over 3-4 s, `end_ms >= start_ms + 2500`): "
-    "at most 1-2 per clip on emotional reveals or rising story payoffs.\n"
-    "     * `wide_release` (`scale_start=1.12, scale_end=1.00`, span `end_ms >= start_ms + 2000`): "
-    "snaps cleanly back to `1.00x` at `start_ms` and holds until `end_ms`.\n"
-    "   - Every `scale_start` and `scale_end` MUST stay inside `[1.00, 1.16]`.\n"
-    "   - Never stack digital zoom on top of an existing source camera shot cut.\n\n"
+    "   - Emit ONLY 1-3 genuinely earned, strictly non-overlapping camera moves per 60 s clip "
+    "(strictly inside `[0, duration_ms]`, total moving duration <= 18% of `duration_ms` so >= 82% "
+    "stays rock-steady 1.00x locked tripod — HARD REJECT above 25%):\n"
+    "     * `punch_cut` (`scale_start=1.08, scale_end=1.08`): cut-to-cut framing shift ONLY on "
+    "major editorial jump-cuts (>= 600 ms removed) that holds rock-steady until the NEXT real "
+    "shot/jump cut or clip ending — NEVER pop back out to 1.00x mid-sentence!\n"
+    "     * `slow_push` (subtle S-curve `1.00 -> 1.06` over 2.5-3.5 s): at most 1 per clip on "
+    "the emotional payoff, ending cleanly ON a real cut or clip end (never zoom out mid-shot).\n"
+    "     * `wide_release` (`scale_start=1.00, scale_end=1.00`): release cleanly ON a real cut.\n"
+    "   - Keep `scale_start` and `scale_end` inside `[1.00, 1.10]` for natural framing.\n"
+    "   - NEVER zoom during split-screen windows, tight closeups, or existing shot cuts.\n\n"
     "3. SELECT VIRAL TIKTOK CAPTION BEATS & POWER WORDS (`caption_beats`, D-383):\n"
     "   - Emit ONLY the 4-10 highest-impact semantic `power_word_index` highlights as 1-word "
     'beats (`{"word_indices": [i], "power_word_index": i, "accent_color": "#B8FF2E"}`) '
@@ -1879,37 +1877,92 @@ class OfflineRestrainedDirector:
         duration_ms: int,
         shot_cuts_ms: Sequence[int],
         jump_cuts_ms: Sequence[tuple[int, int]],
+        forbidden_windows_ms: Sequence[tuple[int, int]] = (),
+        strict_cut_aligned: bool = False,
     ) -> tuple[CameraMove, ...]:
         max_moves = min(3, max(2, math.ceil(duration_ms / 15_000)))
         max_moving_ms = int(duration_ms * 0.20)  # Guarantees >= 80% rock-steady locked tripod.
         moves: list[CameraMove] = []
         used_moving_ms = 0
+        forbidden = tuple((int(s), int(e)) for s, e in forbidden_windows_ms if int(e) > int(s))
+        all_cuts = sorted(
+            {
+                *(int(c) for c in shot_cuts_ms if 0 < int(c) < duration_ms),
+                *(int(at) for at, _ in jump_cuts_ms if 0 < int(at) < duration_ms),
+            }
+        )
 
-        # (a) Max 1 gentle S-curve slow_push (1.00 -> 1.08x over 3.5 s) on payoff build-up.
+        def _is_forbidden(s_ms: int, e_ms: int) -> bool:
+            return any(fs < e_ms and fe > s_ms for fs, fe in forbidden)
+
+        # (a) Max 1 gentle S-curve slow_push on payoff build-up.
+        # In strict V18 mode (D-397), push gently 1.00 -> 1.06x ending ON a real cut or clip end
+        # so the camera never rubber-bands back out mid-shot.
         push_dur = 3_500 if duration_ms >= 18_000 else min(2_400, max_moving_ms)
         if duration_ms >= 12_000 and 1_500 <= push_dur <= max_moving_ms:
-            payoff_candidates = [
-                (energy_scores[idx], idx)
-                for idx, w in enumerate(words)
-                if int(duration_ms * 0.40) <= w.start_ms <= int(duration_ms * 0.88)
-            ]
-            if payoff_candidates:
-                payoff_candidates.sort(key=lambda item: (-item[0], item[1]))
-                peak_ms = words[payoff_candidates[0][1]].start_ms
-                push_end = min(duration_ms - 800, max(push_dur + 1_000, peak_ms + 700))
-                push_start = max(1_000, push_end - push_dur)
-                if 1_500 <= push_end - push_start <= max_moving_ms:
+            if strict_cut_aligned:
+                payoff_targets = [
+                    c for c in all_cuts if int(duration_ms * 0.45) <= c <= duration_ms - 1_200
+                ]
+                payoff_targets.append(duration_ms)
+                best_push: tuple[float, int, int] | None = None
+                for target_end in payoff_targets:
+                    p_start = max(1_000, target_end - push_dur)
+                    if target_end - p_start < 1_800 or target_end - p_start > max_moving_ms:
+                        continue
+                    if _is_forbidden(p_start, target_end):
+                        continue
+                    if any(p_start < c < target_end for c in all_cuts):
+                        continue
+                    span_scores = [
+                        energy_scores[idx]
+                        for idx, w in enumerate(words)
+                        if p_start <= w.start_ms < target_end
+                    ]
+                    score = max(span_scores) if span_scores else 0.0
+                    # Prefer ending smoothly on the final payoff if energies tie.
+                    if target_end == duration_ms:
+                        score += 0.15
+                    if best_push is None or score > best_push[0]:
+                        best_push = (score, p_start, target_end)
+                if best_push is not None:
+                    _, push_start, push_end = best_push
                     moves.append(
                         CameraMove(
                             start_ms=push_start,
                             end_ms=push_end,
                             kind="slow_push",
                             scale_start=1.00,
-                            scale_end=1.08,
-                            reason="earned payoff build-up slow push",
+                            scale_end=1.06,
+                            reason="earned cut-terminated payoff slow push",
                         )
                     )
                     used_moving_ms += push_end - push_start
+            else:
+                payoff_candidates = [
+                    (energy_scores[idx], idx)
+                    for idx, w in enumerate(words)
+                    if int(duration_ms * 0.40) <= w.start_ms <= int(duration_ms * 0.88)
+                ]
+                if payoff_candidates:
+                    payoff_candidates.sort(key=lambda item: (-item[0], item[1]))
+                    peak_ms = words[payoff_candidates[0][1]].start_ms
+                    push_end = min(duration_ms - 800, max(push_dur + 1_000, peak_ms + 700))
+                    push_start = max(1_000, push_end - push_dur)
+                    if 1_500 <= push_end - push_start <= max_moving_ms and not _is_forbidden(
+                        push_start, push_end
+                    ):
+                        moves.append(
+                            CameraMove(
+                                start_ms=push_start,
+                                end_ms=push_end,
+                                kind="slow_push",
+                                scale_start=1.00,
+                                scale_end=1.08,
+                                reason="earned payoff build-up slow push",
+                            )
+                        )
+                        used_moving_ms += push_end - push_start
 
         # (b) Max 2 crisp punch_cuts ONLY on major editorial jump-cuts (>= 600 ms removed),
         # kept >= 900 ms clear of real camera cuts so they never trigger forensic double-cuts.
@@ -1926,32 +1979,53 @@ class OfflineRestrainedDirector:
         for at_ms, rem_ms in major_jumps:
             if len(selected_jumps) >= 2 or len(moves) + len(selected_jumps) >= max_moves:
                 break
-            remaining_budget = max_moving_ms - used_moving_ms
-            if remaining_budget < 800:
-                break
-            hold_ms = min(2_000, remaining_budget, duration_ms - at_ms - 400)
-            if hold_ms < 800:
-                continue
-            cand_end = at_ms + hold_ms
+            if strict_cut_aligned:
+                # Cut-to-cut law (D-397): punch holds steady until the NEXT real cut (never pops
+                # back to 1.00x mid-sentence). Constant-scale punch_cut does not burn moving budget.
+                next_cuts = [c for c in all_cuts if c >= at_ms + 1_400]
+                if next_cuts and next_cuts[0] - at_ms <= 7_500:
+                    cand_end = next_cuts[0]
+                elif 1_400 <= duration_ms - at_ms <= 5_500:
+                    cand_end = duration_ms
+                else:
+                    continue
+                if _is_forbidden(at_ms, cand_end):
+                    continue
+            else:
+                remaining_budget = max_moving_ms - used_moving_ms
+                if remaining_budget < 800:
+                    break
+                hold_ms = min(2_000, remaining_budget, duration_ms - at_ms - 400)
+                if hold_ms < 800:
+                    continue
+                cand_end = at_ms + hold_ms
+                if _is_forbidden(at_ms, cand_end):
+                    continue
             overlaps_existing = any(
                 not (cand_end <= m.start_ms - 400 or at_ms >= m.end_ms + 400) for m in moves
             )
             if overlaps_existing:
                 continue
-            if any(abs(at_ms - prev_at) < 4_000 for prev_at, _, _ in selected_jumps):
+            if any(
+                not (cand_end <= prev_at - 400 or at_ms >= prev_end + 400)
+                or abs(at_ms - prev_at) < 4_000
+                for prev_at, prev_end, _ in selected_jumps
+            ):
                 continue
             selected_jumps.append((at_ms, cand_end, rem_ms))
-            used_moving_ms += hold_ms
+            if not strict_cut_aligned:
+                used_moving_ms += cand_end - at_ms
 
         selected_jumps.sort(key=lambda item: item[0])
         for at_ms, end_ms, rem_ms in selected_jumps:
+            punch_scale = 1.08 if strict_cut_aligned else 1.12
             moves.append(
                 CameraMove(
                     start_ms=at_ms,
                     end_ms=end_ms,
                     kind="punch_cut",
-                    scale_start=1.00,
-                    scale_end=1.12,
+                    scale_start=punch_scale if strict_cut_aligned else 1.00,
+                    scale_end=punch_scale,
                     reason=f"disguise major editorial jump-cut ({rem_ms} ms removed)",
                 )
             )

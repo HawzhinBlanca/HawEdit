@@ -96,6 +96,21 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         help="Explicit modality for --director local-omni (D-391).",
     )
     p.add_argument(
+        "--progress-bar",
+        action="store_true",
+        help="Opt-in top progress bar overlay (off by default in V18 clean mode).",
+    )
+    p.add_argument(
+        "--show-hook-banner",
+        action="store_true",
+        help="Opt-in 0-3 s top Kurdish hook banner overlay (off by default in V18 clean mode).",
+    )
+    p.add_argument(
+        "--show-cards",
+        action="store_true",
+        help="Opt-in mid-clip stat/insight/VS cards overlay (off by default in V18 clean mode).",
+    )
+    p.add_argument(
         "--keep-overlay",
         action="store_true",
         help="Keep bulky intermediate .v8.overlay.mov after successful encode & grill.",
@@ -334,7 +349,9 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             silence_threshold_ms=args.silence_threshold_ms,
             silence_target_gap_ms=args.silence_target_gap_ms,
             excise_fillers=not args.no_excise_fillers,
-            progress_bar=not args.no_progress_bar,
+            progress_bar=bool(args.progress_bar and not args.no_progress_bar),
+            show_hook_banner=bool(args.show_hook_banner),
+            show_cards=bool(args.show_cards),
             keep_overlay=args.keep_overlay,
             style_preset=args.style_preset,
             brand_accent_hex=args.brand_accent_hex,
@@ -472,7 +489,9 @@ def main(
                 silence_threshold_ms=args.silence_threshold_ms,
                 silence_target_gap_ms=args.silence_target_gap_ms,
                 excise_fillers=not args.no_excise_fillers,
-                progress_bar=not args.no_progress_bar,
+                progress_bar=bool(args.progress_bar and not args.no_progress_bar),
+                show_hook_banner=bool(args.show_hook_banner),
+                show_cards=bool(args.show_cards),
                 asd_onnx_path=args.asd_onnx,
                 director_model=args.director_model,
                 omni_url=args.omni_url,

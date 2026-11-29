@@ -2321,14 +2321,23 @@ def render_clip(
             v_in = "[0:v]"
             a_in = "[0:a]"
 
-        # Optional per-window 50/50 banter split-screen overlay (V10.2 D-394): composites
-        # top+bottom tracked speaker crops over the standard active-speaker crop during banter.
+        # Optional per-window 50/50 banter split-screen overlay (V10.2 D-394, V18 D-397):
+        # apply any zoompan cinema_motion ONLY to the single-speaker base stream BEFORE compositing
+        # split-screen overlays so digital zoom can never warp the divider or clip split speakers.
+        applied_cinema_before_split = False
         if has_split_windows and not framed_before_silence:
             split_clauses: list[str] = [f"{v_in}split={len(split_screen_windows) + 1}[v_sp_main]"]
             split_src_tags = [f"[v_sp_src_{i}]" for i in range(len(split_screen_windows))]
             split_clauses[0] += "".join(split_src_tags)
-            if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
+            if cinema_motion and "zoompan" in cinema_motion:
+                if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
+                    split_clauses.append(
+                        f"[v_sp_main]{video_filter}[v_sp_pre_cm];"
+                        f"[v_sp_pre_cm]{cinema_motion}[v_sp_cur_0]"
+                    )
+                else:
+                    split_clauses.append(f"[v_sp_main]{video_filter},{cinema_motion}[v_sp_cur_0]")
+                applied_cinema_before_split = True
             else:
                 split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
             pane_h = VERTICAL_HEIGHT // 2
@@ -2356,21 +2365,24 @@ def render_clip(
             trim_prefix += ";".join(split_clauses) + ";"
             v_in = f"[v_sp_cur_{len(split_screen_windows)}]"
             framed_before_silence = True
+        post_cinema_motion = None if applied_cinema_before_split else cinema_motion
 
         if has_b_roll:
             if framed_before_silence:
-                if cinema_motion:
-                    v_base = f"{v_in}{cinema_motion}[v_cinema];"
+                if post_cinema_motion:
+                    v_base = f"{v_in}{post_cinema_motion}[v_cinema];"
                     v_current = "[v_cinema]"
                 else:
                     v_base = ""
                     v_current = v_in
             else:
-                if cinema_motion:
+                if post_cinema_motion:
                     if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                        v_base = f"{v_in}{video_filter}[v_pre_cm];[v_pre_cm]{cinema_motion}[v_cut];"
+                        v_base = (
+                            f"{v_in}{video_filter}[v_pre_cm];[v_pre_cm]{post_cinema_motion}[v_cut];"
+                        )
                     else:
-                        v_base = f"{v_in}{video_filter},{cinema_motion}[v_cut];"
+                        v_base = f"{v_in}{video_filter},{post_cinema_motion}[v_cut];"
                 else:
                     v_base = f"{v_in}{video_filter}[v_cut];"
                 v_current = "[v_cut]"
@@ -2395,39 +2407,39 @@ def render_clip(
                 ov_end = f"[v_pre_sub]{ov_op}"
                 if framed_before_silence:
                     v_base = (
-                        f"{v_in}{cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
-                        if cinema_motion
+                        f"{v_in}{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        if post_cinema_motion
                         else f"{ov_prep}{v_in}{ov_op}"
                     )
                 elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
                     v_base = (
                         f"{v_in}{video_filter}[v_split];"
-                        f"[v_split]{cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
-                        if cinema_motion
+                        f"[v_split]{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        if post_cinema_motion
                         else f"{v_in}{video_filter}[v_split];{ov_prep}[v_split]{ov_op}"
                     )
                 else:
                     v_base = (
-                        f"{v_in}{video_filter},{cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
-                        if cinema_motion
+                        f"{v_in}{video_filter},{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        if post_cinema_motion
                         else f"{v_in}{video_filter}[v_pre_sub];{ov_prep}{ov_end}"
                     )
             elif framed_before_silence:
                 v_base = (
-                    f"{v_in}{cinema_motion},{sub_f}[v_sub]"
-                    if cinema_motion
+                    f"{v_in}{post_cinema_motion},{sub_f}[v_sub]"
+                    if post_cinema_motion
                     else f"{v_in}{sub_f}[v_sub]"
                 )
             elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
                 v_base = (
-                    f"{v_in}{video_filter}[v_split];[v_split]{cinema_motion},{sub_f}[v_sub]"
-                    if cinema_motion
+                    f"{v_in}{video_filter}[v_split];[v_split]{post_cinema_motion},{sub_f}[v_sub]"
+                    if post_cinema_motion
                     else f"{v_in}{video_filter}[v_split];[v_split]{sub_f}[v_sub]"
                 )
             else:
                 v_base = (
-                    f"{v_in}{video_filter},{cinema_motion},{sub_f}[v_sub]"
-                    if cinema_motion
+                    f"{v_in}{video_filter},{post_cinema_motion},{sub_f}[v_sub]"
+                    if post_cinema_motion
                     else f"{v_in}{video_filter},{sub_f}[v_sub]"
                 )
             full_video = v_base

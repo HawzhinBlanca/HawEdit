@@ -498,6 +498,9 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "end_card_title_ckb": end_title,
         "end_card_handle": end_handle,
         "music_mood": str(opts.get("music_mood", "none")),
+        "progress_bar": bool(opts.get("progress_bar", False)),
+        "show_hook_banner": bool(opts.get("show_hook_banner", False)),
+        "show_cards": bool(opts.get("show_cards", False)),
     }
     if opts.get("director") == "local-omni":
         from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV

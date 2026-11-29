@@ -346,7 +346,7 @@ def pace_viral_captions(
                 len(prior.words) == 1
                 and _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
                 and len(combined) <= 3
-                and len(prior.text) + len(chunk.text) + 1 <= 28
+                and len(prior.text) + len(chunk.text) + 1 <= 24
                 and chunk.start_ms - prior.end_ms <= 260
                 and not crosses_hard
                 and not _ends_sentence(prior.words[-1].text)
@@ -354,7 +354,7 @@ def pace_viral_captions(
             if prior_is_dangling_proc or (
                 min(prior.end_ms - prior.start_ms, chunk.end_ms - chunk.start_ms) < target_ms
                 and len(combined) <= 3
-                and len(prior.text) + len(chunk.text) + 1 <= 28
+                and len(prior.text) + len(chunk.text) + 1 <= 21
                 and chunk.start_ms - prior.end_ms <= 140
                 and chunk.end_ms - prior.start_ms <= 1450
                 and not crosses_hard

@@ -185,7 +185,9 @@ class V8EpisodeConfig:
     silence_threshold_ms: int = 420
     silence_target_gap_ms: int = 140
     excise_fillers: bool = True
-    progress_bar: bool = True
+    progress_bar: bool = False
+    show_hook_banner: bool = False
+    show_cards: bool = False
     keep_overlay: bool = False
     style_preset: str = "viral_gold"
     brand_accent_hex: str | None = None
@@ -264,6 +266,8 @@ class V8EpisodeConfig:
             "silence_target_gap_ms": self.silence_target_gap_ms,
             "excise_fillers": self.excise_fillers,
             "progress_bar": self.progress_bar,
+            "show_hook_banner": self.show_hook_banner,
+            "show_cards": self.show_cards,
             "keep_overlay": self.keep_overlay,
             "style_preset": self.style_preset,
             "brand_accent_hex": self.brand_accent_hex,
@@ -897,6 +901,8 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "silence_target_gap_ms": cfg.silence_target_gap_ms,
         "excise_fillers": cfg.excise_fillers,
         "progress_bar": cfg.progress_bar,
+        "show_hook_banner": cfg.show_hook_banner,
+        "show_cards": cfg.show_cards,
         "asd_onnx_path": cfg.asd_onnx_path,
         "fonts_dir": cfg.fonts_dir,
         "director_model": cfg.director_model,

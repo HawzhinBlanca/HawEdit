@@ -488,6 +488,11 @@ def _build_overlay_payload(
         "speaker_bio": bio_data,
         "end_card": end_card_data,
         "split_windows": [[int(s), int(e)] for s, e in split_screen_windows_ms if e > s],
+        "face_boxes": [
+            [int(s), int(e), int(ft), int(fb)]
+            for s, e, ft, fb in face_boxes_ms
+            if e > s and fb > ft
+        ],
         "cold_open_end_ms": co_end,
         "progress_bar": bool(progress_bar),
     }
@@ -1121,11 +1126,11 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         background: linear-gradient(180deg, var(--accent), var(--progress));
         box-shadow: 0 0 8px rgba(var(--accent-rgb), 0.45);
       }}
-      /* 4. Spring-Pop Kinetic Kurdish Karaoke Captions */
+      /* 4. Gliding-Pill Kinetic Kurdish Karaoke Captions (V18 D-397) */
       #caption-wrap {{
         position: absolute;
-        left: 56px;
-        right: 56px;
+        left: 72px;
+        right: 112px;
         top: {y_center_px}px;
         transform: translateY(-50%);
         display: flex;
@@ -1136,57 +1141,87 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         will-change: transform, opacity;
         z-index: 20;
       }}
+      #caption-stage {{
+        position: relative;
+        display: inline-flex;
+        justify-content: center;
+        align-items: center;
+        max-width: 860px;
+      }}
+      #active-pill {{
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 0;
+        height: 0;
+        border-radius: 22px;
+        background: var(--pill-bg);
+        border: 2px solid var(--pill-border);
+        box-shadow:
+          0 12px 32px rgba(0, 0, 0, 0.44),
+          0 4px 14px rgba(0, 0, 0, 0.54),
+          inset 0 1px 0 rgba(255, 255, 255, 0.34);
+        pointer-events: none;
+        opacity: 0;
+        z-index: 1;
+        transform-origin: center 70%;
+        will-change: left, top, width, height, transform, opacity;
+      }}
+      #active-pill.is-power {{
+        background: linear-gradient(135deg, var(--power), var(--power));
+        border-color: rgba(255, 255, 255, 0.36);
+        box-shadow:
+          0 12px 36px rgba(var(--power-rgb), 0.46),
+          0 4px 16px rgba(0, 0, 0, 0.58),
+          inset 0 1px 0 rgba(255, 255, 255, 0.42);
+      }}
       #caption-line {{
+        position: relative;
+        z-index: 2;
         display: inline-flex;
         flex-wrap: wrap;
         justify-content: center;
         align-items: baseline;
-        gap: 0 22px;
-        max-width: 960px;
+        gap: 6px 18px;
+        max-width: 860px;
         text-align: center;
-        line-height: 1.28;
+        line-height: 1.24;
       }}
       .cap-word {{
         display: inline-block;
-        font-size: 102px;
+        font-size: 94px;
         font-weight: 900;
         color: var(--ink);
-        padding: 4px 18px;
+        padding: 6px 20px;
         border-radius: 22px;
-        -webkit-text-stroke: 11px var(--ink-outline);
+        border: 2px solid transparent;
+        -webkit-text-stroke: 9px var(--ink-outline);
         paint-order: stroke fill;
         text-shadow:
-          0 6px 0 var(--ink-outline),
-          0 12px 28px rgba(0, 0, 0, 0.86);
+          0 4px 0 var(--ink-outline),
+          0 10px 24px rgba(0, 0, 0, 0.84);
         transform-origin: center 70%;
+        will-change: transform, opacity;
+      }}
+      #caption-line.solo-power .cap-word {{
+        font-size: 104px;
       }}
       .cap-word.active {{
         color: var(--active-ink);
-        background: var(--pill-bg);
-        border: 2px solid var(--pill-border);
         -webkit-text-stroke: 0;
-        box-shadow:
-          0 10px 30px rgba(0, 0, 0, 0.45),
-          0 6px 18px rgba(0, 0, 0, 0.64),
-          inset 0 1px 0 rgba(255, 255, 255, 0.35);
         text-shadow: none;
       }}
       .cap-word.power-active {{
         color: var(--power-ink);
-        background: linear-gradient(135deg, var(--power), var(--power));
         -webkit-text-stroke: 0;
-        box-shadow:
-          0 12px 34px rgba(var(--power-rgb), 0.46),
-          0 6px 18px rgba(0, 0, 0, 0.66),
-          inset 0 1px 0 rgba(255, 255, 255, 0.42);
         text-shadow: none;
       }}
       .cap-word.power {{
         color: var(--power);
         text-shadow:
-          0 6px 0 #090b10,
-          0 0 24px rgba(var(--power-rgb), 0.52),
-          0 12px 26px rgba(0, 0, 0, 0.82);
+          0 4px 0 #090b10,
+          0 0 22px rgba(var(--power-rgb), 0.50),
+          0 10px 24px rgba(0, 0, 0, 0.82);
       }}
       /* 5. Compact Top-Safe Branded End Card Follow Pill (clear of faces & captions) */
       #endcard-wrap {{
@@ -1327,7 +1362,10 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       </div>
 
       <div id="caption-wrap" class="clip" data-start="0" data-duration="{duration_s}">
-        <div id="caption-line"></div>
+        <div id="caption-stage">
+          <div id="active-pill"></div>
+          <div id="caption-line"></div>
+        </div>
       </div>
 
       <div id="endcard-wrap" class="clip" data-start="0" data-duration="{duration_s}">
@@ -1415,6 +1453,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       const eqBars = Array.from(document.querySelectorAll(".eq-bar"));
       const capWrap = document.getElementById("caption-wrap");
       const capLine = document.getElementById("caption-line");
+      const activePill = document.getElementById("active-pill");
       const endWrap = document.getElementById("endcard-wrap");
       const endSheen = document.getElementById("endcard-sheen");
       const endTitle = document.getElementById("endcard-title");
@@ -1488,8 +1527,48 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
 
       let lastChunkIdx = -1;
       let wordEls = [];
+      let wordRects = [];
       let lastChecklistKey = "";
       let checklistRowEls = [];
+
+      function resolveCaptionY(tMs, isSplit) {{
+        if (isSplit) return Math.round(DATA.height * 0.5);
+        // Platform-UI-safe sweet spot (~1340 px on 1920h, well above TikTok/Reels bottom chrome)
+        // while dynamically respecting the speaker's chin envelope when faces sit low.
+        let baseY = Math.min(1360, Math.max(1290, DATA.y_center_px - 40));
+        const fboxes = DATA.face_boxes || [];
+        let maxChin = 0;
+        for (let i = 0; i < fboxes.length; i++) {{
+          const fb = fboxes[i];
+          if (tMs >= fb[0] && tMs <= fb[1] && fb[3] > maxChin) {{
+            maxChin = fb[3];
+          }}
+        }}
+        if (maxChin > 0 && maxChin + 90 > baseY) {{
+          baseY = Math.min(1410, maxChin + 90);
+        }}
+        return Math.round(baseY);
+      }}
+
+      function resolveActiveWordIndex(words, tMs) {{
+        for (let j = 0; j < words.length; j++) {{
+          if (tMs >= words[j].start_ms && tMs < words[j].end_ms) return j;
+        }}
+        // Bridge brief intra-chunk pauses (<= 140 ms) so the pill glides smoothly without blinking.
+        for (let j = 0; j < words.length - 1; j++) {{
+          if (
+            tMs >= words[j].end_ms &&
+            tMs < words[j + 1].start_ms &&
+            words[j + 1].start_ms - words[j].end_ms <= 140
+          ) {{
+            return j;
+          }}
+        }}
+        if (words.length > 0 && tMs >= words[words.length - 1].end_ms) {{
+          if (tMs - words[words.length - 1].end_ms <= 140) return words.length - 1;
+        }}
+        return -1;
+      }}
 
       function renderAtMs(tMs) {{
         const isSplit = inSplitScreen(tMs);
@@ -1677,7 +1756,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           bioWrap.style.opacity = "0";
         }}
 
-        // 4. Spring-Pop Kinetic Kurdish Karaoke Captions
+        // 4. Gliding-Pill Kinetic Kurdish Karaoke Captions (V18 D-397)
         let cIdx = -1;
         for (let i = 0; i < DATA.chunks.length; i++) {{
           const ch = DATA.chunks[i];
@@ -1691,6 +1770,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           if (cIdx !== lastChunkIdx) {{
             lastChunkIdx = cIdx;
             capLine.innerHTML = "";
+            capLine.className =
+              ch.words.length === 1 && ch.words[0].is_power ? "solo-power" : "";
             wordEls = [];
             for (let j = 0; j < ch.words.length; j++) {{
               const sp = document.createElement("span");
@@ -1699,42 +1780,86 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
               capLine.appendChild(sp);
               wordEls.push(sp);
             }}
+            wordRects = wordEls.map((sp) => ({{
+              left: sp.offsetLeft,
+              top: sp.offsetTop,
+              width: sp.offsetWidth,
+              height: sp.offsetHeight,
+            }}));
           }}
-          const enterP = clamp01((tMs - ch.start_ms) / 140);
-          const scale = 0.86 + 0.14 * easeOutBack(enterP);
-          const dy = (1 - easeOutCubic(enterP)) * 18;
-          const capY = isSplit ? Math.round(DATA.height * 0.5) : Math.max(DATA.y_center_px, 1420);
+          const enterP = clamp01((tMs - ch.start_ms) / 125);
+          const scale = 0.92 + 0.08 * easeOutBack(enterP);
+          const dy = (1 - easeOutCubic(enterP)) * 14;
+          const capY = resolveCaptionY(tMs, isSplit);
           capWrap.style.top = capY + "px";
           capWrap.style.opacity = easeOutCubic(enterP).toFixed(4);
           capWrap.style.transform =
             "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
-          captionScrim.style.opacity = isSplit ? "0" : easeOutCubic(enterP).toFixed(4);
+          captionScrim.style.opacity = isSplit
+            ? "0"
+            : (easeOutCubic(enterP) * 0.85).toFixed(4);
+
+          const actIdx = resolveActiveWordIndex(ch.words, tMs);
+          if (actIdx >= 0 && wordRects[actIdx]) {{
+            const aw = ch.words[actIdx];
+            const curR = wordRects[actIdx];
+            const glideP =
+              actIdx > 0 ? easeOutCubic(clamp01((tMs - aw.start_ms) / 75)) : 1.0;
+            const prevR = actIdx > 0 && wordRects[actIdx - 1] ? wordRects[actIdx - 1] : curR;
+            const pLeft = prevR.left + (curR.left - prevR.left) * glideP;
+            const pTop = prevR.top + (curR.top - prevR.top) * glideP;
+            const pW = prevR.width + (curR.width - prevR.width) * glideP;
+            const pH = prevR.height + (curR.height - prevR.height) * glideP;
+            const wP = clamp01((tMs - aw.start_ms) / 85);
+            const boost = aw.is_power ? 0.10 : 0.065;
+            const pScale = 1.0 + boost * easeOutBack(wP);
+            const pLift = (-2.5 * easeOutCubic(wP)).toFixed(1);
+            const pTilt = aw.is_power ? " rotate(-1.0deg)" : "";
+            activePill.className = aw.is_power ? "is-power" : "";
+            activePill.style.left = pLeft.toFixed(1) + "px";
+            activePill.style.top = pTop.toFixed(1) + "px";
+            activePill.style.width = pW.toFixed(1) + "px";
+            activePill.style.height = pH.toFixed(1) + "px";
+            activePill.style.opacity = "1";
+            activePill.style.transform =
+              "translateY(" + pLift + "px) scale(" + pScale.toFixed(4) + ")" + pTilt;
+          }} else {{
+            activePill.style.opacity = "0";
+          }}
+
           for (let j = 0; j < ch.words.length; j++) {{
             const w = ch.words[j];
             const el = wordEls[j];
-            const isAct = tMs >= w.start_ms && tMs < w.end_ms;
-            if (isAct) {{
-              const wP = clamp01((tMs - w.start_ms) / 90);
-              const boost = w.is_power ? 0.11 : 0.08;
+            const boost = w.is_power ? 0.10 : 0.065;
+            if (j === actIdx) {{
+              const wP = clamp01((tMs - w.start_ms) / 85);
               const wScale = 1.0 + boost * easeOutBack(wP);
-              const liftPx = (-3.0 * easeOutCubic(wP)).toFixed(1);
-              const tilt = w.is_power ? " rotate(-1.2deg)" : "";
+              const liftPx = (-2.5 * easeOutCubic(wP)).toFixed(1);
+              const tilt = w.is_power ? " rotate(-1.0deg)" : "";
               el.className = w.is_power ? "cap-word power-active" : "cap-word active";
               el.style.transform =
                 "translateY(" + liftPx + "px) scale(" + wScale.toFixed(4) + ")" + tilt;
               el.style.opacity = "1";
             }} else if (tMs >= w.end_ms) {{
+              const settleP = easeOutCubic(clamp01((tMs - w.end_ms) / 110));
+              const rem = 1.0 - settleP;
+              const sScale = 1.0 + boost * rem;
+              const sLift = (-2.5 * rem).toFixed(1);
               el.className = w.is_power ? "cap-word power" : "cap-word";
-              el.style.transform = "scale(1)";
-              el.style.opacity = "0.98";
+              el.style.transform =
+                rem > 0.005
+                  ? "translateY(" + sLift + "px) scale(" + sScale.toFixed(4) + ")"
+                  : "scale(1)";
+              el.style.opacity = "1";
             }} else {{
               el.className = "cap-word";
               el.style.transform = "scale(1)";
-              el.style.opacity = "0.94";
+              el.style.opacity = "0.80";
             }}
           }}
         }} else {{
           capWrap.style.opacity = "0";
+          activePill.style.opacity = "0";
           captionScrim.style.opacity = "0";
         }}
 
