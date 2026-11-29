@@ -385,7 +385,7 @@ def test_v20_client_review_html_renders_research_signal_badges(tmp_path: Path) -
 
 
 def test_v20_seam_click_detector_ignores_smooth_loud_speech_burst() -> None:
-    """D-399 Pass 2: Dirac impulse isolation prevents false positives on 4 kHz speech oscillations."""
+    """D-399 Pass 2: Dirac impulse isolation ignores smooth 4 kHz speech oscillations."""
     sr = 48_000
     n = sr  # 1.0 s
     t = np.arange(n, dtype=np.float64) / sr

@@ -2115,8 +2115,8 @@ def measure_audio_seam_clicks_db(
         peak_pos = s_lo + rel_peak
         seam_peak = float(local_diffs[peak_pos])
 
-        # Dirac impulse isolation: true digital step clicks spike sharply over their immediate
-        # +-3..16 sample neighbors (>= 6x), whereas smooth loud speech/plosives oscillate (~1.5-2.5x).
+        # Dirac impulse isolation: true step clicks spike >=6x over +-3..16 immediate neighbors,
+        # whereas smooth loud speech/plosives oscillate (~1.5-2.5x).
         nbr_parts = []
         if peak_pos - 3 > 0:
             nbr_parts.append(local_diffs[max(0, peak_pos - 16) : peak_pos - 2])
