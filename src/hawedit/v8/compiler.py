@@ -2988,6 +2988,8 @@ def compile_v8_clip(
                     current_hook_ckb=semantic_hook_title_ckb or "",
                     model_id=active_cfg.director_model,
                     base_url=active_cfg.omni_url,
+                    include_cards=active_cfg.show_cards,
+                    include_visual_cues=active_cfg.enable_broll,
                 )
             except EditorialPolishError as exc:
                 raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
