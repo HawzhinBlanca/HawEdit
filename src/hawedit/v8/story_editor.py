@@ -39,10 +39,13 @@ from hawedit.http_transport import open_without_redirects
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import (
+    CKB_BARE_VERB_PREFIXES,
     CKB_CLIMAX_MARKERS,
     CKB_META_PODCAST_MARKERS,
     CKB_PREPOSITION_INTROS,
     CKB_STAT_MARKERS,
+    CKB_SUBJECT_SKIP_FILLERS,
+    CKB_TRAILING_DISCOURSE_RESTARTS,
     CKB_WEAK_START_WORDS,
 )
 from hawedit.v8.director import (
@@ -159,6 +162,7 @@ class TranscriptBlock:
     excitement_score: float = 0.0
     has_question: bool = False
     has_contrast: bool = False
+    visual_motion_score: float = 0.0
 
     @property
     def duration_ms(self) -> int:
@@ -238,6 +242,7 @@ class MultiCutStoryRecipe:
     rationale_ckb: str
     viral_score: float
     cold_open_span: WordSpan | None = None
+    retention_rubric: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.story_id, str) or not self.story_id.strip():
@@ -265,6 +270,8 @@ class MultiCutStoryRecipe:
         }
         if self.cold_open_span is not None:
             out["cold_open_span"] = self.cold_open_span.to_dict()
+        if self.retention_rubric:
+            out["retention_rubric"] = {k: round(float(v), 4) for k, v in self.retention_rubric}
         return out
 
 
@@ -1348,6 +1355,7 @@ def format_episode_transcript_dom(
     words: Sequence[Word],
     *,
     audio_wav: Path | None = None,
+    visual_motion_by_block: Sequence[float] | None = None,
 ) -> tuple[str, tuple[TranscriptBlock, ...]]:
     """Pack an episode transcript into an acoustic-prosody Transcript-as-DOM list (D-396/D-398)."""
     if not words:
@@ -1436,6 +1444,12 @@ def format_episode_transcript_dom(
         hi = bid in high_energy
         bursts = burst_counts[bid]
         excite = excitement_scores[bid]
+        raw_motion = (
+            float(visual_motion_by_block[bid])
+            if visual_motion_by_block is not None and bid < len(visual_motion_by_block)
+            else 0.0
+        )
+        motion = max(0.0, min(1.0, raw_motion)) if math.isfinite(raw_motion) else 0.0
         blocks.append(
             TranscriptBlock(
                 block_id=bid,
@@ -1452,6 +1466,7 @@ def format_episode_transcript_dom(
                 excitement_score=excite,
                 has_question=has_question,
                 has_contrast=has_contrast,
+                visual_motion_score=motion,
             )
         )
         m0, s0 = divmod(s_ms // 1000, 60)
@@ -1465,6 +1480,8 @@ def format_episode_transcript_dom(
             tags += " [FAST]"
         if pause_before >= 650:
             tags += " [RESET]"
+        if motion >= 0.70:
+            tags += " [GESTURE:HIGH]"
         if has_question:
             tags += " [QUESTION]"
         if has_contrast:
@@ -1591,6 +1608,8 @@ def _cure_local_story_boundaries_word_level(
 
     # Validate or cure cold_open from surgeon output.
     co_span = recipe.cold_open_span
+    if co_span is not None and _cold_open_has_broken_subject(words, co_span.start_word_idx):
+        co_span = None
     co_s = payload.get("cold_open_start_idx")
     co_e = payload.get("cold_open_end_idx")
     if (
@@ -1613,6 +1632,7 @@ def _cure_local_story_boundaries_word_level(
             1_500 <= co_dur <= 4_000
             and (co_e - co_s + 1) >= 4
             and not co_has_meta
+            and not _cold_open_has_broken_subject(words, co_s)
             and (
                 _is_kurdish_clause_closer(words[co_e].w)
                 or _closes_with_copula_complement(words, co_e, co_s)
@@ -1655,13 +1675,14 @@ def _cure_local_story_boundaries_word_level(
         if cured_stats
         else tuple(vc for vc in recipe.visual_cues if story_lo <= vc.anchor_word_idx <= story_hi)
     )
-    return replace(
+    cured = replace(
         recipe,
         hook_title_ckb=final_hook,
         keep_spans=snapped_spans,
         visual_cues=final_cues,
         cold_open_span=co_span,
     )
+    return _trim_trailing_dangling_clause(words, cured, min_duration_ms=min_duration_ms)
 
 
 def _rerank_multicut_finalists(
@@ -1760,15 +1781,20 @@ def plan_local_block_multicut_stories(
     min_duration_ms: int = 28_000,
     max_duration_ms: int = 60_000,
     audio_wav: Path | None = None,
+    visual_motion_by_block: Sequence[float] | None = None,
     model_id: str | None = None,
     base_url: str | None = None,
     transport: Transport | None = None,
     reasoning_effort: str = "none",
 ) -> tuple[MultiCutStoryRecipe, ...]:
-    """Plan multi-cut stories locally over acoustic-prosody DOM blocks (D-396/D-398)."""
+    """Plan multi-cut stories locally over acoustic-prosody DOM blocks (D-396/D-398/D-399)."""
     if not words:
         raise StoryEditorError("Cannot plan block multi-cut stories from an empty transcript")
-    dom_text, blocks = format_episode_transcript_dom(words, audio_wav=audio_wav)
+    dom_text, blocks = format_episode_transcript_dom(
+        words,
+        audio_wav=audio_wav,
+        visual_motion_by_block=visual_motion_by_block,
+    )
     if not blocks:
         raise StoryEditorError("Transcript produced zero DOM blocks")
 
@@ -1800,6 +1826,7 @@ def plan_local_block_multicut_stories(
             w_hi = sum(1 for b in w_blks if b.high_energy)
             w_burst = sum(1 for b in w_blks if b.burst_count >= 2)
             w_excite = sum(b.excitement_score for b in w_blks)
+            w_motion = sum(b.visual_motion_score for b in w_blks)
             w_question = sum(1 for b in w_blks if b.has_question)
             w_contrast = sum(1 for b in w_blks if b.has_contrast)
             w_meta = sum(
@@ -1816,6 +1843,7 @@ def plan_local_block_multicut_stories(
             intro_pen = 1.5 if pos == 0 else 0.0
             w_score = (
                 1.8 * w_excite
+                + 0.8 * w_motion
                 + 1.6 * w_burst
                 + 1.1 * w_hi
                 + 2.5 * ex_std
@@ -1895,27 +1923,6 @@ def plan_local_block_multicut_stories(
         clean_ids = sorted({int(b) for b in raw_ids if type(b) is int and 0 <= b < n_blocks})
         if not clean_ids:
             continue
-        # Coherence Bridge Guard: never drop a single connecting block (gap == 1) that carries
-        # [STAT] (e.g. '80%' between '15–20%' and 'بە پێچەوانەوە') or precedes a contrastive opener.
-        contrastive_openers = (
-            "بە پێچەوانەوە",
-            "بۆیە",
-            "لەبەر ئەوە",
-            "ئەمەش",
-            "ئەوەش",
-            "هەروەها",
-            "کەواتە",
-        )
-        bridged_ids: list[int] = [clean_ids[0]]
-        for bid in clean_ids[1:]:
-            prev_bid = bridged_ids[-1]
-            if bid - prev_bid == 2:
-                mid = prev_bid + 1
-                next_txt = blocks[bid].text.strip()
-                if blocks[mid].has_stat or next_txt.startswith(contrastive_openers):
-                    bridged_ids.append(mid)
-            bridged_ids.append(bid)
-        clean_ids = bridged_ids
 
         # Merge contiguous block IDs into non-contiguous WordSpan beats.
         def _blocks_to_keeps(b_ids: list[int]) -> tuple[list[list[int]], list[WordSpan]]:
@@ -1946,6 +1953,43 @@ def plan_local_block_multicut_stories(
                     )
                 )
             return b_runs, b_keeps
+
+        # Coherence Bridge Guard (D-398/D-399): bridge 1-block stat/contrast gaps and 2-block
+        # quantitative stat gaps (when meta-free and within 1.08x max_duration_ms).
+        contrastive_openers = (
+            "بە پێچەوانەوە",
+            "بۆیە",
+            "لەبەر ئەوە",
+            "ئەمەش",
+            "ئەوەش",
+            "هەروەها",
+            "کەواتە",
+        )
+        bridged_ids: list[int] = [clean_ids[0]]
+        for idx_c, bid in enumerate(clean_ids[1:], start=1):
+            prev_bid = bridged_ids[-1]
+            if bid - prev_bid == 2:
+                mid = prev_bid + 1
+                next_txt = blocks[bid].text.strip()
+                if blocks[mid].has_stat or next_txt.startswith(contrastive_openers):
+                    bridged_ids.append(mid)
+            elif bid - prev_bid == 3:
+                mids = (prev_bid + 1, prev_bid + 2)
+                has_mid_stat = any(blocks[m].has_stat for m in mids)
+                has_mid_meta = any(
+                    t.strip(_HOOK_EDGE) in _DOM_META_MARKERS
+                    for m in mids
+                    for t in blocks[m].text.split()
+                )
+                if has_mid_stat and not has_mid_meta:
+                    cand_ids = [*bridged_ids, *mids, *clean_ids[idx_c:]]
+                    _, cand_keeps = _blocks_to_keeps(cand_ids)
+                    if _estimate_kept_duration_ms(words, cand_keeps, ()) <= int(
+                        max_duration_ms * 1.08
+                    ):
+                        bridged_ids.extend(mids)
+            bridged_ids.append(bid)
+        clean_ids = bridged_ids
 
         # Anti-starvation guard (D-398): if raw block duration sits too close to min_duration_ms
         # (< 1.05x), internal filler/silence tightening risks compacting the #1 story below the
@@ -2033,6 +2077,7 @@ def plan_local_block_multicut_stories(
                 and (ce - cs + 1) >= 4
                 and co_clean_end
                 and not co_has_meta
+                and not _cold_open_has_broken_subject(words, cs)
                 and _ends_on_unclosed_conditional(words, cs, ce) is None
             ):
                 co_span = WordSpan(cs, ce, "cold_open")
@@ -2063,6 +2108,7 @@ def plan_local_block_multicut_stories(
             if any(t.strip(_HOOK_EDGE) in _DOM_META_MARKERS for t in b.text.split())
         )
         mean_excite = sum(b.excitement_score for b in sel_blks) / max(1, len(sel_blks))
+        mean_motion = sum(b.visual_motion_score for b in sel_blks) / max(1, len(sel_blks))
         peak_bursts = max((b.burst_count for b in sel_blks), default=0)
         burst_bonus = min(0.08, peak_bursts * 0.03)
         excite_vals = [b.excitement_score for b in sel_blks]
@@ -2071,6 +2117,7 @@ def plan_local_block_multicut_stories(
         else:
             ex_var = 0.0
         acoustic_bonus = 0.14 * mean_excite + burst_bonus + min(0.06, ex_var * 0.25)
+        motion_bonus = 0.06 * mean_motion
 
         first_blk = sel_blks[0]
         first_toks = [t.strip(_HOOK_EDGE) for t in first_blk.text.split() if t.strip(_HOOK_EDGE)]
@@ -2089,14 +2136,18 @@ def plan_local_block_multicut_stories(
             else ""
         )
         closer_adj = 0.0
+        closure_clean = 0.50
         if "؟" in last_word_raw or "?" in last_word_raw:
             closer_adj -= 0.09
+            closure_clean = 0.25
         elif next_after_tok in _CONTINUATION_AFTER_CLIP:
             closer_adj -= 0.14
+            closure_clean = 0.15
         elif _is_kurdish_clause_closer(last_word_raw) or _closes_with_copula_complement(
             words, last_blk.end_word_idx, last_blk.start_word_idx
         ):
             closer_adj += 0.05
+            closure_clean = 1.0
 
         target_ms = min(max_duration_ms, max(min_duration_ms, 42_000))
         dur_bonus = 0.05 * max(0.0, 1.0 - abs(est_dur - target_ms) / 20_000.0)
@@ -2106,6 +2157,7 @@ def plan_local_block_multicut_stories(
                 0.05,
                 0.62 * score
                 + acoustic_bonus
+                + motion_bonus
                 + opener_adj
                 + closer_adj
                 + min(0.08, stat_blks * 0.04)
@@ -2114,6 +2166,42 @@ def plan_local_block_multicut_stories(
                 + (0.05 if len(runs) >= 2 else 0.0)
                 - meta_blks * 0.20,
             ),
+        )
+        hook_clarity = max(
+            0.0,
+            min(
+                1.0,
+                0.60
+                + (0.15 if first_blk.pause_before_ms >= 650 else 0.0)
+                + (0.15 if (first_blk.has_question or first_blk.has_contrast) else 0.0)
+                + (0.10 if co_span is not None else 0.0)
+                - (0.45 if first_tok in _DOM_WEAK_OPENERS else 0.0),
+            ),
+        )
+        acoustic_arc = max(
+            0.0,
+            min(
+                1.0,
+                0.55 * mean_excite
+                + min(0.25, peak_bursts * 0.08)
+                + min(0.20, ex_var * 0.80)
+                + 0.15 * mean_motion,
+            ),
+        )
+        meta_free = max(0.0, 1.0 - (meta_blks / max(1, len(sel_blks))))
+        rubric_composite = max(
+            0.0,
+            min(
+                1.0,
+                0.30 * hook_clarity + 0.25 * acoustic_arc + 0.25 * closure_clean + 0.20 * meta_free,
+            ),
+        )
+        retention_rubric: tuple[tuple[str, float], ...] = (
+            ("hook_clarity", round(hook_clarity, 4)),
+            ("acoustic_arc", round(acoustic_arc, 4)),
+            ("closure_clean", round(closure_clean, 4)),
+            ("meta_free", round(meta_free, 4)),
+            ("composite", round(rubric_composite, 4)),
         )
 
         stat_cues: list[VisualCue] = []
@@ -2162,6 +2250,7 @@ def plan_local_block_multicut_stories(
                 rationale_ckb=rationale,
                 viral_score=round(ranked_score, 4),
                 cold_open_span=co_span,
+                retention_rubric=retention_rubric,
             )
         )
     if not parsed:
@@ -2188,6 +2277,11 @@ def plan_local_block_multicut_stories(
                 base_url=base_url,
                 transport=transport,
             )
+            for r in winners
+        )
+    else:
+        winners = tuple(
+            _trim_trailing_dangling_clause(words, r, min_duration_ms=min_duration_ms)
             for r in winners
         )
     return winners
@@ -2700,6 +2794,10 @@ def refine_story_pruning(
     if recipe.story_id.startswith("shortlist-"):
         final_hook = recipe.hook_title_ckb
     final_cold_open = recipe.cold_open_span
+    if final_cold_open is not None and _cold_open_has_broken_subject(
+        words, final_cold_open.start_word_idx
+    ):
+        final_cold_open = None
     co_s = payload.get("cold_open_start_word_idx")
     co_e = payload.get("cold_open_end_word_idx")
     if (
@@ -2712,15 +2810,20 @@ def refine_story_pruning(
         and co_s != recipe.keep_spans[0].start_word_idx
     ):
         co_dur = words[co_e].end_ms - words[co_s].start_ms
-        if 1_400 <= co_dur <= 4_500 and (co_e - co_s + 1) >= 3:
+        if (
+            1_400 <= co_dur <= 4_500
+            and (co_e - co_s + 1) >= 3
+            and not _cold_open_has_broken_subject(words, co_s)
+        ):
             final_cold_open = WordSpan(start_word_idx=co_s, end_word_idx=co_e, role="cold_open")
-    return replace(
+    refined = replace(
         recipe,
         hook_title_ckb=final_hook,
         drop_ranges=final_drops,
         visual_cues=final_cues,
         cold_open_span=final_cold_open,
     )
+    return _trim_trailing_dangling_clause(words, refined, min_kept_ms=min_kept_ms)
 
 
 def _render_recipe_texts(
@@ -3042,6 +3145,7 @@ _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | froz
         "گشتی",
         "تەواوی",
         "تریش",
+        *CKB_TRAILING_DISCOURSE_RESTARTS,
     }
 )
 _TRAILING_TURN_OPENERS: Final[frozenset[str]] = frozenset(
@@ -3137,6 +3241,110 @@ def _ends_on_unclosed_conditional(
     return None
 
 
+def _cold_open_has_broken_subject(words: Sequence[Word], cs: int) -> bool:
+    """Reject cold opens starting on a bare Sorani verb whose subject sits immediately before."""
+    if cs <= 0 or cs >= len(words):
+        return False
+    tok = words[cs].w.strip(_HOOK_EDGE)
+    if not tok or not tok.startswith(CKB_BARE_VERB_PREFIXES):
+        return False
+    prev_idx = cs - 1
+    if words[prev_idx].w.strip(_HOOK_EDGE) in CKB_SUBJECT_SKIP_FILLERS:
+        prev_idx -= 1
+        if prev_idx < 0:
+            return False
+    if any(words[k].start_ms - words[k - 1].end_ms >= 900 for k in range(prev_idx + 1, cs + 1)):
+        return False
+    return not (
+        _is_kurdish_clause_closer(words[prev_idx].w)
+        or _closes_with_copula_complement(words, prev_idx, max(0, prev_idx - 2))
+    )
+
+
+def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
+    """Return True when ``words[idx]`` cleanly closes a Sorani clause or copula complement."""
+    if _closes_with_copula_complement(words, idx, span_start):
+        return True
+    tok = words[idx].w.strip(_HOOK_EDGE)
+    if not tok or tok in _DANGLING_ENDING_TAILS:
+        return False
+    return _is_kurdish_clause_closer(words[idx].w)
+
+
+def _trim_trailing_dangling_clause(
+    words: Sequence[Word],
+    recipe: MultiCutStoryRecipe,
+    *,
+    min_duration_ms: int = 0,
+    min_kept_ms: int = 0,
+) -> MultiCutStoryRecipe:
+    """Trim 1..6 unclosed trailing words back to the last Sorani clause closer if above floor."""
+    if not words or not recipe.keep_spans:
+        return recipe
+    dropped: set[int] = set()
+    for dr in recipe.drop_ranges:
+        dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+    last = recipe.keep_spans[-1]
+    n_words = len(words)
+    surviving = [
+        i
+        for i in range(last.start_word_idx, min(last.end_word_idx + 1, n_words))
+        if i not in dropped
+    ]
+    if len(surviving) < 2:
+        return recipe
+    if _is_clean_clause_end(words, surviving[-1], last.start_word_idx):
+        return recipe
+
+    floor_ms = min_kept_ms if min_kept_ms > 0 else max(18_000, int(min_duration_ms * 0.78))
+    max_back = min(6, len(surviving) - 1)
+    for back in range(1, max_back + 1):
+        cand_idx = surviving[-1 - back]
+        cand_tok = words[cand_idx].w.strip(_HOOK_EDGE)
+        if cand_tok in _TRAILING_CATAPHORIC_VERBS:
+            continue
+        if not _is_clean_clause_end(words, cand_idx, last.start_word_idx):
+            continue
+        if _ends_on_unclosed_conditional(words, last.start_word_idx, cand_idx) is not None:
+            continue
+        trimmed_spans = (
+            *recipe.keep_spans[:-1],
+            WordSpan(last.start_word_idx, cand_idx, last.role),
+        )
+        trimmed_drops = tuple(
+            dr
+            for dr in recipe.drop_ranges
+            if any(
+                sp.start_word_idx <= dr.start_word_idx and dr.end_word_idx <= sp.end_word_idx
+                for sp in trimmed_spans
+            )
+        )
+        if _estimate_kept_duration_ms(words, trimmed_spans, trimmed_drops) < floor_ms:
+            break
+        trimmed_cues = tuple(
+            vc
+            for vc in recipe.visual_cues
+            if any(
+                sp.start_word_idx <= vc.anchor_word_idx <= sp.end_word_idx for sp in trimmed_spans
+            )
+        )
+        trimmed_co = recipe.cold_open_span
+        if trimmed_co is not None and not any(
+            sp.start_word_idx <= trimmed_co.start_word_idx
+            and trimmed_co.end_word_idx <= sp.end_word_idx
+            for sp in trimmed_spans
+        ):
+            trimmed_co = None
+        return replace(
+            recipe,
+            keep_spans=trimmed_spans,
+            drop_ranges=trimmed_drops,
+            visual_cues=trimmed_cues,
+            cold_open_span=trimmed_co,
+        )
+    return recipe
+
+
 def synthesize_cold_open_span(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
@@ -3194,6 +3402,8 @@ def synthesize_cold_open_span(
                 or _is_kurdish_clause_closer(words[s_idx - 1].w)
             )
             if not at_clause_start:
+                continue
+            if _cold_open_has_broken_subject(words, s_idx):
                 continue
             # Never open a cold-open teaser on an isolated 1-word stub before a >= 420 ms gap.
             if s_idx + 1 < n_words and (words[s_idx + 1].start_ms - words[s_idx].end_ms) >= 420:

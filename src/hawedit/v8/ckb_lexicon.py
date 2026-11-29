@@ -10,11 +10,14 @@ from __future__ import annotations
 from typing import Final
 
 __all__ = [
+    "CKB_BARE_VERB_PREFIXES",
     "CKB_CLIMAX_MARKERS",
     "CKB_INSIGHT_ANCHORS",
     "CKB_META_PODCAST_MARKERS",
     "CKB_PREPOSITION_INTROS",
     "CKB_STAT_MARKERS",
+    "CKB_SUBJECT_SKIP_FILLERS",
+    "CKB_TRAILING_DISCOURSE_RESTARTS",
     "CKB_WEAK_EDGE_WORDS",
     "CKB_WEAK_START_WORDS",
 ]
@@ -192,3 +195,14 @@ CKB_WEAK_START_WORDS: Final[frozenset[str]] = frozenset(
         *CKB_PREPOSITION_INTROS,
     }
 )
+
+# Bare Sorani verbal/auxiliary prefixes that cannot open a cold-open hook without a subject (D-399).
+CKB_BARE_VERB_PREFIXES: Final[tuple[str, ...]] = ("دە", "ئە", "دابەش", "بەسەر", "نا")
+
+# Discourse fillers ignored when checking whether a cold-open verb was detached from its subject.
+CKB_SUBJECT_SKIP_FILLERS: Final[frozenset[str]] = frozenset(
+    {"یانی", "یانى", "یەعنی", "یەعنى", "ئێ", "ئا", "ئە"}
+)
+
+# Discourse restarts and bound preverbs that never close a complete Sorani clause (D-399).
+CKB_TRAILING_DISCOURSE_RESTARTS: Final[frozenset[str]] = frozenset({"جارێ", "لێ", "پێ", "تێ"})
