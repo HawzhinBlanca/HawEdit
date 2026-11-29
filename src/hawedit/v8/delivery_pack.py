@@ -81,6 +81,11 @@ class ClientDeliveryPack:
     loudness_lufs: float | None = None
     true_peak_dbtp: float | None = None
     social_zip_path: Path | None = None
+    vmaf_score: float | None = None
+    lra_lu: float | None = None
+    max_seam_click_db: float | None = None
+    crop_jitter_px_rms: float | None = None
+    subtitle_p95_cps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,6 +113,11 @@ class ClientDeliveryPack:
             "audio_flat_factor": self.audio_flat_factor,
             "loudness_lufs": self.loudness_lufs,
             "true_peak_dbtp": self.true_peak_dbtp,
+            "vmaf_score": self.vmaf_score,
+            "lra_lu": self.lra_lu,
+            "max_seam_click_db": self.max_seam_click_db,
+            "crop_jitter_px_rms": self.crop_jitter_px_rms,
+            "subtitle_p95_cps": self.subtitle_p95_cps,
         }
 
 
@@ -565,8 +575,10 @@ def write_client_delivery_pack(
         if result.subtitles.ass_path is not None and result.subtitles.ass_path.is_file()
         else None
     )
+    grill = result.grill_report
     measured_lufs = loudness_lufs
     measured_tp = true_peak_dbtp
+    measured_lra = grill.lra_lu if grill is not None else None
     if measured_lufs is None and cover_extractor is None and duration_ms > 0:
         from hawedit.render import RenderError, measure_audio_loudness
 
@@ -582,10 +594,11 @@ def write_client_delivery_pack(
                 measured_lufs = round(stats.input_i, 2)
             if math.isfinite(stats.input_tp):
                 measured_tp = round(stats.input_tp, 2)
+            if measured_lra is None and math.isfinite(stats.input_lra):
+                measured_lra = round(stats.input_lra, 2)
         except (RenderError, OSError):
             pass
 
-    grill = result.grill_report
     pack = ClientDeliveryPack(
         clip_id=result.clip_id,
         mp4_path=result.output_mp4,
@@ -609,6 +622,11 @@ def write_client_delivery_pack(
         audio_flat_factor=grill.audio_flat_factor if grill is not None else 0.0,
         loudness_lufs=measured_lufs,
         true_peak_dbtp=measured_tp,
+        vmaf_score=grill.vmaf_score if grill is not None else None,
+        lra_lu=measured_lra,
+        max_seam_click_db=grill.max_seam_click_db if grill is not None else None,
+        crop_jitter_px_rms=grill.crop_jitter_px_rms if grill is not None else None,
+        subtitle_p95_cps=grill.subtitle_p95_cps if grill is not None else None,
     )
     verify_client_pack_complete(pack)
     post_parts: list[str] = []
@@ -847,6 +865,37 @@ def write_client_review_html(
             else ""
         )
 
+        research_pills: list[str] = []
+        if pack.vmaf_score is not None:
+            research_pills.append(
+                f'<span class="metric-pill">VMAF <strong>{pack.vmaf_score:.1f}</strong></span>'
+            )
+        if pack.lra_lu is not None:
+            research_pills.append(
+                f'<span class="metric-pill">LRA <strong>{pack.lra_lu:.1f} LU</strong></span>'
+            )
+        if pack.max_seam_click_db is not None:
+            research_pills.append(
+                f'<span class="metric-pill">Seam Click '
+                f"<strong>{pack.max_seam_click_db:.1f} dB</strong></span>"
+            )
+        if pack.crop_jitter_px_rms is not None:
+            research_pills.append(
+                f'<span class="metric-pill">Jitter '
+                f"<strong>{pack.crop_jitter_px_rms:.2f} px</strong></span>"
+            )
+        if pack.subtitle_p95_cps is not None:
+            research_pills.append(
+                f'<span class="metric-pill">Sub P95 '
+                f"<strong>{pack.subtitle_p95_cps:.1f} CPS</strong></span>"
+            )
+        research_pills_html = (
+            f'<div class="research-pills" aria-label="Signal Forensics">'
+            f"{''.join(research_pills)}</div>"
+            if research_pills
+            else ""
+        )
+
         copy_post_txt = html.escape(
             f"{pack.hook_title_ckb or pack.clip_id}\n\n#Kurdish #Kurdistan #پۆدکاست #کوردی",
             quote=True,
@@ -897,6 +946,7 @@ def write_client_review_html(
             <span class="v">{pack.face_share * 100.0:.0f}%</span>
           </div>
         </div>
+        {research_pills_html}
         <div class="grill-note">{summary_esc}</div>
         {cue_strip_html}
         <div class="dl-row">{"".join(links)}</div>
@@ -1074,6 +1124,16 @@ def write_client_review_html(
       display: block; font-size: 0.9rem; font-weight: 700; color: var(--text); margin-top: 2px;
     }}
     .grill-note {{ font-size: 0.78rem; color: var(--muted); }}
+    .research-pills {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+    .metric-pill {{
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      color: var(--muted);
+    }}
+    .metric-pill strong {{ color: var(--text); }}
     .cue-strip {{ display: flex; flex-wrap: wrap; gap: 6px; }}
     .cue-btn {{
       background: var(--surface-2);

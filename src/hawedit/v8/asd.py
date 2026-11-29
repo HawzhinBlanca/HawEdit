@@ -67,6 +67,7 @@ __all__ = [
     "detect_exact_shot_cuts_ms",
     "locked_crops_to_focus_points",
     "locked_crops_to_render_inputs",
+    "measure_crop_stability",
     "score_active_speakers",
     "snap_locked_crops_to_cuts",
 ]
@@ -1079,3 +1080,47 @@ def locked_crops_to_render_inputs(
         for crop in crops
     )
     return focus_pts, per_shot_boxes
+
+
+def measure_crop_stability(
+    locked_crops: Sequence[LockedCropLike],
+    *,
+    source_height: int = 1080,
+    shot_cuts_ms: Sequence[int] = (),
+) -> tuple[float, float | None]:
+    """Measure intra-shot crop RMS jitter (px) and duration-weighted eye-line ratio (D-399)."""
+    src_h = _req_int(source_height, "source_height", min_val=1)
+    if not locked_crops:
+        return 0.0, None
+
+    cuts = tuple(_req_int(c, "shot_cuts_ms element") for c in shot_cuts_ms)
+    ordered = sorted(locked_crops, key=lambda c: (c.start_ms, c.end_ms))
+
+    sq_jumps: list[float] = []
+    for prev, curr in pairwise(ordered):
+        # Measure drift only across contiguous intervals inside the same static shot/speaker hold.
+        if prev.active_track_id != curr.active_track_id:
+            continue
+        if abs(curr.start_ms - prev.end_ms) > 80:
+            continue
+        if any(abs(cut - prev.end_ms) <= 80 for cut in cuts):
+            continue
+        dx = float(curr.focus_x_px - prev.focus_x_px)
+        dy = float(curr.face_center_y_px - prev.face_center_y_px)
+        sq_jumps.append(dx * dx + dy * dy)
+
+    jitter_rms = round(math.sqrt(sum(sq_jumps) / len(sq_jumps)), 3) if sq_jumps else 0.0
+
+    weighted_eye = 0.0
+    total_face_ms = 0
+    for crop in ordered:
+        dur_ms = max(0, crop.end_ms - crop.start_ms)
+        if crop.face_height_px > 0 and dur_ms > 0:
+            # Eye line sits ~12% of face height above box center.
+            eye_y = crop.face_center_y_px - 0.12 * crop.face_height_px
+            ratio = max(0.0, min(1.0, eye_y / float(src_h)))
+            weighted_eye += ratio * dur_ms
+            total_face_ms += dur_ms
+
+    eye_line_y_ratio = round(weighted_eye / total_face_ms, 4) if total_face_ms > 0 else None
+    return jitter_rms, eye_line_y_ratio

@@ -18,6 +18,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, TypeVar
 
+from hawedit import measure as _measure
 from hawedit.assembly import AssemblySpan, plan_viral_story_cut
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.boundary import Boundary
@@ -53,6 +54,7 @@ from hawedit.v8.asd import (
     detect_exact_assembled_cuts_ms,
     detect_exact_shot_cuts_ms,
     locked_crops_to_render_inputs,
+    measure_crop_stability,
     score_active_speakers,
     snap_locked_crops_to_cuts,
 )
@@ -130,6 +132,9 @@ __all__ = [
     "compile_v8_clip",
     "grill_rendered_v8_video",
     "load_transcript_words",
+    "measure_audio_seam_clicks_db",
+    "measure_clip_vmaf",
+    "measure_subtitle_cps",
     "parse_sentence_indices",
     "rebase_words_to_clip",
     "select_clip_span_from_sentences",
@@ -164,6 +169,17 @@ _FLAT_FACTOR_RE: Final[re.Pattern[str]] = re.compile(
 _PEAK_LEVEL_DB_RE: Final[re.Pattern[str]] = re.compile(
     r"Peak level dB:\s*(-?[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE
 )
+_LOUDNORM_LRA_RE: Final[re.Pattern[str]] = re.compile(
+    r'"input_lra"\s*:\s*"?(-?[0-9]+(?:\.[0-9]+)?)"?'
+)
+_SRT_TIMECODE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+_SUB_MARKUP_RE: Final[re.Pattern[str]] = re.compile(
+    r"\{[^}]*\}|<[^>]*>|[\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
+_SEAM_CLICK_MIN_DB: Final[float] = 18.0
+_SEAM_CLICK_MIN_JUMP: Final[float] = 0.18 * 32767.0
 _ARABIC_KURDISH_RE: Final[re.Pattern[str]] = re.compile(
     r"[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]"
 )
@@ -336,7 +352,7 @@ class V8CompileConfig:
 
 @dataclass(frozen=True, slots=True)
 class VideoGrillReport:
-    """Forensic post-render video & audio grill report (D-387)."""
+    """Forensic post-render video & audio grill report (D-387, D-399)."""
 
     mp4_path: Path
     duration_ms: int
@@ -349,6 +365,14 @@ class VideoGrillReport:
     audio_flat_factor: float
     passed: bool
     defects: tuple[str, ...]
+    max_seam_click_db: float | None = None
+    seam_click_defects: tuple[str, ...] = ()
+    lra_lu: float | None = None
+    crop_jitter_px_rms: float | None = None
+    eye_line_y_ratio: float | None = None
+    subtitle_p95_cps: float | None = None
+    subtitle_max_cps: float | None = None
+    vmaf_score: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -363,6 +387,14 @@ class VideoGrillReport:
             "audio_flat_factor": self.audio_flat_factor,
             "passed": self.passed,
             "defects": list(self.defects),
+            "max_seam_click_db": self.max_seam_click_db,
+            "seam_click_defects": list(self.seam_click_defects),
+            "lra_lu": self.lra_lu,
+            "crop_jitter_px_rms": self.crop_jitter_px_rms,
+            "eye_line_y_ratio": self.eye_line_y_ratio,
+            "subtitle_p95_cps": self.subtitle_p95_cps,
+            "subtitle_max_cps": self.subtitle_max_cps,
+            "vmaf_score": self.vmaf_score,
         }
 
 
@@ -2046,6 +2078,125 @@ def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> 
     return tuple(out)
 
 
+def measure_audio_seam_clicks_db(
+    pcm_samples: Sequence[int | float] | Any,
+    sample_rate: int,
+    cut_times_ms: Sequence[int],
+) -> tuple[float | None, tuple[str, ...]]:
+    """Detect un-faded digital step clicks/pops within +-25 ms of edit seams (D-399)."""
+    import numpy as np
+
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be positive, got {sample_rate}")
+    samples = np.asarray(pcm_samples, dtype=np.float64).ravel()
+    n = int(samples.size)
+    if n < 2 or not cut_times_ms:
+        return None, ()
+
+    seam_half = max(1, int(round(0.025 * sample_rate)))
+    base_half = max(seam_half + 1, int(round(0.250 * sample_rate)))
+    max_click_db: float | None = None
+    defects: list[str] = []
+
+    for cut_ms in cut_times_ms:
+        cut_idx = int(round((float(cut_ms) / 1000.0) * sample_rate))
+        if cut_idx <= 0 or cut_idx >= n:
+            continue
+        b_lo = max(0, cut_idx - base_half)
+        b_hi = min(n, cut_idx + base_half + 1)
+        if b_hi - b_lo < 2:
+            continue
+        local_diffs = np.abs(np.diff(samples[b_lo:b_hi]))
+        s_lo = max(0, (cut_idx - seam_half) - b_lo)
+        s_hi = min(int(local_diffs.size), (cut_idx + seam_half) - b_lo + 1)
+        if s_hi <= s_lo:
+            continue
+        seam_peak = float(np.max(local_diffs[s_lo:s_hi]))
+
+        outer_parts = []
+        if s_lo > 0:
+            outer_parts.append(local_diffs[:s_lo])
+        if s_hi < int(local_diffs.size):
+            outer_parts.append(local_diffs[s_hi:])
+        base_diffs = np.concatenate(outer_parts) if outer_parts else local_diffs
+        # 1 LSB floor prevents division by zero across silent/DC baselines.
+        baseline = max(float(np.median(base_diffs)), 1.0)
+        click_db = max(0.0, 20.0 * math.log10(seam_peak / baseline)) if seam_peak > 0.0 else 0.0
+        if max_click_db is None or click_db > max_click_db:
+            max_click_db = click_db
+        if click_db > _SEAM_CLICK_MIN_DB and seam_peak > _SEAM_CLICK_MIN_JUMP:
+            defects.append(
+                f"seam_click: cut at {cut_ms / 1000.0:.3f}s spiked +{click_db:.1f} dB "
+                f"(jump={int(round(seam_peak))}/32767)"
+            )
+
+    return (round(max_click_db, 2) if max_click_db is not None else None), tuple(defects)
+
+
+def measure_subtitle_cps(
+    *,
+    subtitle_chunks: Sequence[Any] = (),
+    srt_path: Path | None = None,
+) -> tuple[float | None, float | None]:
+    """Compute ``(p95_cps, max_cps)`` from subtitle chunks or an SRT file (D-399)."""
+    cps_values: list[float] = []
+    if subtitle_chunks:
+        for chunk in subtitle_chunks:
+            start_ms = int(getattr(chunk, "start_ms", 0))
+            end_ms = int(getattr(chunk, "end_ms", 0))
+            raw_text = str(getattr(chunk, "text", ""))
+            if not raw_text and hasattr(chunk, "words"):
+                raw_text = " ".join(
+                    str(getattr(w, "text", getattr(w, "w", ""))) for w in chunk.words
+                )
+            clean = " ".join(_SUB_MARKUP_RE.sub("", raw_text).split())
+            dur_s = (end_ms - start_ms) / 1000.0
+            if dur_s > 0.0 and clean:
+                cps_values.append(len(clean) / dur_s)
+    elif srt_path is not None and srt_path.is_file():
+        raw_srt = srt_path.read_text(encoding="utf-8", errors="replace")
+        for block in re.split(r"\r?\n\r?\n+", raw_srt.strip()):
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            tc_idx = next(
+                (i for i, ln in enumerate(lines) if _SRT_TIMECODE_RE.search(ln) is not None),
+                None,
+            )
+            if tc_idx is None:
+                continue
+            m = _SRT_TIMECODE_RE.search(lines[tc_idx])
+            if m is None:
+                continue
+            h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(g) for g in m.groups())
+            start_ms = ((h1 * 60 + m1) * 60 + s1) * 1000 + ms1
+            end_ms = ((h2 * 60 + m2) * 60 + s2) * 1000 + ms2
+            clean = " ".join(_SUB_MARKUP_RE.sub("", " ".join(lines[tc_idx + 1 :])).split())
+            dur_s = (end_ms - start_ms) / 1000.0
+            if dur_s > 0.0 and clean:
+                cps_values.append(len(clean) / dur_s)
+
+    if not cps_values:
+        return None, None
+    vals = sorted(cps_values)
+    pos = 0.95 * (len(vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(vals) - 1, lo + 1)
+    p95 = vals[lo] + (pos - lo) * (vals[hi] - vals[lo])
+    return round(p95, 2), round(vals[-1], 2)
+
+
+def measure_clip_vmaf(
+    rendered_mp4: Path,
+    reference_mp4: Path,
+    ffmpeg: Path | None = None,
+) -> float | None:
+    """Measure optional VMAF score via ``hawedit.measure.probe_vmaf`` (D-399)."""
+    binary = _resolve_ffmpeg(ffmpeg)
+    result = _measure.probe_vmaf(rendered_mp4, reference_mp4, binary)
+    if result is None or not math.isfinite(result.vmaf_score):
+        return None
+    return round(float(result.vmaf_score), 2)
+
+
 def grill_rendered_v8_video(
     mp4_path: Path,
     *,
@@ -2053,16 +2204,24 @@ def grill_rendered_v8_video(
     max_silence_s: float = 0.48,
     double_cut_window_s: float = 0.20,
     ffmpeg: Path | None = None,
+    cut_times_ms: Sequence[int] = (),
+    locked_crops: Sequence[LockedCropWindow] = (),
+    source_height: int = 1080,
+    subtitle_srt_path: Path | None = None,
+    subtitle_chunks: Sequence[Any] = (),
+    reference_mp4: Path | None = None,
 ) -> VideoGrillReport:
     """Forensically grill a rendered V8 MP4 for double-cuts, trailing cuts, silences & clipping.
 
-    Checks (D-387):
+    Checks (D-387, D-399):
     - (a) ``double_cuts``: consecutive visual cuts (``MAD > 18.0``) ``<= double_cut_window_s``
       apart — MUST be ``0``.
     - (b) ``trailing_cuts``: any visual cut in the final ``0.80 s`` — MUST be ``0``.
     - (c) ``long_silences``: audio silences ``>= max_silence_s`` at ``-35 dB`` — MUST be ``0``.
     - (d) ``audio_flat_factor``: ``astats`` ``Flat factor`` — MUST be ``0.0`` (zero clipping).
     - (e) ``expected_duration_ms`` sanity check when supplied.
+    - (f) Signal forensics: ``lra_lu`` (from same-pass ``loudnorm``), edit-seam audio clicks,
+      camera crop jitter & eye-line telemetry, subtitle P95/max CPS, and optional VMAF.
     """
     import numpy as np
 
@@ -2126,7 +2285,7 @@ def grill_rendered_v8_video(
         t for t in cut_times_s if (duration_s - t) <= _GRILL_TRAILING_WINDOW_S + 1e-6
     )
 
-    # 2. Audio forensic scan: silencedetect (-35 dB, >= max_silence_s) + astats Flat factor.
+    # 2. Audio forensic scan: silencedetect + astats + loudnorm LRA in a single FFmpeg pass.
     a_proc = subprocess.run(
         [
             str(binary),
@@ -2135,7 +2294,9 @@ def grill_rendered_v8_video(
             str(mp4_path),
             "-vn",
             "-af",
-            f"silencedetect=noise=-35dB:d={max_silence_s:.3f},aformat=sample_fmts=s16,astats=reset=0",
+            f"silencedetect=noise=-35dB:d={max_silence_s:.3f},"
+            "aformat=sample_fmts=s16,astats=reset=0,"
+            "loudnorm=I=-14:TP=-1:LRA=11:print_format=json",
             "-f",
             "null",
             "-",
@@ -2154,6 +2315,7 @@ def grill_rendered_v8_video(
     open_start: float | None = None
     flat_factors: list[float] = []
     peak_levels_db: list[float] = []
+    lra_lu: float | None = None
     for line in a_proc.stderr.splitlines():
         if (m_start := _SILENCE_START_RE.search(line)) is not None:
             open_start = float(m_start.group(1))
@@ -2169,6 +2331,10 @@ def grill_rendered_v8_video(
                 flat_factors.append(float(raw_ff))
         if (m_peak := _PEAK_LEVEL_DB_RE.search(line)) is not None:
             peak_levels_db.append(float(m_peak.group(1)))
+    if (m_lra := _LOUDNORM_LRA_RE.search(a_proc.stderr)) is not None:
+        val_lra = float(m_lra.group(1))
+        if math.isfinite(val_lra):
+            lra_lu = round(val_lra, 2)
     if open_start is not None and (duration_s - open_start) >= max_silence_s - 1e-3:
         long_silences.append((round(open_start, 3), round(duration_s, 3)))
 
@@ -2177,6 +2343,61 @@ def grill_rendered_v8_video(
     # Sub-full-scale quantization plateaus (e.g. -5.9 dBFS) are not digital clipping; only flag
     # Flat factor > 0 when Peak level dB is absent (synthetic stderr) or within 0.5 dB of 0 dBFS.
     has_true_clipping = audio_flat_factor > 0.0 and (max_peak_db is None or max_peak_db >= -0.5)
+
+    # 3. Edit-seam audio click forensics when semantic cut times are supplied.
+    max_seam_click_db: float | None = None
+    seam_click_defects: tuple[str, ...] = ()
+    if cut_times_ms:
+        pcm_proc = subprocess.run(
+            [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(mp4_path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "s16le",
+                "-",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=max(60.0, duration_s * 2.0),
+        )
+        if pcm_proc.returncode != 0:
+            err = pcm_proc.stderr.decode("utf-8", errors="replace").strip()[:400]
+            raise V8CompileError(f"Audio seam PCM decode failed on {mp4_path}: {err}")
+        pcm_bytes = pcm_proc.stdout[: (len(pcm_proc.stdout) // 2) * 2]
+        if pcm_bytes:
+            pcm = np.frombuffer(pcm_bytes, dtype="<i2")
+            max_seam_click_db, seam_click_defects = measure_audio_seam_clicks_db(
+                pcm, 48_000, cut_times_ms
+            )
+
+    # 4. Reframing stability, subtitle CPS, and optional VMAF telemetry.
+    crop_jitter_px_rms: float | None = None
+    eye_line_y_ratio: float | None = None
+    if locked_crops:
+        crop_jitter_px_rms, eye_line_y_ratio = measure_crop_stability(
+            locked_crops, source_height=source_height, shot_cuts_ms=cut_times_ms
+        )
+
+    eff_srt = subtitle_srt_path
+    if eff_srt is None and not subtitle_chunks:
+        sibling_srt = mp4_path.with_suffix(".srt")
+        if sibling_srt.is_file():
+            eff_srt = sibling_srt
+    subtitle_p95_cps, subtitle_max_cps = measure_subtitle_cps(
+        subtitle_chunks=subtitle_chunks, srt_path=eff_srt
+    )
+    vmaf_score = (
+        measure_clip_vmaf(mp4_path, reference_mp4, binary) if reference_mp4 is not None else None
+    )
 
     defects: list[str] = []
     if double_cuts:
@@ -2199,6 +2420,8 @@ def grill_rendered_v8_video(
         )
     if has_true_clipping:
         defects.append(f"audio_clipping: Flat factor {audio_flat_factor:.6f} > 0.0")
+    if seam_click_defects:
+        defects.extend(seam_click_defects)
     if expected_duration_ms is not None:
         tol_ms = max(500, int(round(expected_duration_ms * 0.05)))
         if abs(duration_ms - expected_duration_ms) > tol_ms:
@@ -2219,6 +2442,14 @@ def grill_rendered_v8_video(
         audio_flat_factor=audio_flat_factor,
         passed=not defects,
         defects=tuple(defects),
+        max_seam_click_db=max_seam_click_db,
+        seam_click_defects=seam_click_defects,
+        lra_lu=lra_lu,
+        crop_jitter_px_rms=crop_jitter_px_rms,
+        eye_line_y_ratio=eye_line_y_ratio,
+        subtitle_p95_cps=subtitle_p95_cps,
+        subtitle_max_cps=subtitle_max_cps,
+        vmaf_score=vmaf_score,
     )
 
 
@@ -3435,8 +3666,22 @@ def compile_v8_clip(
             return effective_script, repaired, cam_flt, cam_jumps, sub_art, rendered
 
         grill_path = out_dir / f"{clip_id}.grill.json"
+        seam_cuts_set: set[int] = {int(t) for t, _ in semantic_cut_times_ms if t > 0}
+        if prepared is not None and prepared.assembly_spans and len(prepared.assembly_spans) > 1:
+            acc_ms = 0
+            for sp in prepared.assembly_spans[:-1]:
+                acc_ms += sp.duration_ms
+                if acc_ms > 0:
+                    seam_cuts_set.add(acc_ms)
+        elif prepared is not None and prepared.silence_plan is not None:
+            seam_cuts_set.update(t for t in prepared.silence_plan.cut_points_ms if t > 0)
+        seam_cuts_ms = tuple(sorted(seam_cuts_set))
 
-        def _grill(cur_mp4: Path) -> VideoGrillReport | None:
+        def _grill(
+            cur_mp4: Path,
+            cur_words: Sequence[Word] = (),
+            cur_script: DirectorScript | None = None,
+        ) -> VideoGrillReport | None:
             if not active_cfg.enable_grill:
                 return None
             if video_griller is not None:
@@ -3447,11 +3692,29 @@ def compile_v8_clip(
                     if active_cfg.silence_threshold_ms > 0
                     else 0.48
                 )
+                sub_chunks: tuple[Any, ...] = ()
+                if cur_words:
+                    pwi = (
+                        frozenset(
+                            b.power_word_index
+                            for b in cur_script.caption_beats
+                            if b.power_word_index is not None
+                        )
+                        if cur_script is not None
+                        else frozenset()
+                    )
+                    sub_chunks = pace_viral_captions(
+                        cur_words, duration_ms=effective_duration_ms, power_word_indices=pwi
+                    )
                 report = grill_rendered_v8_video(
                     cur_mp4,
                     expected_duration_ms=effective_duration_ms,
                     max_silence_s=max_sil,
                     ffmpeg=active_cfg.ffmpeg,
+                    cut_times_ms=seam_cuts_ms,
+                    locked_crops=locked_crops,
+                    source_height=prepared.source_height if prepared is not None else 1080,
+                    subtitle_chunks=sub_chunks,
                 )
             else:
                 return None
@@ -3476,7 +3739,7 @@ def compile_v8_clip(
             Path,
             VideoGrillReport | None,
         ]:
-            report = _grill(cur_mp4)
+            report = _grill(cur_mp4, cur_repaired, cur_script)
             if report is not None and not report.passed:
                 # Auto-repair camera-induced double/trailing cuts: first drop punch_cut moves
                 # while keeping smooth slow_push payoff moves; fall back to 1.00x tripod if needed.
@@ -3512,7 +3775,7 @@ def compile_v8_clip(
                             cur_subs,
                             cur_mp4,
                         ) = _run(repaired_script, reuse_subs=cur_subs)
-                        report = _grill(cur_mp4)
+                        report = _grill(cur_mp4, cur_repaired, cur_script)
                         if report is None or report.passed:
                             break
                 if report is not None and not report.passed:
