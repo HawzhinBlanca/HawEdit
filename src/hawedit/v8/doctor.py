@@ -45,11 +45,13 @@ from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.http_transport import open_without_redirects
 from hawedit.render import Encoder, encoder_available, linked_libraries
 from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
+from hawedit.wsl_setup import WslRuntimeError, configured_wsl_runtime, package_digest
 
 __all__ = [
     "CORE_PRODUCTION_CHECKS",
     "DEFAULT_HTTP_TIMEOUT_S",
     "DEFAULT_MIN_DISK_GB",
+    "DEFAULT_MIN_PRIMARY_VRAM_MIB",
     "DEFAULT_WSL_ASR_URLS",
     "DoctorCheck",
     "DoctorReport",
@@ -66,6 +68,7 @@ DEFAULT_WSL_ASR_URLS: Final[tuple[str, ...]] = (
     "http://127.0.0.1:8001/health",
 )
 DEFAULT_MIN_DISK_GB: Final[float] = 10.0
+DEFAULT_MIN_PRIMARY_VRAM_MIB: Final[int] = 4096
 DEFAULT_HTTP_TIMEOUT_S: Final[float] = 2.0
 CORE_PRODUCTION_CHECKS: Final[tuple[str, ...]] = (
     "ffmpeg_rtl",
@@ -120,14 +123,17 @@ class DoctorReport:
     elapsed_ms: float
     gpu_note: str
     hyperframes: DoctorCheck | None = None
+    wsl_asr_receipt: DoctorCheck | None = None
+    vram_headroom: DoctorCheck | None = None
 
     def get(self, name: str) -> DoctorCheck | None:
         """Look up a check by its canonical name."""
         for check in self.checks:
             if check.name == name:
                 return check
-        if self.hyperframes is not None and self.hyperframes.name == name:
-            return self.hyperframes
+        for extra in (self.hyperframes, self.wsl_asr_receipt, self.vram_headroom):
+            if extra is not None and extra.name == name:
+                return extra
         return None
 
     def to_dict(self) -> dict[str, Any]:
@@ -145,6 +151,12 @@ class DoctorReport:
             "checks": checks_list,
             "checks_by_name": {c.name: c.to_dict() for c in self.checks},
             "hyperframes": self.hyperframes.to_dict() if self.hyperframes is not None else None,
+            "wsl_asr_receipt": (
+                self.wsl_asr_receipt.to_dict() if self.wsl_asr_receipt is not None else None
+            ),
+            "vram_headroom": (
+                self.vram_headroom.to_dict() if self.vram_headroom is not None else None
+            ),
         }
 
 
@@ -845,6 +857,212 @@ def probe_hyperframes_readiness() -> DoctorCheck:
     )
 
 
+def _check_vram_headroom(
+    gpus: Sequence[Mapping[str, Any]],
+    *,
+    min_primary_free_mib: int = DEFAULT_MIN_PRIMARY_VRAM_MIB,
+) -> DoctorCheck:
+    """Report combined free VRAM from already-probed GPU telemetry (zero extra nvidia-smi)."""
+    t0 = time.perf_counter()
+    if not gpus:
+        return DoctorCheck(
+            name="vram_headroom",
+            status="warn",
+            summary=(
+                "No NVIDIA GPU VRAM telemetry available; pass --no-local-vlm to prevent "
+                "CPU-offload crawl"
+            ),
+            details={
+                "gpu_count": 0,
+                "primary_gpu": None,
+                "primary_free_mib": 0,
+                "primary_total_mib": 0,
+                "combined_free_mib": 0,
+                "combined_total_mib": 0,
+                "min_primary_free_mib": min_primary_free_mib,
+                "recommend_no_local_vlm": True,
+            },
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    primary = min(gpus, key=lambda g: int(g.get("index", 0)))
+    primary_name = str(primary.get("name", "GPU 0"))
+    primary_free_mib = int(primary.get("memory_free_mib", 0))
+    primary_total_mib = int(primary.get("memory_total_mib", 0))
+    combined_free_mib = sum(int(g.get("memory_free_mib", 0)) for g in gpus)
+    combined_total_mib = sum(int(g.get("memory_total_mib", 0)) for g in gpus)
+    low_headroom = primary_free_mib < min_primary_free_mib
+    details: dict[str, Any] = {
+        "gpu_count": len(gpus),
+        "primary_gpu": primary_name,
+        "primary_free_mib": primary_free_mib,
+        "primary_total_mib": primary_total_mib,
+        "combined_free_mib": combined_free_mib,
+        "combined_total_mib": combined_total_mib,
+        "min_primary_free_mib": min_primary_free_mib,
+        "recommend_no_local_vlm": low_headroom,
+    }
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    if low_headroom:
+        return DoctorCheck(
+            name="vram_headroom",
+            status="warn",
+            summary=(
+                f"Low primary GPU VRAM headroom: {primary_free_mib}/{primary_total_mib} MiB free "
+                f"on {primary_name} (combined {combined_free_mib}/{combined_total_mib} MiB free "
+                f"across {len(gpus)} GPU(s), < {min_primary_free_mib} MiB); pass --no-local-vlm "
+                "to prevent CPU-offload crawl"
+            ),
+            details=details,
+            elapsed_ms=elapsed,
+        )
+    return DoctorCheck(
+        name="vram_headroom",
+        status="ok",
+        summary=(
+            f"VRAM headroom OK: {combined_free_mib}/{combined_total_mib} MiB combined free "
+            f"across {len(gpus)} GPU(s) (primary {primary_name}: {primary_free_mib} MiB free)"
+        ),
+        details=details,
+        elapsed_ms=elapsed,
+    )
+
+
+def _safe_package_digest(pkg_dir: Path) -> tuple[str | None, str | None]:
+    try:
+        return package_digest(pkg_dir), None
+    except (OSError, RuntimeError, WslRuntimeError) as exc:
+        return None, _bounded_text(str(exc))
+
+
+def _check_wsl_asr_receipt(
+    wsl_asr_running: bool,
+    *,
+    digest_result: tuple[str | None, str | None] | None = None,
+) -> DoctorCheck:
+    """Verify the canonical WSL ASR ``.ready`` receipt matches the host package digest."""
+    t0 = time.perf_counter()
+    pkg_dir = Path(__file__).resolve().parents[1]
+    sync_cmd = "python -m hawedit.wsl_setup"
+    digest, digest_err = (
+        digest_result if digest_result is not None else _safe_package_digest(pkg_dir)
+    )
+    if digest is None:
+        return DoctorCheck(
+            name="wsl_asr_receipt",
+            status="warn",
+            summary=(
+                f"WSL ASR digest receipt unavailable ({digest_err or 'digest error'}); "
+                f"sync with '{sync_cmd}' (hawedit-asr-setup)"
+            ),
+            details={
+                "source_sha256": None,
+                "source_prefix": None,
+                "ready_path": None,
+                "receipt_present": False,
+                "digest_matched": False,
+                "wsl_asr_running": wsl_asr_running,
+                "sync_command": sync_cmd,
+                "error": digest_err,
+            },
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    prefix = digest[:16]
+    try:
+        runtime_root = configured_wsl_runtime(package_dir=pkg_dir)
+    except (OSError, WslRuntimeError) as exc:
+        err = _bounded_text(str(exc))
+        return DoctorCheck(
+            name="wsl_asr_receipt",
+            status="warn",
+            summary=f"WSL ASR runtime root invalid ({err}); sync with '{sync_cmd}'",
+            details={
+                "source_sha256": digest,
+                "source_prefix": prefix,
+                "ready_path": None,
+                "receipt_present": False,
+                "digest_matched": False,
+                "wsl_asr_running": wsl_asr_running,
+                "sync_command": sync_cmd,
+                "error": err,
+            },
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    ready_path = runtime_root / "sources" / prefix / ".ready"
+    details: dict[str, Any] = {
+        "source_sha256": digest,
+        "source_prefix": prefix,
+        "ready_path": str(ready_path),
+        "receipt_present": False,
+        "digest_matched": False,
+        "wsl_asr_running": wsl_asr_running,
+        "sync_command": sync_cmd,
+    }
+    if ready_path.is_file() and not ready_path.is_symlink():
+        details["receipt_present"] = True
+        try:
+            doc = json.loads(ready_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError) as exc:
+            details["error"] = _bounded_text(str(exc))
+            return DoctorCheck(
+                name="wsl_asr_receipt",
+                status="warn",
+                summary=(
+                    f"WSL ASR .ready receipt unreadable for {prefix}; "
+                    f"sync with '{sync_cmd}' (hawedit-asr-setup)"
+                ),
+                details=details,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        receipt_sha = doc.get("source_sha256") if isinstance(doc, Mapping) else None
+        if receipt_sha == digest:
+            details["digest_matched"] = True
+            details["sync_command"] = None
+            return DoctorCheck(
+                name="wsl_asr_receipt",
+                status="ok",
+                summary=f"WSL ASR .ready receipt synced for source digest {prefix}",
+                details=details,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+            )
+        details["receipt_sha256"] = receipt_sha
+        return DoctorCheck(
+            name="wsl_asr_receipt",
+            status="warn",
+            summary=(
+                f"WSL ASR .ready receipt digest mismatch for {prefix}; "
+                f"sync with '{sync_cmd}' (hawedit-asr-setup)"
+            ),
+            details=details,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    elapsed = (time.perf_counter() - t0) * 1000.0
+    if wsl_asr_running:
+        return DoctorCheck(
+            name="wsl_asr_receipt",
+            status="warn",
+            summary=(
+                f"WSL ASR running without .ready receipt for source {prefix}; "
+                f"sync with '{sync_cmd}' (hawedit-asr-setup)"
+            ),
+            details=details,
+            elapsed_ms=elapsed,
+        )
+    return DoctorCheck(
+        name="wsl_asr_receipt",
+        status="warn",
+        summary=(
+            f"WSL ASR offline and no .ready receipt for source {prefix}; "
+            f"provision with '{sync_cmd}' (hawedit-asr-setup)"
+        ),
+        details=details,
+        elapsed_ms=elapsed,
+    )
+
+
 def run_v8_doctor(
     *,
     work_dir: Path | None = None,
@@ -863,8 +1081,9 @@ def run_v8_doctor(
 
     t_start = time.perf_counter()
     resolved_ffmpeg = ffmpeg if ffmpeg is not None else find_ffmpeg()
+    pkg_dir = Path(__file__).resolve().parents[1]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
         fut_gpu = pool.submit(_check_gpu_nvenc, resolved_ffmpeg)
         fut_ffmpeg = pool.submit(_check_ffmpeg_rtl, resolved_ffmpeg)
         fut_skia = pool.submit(_check_skia_harfbuzz, fonts_dir)
@@ -873,18 +1092,26 @@ def run_v8_doctor(
         fut_omni = pool.submit(_check_local_omni_director, omni_url, timeout_s=http_timeout_s)
         fut_disk = pool.submit(_check_disk_space, work_dir, min_disk_gb=min_disk_gb)
         fut_hf = pool.submit(probe_hyperframes_readiness)
+        fut_digest = pool.submit(_safe_package_digest, pkg_dir)
 
         gpu_check, gpu_note = fut_gpu.result()
+        asr_check = fut_asr.result()
         checks = (
             gpu_check,
             fut_ffmpeg.result(),
             fut_skia.result(),
-            fut_asr.result(),
+            asr_check,
             fut_gemini.result(),
             fut_omni.result(),
             fut_disk.result(),
         )
         hf_check = fut_hf.result()
+        raw_gpus = gpu_check.details.get("gpus")
+        vram_check = _check_vram_headroom(raw_gpus if isinstance(raw_gpus, list) else ())
+        receipt_check = _check_wsl_asr_receipt(
+            int(asr_check.details.get("healthy_count", 0)) > 0,
+            digest_result=fut_digest.result(),
+        )
 
     by_name = {c.name: c for c in checks}
     ready = all(by_name[name].status == "ok" for name in CORE_PRODUCTION_CHECKS)
@@ -895,6 +1122,8 @@ def run_v8_doctor(
         elapsed_ms=total_ms,
         gpu_note=gpu_note,
         hyperframes=hf_check,
+        wsl_asr_receipt=receipt_check,
+        vram_headroom=vram_check,
     )
 
 
@@ -915,6 +1144,11 @@ def format_doctor_report(report: DoctorReport) -> str:
         lines.append(
             f"{tags[check.status]} {check.name:<20} {check.summary} ({check.elapsed_ms:.0f} ms)"
         )
+    for extra in (report.vram_headroom, report.wsl_asr_receipt):
+        if extra is not None:
+            lines.append(
+                f"{tags[extra.status]} {extra.name:<20} {extra.summary} ({extra.elapsed_ms:.0f} ms)"
+            )
     lines.append("-" * 76)
     counts = report.to_dict()["counts"]
     lines.append(
