@@ -14,7 +14,7 @@ import json
 import math
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -282,6 +282,7 @@ class V8EpisodeConfig:
             "director_model": self.director_model,
             "omni_url": self.omni_url,
             "music_mood": self.music_mood,
+            "enable_local_vlm": self.enable_local_vlm,
         }
 
 
@@ -323,6 +324,50 @@ def _quote_source_spans(
     return tuple(excerpts)
 
 
+_GRILL_RESEARCH_FIELDS: Final[tuple[str, ...]] = (
+    "lra_lu",
+    "max_seam_click_db",
+    "crop_jitter_px_rms",
+    "eye_line_y_ratio",
+    "subtitle_p95_cps",
+    "subtitle_max_cps",
+    "vmaf_score",
+)
+
+
+def _json_safe_metric(raw: Any) -> Any:
+    if hasattr(raw, "to_dict") and callable(raw.to_dict):
+        return raw.to_dict()
+    if dataclasses.is_dataclass(raw) and not isinstance(raw, type):
+        return dataclasses.asdict(raw)
+    if isinstance(raw, Mapping):
+        return {str(k): _json_safe_metric(v) for k, v in raw.items()}
+    if isinstance(raw, tuple | list):
+        return [_json_safe_metric(item) for item in raw]
+    return raw
+
+
+def _extract_research_metrics(
+    compile_res: V8CompileResult,
+    *,
+    verified_recipe: Any = None,
+) -> dict[str, Any]:
+    """Extract post-render grill, repair, and rubric telemetry safely across schema versions."""
+    metrics: dict[str, Any] = {}
+    grill = compile_res.grill_report
+    if grill is not None:
+        for field_name in _GRILL_RESEARCH_FIELDS:
+            val = getattr(grill, field_name, None)
+            if val is not None:
+                metrics[field_name] = val
+    word_repairs = getattr(compile_res.script, "word_repairs", ())
+    metrics["word_repairs_count"] = len(word_repairs)
+    rubric = getattr(verified_recipe, "retention_rubric", ()) if verified_recipe is not None else ()
+    if rubric:
+        metrics["retention_rubric"] = _json_safe_metric(rubric)
+    return metrics
+
+
 @dataclass(frozen=True, slots=True)
 class V8EpisodeClipItem:
     """One compiled reel & verified client delivery pack within an episode batch."""
@@ -339,6 +384,7 @@ class V8EpisodeClipItem:
     wall_time_s: float
     source_quotes: tuple[dict[str, Any], ...] = ()
     editorial_reason: str = ""
+    research_metrics: dict[str, Any] = dataclasses.field(default_factory=dict)
 
     @property
     def grill_passed(self) -> bool | None:
@@ -361,7 +407,7 @@ class V8EpisodeClipItem:
         return self.delivery_pack.face_share
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "rank": self.rank,
             "clip_id": self.clip_id,
             "sentence_indices": list(self.sentence_indices),
@@ -379,6 +425,9 @@ class V8EpisodeClipItem:
             "wall_time_s": round(self.wall_time_s, 3),
             "delivery_pack": self.delivery_pack.to_dict(),
         }
+        if self.research_metrics:
+            out["research_metrics"] = dict(self.research_metrics)
+        return out
 
 
 @dataclass(frozen=True, slots=True)
@@ -1372,6 +1421,9 @@ def compile_v8_episode(
                     compile_result=compile_res,
                     delivery_pack=pack,
                     wall_time_s=round(time.monotonic() - clip_t0, 3),
+                    research_metrics=_extract_research_metrics(
+                        compile_res, verified_recipe=verified_recipe
+                    ),
                 )
             )
 
@@ -1563,6 +1615,7 @@ def compile_v8_episode(
                 compile_result=compile_res,
                 delivery_pack=pack,
                 wall_time_s=round(time.monotonic() - clip_t0, 3),
+                research_metrics=_extract_research_metrics(compile_res),
             )
         )
 
