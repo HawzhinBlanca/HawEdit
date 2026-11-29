@@ -1218,6 +1218,7 @@ def compile_v8_episode(
                     backend=story_backend,
                     model_id=cfg.director_model,
                     base_url=cfg.omni_url,
+                    min_kept_ms=int(cfg.min_duration_ms * 0.84),
                 )
                 verified_recipe, verify_res = verify_story_meaning_preservation(
                     words,

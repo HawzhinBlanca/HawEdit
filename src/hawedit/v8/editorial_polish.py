@@ -347,7 +347,7 @@ def _call_polish_llm(
         if base_url and base_url.strip()
         else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
     ).rstrip("/")
-    tx = transport or _default_transport(min(DEFAULT_OMNI_TIMEOUT_S, 90.0))
+    tx = transport or _default_transport(DEFAULT_OMNI_TIMEOUT_S)
     resolved_model = (
         model_id if model_id is not None else os.environ.get(OMNI_MODEL_ENV, "")
     ).strip()
