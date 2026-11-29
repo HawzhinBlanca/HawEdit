@@ -58,11 +58,13 @@ __all__ = [
     "VISUAL_INTERRUPT_MIN_START_MS",
     "VISUAL_INTERRUPT_SPRING_MS",
     "VISUAL_INTERRUPT_TOP_Y_PX",
+    "SubtitleReadabilityMetrics",
     "TikTokSubtitleError",
     "ViralCaptionChunk",
     "ViralCaptionWord",
     "build_viral_tiktok_ass",
     "chunk_viral_kurdish_words",
+    "measure_subtitle_readability",
     "pill_glide_progress",
     "render_tiktok_frame_rgba",
     "render_tiktok_overlay_video",
@@ -170,6 +172,59 @@ class ViralCaptionChunk:
         return " ".join(w.text for w in self.words)
 
 
+@dataclass(frozen=True, slots=True)
+class SubtitleReadabilityMetrics:
+    """Reading-speed (CPS) and typography hygiene metrics for paced caption chunks."""
+
+    chunk_count: int
+    max_cps: float
+    p95_cps: float
+    mean_cps: float
+    orphan_single_char_chunks: int
+    max_line_chars: int
+
+
+def measure_subtitle_readability(
+    chunks: Sequence[ViralCaptionChunk],
+) -> SubtitleReadabilityMetrics:
+    """Compute CPS distribution, orphan single-char chunks, and max line length."""
+    if not chunks:
+        return SubtitleReadabilityMetrics(
+            chunk_count=0,
+            max_cps=0.0,
+            p95_cps=0.0,
+            mean_cps=0.0,
+            orphan_single_char_chunks=0,
+            max_line_chars=0,
+        )
+    cps_values: list[float] = []
+    orphan_count = 0
+    max_line_chars = 0
+    for ch in chunks:
+        text = ch.text.strip()
+        line_len = len(text)
+        if line_len > max_line_chars:
+            max_line_chars = line_len
+        if len(_clean(text)) <= 1:
+            orphan_count += 1
+        dur_s = max(1, ch.end_ms - ch.start_ms) / 1000.0
+        cps_values.append(line_len / dur_s)
+    cps_values.sort()
+    n = len(cps_values)
+    pos = 0.95 * (n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    p95 = cps_values[lo] + (cps_values[hi] - cps_values[lo]) * (pos - lo)
+    return SubtitleReadabilityMetrics(
+        chunk_count=n,
+        max_cps=cps_values[-1],
+        p95_cps=p95,
+        mean_cps=sum(cps_values) / n,
+        orphan_single_char_chunks=orphan_count,
+        max_line_chars=max_line_chars,
+    )
+
+
 def _clean(text: str) -> str:
     return _EDGE_PUNCT_RE.sub("", text.strip())
 
@@ -220,6 +275,23 @@ def chunk_viral_kurdish_words(
                 items[-1] = ViralCaptionWord(
                     prev.index,
                     f"{prev.text}ی",
+                    prev.start_ms,
+                    max(prev.end_ms, w.end_ms),
+                    prev.is_power_word or is_pw,
+                )
+                continue
+            # Fuse ASR-split 'لای ڤە' -> 'لایڤە' for display without altering 1:1 raw indices.
+            if (
+                _clean(raw) == "ڤە"
+                and items
+                and items[-1].text == "لای"
+                and not _crosses_break(items[-1].end_ms, w.start_ms)
+                and (w.start_ms - items[-1].end_ms) <= 180
+            ):
+                prev = items[-1]
+                items[-1] = ViralCaptionWord(
+                    prev.index,
+                    f"{prev.text}{raw}",
                     prev.start_ms,
                     max(prev.end_ms, w.end_ms),
                     prev.is_power_word or is_pw,
@@ -378,10 +450,17 @@ def pace_viral_captions(
         # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
         ceiling = min(next_start, duration_ms)
         base_end = min(chunk.end_ms, ceiling) if ceiling > start else max(start + 1, chunk.end_ms)
-        end = max(
+        std_end = max(
             base_end,
             min(start + target_ms, chunk.end_ms + 240, ceiling),
         )
+        min_display_ms = max(280, len(chunk.text) * 42)
+        # Lift micro-duration chunks capped by +240 ms to a comfortable reading floor (~24 CPS)
+        # without ever overlapping the next chunk or exceeding clip duration.
+        if std_end - start < target_ms and std_end - start < min_display_ms:
+            end = max(std_end, min(start + min_display_ms, ceiling))
+        else:
+            end = std_end
         if end < start:
             end = start
         clamped_words = tuple(

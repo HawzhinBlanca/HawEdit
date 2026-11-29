@@ -35,6 +35,7 @@ __all__ = [
     "DEFAULT_MAX_STUTTER_TOKEN_MS",
     "KURDISH_ASR_BIGRAM_FIXES",
     "KURDISH_ASR_ORTHOGRAPHY_FIXES",
+    "KURDISH_ASR_TRIGRAM_FIXES",
     "LOCAL_LLM_MODEL_ENV",
     "LOCAL_LLM_URL_ENV",
     "MAX_INLINE_AUDIO_BYTES",
@@ -140,6 +141,7 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "شوێنێکای": "شوێنێکدا",
     "سبەینە": "سبەینێ",
     "ئاسای": "ئاسایی",
+    "نیورەلینک": "نیورالینک",
 }
 
 # D-381: General Sorani double-yaa orthography rule for nouns ending in consonant + vowel `ی`
@@ -163,6 +165,19 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     ("تکاژێ", "دەستکرد"): ("ژیری", "دەستکرد"),
     ("کا", "لەسەر"): ("کار", "لەسەر"),
     ("ئیشانەیەکەم", "شە"): ("ئیشانە", "یەکەم"),
+    # D-399: High-precision live podcast & tech ASR splits (strict 1:1 token parity).
+    ("ئۆپنەی", "ئای"): ("ئۆپن", "ئەی\u200cئای"),
+    ("نیورە", "لینک"): ("نیورا", "لینک"),
+    ("کڵ", "ئەنترۆپیک"): ("کڵۆد", "ئەنترۆپیک"),
+    ("بەلاو", "جوانە"): ("بەلاوە", "جوانە"),
+    ("بەلاو", "ئاسایە"): ("بەلاوە", "ئاسایە"),
+    ("بەلاو", "ئاساییە"): ("بەلاوە", "ئاساییە"),
+}
+
+# D-399: Context-aware 3-word tech brand ASR repairs preserving strict 1-to-1 token count.
+KURDISH_ASR_TRIGRAM_FIXES: Final[dict[tuple[str, str, str], tuple[str, str, str]]] = {
+    ("چات", "جیبی", "تی"): ("چات", "جی\u200cپی", "تی"),
+    ("چات", "جیبی", "تیاکەی"): ("چات", "جی\u200cپی", "تیاکەی"),
 }
 
 _THINK_BLOCK_RE: Final[re.Pattern[str]] = re.compile(
@@ -655,6 +670,18 @@ def repair_kurdish_asr_orthography(
             if fixed_pair is not None:
                 parts_list[idx][1] = fixed_pair[0]
                 parts_list[idx + 1][1] = fixed_pair[1]
+
+        for idx in range(len(parts_list) - 2):
+            if any(ch in _TERMINAL_PUNCT for ch in parts_list[idx][2]) or any(
+                ch in _TERMINAL_PUNCT for ch in parts_list[idx + 1][2]
+            ):
+                continue
+            triple = (parts_list[idx][1], parts_list[idx + 1][1], parts_list[idx + 2][1])
+            fixed_triple = KURDISH_ASR_TRIGRAM_FIXES.get(triple)
+            if fixed_triple is not None:
+                parts_list[idx][1] = fixed_triple[0]
+                parts_list[idx + 1][1] = fixed_triple[1]
+                parts_list[idx + 2][1] = fixed_triple[2]
 
         changed = False
         new_words: list[Word] = []

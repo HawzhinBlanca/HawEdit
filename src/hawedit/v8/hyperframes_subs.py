@@ -1550,7 +1550,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         return Math.round(baseY);
       }}
 
-      function resolveActiveWordIndex(words, tMs) {{
+      function resolveActiveWordIndex(words, tMs, chunkEndMs) {{
         for (let j = 0; j < words.length; j++) {{
           if (tMs >= words[j].start_ms && tMs < words[j].end_ms) return j;
         }}
@@ -1565,7 +1565,9 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           }}
         }}
         if (words.length > 0 && tMs >= words[words.length - 1].end_ms) {{
-          if (tMs - words[words.length - 1].end_ms <= 140) return words.length - 1;
+          const holdEnd =
+            typeof chunkEndMs === "number" ? chunkEndMs : words[words.length - 1].end_ms + 140;
+          if (tMs < holdEnd) return words.length - 1;
         }}
         return -1;
       }}
@@ -1799,7 +1801,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             ? "0"
             : (easeOutCubic(enterP) * 0.85).toFixed(4);
 
-          const actIdx = resolveActiveWordIndex(ch.words, tMs);
+          const actIdx = resolveActiveWordIndex(ch.words, tMs, ch.end_ms);
           if (actIdx >= 0 && wordRects[actIdx]) {{
             const aw = ch.words[actIdx];
             const curR = wordRects[actIdx];
