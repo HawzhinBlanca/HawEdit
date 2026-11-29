@@ -164,6 +164,7 @@ DELIVERY_TRUE_PEAK_DB: Final = -1.0
 # resample for nothing.
 DELIVERY_AUDIO_RATE: Final = 48_000
 DELIVERY_AUDIO_BITRATE: Final = "192k"
+_MIN_ASSEMBLY_SEAM_FADE_MS: Final = 12
 
 # Task T3.2 / D-264 / D-360 / D-364: Native speech conditioning and broadcast mastering chain.
 # Order: Highpass rumble cut (80 Hz) -> Adaptive FFT denoiser (-25 dB) ->
@@ -2288,9 +2289,15 @@ def render_clip(
             from hawedit.assembly import assembled_splice_filter, assembly_seek_args
 
             assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
+            # Enforce >= 12 ms seam fade on multi-cut crossfades (0 uses 30 ms default).
+            effective_crossfade_ms = (
+                max(_MIN_ASSEMBLY_SEAM_FADE_MS, assembly_crossfade_ms)
+                if (len(assembly_spans) > 1 and assembly_crossfade_ms > 0)
+                else assembly_crossfade_ms
+            )
             splice_str = assembled_splice_filter(
                 assembly_spans,
-                crossfade_ms=assembly_crossfade_ms,
+                crossfade_ms=effective_crossfade_ms,
                 input_offset_ms=assembly_offset_ms,
             )
             trim_prefix = f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
