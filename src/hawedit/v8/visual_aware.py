@@ -34,6 +34,7 @@ __all__ = [
     "DEFAULT_GPU_VISUAL_PYTHON",
     "DEFAULT_TIMELENS2_DIR",
     "DEFAULT_VIDEOCHAT3_DIR",
+    "MIN_LOCAL_VLM_FREE_VRAM_MIB",
     "CutCoverAction",
     "CutCoverKind",
     "SafeOverlayZone",
@@ -48,8 +49,10 @@ __all__ = [
     "format_visual_groundings_for_director",
     "measure_hand_motion_saliency",
     "protect_visual_gestures_in_cuts",
+    "query_cuda_free_vram_mib",
     "resolve_local_visual_models",
     "run_local_video_awareness",
+    "select_local_vlm_device",
 ]
 
 DEFAULT_VIDEOCHAT3_DIR: Final[Path] = Path(r"D:\HawEdit-media\models\MCG-NJU__VideoChat3-4B")
@@ -57,6 +60,7 @@ DEFAULT_TIMELENS2_DIR: Final[Path] = Path(r"D:\HawEdit-media\models\MCG-NJU__Tim
 DEFAULT_GPU_VISUAL_PYTHON: Final[Path] = Path(
     r"D:\HawEdit-media\.gpu-visual-venv\Scripts\python.exe"
 )
+MIN_LOCAL_VLM_FREE_VRAM_MIB: Final[int] = 9_000
 
 
 class VisualAwareError(RuntimeError):
@@ -533,8 +537,84 @@ def resolve_local_visual_models(
     return vc_ok, tl_ok, py_ok
 
 
+def query_cuda_free_vram_mib(*, timeout_s: float = 5.0) -> dict[int, int]:
+    """Query free CUDA VRAM (MiB) per GPU via ``nvidia-smi`` without loading PyTorch."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if proc.returncode != 0:
+        return {}
+    result: dict[int, int] = {}
+    for raw_line in proc.stdout.splitlines():
+        parts = [p.strip() for p in raw_line.split(",")]
+        if len(parts) != 2:
+            continue
+        try:
+            idx = int(parts[0])
+            free_mib = int(float(parts[1]))
+        except ValueError:
+            continue
+        result[idx] = free_mib
+    return result
+
+
+def select_local_vlm_device(
+    device: str = "auto",
+    *,
+    min_free_mib: int = MIN_LOCAL_VLM_FREE_VRAM_MIB,
+    free_vram_by_gpu: Mapping[int, int] | None = None,
+) -> str:
+    """Pick a CUDA device meeting the VRAM headroom floor, or raise ``VisualAwareError`` (D-401)."""
+    if min_free_mib < 0:
+        raise VisualAwareError(f"min_free_mib must be non-negative, got {min_free_mib}")
+    vram = dict(free_vram_by_gpu) if free_vram_by_gpu is not None else query_cuda_free_vram_mib()
+    spec = device.strip().lower() or "auto"
+
+    if spec == "auto":
+        if not vram:
+            raise VisualAwareError(
+                "Cannot auto-select local VLM CUDA device: nvidia-smi returned no GPU telemetry"
+            )
+        # Prefer the GPU with the most free VRAM; on ties prefer higher index (leaving GPU 0 free).
+        best_idx, best_free = max(vram.items(), key=lambda kv: (kv[1], kv[0]))
+        if best_free < min_free_mib:
+            raise VisualAwareError(
+                f"Insufficient CUDA VRAM for local VLM: need >= {min_free_mib} MiB, "
+                f"available={vram}"
+            )
+        return f"cuda:{best_idx}"
+
+    if spec.startswith("cuda:"):
+        try:
+            req_idx = int(spec.split(":", 1)[1])
+        except ValueError as exc:
+            raise VisualAwareError(f"Invalid CUDA device specifier: {device!r}") from exc
+        if vram:
+            avail = vram.get(req_idx)
+            if avail is None:
+                raise VisualAwareError(
+                    f"Requested CUDA device {device!r} not found in nvidia-smi telemetry: {vram}"
+                )
+            if avail < min_free_mib:
+                raise VisualAwareError(
+                    f"Insufficient CUDA VRAM on {device!r}: {avail} MiB free < "
+                    f"{min_free_mib} MiB required"
+                )
+        return f"cuda:{req_idx}"
+
+    raise VisualAwareError(f"Unsupported local VLM device specifier: {device!r}")
+
+
 _LOCAL_GPU_GROUNDING_WORKER: Final[str] = r"""
-import json, sys
+import gc, json, sys
 from pathlib import Path
 import cv2
 import torch
@@ -648,6 +728,7 @@ if tl_dir:
         del batch, placed, gen
     out["models_used"].append("MCG-NJU/TimeLens2-4B")
     del model, proc
+    gc.collect()
     torch.cuda.empty_cache()
 
 if vc_dir:
@@ -696,7 +777,8 @@ if vc_dir:
     ans = proc.tokenizer.decode(gen[0][batch["input_ids"].shape[1]:], skip_special_tokens=True)
     out["sv6d_lines"] = [ln.strip() for ln in ans.splitlines() if "|" in ln][:6]
     out["models_used"].append("MCG-NJU/VideoChat3-4B")
-    del model, proc, batch, placed
+    del model, proc, batch, placed, gen
+    gc.collect()
     torch.cuda.empty_cache()
 
 print(json.dumps(out, ensure_ascii=False))
@@ -710,13 +792,15 @@ def run_local_video_awareness(
     videochat3_dir: Path | None = None,
     timelens2_dir: Path | None = None,
     gpu_python: Path | None = None,
-    device: str = "cuda:1",
+    device: str = "auto",
+    min_free_vram_mib: int = MIN_LOCAL_VLM_FREE_VRAM_MIB,
+    free_vram_by_gpu: Mapping[int, int] | None = None,
     query: str = "speaker gesturing expressively with hands or pointing",
     reaction_query: str = "person laughing, smiling broadly, or reacting with surprise",
     strict: bool = False,
     timeout_s: float = 180.0,
 ) -> VisualGroundings | None:
-    """Run pinned §7 VideoChat3-4B & dual-query TimeLens2-4B locally on GPU 1."""
+    """Run pinned §7 VideoChat3-4B & dual-query TimeLens2-4B locally on a VRAM-verified GPU."""
     if not video_mp4.is_file() or duration_ms <= 0:
         if strict:
             raise VisualAwareError(f"Invalid video input for visual grounding: {video_mp4}")
@@ -733,11 +817,20 @@ def run_local_video_awareness(
             )
         return None
 
+    try:
+        chosen_device = select_local_vlm_device(
+            device, min_free_mib=min_free_vram_mib, free_vram_by_gpu=free_vram_by_gpu
+        )
+    except VisualAwareError:
+        if strict:
+            raise
+        return None
+
     req_payload = json.dumps(
         {
             "video_mp4": str(video_mp4),
             "duration_ms": duration_ms,
-            "device": device,
+            "device": chosen_device,
             "videochat3_dir": str(vc_ok) if vc_ok is not None else None,
             "timelens2_dir": str(tl_ok) if tl_ok is not None else None,
             "gesture_query": query,

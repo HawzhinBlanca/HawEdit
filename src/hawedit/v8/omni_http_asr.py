@@ -16,11 +16,13 @@ import re
 import struct
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 import wave
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
@@ -33,8 +35,10 @@ from hawedit.transcripts import Word
 __all__ = [
     "DEFAULT_OMNI_ASR_ENDPOINTS",
     "DEFAULT_OMNI_ASR_MODEL",
+    "AsrEndpointPair",
     "OmniHttpAsrError",
     "group_vad_regions_for_asr",
+    "parse_asr_endpoint_spec",
     "transcribe_episode_via_omni_http",
 ]
 
@@ -53,6 +57,36 @@ MultipartTransport = Callable[[str, bytes, Mapping[str, str]], tuple[int, bytes]
 
 class OmniHttpAsrError(RuntimeError):
     """Raised when live HTTP Kurdish OmniASR transcription fails (strict fail-stop)."""
+
+
+@dataclass(frozen=True, slots=True)
+class AsrEndpointPair:
+    """One v12 ASR endpoint paired with its optional same-GPU CTC-1B word aligner (D-401)."""
+
+    asr_url: str
+    align_url: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.asr_url.strip():
+            raise OmniHttpAsrError("AsrEndpointPair.asr_url must be non-empty")
+        if self.align_url is not None and not self.align_url.strip():
+            raise OmniHttpAsrError("AsrEndpointPair.align_url cannot be blank when provided")
+
+
+def parse_asr_endpoint_spec(spec: str) -> AsrEndpointPair:
+    """Parse ``http://host:8000`` or ``http://host:8000|http://host:8003`` endpoint specs."""
+    raw = spec.strip()
+    if not raw:
+        raise OmniHttpAsrError("ASR endpoint spec cannot be empty")
+    if "|" not in raw:
+        return AsrEndpointPair(asr_url=raw.rstrip("/"), align_url=None)
+    parts = raw.split("|")
+    if len(parts) != 2:
+        raise OmniHttpAsrError(f"Expected 'asr_url|align_url' pair, got {spec!r}")
+    asr_u, align_u = parts[0].strip().rstrip("/"), parts[1].strip().rstrip("/")
+    if not asr_u or not align_u:
+        raise OmniHttpAsrError(f"Incomplete 'asr_url|align_url' pair: {spec!r}")
+    return AsrEndpointPair(asr_url=asr_u, align_url=align_u)
 
 
 def _default_transport(timeout_s: float = 120.0) -> MultipartTransport:
@@ -178,6 +212,66 @@ def _encode_multipart(wav_bytes: bytes, filename: str, model: str) -> tuple[byte
     return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
 
 
+def _encode_align_multipart(
+    wav_bytes: bytes, filename: str, text: str
+) -> tuple[bytes, dict[str, str]]:
+    boundary = "----HawEditCtcAlignV22"
+    body = (
+        (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            f"Content-Type: audio/wav\r\n\r\n"
+        ).encode()
+        + wav_bytes
+        + (
+            f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="text"\r\n\r\n{text}\r\n'
+            f"--{boundary}--\r\n"
+        ).encode()
+    )
+    return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+
+
+def _parse_aligned_words(
+    payload: Mapping[str, Any],
+    expected_tokens: Sequence[str],
+    seg_start_ms: int,
+    seg_end_ms: int,
+) -> list[Word]:
+    """Validate 1-to-1 CTC Viterbi aligned word spans (strict fail-stop, zero fallback)."""
+    raw_words = payload.get("words")
+    if not isinstance(raw_words, list) or len(raw_words) != len(expected_tokens):
+        got = len(raw_words) if isinstance(raw_words, list) else type(raw_words).__name__
+        raise OmniHttpAsrError(
+            f"CTC aligner token count mismatch: expected {len(expected_tokens)}, got {got}"
+        )
+    out: list[Word] = []
+    prev_end = seg_start_ms
+    for idx, (item, exp_tok) in enumerate(zip(raw_words, expected_tokens, strict=True)):
+        if not isinstance(item, Mapping):
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] must be a JSON object")
+        tok = str(item.get("word", exp_tok)).strip() or exp_tok
+        try:
+            rel_s = float(item["start"])
+            rel_e = float(item["end"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] missing numeric start/end") from exc
+        if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] non-finite timing")
+        raw_conf = item.get("confidence", item.get("score", 0.92))
+        try:
+            conf = max(0.0, min(1.0, float(raw_conf)))
+        except (TypeError, ValueError):
+            conf = 0.92
+        s_ms = max(prev_end, seg_start_ms + int(round(rel_s * 1000.0)))
+        e_ms = min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0))))
+        if e_ms <= s_ms:
+            e_ms = s_ms + 20
+        out.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
+        prev_end = e_ms
+    return out
+
+
 def _parse_segment_words(
     payload: Mapping[str, Any], seg_start_ms: int, seg_end_ms: int
 ) -> list[Word]:
@@ -260,19 +354,50 @@ def _cut_wav_slice(
     return out_wav.read_bytes()
 
 
+def _resolve_endpoint_pairs(
+    endpoints: Sequence[str],
+    align_endpoints: Sequence[str] = (),
+) -> tuple[AsrEndpointPair, ...]:
+    raw_eps = [ep.strip() for ep in endpoints if ep and ep.strip()]
+    if not raw_eps:
+        raise OmniHttpAsrError("At least one HTTP OmniASR endpoint URL is required")
+    pairs = [parse_asr_endpoint_spec(ep) for ep in raw_eps]
+    clean_aligns = [al.strip().rstrip("/") for al in align_endpoints if al and al.strip()]
+    if clean_aligns:
+        if len(clean_aligns) != len(pairs):
+            raise OmniHttpAsrError(
+                f"align_endpoints count ({len(clean_aligns)}) must match endpoints ({len(pairs)})"
+            )
+        resolved: list[AsrEndpointPair] = []
+        for pair, al in zip(pairs, clean_aligns, strict=True):
+            if pair.align_url is not None and pair.align_url != al:
+                raise OmniHttpAsrError(
+                    f"Conflicting inline align URL {pair.align_url!r} and align_endpoints {al!r}"
+                )
+            resolved.append(AsrEndpointPair(asr_url=pair.asr_url, align_url=al))
+        pairs = resolved
+    has_align = [p.align_url is not None for p in pairs]
+    if any(has_align) and not all(has_align):
+        raise OmniHttpAsrError(
+            "Either every ASR endpoint must be paired with a CTC aligner or none "
+            "(zero silent fallback to unaligned timestamps)"
+        )
+    return tuple(pairs)
+
+
 def transcribe_episode_via_omni_http(
     source_mp4: Path,
     work_dir: Path,
     *,
     endpoints: Sequence[str] = DEFAULT_OMNI_ASR_ENDPOINTS,
+    align_endpoints: Sequence[str] = (),
     model: str = DEFAULT_OMNI_ASR_MODEL,
     ffmpeg: Path | None = None,
     transport: MultipartTransport | None = None,
 ) -> tuple[tuple[Word, ...], Path, Path]:
-    """Run Stage 0 Silero VAD + concurrent live HTTP Kurdish OmniASR 7B v12 transcription."""
-    clean_endpoints = tuple(ep.strip().rstrip("/") for ep in endpoints if ep and ep.strip())
-    if not clean_endpoints:
-        raise OmniHttpAsrError("At least one HTTP OmniASR endpoint URL is required")
+    """Run Stage 0 Silero VAD + concurrent live HTTP v12 ASR + optional same-GPU CTC-1B align."""
+    pairs = _resolve_endpoint_pairs(endpoints, align_endpoints)
+    use_ctc_align = pairs[0].align_url is not None
     ffmpeg_bin = ffmpeg or find_ffmpeg()
     if ffmpeg_bin is None:
         raise OmniHttpAsrError("No ffmpeg binary available for HTTP OmniASR ingest")
@@ -288,43 +413,82 @@ def transcribe_episode_via_omni_http(
         raise OmniHttpAsrError(f"Stage 0 Silero VAD found zero speech regions in {source_mp4}")
 
     tx = transport or _default_transport(timeout_s=120.0)
+    pair_locks = [threading.Lock() for _ in pairs]
     results_by_idx: dict[int, list[Word]] = {}
 
     def _run_one(seg_idx: int, win: tuple[int, int], tmp_dir: Path) -> tuple[int, list[Word]]:
         s_ms, e_ms = win
-        wav_bytes = _cut_wav_slice(
-            ffmpeg_bin, audio_wav, s_ms, e_ms, tmp_dir / f"seg_{seg_idx:04d}.wav"
-        )
-        body, headers = _encode_multipart(wav_bytes, f"seg_{seg_idx:04d}.wav", model)
-        primary_ep = clean_endpoints[seg_idx % len(clean_endpoints)]
-        ordered_eps = (primary_ep, *(ep for ep in clean_endpoints if ep != primary_ep))
+        fname = f"seg_{seg_idx:04d}.wav"
+        wav_bytes = _cut_wav_slice(ffmpeg_bin, audio_wav, s_ms, e_ms, tmp_dir / fname)
+        body, headers = _encode_multipart(wav_bytes, fname, model)
+        primary_idx = seg_idx % len(pairs)
+        ordered_indices = (primary_idx, *(i for i in range(len(pairs)) if i != primary_idx))
         last_err: str = ""
-        for ep in ordered_eps:
-            url = f"{ep}/v1/audio/transcriptions"
-            try:
-                status, raw = tx(url, body, headers)
-            except OmniHttpAsrError as exc:
-                last_err = str(exc)
-                continue
-            if status != 200:
-                last_err = (
-                    f"HTTP {status} from {url}: {raw.decode('utf-8', errors='replace')[:200]}"
-                )
-                continue
-            try:
-                doc = json.loads(raw.decode("utf-8"))
-            except (ValueError, UnicodeError) as exc:
-                last_err = f"Malformed JSON from {url}: {exc}"
-                continue
-            if not isinstance(doc, Mapping):
-                last_err = f"Non-object JSON from {url}"
-                continue
-            return seg_idx, _parse_segment_words(doc, s_ms, e_ms)
+        for p_idx in ordered_indices:
+            pair = pairs[p_idx]
+            url = f"{pair.asr_url}/v1/audio/transcriptions"
+            # Hold one lock per GPU pair across BOTH decode and CTC alignment so they never
+            # execute concurrently on the same 24 GB GPU (D-401 / dengnoos_gateway invariant).
+            with pair_locks[p_idx]:
+                try:
+                    status, raw = tx(url, body, headers)
+                except OmniHttpAsrError as exc:
+                    last_err = str(exc)
+                    continue
+                if status != 200:
+                    last_err = (
+                        f"HTTP {status} from {url}: {raw.decode('utf-8', errors='replace')[:200]}"
+                    )
+                    continue
+                try:
+                    doc = json.loads(raw.decode("utf-8"))
+                except (ValueError, UnicodeError) as exc:
+                    last_err = f"Malformed JSON from {url}: {exc}"
+                    continue
+                if not isinstance(doc, Mapping):
+                    last_err = f"Non-object JSON from {url}"
+                    continue
+
+                if pair.align_url is None:
+                    return seg_idx, _parse_segment_words(doc, s_ms, e_ms)
+
+                text = str(doc.get("text", "")).strip()
+                if not text and isinstance(doc.get("words"), list):
+                    text = " ".join(
+                        str(w.get("word", w.get("text", ""))).strip()
+                        for w in doc["words"]
+                        if isinstance(w, Mapping)
+                    ).strip()
+                if not text:
+                    return seg_idx, []
+                expected_tokens = text.split()
+                align_body, align_headers = _encode_align_multipart(wav_bytes, fname, text)
+                align_endpoint = f"{pair.align_url}/align"
+                try:
+                    a_status, a_raw = tx(align_endpoint, align_body, align_headers)
+                except OmniHttpAsrError as exc:
+                    last_err = str(exc)
+                    continue
+                if a_status != 200:
+                    last_err = (
+                        f"HTTP {a_status} from {align_endpoint}: "
+                        f"{a_raw.decode('utf-8', errors='replace')[:200]}"
+                    )
+                    continue
+                try:
+                    align_doc = json.loads(a_raw.decode("utf-8"))
+                except (ValueError, UnicodeError) as exc:
+                    last_err = f"Malformed JSON from {align_endpoint}: {exc}"
+                    continue
+                if not isinstance(align_doc, Mapping):
+                    last_err = f"Non-object JSON from {align_endpoint}"
+                    continue
+                return seg_idx, _parse_aligned_words(align_doc, expected_tokens, s_ms, e_ms)
         raise OmniHttpAsrError(
             f"HTTP OmniASR failed for segment {seg_idx} [{s_ms}..{e_ms}ms]: {last_err}"
         )
 
-    max_workers = min(len(clean_endpoints), len(windows), 4)
+    max_workers = min(len(pairs), len(windows), 4)
     with tempfile.TemporaryDirectory(prefix="hawedit-http-asr-") as tmp:
         tmp_dir = Path(tmp)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -357,8 +521,11 @@ def transcribe_episode_via_omni_http(
         ],
         "asr": {
             "model": model,
-            "endpoints": list(clean_endpoints),
-            "timing_source": "omni_http_verbose_json",
+            "endpoints": [p.asr_url for p in pairs],
+            "align_endpoints": [p.align_url for p in pairs if p.align_url is not None],
+            "timing_source": (
+                "omni_http_ctc_1b_viterbi" if use_ctc_align else "omni_http_verbose_json"
+            ),
         },
     }
     write_text_atomic(raw_path, json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n")

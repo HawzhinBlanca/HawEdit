@@ -25,6 +25,8 @@ from hawedit.v8.compiler import (
     compile_v8_clip,
     load_transcript_words,
     parse_sentence_indices,
+    parse_word_fix_specs,
+    remux_v8_clip_subtitles,
     select_clip_span_from_sentences,
 )
 from hawedit.v8.delivery_pack import (
@@ -41,7 +43,14 @@ from hawedit.v8.story_editor import StoryEditorError
 from hawedit.v8.styles import CLIENT_STYLE_PRESETS
 from hawedit.v8.youtube import resolve_youtube_source
 
-__all__ = ["build_doctor_parser", "build_episode_parser", "build_parser", "main"]
+__all__ = [
+    "build_calibrate_parser",
+    "build_doctor_parser",
+    "build_episode_parser",
+    "build_parser",
+    "build_remux_subs_parser",
+    "main",
+]
 
 _STYLE_CHOICES = tuple(CLIENT_STYLE_PRESETS.keys())
 
@@ -119,6 +128,29 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         "--measure-vmaf",
         action="store_true",
         help="Measure true per-clip libvmaf against a temporary CRF-4 reference (D-400).",
+    )
+    p.add_argument(
+        "--music-stem",
+        type=Path,
+        default=None,
+        help="Optional 16-bit PCM WAV music bed looped & phrase-ducked under speech (D-401).",
+    )
+    p.add_argument(
+        "--keep-clean-base",
+        action="store_true",
+        default=None,
+        help="Keep .v8.clean.mp4 for 15-second remux-subs typo fixes (default on in --pro).",
+    )
+    p.add_argument(
+        "--no-keep-clean-base",
+        action="store_false",
+        dest="keep_clean_base",
+        help="Disable subtitle-free .v8.clean.mp4 retention.",
+    )
+    p.add_argument(
+        "--audio-proofread",
+        action="store_true",
+        help="Attach clip WAV to an audio-capable backend for ASR proofreading (strict).",
     )
 
 
@@ -201,7 +233,17 @@ def build_episode_parser() -> argparse.ArgumentParser:
         type=str,
         action="append",
         default=[],
-        help="Live Kurdish OmniASR 7B HTTP endpoint URL (repeatable for load-balancing, D-400).",
+        help=(
+            "Live Kurdish OmniASR 7B HTTP endpoint URL (repeatable; supports "
+            "'asr_url|align_url' same-GPU pairing, D-400/D-401)."
+        ),
+    )
+    p.add_argument(
+        "--align-url",
+        type=str,
+        action="append",
+        default=[],
+        help="Optional live CTC-1B aligner URL paired 1:1 with --asr-url (D-401).",
     )
     p.add_argument("--subtitles", choices=("ar", "en"), action="append", default=[])
     p.add_argument("--dub", choices=("ar", "en"), action="append", default=[])
@@ -280,6 +322,12 @@ def build_episode_parser() -> argparse.ArgumentParser:
         help="Disable local §7 VideoChat3-4B / TimeLens2-4B visual grounding.",
     )
     p.add_argument(
+        "--calibration-profile",
+        type=Path,
+        default=None,
+        help="Optional bounded ±15% retention calibration profile JSON (D-401).",
+    )
+    p.add_argument(
         "--pro",
         action="store_true",
         help=(
@@ -302,6 +350,141 @@ def build_doctor_parser() -> argparse.ArgumentParser:
     p.add_argument("--work-dir", type=Path, default=None, help="Drive/path for disk space check.")
     p.add_argument("--omni-url", type=str, default=None, help="Local OpenAI-compatible server URL.")
     return p
+
+
+def build_remux_subs_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 remux-subs`` fast subtitle fix parser (D-401)."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 remux-subs",
+        description="Apply 1:1 Kurdish word fixes and re-composite subtitles in ~15 seconds.",
+    )
+    p.add_argument("target", type=Path, help="Compiled .v8.mp4 or .words.json path.")
+    p.add_argument(
+        "--fix",
+        type=str,
+        action="append",
+        default=[],
+        help="1:1 word repair in 'IDX=CORRECTED_WORD' form (repeatable).",
+    )
+    p.add_argument(
+        "--corrections",
+        type=Path,
+        default=None,
+        help="Optional fixes JSON exported from client-review.html.",
+    )
+    p.add_argument("--encoder", type=str, default="h264_nvenc")
+    p.add_argument("--measure-vmaf", action="store_true")
+    p.add_argument("--keep-overlay", action="store_true")
+    p.add_argument("--no-grill", action="store_true")
+    return p
+
+
+def _run_remux_subs_cli(argv: Sequence[str]) -> int:
+    args = build_remux_subs_parser().parse_args(list(argv))
+    try:
+        repairs = parse_word_fix_specs(args.fix, corrections_json=args.corrections)
+        res = remux_v8_clip_subtitles(
+            args.target,
+            repairs,
+            measure_vmaf=bool(args.measure_vmaf),
+            encoder=args.encoder,
+            keep_overlay=bool(args.keep_overlay),
+            enable_grill=not args.no_grill,
+        )
+    except (
+        OSError,
+        ValueError,
+        DirectorScriptError,
+        V8CompileError,
+        DeliveryPackError,
+        RenderError,
+    ) as exc:
+        print(f"hawedit.v8 remux-subs error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(res.to_dict(), ensure_ascii=False))
+    return 0
+
+
+def build_calibrate_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 calibrate`` retention loop parser (D-401)."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 calibrate",
+        description="Ingest SHA-bound blind ballots/platform metrics and fit ±15% weights.",
+    )
+    p.add_argument(
+        "--ledger",
+        type=Path,
+        required=True,
+        help="Append-only JSONL outcome ledger path.",
+    )
+    p.add_argument(
+        "--ballot",
+        type=Path,
+        action="append",
+        default=[],
+        help="Schema-v2 hawedit-review.json blind ballot file (repeatable).",
+    )
+    p.add_argument(
+        "--metrics",
+        type=Path,
+        action="append",
+        default=[],
+        help="Platform retention CSV/JSON export keyed by clip_sha256 (repeatable).",
+    )
+    p.add_argument(
+        "--manifest",
+        type=Path,
+        action="append",
+        default=[],
+        help="Optional episode/clip manifest JSON to extract feature vectors (repeatable).",
+    )
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Optional output path for fitted RetentionCalibrationProfile JSON.",
+    )
+    p.add_argument("--min-samples", type=int, default=10)
+    return p
+
+
+def _run_calibrate_cli(argv: Sequence[str]) -> int:
+    from hawedit.v8.retention_loop import (
+        RetentionLoopError,
+        extract_manifest_features,
+        fit_bounded_calibration_profile,
+        ingest_blind_ballots,
+        ingest_platform_metrics,
+    )
+
+    args = build_calibrate_parser().parse_args(list(argv))
+    try:
+        feats = extract_manifest_features(args.manifest) if args.manifest else {}
+        ballot_recs = (
+            ingest_blind_ballots(args.ballot, ledger_path=args.ledger, feature_map=feats)
+            if args.ballot
+            else ()
+        )
+        metric_recs = (
+            ingest_platform_metrics(args.metrics, ledger_path=args.ledger, feature_map=feats)
+            if args.metrics
+            else ()
+        )
+        out_payload: dict[str, Any] = {
+            "ledger": str(args.ledger),
+            "ballots_ingested": len(ballot_recs),
+            "metrics_ingested": len(metric_recs),
+        }
+        if args.out is not None:
+            profile = fit_bounded_calibration_profile(args.ledger, min_samples=args.min_samples)
+            profile.save(args.out)
+            out_payload["calibration_profile"] = profile.to_dict()
+            out_payload["output_path"] = str(args.out)
+    except (OSError, ValueError, RetentionLoopError) as exc:
+        print(f"hawedit.v8 calibrate error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out_payload, ensure_ascii=False))
+    return 0
 
 
 def _run_doctor_cli(argv: Sequence[str]) -> int:
@@ -365,6 +548,10 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             show_hook_banner=bool(args.show_hook_banner),
             show_cards=bool(args.show_cards),
             keep_overlay=args.keep_overlay,
+            keep_clean_base=(
+                args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
+            ),
+            enable_audio_proofread=bool(args.audio_proofread),
             style_preset=args.style_preset,
             brand_accent_hex=args.brand_accent_hex,
             speaker_name_ckb=args.speaker_name,
@@ -381,14 +568,21 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             dub_languages=tuple(args.dub),
             translation_model=args.translation_model,
             allow_web_stock=args.allow_web_stock,
-            enable_broll=not args.no_broll,
+            enable_broll=(
+                False
+                if args.no_broll
+                else (bool(args.broll_dir or args.allow_web_stock) if args.pro else True)
+            ),
             broll_dir=args.broll_dir,
             enable_banter_split=not args.no_banter_split,
             music_mood=music_mood,
+            music_stem_path=args.music_stem,
             overgenerate_candidates=not args.no_overgenerate,
             enable_local_vlm=not args.no_local_vlm,
             measure_vmaf=bool(args.measure_vmaf),
             asr_urls=tuple(args.asr_url),
+            align_urls=tuple(args.align_url),
+            calibration_profile=args.calibration_profile,
         )
         result = compile_v8_episode(
             source=source,
@@ -452,6 +646,10 @@ def main(
         return 0
     if argv_list and argv_list[0] == "doctor":
         return _run_doctor_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "remux-subs":
+        return _run_remux_subs_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "calibrate":
+        return _run_calibrate_cli(argv_list[1:])
     if argv_list and argv_list[0] == "episode":
         return _run_episode_cli(argv_list[1:])
 
@@ -518,7 +716,12 @@ def main(
                 end_card_subtitle_ckb=args.end_card_subtitle,
                 end_card_handle=args.end_card_handle,
                 music_mood=music_mood,
+                music_stem_path=args.music_stem,
                 measure_vmaf=bool(args.measure_vmaf),
+                keep_clean_base=(
+                    args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
+                ),
+                enable_audio_proofread=bool(args.audio_proofread),
                 # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                 keep_overlay=True if args.client_pack else args.keep_overlay,
             ),

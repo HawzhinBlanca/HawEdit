@@ -34,6 +34,8 @@ _HOOK_THUMP_GAIN: Final[float] = 0.070  # ~ -23 dBFS
 _WHOOSH_GAIN: Final[float] = 0.050  # ~ -26 dBFS
 _AMBIENT_BASE_GAIN: Final[float] = 0.036  # ~ -29 dBFS unducked (subtle dark-studio bed)
 _AMBIENT_DUCK_FACTOR: Final[float] = 0.42  # ~ -7.5 dB extra ducking under active speech
+_STEM_TARGET_RMS: Final[float] = 0.050  # ~ -26 dBFS unducked music stem ceiling
+_STEM_DUCK_FACTOR: Final[float] = 0.316  # -10 dB smooth ducking under active speech
 _TWO_PI: Final[float] = 2.0 * math.pi
 
 # Warm studio harmonic chord tables (Hz) for 100% copyright-free procedural CC0 ambient beds.
@@ -83,6 +85,97 @@ def select_sfx_transitions_ms(
     return tuple(selected)
 
 
+def _load_pcm_wav_mono_float(stem_path: Path, target_rate: int) -> array.array[float]:
+    """Load a 16-bit PCM WAV music stem as normalized mono float samples at ``target_rate``."""
+    if not stem_path.is_file():
+        raise FileNotFoundError(f"Custom music stem WAV not found: {stem_path}")
+    try:
+        with wave.open(str(stem_path), "rb") as wf:
+            n_ch = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            src_rate = wf.getframerate()
+            n_frames = wf.getnframes()
+            raw = wf.readframes(n_frames)
+    except (wave.Error, OSError) as exc:
+        raise ValueError(f"Unreadable custom music stem WAV {stem_path}: {exc}") from exc
+
+    if sampwidth != 2 or n_ch not in (1, 2) or src_rate <= 0 or n_frames <= 0:
+        raise ValueError(
+            f"Unsupported music stem WAV format in {stem_path}: "
+            f"channels={n_ch}, sampwidth={sampwidth}, rate={src_rate}, frames={n_frames} "
+            "(expected non-empty 16-bit mono/stereo PCM WAV)"
+        )
+
+    samples = array.array("h")
+    samples.frombytes(raw)
+    if n_ch == 1:
+        mono = array.array("f", (s / 32768.0 for s in samples))
+    else:
+        mono = array.array(
+            "f",
+            (
+                (samples[i] + samples[i + 1]) * (0.5 / 32768.0)
+                for i in range(0, len(samples) - 1, 2)
+            ),
+        )
+    if not mono:
+        raise ValueError(f"Custom music stem WAV contains zero samples: {stem_path}")
+
+    if src_rate != target_rate:
+        out_len = max(1, round(len(mono) * target_rate / float(src_rate)))
+        ratio = (len(mono) - 1) / float(max(1, out_len - 1))
+        resampled = array.array("f", [0.0]) * out_len
+        max_idx = len(mono) - 1
+        for i in range(out_len):
+            pos = i * ratio
+            lo = int(pos)
+            hi = min(max_idx, lo + 1)
+            frac = pos - lo
+            resampled[i] = mono[lo] * (1.0 - frac) + mono[hi] * frac
+        mono = resampled
+
+    sum_sq = math.fsum(s * s for s in mono)
+    rms = math.sqrt(sum_sq / len(mono))
+    if rms > 1e-6:
+        gain = _STEM_TARGET_RMS / rms
+        for i in range(len(mono)):
+            mono[i] *= gain
+    return mono
+
+
+def _build_duck_envelope(
+    total_samples: int,
+    sample_rate: int,
+    speech_intervals_ms: Sequence[tuple[int, int]],
+    *,
+    duck_factor: float,
+    attack_ms: float,
+    release_ms: float,
+) -> tuple[list[float], int]:
+    """Compute a smooth 20 ms speech-ducking envelope with independent attack/release."""
+    duck_step = max(1, sample_rate // 50)
+    n_blocks = max(1, (total_samples + duck_step - 1) // duck_step)
+    target = [1.0] * n_blocks
+    for sp_s, sp_e in speech_intervals_ms:
+        b0 = max(0, int(sp_s * 50 // 1000))
+        b1 = min(n_blocks, int(sp_e * 50 // 1000) + 1)
+        for b in range(b0, b1):
+            target[b] = duck_factor
+
+    block_ms = 20.0
+    att_a = 1.0 - math.exp(-block_ms / max(1.0, attack_ms))
+    rel_a = 1.0 - math.exp(-block_ms / max(1.0, release_ms))
+    env = list(target)
+    for b in range(1, n_blocks):
+        alpha = att_a if target[b] < env[b - 1] else rel_a
+        env[b] = env[b - 1] + alpha * (target[b] - env[b - 1])
+    # One gentle lookahead pass so ducking begins slightly ahead of phrase onset.
+    for b in range(n_blocks - 2, -1, -1):
+        if env[b + 1] < env[b]:
+            env[b] = env[b] + att_a * (env[b + 1] - env[b])
+    return env, duck_step
+
+
 def write_cinema_sfx_wav(
     path: Path,
     duration_ms: int,
@@ -94,8 +187,9 @@ def write_cinema_sfx_wav(
     include_hook_thump: bool = True,
     music_mood: MusicMood = "none",
     speech_intervals_ms: Sequence[tuple[int, int]] = (),
+    music_stem_path: Path | None = None,
 ) -> Path:
-    """Write a deterministic 16-bit mono PCM WAV bed of subtle cinema micro-SFX & CC0 music pad."""
+    """Write a deterministic 16-bit mono PCM WAV bed of subtle cinema micro-SFX & music bed."""
     if duration_ms <= 0:
         raise ValueError(f"duration_ms must be positive, got {duration_ms}")
     if sample_rate <= 0:
@@ -106,8 +200,46 @@ def write_cinema_sfx_wav(
     total_samples = max(1, round(duration_ms * sample_rate / 1000.0))
     buf = array.array("f", [0.0]) * total_samples
 
-    # 0. Optional subtle CC0 warm Rhodes-like ambient music pad, auto-ducked under speech.
-    if music_mood != "none":
+    # 0a. Optional custom 16-bit PCM WAV music stem with equal-power crossfade loop &
+    # phrase-cadence voice ducking (80 ms attack, 260 ms release, -10 dB under speech, D-401).
+    if music_stem_path is not None:
+        stem = _load_pcm_wav_mono_float(music_stem_path, sample_rate)
+        stem_n = len(stem)
+        xfade_n = min(round(0.400 * sample_rate), stem_n // 4) if stem_n >= 8 else 0
+        stride = max(1, stem_n - xfade_n)
+        smooth_duck, duck_step = _build_duck_envelope(
+            total_samples,
+            sample_rate,
+            speech_intervals_ms,
+            duck_factor=_STEM_DUCK_FACTOR,
+            attack_ms=80.0,
+            release_ms=260.0,
+        )
+        n_blocks = len(smooth_duck)
+        fade_in_n = min(total_samples, round(0.8 * sample_rate))
+        fade_out_n = min(total_samples, round(1.2 * sample_rate))
+        for i in range(total_samples):
+            loop_idx = i // stride
+            pos = i % stride
+            sample = stem[pos]
+            if xfade_n > 0 and loop_idx > 0 and pos < xfade_n:
+                p = pos / float(xfade_n)
+                tail_pos = stride + pos
+                if tail_pos < stem_n:
+                    sample = math.sin(0.5 * math.pi * p) * stem[pos] + (
+                        math.cos(0.5 * math.pi * p) * stem[tail_pos]
+                    )
+            edge_gain = 1.0
+            if i < fade_in_n:
+                edge_gain *= i / max(1, fade_in_n)
+            rem = total_samples - 1 - i
+            if rem < fade_out_n:
+                edge_gain *= rem / max(1, fade_out_n)
+            duck = smooth_duck[min(n_blocks - 1, i // duck_step)]
+            buf[i] += edge_gain * duck * sample
+
+    # 0b. Optional subtle CC0 warm Rhodes-like ambient music pad, auto-ducked under speech.
+    elif music_mood != "none":
         chords = _MOOD_CHORDS_HZ[music_mood]
         bar_s = 4.0 if music_mood != "energetic" else 2.5
         bar_n = max(1, round(bar_s * sample_rate))

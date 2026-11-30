@@ -13,6 +13,7 @@ text when the selected backend is unreachable.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.credentials import GEMINI_API_KEY, read_credential
@@ -343,7 +345,23 @@ def _call_polish_llm(
     system_prompt: str = _POLISH_SYSTEM_PROMPT,
     schema: Mapping[str, Any] = EDITORIAL_POLISH_SCHEMA,
     max_tokens: int = 1600,
+    audio_wav: Path | None = None,
+    local_modality: str | None = None,
 ) -> dict[str, Any]:
+    audio_b64: str | None = None
+    if audio_wav is not None:
+        if not audio_wav.is_file() or audio_wav.stat().st_size == 0:
+            raise EditorialPolishError(
+                f"Audio proofreading requested but clip WAV is missing/empty: {audio_wav}"
+            )
+        if backend == "local-omni" and local_modality != "omni":
+            raise EditorialPolishError(
+                "--audio-proofread requires an audio-capable backend "
+                "(--director gemini or --director local-omni --local-modality omni); "
+                "refusing silent text-only fallback"
+            )
+        audio_b64 = base64.b64encode(audio_wav.read_bytes()).decode("ascii")
+
     if backend == "gemini":
         key = read_credential(GEMINI_API_KEY)
         if not key:
@@ -358,10 +376,13 @@ def _call_polish_llm(
         }
         if max_tokens < 1600:
             gen_cfg["maxOutputTokens"] = max_tokens
+        parts: list[dict[str, Any]] = [{"text": user_prompt}]
+        if audio_b64 is not None:
+            parts.append({"inlineData": {"mimeType": "audio/wav", "data": audio_b64}})
         body = json.dumps(
             {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+                "contents": [{"role": "user", "parts": parts}],
                 "generationConfig": gen_cfg,
             },
             ensure_ascii=False,
@@ -400,6 +421,14 @@ def _call_polish_llm(
             m_doc.get("data"), endpoint=f"{resolved_url}/models"
         )
     strict_schema = _openai_strict_schema(schema)
+    user_content: str | list[dict[str, Any]] = (
+        [
+            {"type": "text", "text": user_prompt},
+            {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "wav"}},
+        ]
+        if audio_b64 is not None
+        else user_prompt
+    )
     body = json.dumps(
         {
             "model": resolved_model,
@@ -408,7 +437,7 @@ def _call_polish_llm(
             "reasoning_effort": "none",
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": user_content},
             ],
             "response_format": {
                 "type": "json_schema",
@@ -499,6 +528,8 @@ def polish_clip_editorial_ckb(
     transport: Transport | None = None,
     include_cards: bool = True,
     include_visual_cues: bool = True,
+    audio_wav: Path | None = None,
+    local_modality: str | None = None,
 ) -> EditorialPolishResult:
     """Synthesize a Sorani hook, conservative ASR fixes, and optional cards/B-roll cues."""
     if not words or duration_ms <= 0:
@@ -511,10 +542,17 @@ def polish_clip_editorial_ckb(
         if len(current_hook_ckb.strip().split()) >= 3
         else ""
     )
+    audio_note = (
+        "Listen carefully to the attached Sorani clip WAV audio and correct misheard ASR tokens "
+        "using strict 1:1 word_repairs while preserving Sorani morphology.\n"
+        if audio_wav is not None
+        else ""
+    )
     if clean_mode:
         user_prompt = (
             f"Clip duration: {duration_ms / 1000.0:.1f}s\n"
             f"{draft_line}"
+            f"{audio_note}"
             f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
         )
     else:
@@ -522,6 +560,7 @@ def polish_clip_editorial_ckb(
         user_prompt = (
             f"Clip duration: {duration_ms / 1000.0:.1f}s | Semantic jump cuts: {cuts_str}\n"
             f"{draft_line}"
+            f"{audio_note}"
             f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
         )
     payload = _call_polish_llm(
@@ -533,6 +572,8 @@ def polish_clip_editorial_ckb(
         system_prompt=_POLISH_CLEAN_SYSTEM_PROMPT if clean_mode else _POLISH_SYSTEM_PROMPT,
         schema=EDITORIAL_POLISH_CLEAN_SCHEMA if clean_mode else EDITORIAL_POLISH_SCHEMA,
         max_tokens=512 if clean_mode else 1600,
+        audio_wav=audio_wav,
+        local_modality=local_modality,
     )
 
     # 1. Validate conservative 1:1 ASR word repairs first so hook/cards never copy garbled tokens.

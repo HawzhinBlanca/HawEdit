@@ -163,6 +163,7 @@ class TranscriptBlock:
     has_question: bool = False
     has_contrast: bool = False
     visual_motion_score: float = 0.0
+    has_laugh: bool = False
 
     @property
     def duration_ms(self) -> int:
@@ -1379,8 +1380,12 @@ def format_episode_transcript_dom(
     high_energy: set[int] = set()
     burst_counts: list[int] = [0] * len(raw_spans)
     excitement_scores: list[float] = [0.0] * len(raw_spans)
+    laugh_spans: tuple[tuple[int, int], ...] = ()
     if audio_wav is not None and raw_spans:
-        from hawedit.audio_signals import analyze_sentence_audio
+        from hawedit.audio_signals import (
+            analyze_sentence_audio,
+            detect_laughter_and_reaction_spans,
+        )
 
         block_sents = tuple(
             Sentence(words=tuple(words[s : e + 1]), complete=True) for s, e in raw_spans
@@ -1389,6 +1394,13 @@ def format_episode_transcript_dom(
             a_metrics = analyze_sentence_audio(audio_wav, block_sents)
         except (OSError, ValueError):
             a_metrics = ()
+        try:
+            laugh_spans = tuple(
+                (sp.start_ms, sp.end_ms)
+                for sp in detect_laughter_and_reaction_spans(audio_wav, words)
+            )
+        except (OSError, ValueError):
+            laugh_spans = ()
         if len(a_metrics) == len(raw_spans):
             rms_vals = [m.rms_db for m in a_metrics]
             finite_rms = sorted(v for v in rms_vals if v > -115.0)
@@ -1450,6 +1462,7 @@ def format_episode_transcript_dom(
             else 0.0
         )
         motion = max(0.0, min(1.0, raw_motion)) if math.isfinite(raw_motion) else 0.0
+        has_laugh = any(ls < e_ms + 300 and le > s_ms - 100 for ls, le in laugh_spans)
         blocks.append(
             TranscriptBlock(
                 block_id=bid,
@@ -1467,6 +1480,7 @@ def format_episode_transcript_dom(
                 has_question=has_question,
                 has_contrast=has_contrast,
                 visual_motion_score=motion,
+                has_laugh=has_laugh,
             )
         )
         m0, s0 = divmod(s_ms // 1000, 60)
@@ -1476,6 +1490,8 @@ def format_episode_transcript_dom(
             tags += " [ENERGY:HIGH]"
         if bursts >= 2:
             tags += " [BURST]"
+        if has_laugh:
+            tags += " [LAUGH]"
         if wps >= 3.2:
             tags += " [FAST]"
         if pause_before >= 650:
@@ -1786,6 +1802,7 @@ def plan_local_block_multicut_stories(
     base_url: str | None = None,
     transport: Transport | None = None,
     reasoning_effort: str = "none",
+    calibration_multipliers: Mapping[str, float] | None = None,
 ) -> tuple[MultiCutStoryRecipe, ...]:
     """Plan multi-cut stories locally over acoustic-prosody DOM blocks (D-396/D-398/D-399)."""
     if not words:
@@ -1829,6 +1846,7 @@ def plan_local_block_multicut_stories(
             w_motion = sum(b.visual_motion_score for b in w_blks)
             w_question = sum(1 for b in w_blks if b.has_question)
             w_contrast = sum(1 for b in w_blks if b.has_contrast)
+            w_laugh = sum(1 for b in w_blks if b.has_laugh)
             w_meta = sum(
                 1
                 for b in w_blks
@@ -1841,16 +1859,18 @@ def plan_local_block_multicut_stories(
             else:
                 ex_std = 0.0
             intro_pen = 1.5 if pos == 0 else 0.0
+            cal = calibration_multipliers or {}
+            m_hook = float(cal.get("hook_clarity", 1.0))
+            m_ac = float(cal.get("acoustic_arc", 1.0))
+            m_close = float(cal.get("closure_clean", 1.0))
+            m_laugh = float(cal.get("laughter_payoff", 1.0))
+            m_mot = float(cal.get("visual_motion", 1.0))
             w_score = (
-                1.8 * w_excite
-                + 0.8 * w_motion
-                + 1.6 * w_burst
-                + 1.1 * w_hi
-                + 2.5 * ex_std
-                + 1.5 * w_climax
-                + 1.3 * w_question
-                + 1.2 * w_contrast
-                + 1.4 * w_stat
+                m_ac * (1.8 * w_excite + 1.6 * w_burst + 1.1 * w_hi + 2.5 * ex_std)
+                + m_mot * (0.8 * w_motion)
+                + m_close * (1.5 * w_climax)
+                + m_hook * (1.3 * w_question + 1.2 * w_contrast + 1.4 * w_stat)
+                + m_laugh * (1.4 * w_laugh)
                 - 2.6 * w_meta
                 - intro_pen
             )
@@ -4181,6 +4201,7 @@ def compile_story_to_assembly_spans(
     auto_prune_fillers: bool = True,
     max_internal_pause_ms: int = 500,
     target_pause_ms: int = 120,
+    protected_intervals_ms: Sequence[tuple[int, int]] = (),
 ) -> CompiledStoryTimeline:
     """Compile a verified ``MultiCutStoryRecipe`` into exact prosody-snapped ``AssemblySpan``s."""
     if not words:
@@ -4293,6 +4314,20 @@ def compile_story_to_assembly_spans(
         ]
         if co_indices:
             raw_runs.append((co_indices, "cold_open"))
+    # Merge explicit protected intervals with CPU-detected laughter/reaction beats so punchline
+    # laughs are preserved intact rather than compressed by silence excision (D-401).
+    all_protected: list[tuple[int, int]] = [
+        (int(ps), int(pe)) for ps, pe in protected_intervals_ms if pe > ps
+    ]
+    if audio_wav is not None and audio_wav.is_file():
+        from hawedit.audio_signals import detect_laughter_and_reaction_spans
+
+        try:
+            for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words):
+                all_protected.append((r_sp.start_ms, r_sp.end_ms))
+        except (OSError, ValueError):
+            pass
+
     dropped_word_count = 0
     for sp in effective_keep_spans:
         cur: list[int] = []
@@ -4303,11 +4338,19 @@ def compile_story_to_assembly_spans(
                     raw_runs.append((cur, sp.role))
                     cur = []
             else:
+                gap_s = eff_src_words[cur[-1]].end_ms if cur else 0
+                gap_e = eff_src_words[idx].start_ms
+                gap_ms = gap_e - gap_s
+                gap_is_protected = bool(
+                    cur
+                    and gap_ms <= 1_100
+                    and any(min(gap_e, pe) - max(gap_s, ps) >= 120 for ps, pe in all_protected)
+                )
                 if (
                     cur
                     and max_internal_pause_ms > 0
-                    and (eff_src_words[idx].start_ms - eff_src_words[cur[-1]].end_ms)
-                    >= max_internal_pause_ms
+                    and gap_ms >= max_internal_pause_ms
+                    and not gap_is_protected
                 ):
                     raw_runs.append((cur, sp.role))
                     cur = [idx]

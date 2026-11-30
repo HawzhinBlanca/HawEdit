@@ -1110,6 +1110,8 @@ def resolve_visual_cues_to_broll(
     verify_with_local_vision: bool = False,
     local_vision_url: str | None = None,
     local_vision_model: str | None = None,
+    min_local_vision_score: float = DEFAULT_LOCAL_VISION_MIN_SCORE,
+    max_broll_items: int | None = None,
     min_similarity: float = DEFAULT_BROLL_MIN_SIMILARITY,
     api_key: str | None = None,
     ffmpeg: Path | None = None,
@@ -1155,6 +1157,7 @@ def resolve_visual_cues_to_broll(
                     query_en,
                     base_url=local_vision_url,
                     model_id=local_vision_model,
+                    min_score=min_local_vision_score,
                     ffmpeg=ffmpeg,
                     transport=transport,
                 )
@@ -1199,6 +1202,10 @@ def resolve_visual_cues_to_broll(
                         position="top",
                     )
                 )
+            continue
+
+        # Enforce strict per-reel B-roll cutaway cap (D-401: max 1 high-confidence cutaway).
+        if max_broll_items is not None and len(broll_items) >= max_broll_items:
             continue
 
         # Avoid overlapping two B-roll items within 1.5 s of each other.

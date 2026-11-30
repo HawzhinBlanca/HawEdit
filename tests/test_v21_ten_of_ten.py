@@ -587,6 +587,7 @@ def test_v21_episode_asr_urls_wiring_and_cli_flags(
         _work_dir: Path,
         *,
         endpoints: Sequence[str] = (),
+        align_endpoints: Sequence[str] = (),
         ffmpeg: Path | None = None,
     ) -> tuple[tuple[Word, ...], Path, Path]:
         called_eps.append(tuple(endpoints))

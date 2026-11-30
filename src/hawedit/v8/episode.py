@@ -190,6 +190,8 @@ class V8EpisodeConfig:
     show_hook_banner: bool = False
     show_cards: bool = False
     keep_overlay: bool = False
+    keep_clean_base: bool = False
+    enable_audio_proofread: bool = False
     style_preset: str = "viral_gold"
     brand_accent_hex: str | None = None
     speaker_name_ckb: str | None = None
@@ -215,10 +217,13 @@ class V8EpisodeConfig:
     broll_dir: Path | None = None
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
+    music_stem_path: Path | None = None
     overgenerate_candidates: bool = True
     enable_local_vlm: bool = True
     measure_vmaf: bool = False
     asr_urls: tuple[str, ...] = ()
+    align_urls: tuple[str, ...] = ()
+    calibration_profile: Path | None = None
 
     def __post_init__(self) -> None:
         if self.director not in _DIRECTOR_BACKENDS:
@@ -248,6 +253,21 @@ class V8EpisodeConfig:
             raise V8EpisodeError(
                 f"brand_accent_hex must be #RRGGBB hex, got {self.brand_accent_hex!r}"
             )
+        if self.align_urls and len(self.align_urls) != len(self.asr_urls):
+            raise V8EpisodeError(
+                f"align_urls count ({len(self.align_urls)}) must match asr_urls "
+                f"({len(self.asr_urls)})"
+            )
+        if self.music_stem_path is not None and not self.music_stem_path.is_file():
+            raise V8EpisodeError(f"Custom music stem WAV not found: {self.music_stem_path}")
+        if self.enable_audio_proofread and not (
+            self.director == "gemini"
+            or (self.director == "local-omni" and self.local_modality == "omni")
+        ):
+            raise V8EpisodeError(
+                "--audio-proofread requires an audio-capable backend "
+                "(--director gemini or --director local-omni --local-modality omni)"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -272,6 +292,8 @@ class V8EpisodeConfig:
             "show_hook_banner": self.show_hook_banner,
             "show_cards": self.show_cards,
             "keep_overlay": self.keep_overlay,
+            "keep_clean_base": self.keep_clean_base,
+            "enable_audio_proofread": self.enable_audio_proofread,
             "style_preset": self.style_preset,
             "brand_accent_hex": self.brand_accent_hex,
             "speaker_name_ckb": self.speaker_name_ckb,
@@ -285,9 +307,14 @@ class V8EpisodeConfig:
             "director_model": self.director_model,
             "omni_url": self.omni_url,
             "music_mood": self.music_mood,
+            "music_stem_path": str(self.music_stem_path) if self.music_stem_path else None,
             "enable_local_vlm": self.enable_local_vlm,
             "measure_vmaf": self.measure_vmaf,
             "asr_urls": list(self.asr_urls),
+            "align_urls": list(self.align_urls),
+            "calibration_profile": (
+                str(self.calibration_profile) if self.calibration_profile else None
+            ),
         }
 
 
@@ -978,8 +1005,11 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "broll_dir": cfg.broll_dir,
         "enable_banter_split": cfg.enable_banter_split,
         "music_mood": cfg.music_mood,
+        "music_stem_path": cfg.music_stem_path,
         "enable_local_vlm": cfg.enable_local_vlm,
         "measure_vmaf": cfg.measure_vmaf,
+        "keep_clean_base": cfg.keep_clean_base,
+        "enable_audio_proofread": cfg.enable_audio_proofread,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }
@@ -1179,6 +1209,7 @@ def compile_v8_episode(
                 source,
                 work_dir,
                 endpoints=cfg.asr_urls,
+                align_endpoints=cfg.align_urls,
                 ffmpeg=cfg.ffmpeg,
             )
         except OmniHttpAsrError as exc:
@@ -1241,6 +1272,21 @@ def compile_v8_episode(
                     words, discovery_sentences, resolved_wav_path, plan_count, cfg
                 )
             elif cfg.story_mode == "semantic-multicut" and story_backend == "local-omni":
+                cal_mults: dict[str, float] | None = None
+                if cfg.calibration_profile is not None:
+                    from hawedit.v8.retention_loop import (
+                        RetentionCalibrationProfile,
+                        RetentionLoopError,
+                    )
+
+                    try:
+                        cal_mults = RetentionCalibrationProfile.load(
+                            cfg.calibration_profile
+                        ).multipliers
+                    except RetentionLoopError as exc:
+                        raise V8EpisodeError(
+                            f"Invalid retention calibration profile: {exc}"
+                        ) from exc
                 recipes = plan_local_block_multicut_stories(
                     words,
                     max_stories=plan_count,
@@ -1249,6 +1295,7 @@ def compile_v8_episode(
                     audio_wav=resolved_wav_path,
                     model_id=cfg.director_model,
                     base_url=cfg.omni_url,
+                    calibration_multipliers=cal_mults,
                 )
             else:
                 recipes = plan_episode_multicut_stories(
@@ -1393,8 +1440,10 @@ def compile_v8_episode(
                 evidence = []
                 for suffix in (
                     ".v8.mp4",
+                    ".v8.clean.mp4",
                     ".v8.overlay.mov",
                     ".v8.ass",
+                    ".words.json",
                     ".director.json",
                     ".grill.json",
                 ):

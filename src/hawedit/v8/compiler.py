@@ -11,7 +11,9 @@ import re
 import struct
 import subprocess
 import tempfile
+import time
 import wave
+import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -21,6 +23,7 @@ from typing import Any, Final, Literal, Protocol, TypeVar
 from hawedit import measure as _measure
 from hawedit.assembly import AssemblySpan, plan_viral_story_cut
 from hawedit.atomic_fs import write_text_atomic
+from hawedit.audio_signals import detect_laughter_and_reaction_spans
 from hawedit.boundary import Boundary
 from hawedit.brand import BrandKit, ProgressBarConfig
 from hawedit.caption_polish import repair_kurdish_asr_orthography
@@ -30,6 +33,7 @@ from hawedit.ingest import probe_duration_ms, probe_stream
 from hawedit.render import (
     BRollItem,
     Reframe,
+    deliverable_video_args,
     frame_rate,
     render_clip,
     resolve_encoder,
@@ -118,6 +122,7 @@ __all__ = [
     "DefaultV8SubtitleRenderer",
     "DirectorBackend",
     "LockedCropWindow",
+    "RemuxSubsResult",
     "SubtitleArtifact",
     "SubtitleEngine",
     "V8ActiveSpeakerTrackerProtocol",
@@ -131,13 +136,16 @@ __all__ = [
     "apply_critique_patch",
     "apply_word_repairs",
     "compile_v8_clip",
+    "composite_subtitle_overlay_onto_clean_base",
     "grill_rendered_v8_video",
     "load_transcript_words",
     "measure_audio_seam_clicks_db",
     "measure_clip_vmaf",
     "measure_subtitle_cps",
     "parse_sentence_indices",
+    "parse_word_fix_specs",
     "rebase_words_to_clip",
+    "remux_v8_clip_subtitles",
     "select_clip_span_from_sentences",
 ]
 
@@ -317,12 +325,17 @@ class V8CompileConfig:
     end_card_subtitle_ckb: str | None = None
     end_card_handle: str | None = None
     keep_overlay: bool = False
+    keep_clean_base: bool = False
+    enable_audio_proofread: bool = False
     allow_web_stock: bool = False
     enable_broll: bool = False
     broll_dir: Path | None = None
     broll_cache_dir: Path | None = None
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
+    music_stem_path: Path | None = None
+    max_broll_items: int = 1
+    min_broll_vision_score: float = 0.80
     enable_local_vlm: bool = True
     measure_vmaf: bool = False
     crf_override: int | None = None
@@ -348,6 +361,22 @@ class V8CompileConfig:
             raise V8CompileError("encoder must be a non-empty string")
         if self.silence_threshold_ms < 0 or self.silence_target_gap_ms < 0:
             raise V8CompileError("silence thresholds must be non-negative")
+        if self.music_stem_path is not None and not self.music_stem_path.is_file():
+            raise V8CompileError(f"Custom music stem WAV not found: {self.music_stem_path}")
+        if self.max_broll_items < 0:
+            raise V8CompileError(f"max_broll_items must be >= 0, got {self.max_broll_items}")
+        if not (0.0 <= self.min_broll_vision_score <= 1.0):
+            raise V8CompileError(
+                f"min_broll_vision_score must be in [0, 1], got {self.min_broll_vision_score}"
+            )
+        if self.enable_audio_proofread and not (
+            self.director_backend == "gemini"
+            or (self.director_backend == "local-omni" and self.local_modality == "omni")
+        ):
+            raise V8CompileError(
+                "--audio-proofread requires an audio-capable backend "
+                "(--director gemini or --director local-omni --local-modality omni)"
+            )
         try:
             get_client_style_preset(self.style_preset, accent_hex_override=self.brand_accent_hex)
         except ValueError as exc:
@@ -1470,6 +1499,62 @@ class DefaultV8ClipRenderer:
                     break
         speech_intervals = tuple((int(w.start_ms), int(w.end_ms)) for w in words)
 
+        if (
+            config.keep_clean_base
+            and subtitles.engine != "libass"
+            and subtitles.overlay_path is not None
+            and config.crf_override is None
+        ):
+            clean_base_path = output_mp4.with_name(f"{script.clip_id}.v8.clean.mp4")
+            if clean_base_path.is_file():
+                clean_base_path.unlink()
+            render_clip(
+                clip_obj,
+                source_mp4,
+                subtitles.ass_path,
+                fonts_dir,
+                clean_base_path,
+                self._source_width,
+                self._source_height,
+                encoder=encoder,
+                crf=14,
+                focus_points=tuple(focus_points),
+                ffmpeg=binary,
+                reframe=reframe_mode,
+                punch_ins=self._native_punch_ins,
+                fps=config.fps,
+                deliverable=config.deliverable,
+                speech_chain=True,
+                two_pass_loudness=config.deliverable,
+                silence_plan=self._silence_plan if self._assembly_spans is None else None,
+                for_review=True,
+                assembly_spans=self._assembly_spans,
+                assembly_crossfade_ms=self._assembly_crossfade_ms,
+                b_roll=self._b_roll,
+                split_screen_windows=self._split_screen_windows,
+                brand_kit=brand_kit,
+                per_shot_boxes=tuple(per_shot_boxes),
+                cinema_motion=camera_filter or None,
+                cinema_sfx_events_ms=sfx_events_ms,
+                cinema_pop_events_ms=pop_events_ms,
+                cinema_riser_events_ms=riser_events_ms,
+                cinema_music_mood=config.music_mood,
+                cinema_music_stem_path=config.music_stem_path,
+                cinema_speech_intervals_ms=speech_intervals,
+                subtitle_overlay_path=None,
+                burn_subtitles=False,
+            )
+            return composite_subtitle_overlay_onto_clean_base(
+                clean_base_path,
+                subtitles.overlay_path,
+                output_mp4,
+                encoder=config.encoder,
+                crf=20,
+                fps=config.fps,
+                deliverable=config.deliverable,
+                ffmpeg=binary,
+            )
+
         render_clip(
             clip_obj,
             source_mp4,
@@ -1501,6 +1586,7 @@ class DefaultV8ClipRenderer:
             cinema_pop_events_ms=pop_events_ms,
             cinema_riser_events_ms=riser_events_ms,
             cinema_music_mood=config.music_mood,
+            cinema_music_stem_path=config.music_stem_path,
             cinema_speech_intervals_ms=speech_intervals,
             subtitle_overlay_path=subtitles.overlay_path if subtitles.engine != "libass" else None,
         )
@@ -1879,9 +1965,13 @@ def _prepare_real_timeline(
         )
     )
 
-    # D-377 + D-387: VAD sub-word onset + internal dead-air trough tightening.
+    # D-377 + D-387 + D-401: VAD sub-word onset tightening + laughter/reaction pause protection.
     tightened_words = _tighten_internal_word_silences(
         tighten_ctc_word_onsets(clip_words, clip_wav), clip_wav
+    )
+    clip_reaction_spans = tuple(
+        (sp.start_ms, sp.end_ms)
+        for sp in detect_laughter_and_reaction_spans(clip_wav, tightened_words)
     )
     fillers = KURDISH_FILLER_TOKENS if config.excise_fillers else None
 
@@ -1941,6 +2031,12 @@ def _prepare_real_timeline(
             )
             sub_intervals: tuple[tuple[int, int], ...] = ((0, sp.duration_ms),)
             if sp.role != "cold_open" and config.silence_threshold_ms > 0 and sp_words_rel:
+                sp_off = sp.source_in_ms - clip_in_ms
+                sp_protected = tuple(
+                    (max(0, rs - sp_off), min(sp.duration_ms, re_ - sp_off))
+                    for rs, re_ in clip_reaction_spans
+                    if re_ > sp_off and rs < sp_off + sp.duration_ms
+                )
                 sp_plan = plan_silence_tightening(
                     sp_words_rel,
                     0,
@@ -1948,6 +2044,7 @@ def _prepare_real_timeline(
                     threshold_ms=config.silence_threshold_ms,
                     target_gap_ms=config.silence_target_gap_ms,
                     filler_tokens=fillers,
+                    protected_intervals=sp_protected,
                 )
                 if sp_plan.total_removed_ms > 0 and sp_plan.retained_intervals_ms:
                     sub_intervals = sp_plan.retained_intervals_ms
@@ -1996,6 +2093,7 @@ def _prepare_real_timeline(
             threshold_ms=config.silence_threshold_ms,
             target_gap_ms=config.silence_target_gap_ms,
             filler_tokens=fillers,
+            protected_intervals=clip_reaction_spans,
         )
         if plan.total_removed_ms > 0:
             silence_plan = plan
@@ -2953,12 +3051,37 @@ def compile_v8_clip(
             run_local_video_awareness(
                 prepared.proxy_mp4_path,
                 effective_duration_ms,
-                device="cuda:1",
+                device="auto",
                 strict=False,
             )
             if (use_real_media and prepared is not None and active_cfg.enable_local_vlm)
             else None
         )
+        # Merge CPU acoustic laughter/reaction spans into VisualGroundings so wide 2-shots during
+        # punchline laughs activate 50/50 split-screen even without local VLM (D-401).
+        if prepared is not None and prepared.clip_wav_path.is_file() and effective_words:
+            acoustic_reactions = tuple(
+                (r.start_ms, r.end_ms, r.kind)
+                for r in detect_laughter_and_reaction_spans(prepared.clip_wav_path, effective_words)
+            )
+            if acoustic_reactions:
+                from hawedit.v8.visual_aware import VisualGroundings
+
+                if visual_groundings is None:
+                    visual_groundings = VisualGroundings(
+                        sv6d_lines=(),
+                        gesture_intervals_ms=(),
+                        models_used=("acoustic_reaction",),
+                        reaction_intervals_ms=acoustic_reactions,
+                    )
+                else:
+                    visual_groundings = replace(
+                        visual_groundings,
+                        reaction_intervals_ms=(
+                            *visual_groundings.reaction_intervals_ms,
+                            *acoustic_reactions,
+                        ),
+                    )
         if visual_groundings is not None and visual_groundings.models_used:
             write_text_atomic(
                 out_dir / f"{clip_id}.visual.json",
@@ -3012,6 +3135,12 @@ def compile_v8_clip(
                     base_url=active_cfg.omni_url,
                     include_cards=active_cfg.show_cards,
                     include_visual_cues=active_cfg.enable_broll,
+                    audio_wav=(
+                        prepared.clip_wav_path
+                        if (active_cfg.enable_audio_proofread and prepared is not None)
+                        else None
+                    ),
+                    local_modality=active_cfg.local_modality,
                 )
             except EditorialPolishError as exc:
                 raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
@@ -3077,6 +3206,8 @@ def compile_v8_clip(
                 ),
                 local_vision_url=active_cfg.omni_url,
                 local_vision_model=active_cfg.director_model,
+                min_local_vision_score=active_cfg.min_broll_vision_score,
+                max_broll_items=active_cfg.max_broll_items,
                 ffmpeg=active_cfg.ffmpeg,
             )
             # Never overlay floating top_pip (y=150) across a closeup speaker's face/eyes
@@ -3957,6 +4088,62 @@ def compile_v8_clip(
         else:
             retained_intervals_ms = ((clip_in_ms, clip_out_ms),)
 
+        clean_base_candidate = out_dir / f"{clip_id}.v8.clean.mp4"
+        words_meta_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "clip_id": clip_id,
+            "duration_ms": effective_duration_ms,
+            "fps": active_cfg.fps,
+            "width": active_cfg.width,
+            "height": active_cfg.height,
+            "sub_engine": active_cfg.sub_engine,
+            "style_preset": active_cfg.style_preset,
+            "brand_accent_hex": active_cfg.brand_accent_hex,
+            "show_hook_banner": active_cfg.show_hook_banner,
+            "show_cards": active_cfg.show_cards,
+            "progress_bar": active_cfg.progress_bar,
+            "speaker_name_ckb": active_cfg.speaker_name_ckb,
+            "speaker_role_ckb": active_cfg.speaker_role_ckb,
+            "end_card_title_ckb": active_cfg.end_card_title_ckb,
+            "end_card_subtitle_ckb": active_cfg.end_card_subtitle_ckb,
+            "end_card_handle": active_cfg.end_card_handle,
+            "clean_base_mp4": clean_base_candidate.name if clean_base_candidate.is_file() else None,
+            "hook_title_ckb": script.hook_title_ckb,
+            "source_width": prepared.source_width if prepared is not None else active_cfg.width,
+            "source_height": prepared.source_height if prepared is not None else active_cfg.height,
+            "hook_y_top_px": (
+                float(getattr(active_sub, "_hook_y_top_px", 140.0))
+                if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                else 140.0
+            ),
+            "split_screen_windows_ms": [[int(s), int(e)] for s, e, _, _ in split_windows],
+            "locked_crops": [
+                {
+                    "start_ms": c.start_ms,
+                    "end_ms": c.end_ms,
+                    "focus_x_px": c.focus_x_px,
+                    "face_center_y_px": c.face_center_y_px,
+                    "face_height_px": c.face_height_px,
+                    "active_track_id": c.active_track_id,
+                }
+                for c in locked_crops
+            ],
+            "words": [
+                {
+                    "idx": idx,
+                    "w": w.w,
+                    "start_ms": w.start_ms,
+                    "end_ms": w.end_ms,
+                    "conf": round(float(w.conf), 4),
+                }
+                for idx, w in enumerate(repaired_words)
+            ],
+        }
+        write_text_atomic(
+            out_dir / f"{clip_id}.words.json",
+            json.dumps(words_meta_payload, ensure_ascii=False, indent=2) + "\n",
+        )
+
         return V8CompileResult(
             clip_id=clip_id,
             output_mp4=rendered_mp4,
@@ -3974,3 +4161,522 @@ def compile_v8_clip(
             grill_report=grill_report,
             retained_intervals_ms=retained_intervals_ms,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RemuxSubsResult:
+    """Result of a 15-second subtitle-only fast re-mux over ``.v8.clean.mp4`` (D-401)."""
+
+    clip_id: str
+    mp4_path: Path
+    clean_base_path: Path
+    srt_path: Path
+    cover_png_path: Path
+    words_json_path: Path
+    director_json_path: Path
+    social_zip_path: Path | None
+    repairs_applied: tuple[WordRepair, ...]
+    wall_seconds: float
+    grill_passed: bool | None = None
+    vmaf_score: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clip_id": self.clip_id,
+            "mp4_path": str(self.mp4_path),
+            "clean_base_path": str(self.clean_base_path),
+            "srt_path": str(self.srt_path),
+            "cover_png_path": str(self.cover_png_path),
+            "words_json_path": str(self.words_json_path),
+            "director_json_path": str(self.director_json_path),
+            "social_zip_path": str(self.social_zip_path) if self.social_zip_path else None,
+            "repairs_applied": [r.to_dict() for r in self.repairs_applied],
+            "wall_seconds": round(self.wall_seconds, 3),
+            "grill_passed": self.grill_passed,
+            "vmaf_score": self.vmaf_score,
+        }
+
+
+def composite_subtitle_overlay_onto_clean_base(
+    clean_base_mp4: Path,
+    overlay_mov: Path,
+    output_mp4: Path,
+    *,
+    encoder: str = "h264_nvenc",
+    crf: int = 20,
+    fps: float = 25.0,
+    deliverable: bool = True,
+    ffmpeg: Path | None = None,
+) -> Path:
+    """Fast-composite a ProRes 4444 subtitle overlay onto a clean base MP4 (``-c:a copy``)."""
+    if not clean_base_mp4.is_file() or clean_base_mp4.stat().st_size == 0:
+        raise V8CompileError(f"Clean base MP4 missing or empty: {clean_base_mp4}")
+    if not overlay_mov.is_file() or overlay_mov.stat().st_size == 0:
+        raise V8CompileError(f"Subtitle overlay MOV missing or empty: {overlay_mov}")
+
+    binary = _resolve_ffmpeg(ffmpeg)
+    enc = resolve_encoder(encoder, binary)
+    v_args = deliverable_video_args(enc, crf=crf, fps=fps, deliverable=deliverable)
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    staged = output_mp4.with_suffix(".remux.tmp.mp4")
+    staged.unlink(missing_ok=True)
+    cmd = [
+        str(binary),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(clean_base_mp4),
+        "-i",
+        str(overlay_mov),
+        "-filter_complex",
+        "[1:v]format=rgba[v_ov];"
+        "[0:v][v_ov]overlay=0:0:eof_action=pass:shortest=0,format=yuv420p[v_out]",
+        "-map",
+        "[v_out]",
+        "-map",
+        "0:a?",
+        "-c:v",
+        enc.value,
+        *v_args,
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-color_range",
+        "tv",
+        "-c:a",
+        "copy",
+        "-movflags",
+        "+faststart",
+        "-y",
+        str(staged),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180.0)
+        if proc.returncode != 0 or not staged.is_file() or staged.stat().st_size == 0:
+            err = (proc.stderr or proc.stdout).strip()[:400]
+            raise V8CompileError(
+                f"Subtitle overlay composite failed onto {clean_base_mp4.name}: {err}"
+            )
+        staged.replace(output_mp4)
+    finally:
+        staged.unlink(missing_ok=True)
+    return output_mp4
+
+
+def parse_word_fix_specs(
+    fix_specs: Sequence[str] = (),
+    *,
+    corrections_json: Path | None = None,
+) -> tuple[WordRepair, ...]:
+    """Parse ``--fix idx=corrected`` strings and/or a fixes JSON file into ``WordRepair``s."""
+    by_idx: dict[int, WordRepair] = {}
+    if corrections_json is not None:
+        if not corrections_json.is_file():
+            raise V8CompileError(f"Corrections JSON not found: {corrections_json}")
+        try:
+            raw = json.loads(corrections_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise V8CompileError(f"Malformed corrections JSON {corrections_json}: {exc}") from exc
+        entries = raw.get("fixes") if isinstance(raw, Mapping) else raw
+        if not isinstance(entries, list):
+            raise V8CompileError("Corrections JSON must be a list or object with 'fixes' list")
+        for item in entries:
+            if not isinstance(item, Mapping):
+                raise V8CompileError(f"Invalid fix entry in {corrections_json}: {item!r}")
+            idx_val = item.get("word_index", item.get("idx"))
+            if isinstance(idx_val, bool) or not isinstance(idx_val, int) or idx_val < 0:
+                raise V8CompileError(f"Invalid word_index in {corrections_json}: {idx_val!r}")
+            repaired = str(item.get("repaired", item.get("corrected", ""))).strip()
+            original = str(item.get("original", "")).strip()
+            reason = str(item.get("reason", "human_fix")).strip() or "human_fix"
+            if not repaired or any(ch.isspace() for ch in repaired):
+                raise V8CompileError(
+                    f"1:1 word repair at index {idx_val} must be a single non-empty token, "
+                    f"got {repaired!r}"
+                )
+            by_idx[idx_val] = WordRepair(
+                word_index=idx_val,
+                original=original or repaired,
+                repaired=repaired,
+                reason=reason,
+            )
+
+    for spec in fix_specs:
+        if "=" not in spec:
+            raise V8CompileError(f"Invalid --fix spec {spec!r}; expected 'IDX=CORRECTED_WORD'")
+        left, right = spec.split("=", 1)
+        try:
+            idx = int(left.strip())
+        except ValueError as exc:
+            raise V8CompileError(f"Invalid word index in --fix {spec!r}") from exc
+        repaired = right.strip()
+        if idx < 0 or not repaired or any(ch.isspace() for ch in repaired):
+            raise V8CompileError(
+                f"1:1 --fix {spec!r} requires non-negative index and single non-empty token"
+            )
+        by_idx[idx] = WordRepair(
+            word_index=idx, original=repaired, repaired=repaired, reason="human_fix"
+        )
+
+    if not by_idx:
+        raise V8CompileError(
+            "No word fixes supplied (provide --fix IDX=WORD or --corrections JSON)"
+        )
+    return tuple(by_idx[k] for k in sorted(by_idx))
+
+
+def _resolve_remux_paths(clip_target: Path) -> tuple[str, Path, Path, Path, Path, Path]:
+    name = clip_target.name
+    if name.endswith(".v8.mp4"):
+        clip_id = name[: -len(".v8.mp4")]
+    elif name.endswith(".words.json"):
+        clip_id = name[: -len(".words.json")]
+    elif name.endswith(".v8.clean.mp4"):
+        clip_id = name[: -len(".v8.clean.mp4")]
+    else:
+        clip_id = clip_target.stem
+    out_dir = clip_target.parent
+    return (
+        clip_id,
+        out_dir,
+        out_dir / f"{clip_id}.v8.mp4",
+        out_dir / f"{clip_id}.v8.clean.mp4",
+        out_dir / f"{clip_id}.words.json",
+        out_dir / f"{clip_id}.director.json",
+    )
+
+
+def remux_v8_clip_subtitles(
+    clip_target: Path,
+    repairs: Sequence[WordRepair],
+    *,
+    measure_vmaf: bool = False,
+    encoder: str = "h264_nvenc",
+    keep_overlay: bool = False,
+    enable_grill: bool = True,
+    ffmpeg: Path | None = None,
+    fonts_dir: Path | None = None,
+    subtitle_renderer: V8SubtitleRendererProtocol | None = None,
+) -> RemuxSubsResult:
+    """Apply 1:1 Kurdish word fixes and re-composite subtitles onto ``.v8.clean.mp4`` (D-401)."""
+    from hawedit.delivery import build_srt
+    from hawedit.v8.delivery_pack import extract_v8_cover_png, write_social_handoff
+
+    t0 = time.monotonic()
+    if not repairs:
+        raise V8CompileError("remux_v8_clip_subtitles requires at least one WordRepair")
+
+    clip_id, out_dir, mp4_path, clean_base_path, words_json_path, script_path = (
+        _resolve_remux_paths(clip_target)
+    )
+    if not clean_base_path.is_file() or clean_base_path.stat().st_size == 0:
+        raise V8CompileError(
+            f"Clean subtitle-free base missing: {clean_base_path} "
+            "(compile with --pro or --keep-clean-base to enable 15-second remux-subs)"
+        )
+    if not words_json_path.is_file():
+        raise V8CompileError(f"Word manifest missing: {words_json_path}")
+    if not script_path.is_file():
+        raise V8CompileError(f"Director script missing: {script_path}")
+
+    try:
+        meta = json.loads(words_json_path.read_text(encoding="utf-8"))
+        script = DirectorScript.from_json(script_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, DirectorScriptError) as exc:
+        raise V8CompileError(f"Failed loading clip metadata for remux-subs: {exc}") from exc
+
+    raw_words = meta.get("words")
+    if not isinstance(raw_words, list) or not raw_words:
+        raise V8CompileError(f"Word manifest {words_json_path} contains no words")
+
+    words = tuple(
+        Word(
+            w=str(item["w"]),
+            start_ms=int(item["start_ms"]),
+            end_ms=int(item["end_ms"]),
+            conf=float(item.get("conf", 1.0)),
+        )
+        for item in raw_words
+    )
+
+    validated_repairs: list[WordRepair] = []
+    seen_indices: set[int] = set()
+    for rep in repairs:
+        idx = rep.word_index
+        if idx in seen_indices:
+            raise V8CompileError(f"Duplicate word_index {idx} in remux-subs repairs")
+        if not (0 <= idx < len(words)):
+            raise V8CompileError(
+                f"word_index {idx} out of range (clip {clip_id} has {len(words)} words)"
+            )
+        repaired_tok = rep.repaired.strip()
+        if not repaired_tok or any(ch.isspace() for ch in repaired_tok):
+            raise V8CompileError(
+                f"Strict 1:1 token parity violated at index {idx}: {rep.repaired!r}"
+            )
+        cur_tok = words[idx].w
+        if (
+            rep.original
+            and rep.original != repaired_tok
+            and rep.original.strip() != cur_tok.strip()
+        ):
+            raise V8CompileError(
+                f"Original token mismatch at index {idx}: "
+                f"expected {cur_tok!r}, got {rep.original!r}"
+            )
+        seen_indices.add(idx)
+        validated_repairs.append(
+            WordRepair(
+                word_index=idx,
+                original=cur_tok,
+                repaired=repaired_tok,
+                reason=rep.reason or "human_fix",
+            )
+        )
+
+    new_words = apply_word_repairs(words, validated_repairs)
+    merged_repairs_map: dict[int, WordRepair] = {r.word_index: r for r in script.word_repairs}
+    for vr in validated_repairs:
+        existing = merged_repairs_map.get(vr.word_index)
+        merged_repairs_map[vr.word_index] = WordRepair(
+            word_index=vr.word_index,
+            original=existing.original if existing is not None else vr.original,
+            repaired=vr.repaired,
+            reason=vr.reason,
+        )
+    updated_script = replace(
+        script,
+        word_repairs=tuple(merged_repairs_map[k] for k in sorted(merged_repairs_map)),
+    )
+
+    duration_ms = int(meta.get("duration_ms") or max(w.end_ms for w in new_words))
+    fps = float(meta.get("fps") or 25.0)
+    width = int(meta.get("width") or 1080)
+    height = int(meta.get("height") or 1920)
+    sub_engine_raw = str(meta.get("sub_engine") or "skia")
+    sub_engine: SubtitleEngine = (
+        sub_engine_raw  # type: ignore[assignment]
+        if sub_engine_raw in _SUBTITLE_ENGINES
+        else "skia"
+    )
+    style_preset = get_client_style_preset(
+        str(meta.get("style_preset") or "viral_gold"),
+        accent_hex_override=meta.get("brand_accent_hex"),
+    )
+    speaker_bio = (
+        (str(meta["speaker_name_ckb"]), meta.get("speaker_role_ckb"))
+        if meta.get("speaker_name_ckb")
+        else None
+    )
+    end_card = (
+        (
+            str(meta["end_card_title_ckb"]),
+            meta.get("end_card_subtitle_ckb"),
+            meta.get("end_card_handle"),
+        )
+        if meta.get("end_card_title_ckb")
+        else None
+    )
+    locked_crops = tuple(
+        LockedCropWindow(
+            start_ms=int(c["start_ms"]),
+            end_ms=int(c["end_ms"]),
+            focus_x_px=int(c["focus_x_px"]),
+            face_center_y_px=int(c["face_center_y_px"]),
+            face_height_px=int(c["face_height_px"]),
+            active_track_id=c.get("active_track_id"),
+        )
+        for c in (meta.get("locked_crops") or ())
+        if isinstance(c, Mapping)
+    )
+    split_timings = [
+        (int(pair[0]), int(pair[1]))
+        for pair in (meta.get("split_screen_windows_ms") or ())
+        if isinstance(pair, list) and len(pair) == 2
+    ]
+
+    if subtitle_renderer is not None:
+        active_sub: V8SubtitleRendererProtocol = subtitle_renderer
+    else:
+        default_sub = DefaultV8SubtitleRenderer(
+            fonts_dir=fonts_dir,
+            fps=fps,
+            width=width,
+            height=height,
+            ffmpeg=ffmpeg,
+            style_preset=style_preset,
+            speaker_bio=speaker_bio,
+            end_card=end_card,
+            progress_bar=bool(meta.get("progress_bar", False)),
+            show_hook_banner=bool(meta.get("show_hook_banner", False)),
+            show_cards=bool(meta.get("show_cards", False)),
+        )
+        src_w = int(meta.get("source_width") or width)
+        src_h = int(meta.get("source_height") or height)
+        default_sub.protect_outro_faces(locked_crops, src_w, src_h, duration_ms, split_timings)
+        default_sub.set_face_boxes(locked_crops, src_w, src_h)
+        default_sub.set_split_screen_windows(split_timings)
+        default_sub.set_hook_y_top_px(float(meta.get("hook_y_top_px", 140.0)))
+        active_sub = default_sub
+
+    sub_art = active_sub.render_subtitles(
+        words=new_words,
+        script=updated_script,
+        clip_duration_ms=duration_ms,
+        out_dir=out_dir,
+        engine=sub_engine,
+    )
+    if sub_art.overlay_path is None:
+        raise V8CompileError(
+            f"remux-subs requires an overlay-capable subtitle engine, got {sub_engine!r}"
+        )
+
+    composite_subtitle_overlay_onto_clean_base(
+        clean_base_path,
+        sub_art.overlay_path,
+        mp4_path,
+        encoder=encoder,
+        crf=20,
+        fps=fps,
+        deliverable=True,
+        ffmpeg=ffmpeg,
+    )
+
+    grill_passed: bool | None = None
+    measured_vmaf: float | None = None
+    grill_report: VideoGrillReport | None = None
+    if enable_grill:
+        power_indices = frozenset(
+            b.power_word_index
+            for b in updated_script.caption_beats
+            if b.power_word_index is not None
+        )
+        chunks = pace_viral_captions(
+            new_words, duration_ms=duration_ms, power_word_indices=power_indices
+        )
+        grill_report = grill_rendered_v8_video(
+            mp4_path,
+            expected_duration_ms=duration_ms,
+            ffmpeg=ffmpeg,
+            locked_crops=locked_crops,
+            source_height=int(meta.get("source_height") or height),
+            subtitle_chunks=chunks,
+        )
+        grill_passed = grill_report.passed
+
+    if measure_vmaf:
+        with tempfile.TemporaryDirectory(prefix="hawedit_remux_vmaf_") as vtmp:
+            ref_mp4 = composite_subtitle_overlay_onto_clean_base(
+                clean_base_path,
+                sub_art.overlay_path,
+                Path(vtmp) / f"{clip_id}.ref.mp4",
+                encoder="libx264",
+                crf=4,
+                fps=fps,
+                deliverable=True,
+                ffmpeg=ffmpeg,
+            )
+            measured_vmaf = measure_clip_vmaf(mp4_path, ref_mp4, ffmpeg=ffmpeg)
+        if measured_vmaf is None:
+            raise ReelQualityError(f"remux-subs VMAF probe failed for {clip_id}")
+        if grill_report is not None:
+            v_defects = list(grill_report.defects)
+            if measured_vmaf < VMAF_MIN_SCORE:
+                v_defects.append(f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}")
+            grill_report = replace(
+                grill_report,
+                vmaf_score=measured_vmaf,
+                passed=not v_defects,
+                defects=tuple(v_defects),
+            )
+            grill_passed = grill_report.passed
+        if measured_vmaf < VMAF_MIN_SCORE:
+            raise ReelQualityError(
+                f"remux-subs VMAF failed for {clip_id}: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+            )
+
+    if grill_report is not None:
+        write_text_atomic(
+            out_dir / f"{clip_id}.grill.json",
+            json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+        )
+        if not grill_report.passed:
+            raise ReelQualityError(
+                f"remux-subs forensic grill failed for {clip_id}: "
+                + "; ".join(grill_report.defects)
+            )
+
+    if not keep_overlay and sub_art.overlay_path.is_file():
+        sub_art.overlay_path.unlink()
+
+    # Persist updated script & word manifest.
+    write_text_atomic(script_path, updated_script.to_json(indent=2) + "\n")
+    meta["words"] = [
+        {
+            "idx": idx,
+            "w": w.w,
+            "start_ms": w.start_ms,
+            "end_ms": w.end_ms,
+            "conf": round(float(w.conf), 4),
+        }
+        for idx, w in enumerate(new_words)
+    ]
+    write_text_atomic(words_json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+
+    # Regenerate .v8.srt, .v8.cover.png, and .v8.social.zip cleanly.
+    power_idx = frozenset(
+        b.power_word_index for b in updated_script.caption_beats if b.power_word_index is not None
+    )
+    chunks = pace_viral_captions(new_words, duration_ms=duration_ms, power_word_indices=power_idx)
+    srt_sentences = tuple(
+        Sentence(
+            words=tuple(
+                Word(
+                    w.text,
+                    w.start_ms,
+                    chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                    new_words[w.index].conf,
+                )
+                for i, w in enumerate(chunk.words)
+            ),
+            complete=True,
+        )
+        for chunk in chunks
+    )
+    srt_path = out_dir / f"{clip_id}.v8.srt"
+    write_text_atomic(
+        srt_path, build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
+    )
+
+    cover_path = out_dir / f"{clip_id}.v8.cover.png"
+    extract_v8_cover_png(mp4_path, cover_path, at_seconds=0.6, ffmpeg=ffmpeg)
+
+    social_zip = mp4_path.with_suffix(".social.zip")
+    post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
+    if social_zip.is_file():
+        try:
+            with zipfile.ZipFile(social_zip, "r") as zf:
+                if "post.txt" in zf.namelist():
+                    post_text = zf.read("post.txt").decode("utf-8", errors="replace").strip()
+        except (OSError, zipfile.BadZipFile):
+            pass
+    updated_social = write_social_handoff(mp4_path, srt_path, cover_path, post_text)
+
+    return RemuxSubsResult(
+        clip_id=clip_id,
+        mp4_path=mp4_path,
+        clean_base_path=clean_base_path,
+        srt_path=srt_path,
+        cover_png_path=cover_path,
+        words_json_path=words_json_path,
+        director_json_path=script_path,
+        social_zip_path=updated_social,
+        repairs_applied=tuple(validated_repairs),
+        wall_seconds=time.monotonic() - t0,
+        grill_passed=grill_passed,
+        vmaf_score=measured_vmaf,
+    )

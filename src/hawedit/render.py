@@ -1956,8 +1956,10 @@ def render_clip(
     cinema_sfx_events_ms: Sequence[int] | None = None,
     cinema_pop_events_ms: Sequence[int] = (),
     cinema_music_mood: str = "none",
+    cinema_music_stem_path: Path | None = None,
     cinema_speech_intervals_ms: Sequence[tuple[int, int]] = (),
     subtitle_overlay_path: Path | None = None,
+    burn_subtitles: bool = True,
     assembly_crossfade_ms: int = 0,
     split_screen_windows: Sequence[
         tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]]
@@ -2198,7 +2200,7 @@ def render_clip(
         loglevel_args = ["-loglevel", "error"]
 
     has_pb = brand_kit is not None and brand_kit.progress_bar.enabled
-    sub_f = subtitle_filter(ass_path, fonts_dir)
+    sub_f = subtitle_filter(ass_path, fonts_dir) if burn_subtitles else "null"
     extra_inputs: list[str] = []
     has_logo = brand_kit is not None and brand_kit.logo_path is not None
     has_b_roll = len(b_roll) > 0
@@ -2209,12 +2211,13 @@ def render_clip(
             cinema_sfx_events_ms is not None
             or bool(cinema_riser_events_ms)
             or cinema_music_mood != "none"
+            or cinema_music_stem_path is not None
         )
         and not has_music
         and effective_duration_ms >= 3_000
     )
     has_assembly = assembly_spans is not None and len(assembly_spans) > 0
-    has_sub_overlay = subtitle_overlay_path is not None
+    has_sub_overlay = burn_subtitles and subtitle_overlay_path is not None
     has_split_windows = len(split_screen_windows) > 0
 
     current_input_idx = 1
@@ -2257,6 +2260,7 @@ def render_clip(
             sample_rate=DELIVERY_AUDIO_RATE,
             music_mood=mood_val,
             speech_intervals_ms=cinema_speech_intervals_ms,
+            music_stem_path=cinema_music_stem_path,
         )
         extra_inputs.extend(["-i", str(sfx_wav_path)])
         sfx_input_idx = current_input_idx

@@ -16,7 +16,7 @@ import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
@@ -27,11 +27,13 @@ __all__ = [
     "BURST_STD_FACTOR",
     "FAST_SPEECH_WPS_THRESHOLD",
     "HIGH_ENERGY_Z_THRESHOLD",
+    "ReactionAudioSpan",
     "SentenceAudioMetrics",
     "TeaserGoldSpan",
     "TeaserOverlapReport",
     "analyze_sentence_audio",
     "analyze_word_energy_peaks",
+    "detect_laughter_and_reaction_spans",
     "evaluate_teaser_overlap",
 ]
 
@@ -511,3 +513,111 @@ def evaluate_teaser_overlap(
         f1=round(f1, 4),
         per_gold_overlap_ms=tuple(per_gold_overlap),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ReactionAudioSpan:
+    """CPU-detected laughter or vocal reaction span inside an inter-word pause (D-401)."""
+
+    start_ms: int
+    end_ms: int
+    kind: Literal["laughter", "reaction_burst"]
+    score: float
+
+    def __post_init__(self) -> None:
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise ValueError(f"Invalid ReactionAudioSpan [{self.start_ms}, {self.end_ms})")
+
+
+def detect_laughter_and_reaction_spans(
+    audio_path: Path,
+    words: Sequence[Word],
+    *,
+    min_gap_ms: int = 320,
+    max_protected_ms: int = 1_100,
+) -> tuple[ReactionAudioSpan, ...]:
+    """Detect rhythmic laughter pulses and vocal reaction bursts in inter-word gaps (D-401).
+
+    Pure CPU ``wave`` + ``numpy`` analysis (zero external weights): inspects inter-word pauses
+    (and up to 1.2 s after the final word) for rhythmic 3–10 Hz chuckle/laugh syllable bursts
+    above ``-34 dBFS`` with energy modulation ratio ``>= 1.6`` (rejecting flat room hum/noise).
+    """
+    if not words or not audio_path.is_file():
+        return ()
+    try:
+        samples, sr = _read_pcm_mono_float32(audio_path)
+    except (OSError, ValueError, wave.Error):
+        return ()
+    total_samples = int(samples.shape[0])
+    if total_samples == 0 or sr <= 0:
+        return ()
+    audio_dur_ms = int(round(total_samples * 1000.0 / sr))
+
+    # Candidate windows: inter-word pauses >= min_gap_ms plus trailing post-punchline reaction beat.
+    candidates: list[tuple[int, int]] = []
+    for i in range(len(words) - 1):
+        gs, ge = words[i].end_ms, words[i + 1].start_ms
+        if ge - gs >= min_gap_ms:
+            candidates.append((max(0, gs), min(audio_dur_ms, ge)))
+    tail_s = words[-1].end_ms
+    tail_e = min(audio_dur_ms, tail_s + max_protected_ms)
+    if tail_e - tail_s >= min_gap_ms:
+        candidates.append((max(0, tail_s), tail_e))
+
+    frame_ms = 25
+    frame_n = max(1, int(round(sr * frame_ms / 1000.0)))
+    detected: list[ReactionAudioSpan] = []
+
+    for gs, ge in candidates:
+        s0 = max(0, min(total_samples, int(round(gs * sr / 1000.0))))
+        s1 = max(s0, min(total_samples, int(round(ge * sr / 1000.0))))
+        seg = samples[s0:s1]
+        n_frames = int(seg.shape[0]) // frame_n
+        if n_frames < 8:
+            continue
+        blocks = seg[: n_frames * frame_n].reshape(n_frames, frame_n)
+        rms = (blocks * blocks).mean(axis=1) ** 0.5
+        rms_vals = [float(v) for v in rms]
+        peak_rms = max(rms_vals)
+        if peak_rms <= _EPS:
+            continue
+        peak_db = 20.0 * math.log10(peak_rms)
+        if peak_db < -34.0:
+            continue
+
+        ordered_rms = sorted(rms_vals)
+        med_rms = max(_EPS, ordered_rms[len(ordered_rms) // 2])
+        mod_ratio = peak_rms / med_rms
+        # Reject steady room hum / flat HVAC noise with low envelope modulation.
+        if mod_ratio < 1.55:
+            continue
+
+        # Count rhythmic burst peaks separated by >= 75 ms (3 frames @ 25 ms -> 3..13 Hz).
+        thresh = max(10.0 ** (-34.0 / 20.0), med_rms * 1.45)
+        peak_indices: list[int] = []
+        for idx in range(1, n_frames - 1):
+            v = rms_vals[idx]
+            if (
+                v >= thresh
+                and v >= rms_vals[idx - 1]
+                and v >= rms_vals[idx + 1]
+                and (not peak_indices or (idx - peak_indices[-1]) >= 3)
+            ):
+                peak_indices.append(idx)
+
+        active_indices = [i for i, v in enumerate(rms_vals) if v >= 10.0 ** (-36.0 / 20.0)]
+        if not active_indices:
+            continue
+        act_s = gs + active_indices[0] * frame_ms
+        act_e = min(ge, gs + (active_indices[-1] + 1) * frame_ms, act_s + max_protected_ms)
+        if act_e - act_s < 160:
+            continue
+
+        if len(peak_indices) >= 2 and peak_db >= -30.0 and (act_e - act_s) >= 240:
+            score = round(min(1.0, 0.45 + 0.12 * len(peak_indices) + 0.05 * mod_ratio), 3)
+            detected.append(ReactionAudioSpan(act_s, act_e, "laughter", score))
+        elif peak_db >= -22.0 and mod_ratio >= 2.2:
+            score = round(min(1.0, 0.40 + 0.08 * mod_ratio), 3)
+            detected.append(ReactionAudioSpan(act_s, act_e, "reaction_burst", score))
+
+    return tuple(detected)

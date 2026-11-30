@@ -904,6 +904,46 @@ def write_client_review_html(
             f'<button type="button" class="dl-btn copy-post-btn" data-copy="{copy_post_txt}">'
             "Copy Post</button>"
         )
+
+        word_chips: list[str] = []
+        words_json_candidate = pack.mp4_path.with_name(f"{pack.clip_id}.words.json")
+        if words_json_candidate.is_file():
+            try:
+                w_doc = json.loads(words_json_candidate.read_text(encoding="utf-8"))
+                for entry in w_doc.get("words") or []:
+                    if isinstance(entry, dict) and isinstance(entry.get("idx"), int):
+                        w_txt = html.escape(str(entry.get("w") or ""), quote=True)
+                        w_s = max(0.0, float(entry.get("start_ms", 0)) / 1000.0)
+                        w_idx = int(entry["idx"])
+                        word_chips.append(
+                            f'<button type="button" class="word-chip" '
+                            f'data-idx="{w_idx}" data-orig="{w_txt}" '
+                            f'data-seek="{w_s:.2f}">{w_txt}</button>'
+                        )
+            except (OSError, ValueError, TypeError):
+                word_chips = []
+        word_drawer_html = ""
+        if word_chips:
+            mp4_cmd_name = html.escape(pack.mp4_path.name, quote=True)
+            word_drawer_html = f"""
+        <details class="word-editor" data-clip-id="{clip_id_esc}" data-mp4="{mp4_cmd_name}">
+          <summary>Inspect / Fix Kurdish Words ({len(word_chips)} words · 15s remux-subs)</summary>
+          <div class="word-chips" dir="rtl" lang="ckb">{"".join(word_chips)}</div>
+          <div class="word-edit-bar" hidden>
+            <span class="word-edit-label"></span>
+            <input type="text" class="word-edit-input" dir="rtl" lang="ckb"
+              placeholder="وشەی دروست...">
+            <button type="button" class="dl-btn dl-primary word-save-btn">Save Fix</button>
+            <button type="button" class="dl-btn word-reset-btn">Reset</button>
+          </div>
+          <div class="word-actions">
+            <span class="word-fix-count">0 fixes queued</span>
+            <button type="button" class="dl-btn word-dl-json" disabled>Download Fixes JSON</button>
+            <button type="button" class="dl-btn dl-primary word-copy-cmd"
+              disabled>Copy remux-subs Command</button>
+          </div>
+        </details>"""
+
         cards_html.append(
             f"""
       <article class="reel-card">
@@ -949,6 +989,7 @@ def write_client_review_html(
         {research_pills_html}
         <div class="grill-note">{summary_esc}</div>
         {cue_strip_html}
+        {word_drawer_html}
         <div class="dl-row">{"".join(links)}</div>
       </article>"""
         )
@@ -1165,6 +1206,64 @@ def write_client_review_html(
     .dl-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
     .dl-primary {{ background: var(--accent); color: #0b0e14; border-color: var(--accent); }}
     .dl-primary:hover {{ color: #0b0e14; filter: brightness(1.06); }}
+    .word-editor {{
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font-size: 0.8rem;
+    }}
+    .word-editor summary {{
+      cursor: pointer;
+      color: var(--accent);
+      font-weight: 600;
+      user-select: none;
+    }}
+    .word-chips {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      margin-top: 10px;
+      max-height: 180px;
+      overflow-y: auto;
+      padding: 4px 2px;
+      font-family: "Vazirmatn", "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif;
+    }}
+    .word-chip {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 0.86rem;
+      cursor: pointer;
+    }}
+    .word-chip:hover {{ border-color: var(--accent); }}
+    .word-chip.is-editing {{ border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }}
+    .word-chip.is-edited {{
+      background: rgba(255, 215, 0, 0.18);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 700;
+    }}
+    .word-edit-bar, .word-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }}
+    .word-edit-input {{
+      background: var(--bg);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 5px 8px;
+      font-size: 0.92rem;
+      min-width: 140px;
+      font-family: "Vazirmatn", "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif;
+    }}
+    .word-fix-count {{ color: var(--muted); font-size: 0.76rem; margin-right: auto; }}
   </style>
 </head>
 <body>
@@ -1204,16 +1303,134 @@ def write_client_review_html(
         return;
       }}
       const btn = ev.target.closest(".cue-btn");
-      if (!btn) return;
-      const card = btn.closest(".reel-card");
-      const vid = card && card.querySelector("video");
-      const t = parseFloat(btn.getAttribute("data-seek") || "0");
-      if (vid && Number.isFinite(t)) {{
-        activeVideo = vid;
-        vid.currentTime = t;
-        vid.play().catch(() => {{}});
+      if (btn) {{
+        const card = btn.closest(".reel-card");
+        const vid = card && card.querySelector("video");
+        const t = parseFloat(btn.getAttribute("data-seek") || "0");
+        if (vid && Number.isFinite(t)) {{
+          activeVideo = vid;
+          vid.currentTime = t;
+          vid.play().catch(() => {{}});
+        }}
+        return;
+      }}
+      const chip = ev.target.closest(".word-chip");
+      if (chip) {{
+        const drawer = chip.closest(".word-editor");
+        const card = chip.closest(".reel-card");
+        const vid = card && card.querySelector("video");
+        const t = parseFloat(chip.getAttribute("data-seek") || "0");
+        if (vid && Number.isFinite(t)) {{
+          activeVideo = vid;
+          vid.currentTime = t;
+        }}
+        for (const c of drawer.querySelectorAll(".word-chip.is-editing")) {{
+          c.classList.remove("is-editing");
+        }}
+        chip.classList.add("is-editing");
+        const bar = drawer.querySelector(".word-edit-bar");
+        const lbl = drawer.querySelector(".word-edit-label");
+        const inp = drawer.querySelector(".word-edit-input");
+        const idx = chip.getAttribute("data-idx");
+        const orig = chip.getAttribute("data-orig") || "";
+        bar.hidden = false;
+        bar.setAttribute("data-active-idx", idx);
+        lbl.textContent = "#" + idx + " (" + orig + "):";
+        inp.value = chip.getAttribute("data-fixed") || orig;
+        inp.focus();
+        inp.select();
+        return;
+      }}
+      const saveBtn = ev.target.closest(".word-save-btn");
+      if (saveBtn) {{
+        const drawer = saveBtn.closest(".word-editor");
+        const bar = drawer.querySelector(".word-edit-bar");
+        const idx = bar.getAttribute("data-active-idx");
+        const inp = drawer.querySelector(".word-edit-input");
+        const val = (inp.value || "").trim().split(/\\s+/)[0] || "";
+        const targetChip = drawer.querySelector('.word-chip[data-idx="' + idx + '"]');
+        if (targetChip && val) {{
+          const orig = targetChip.getAttribute("data-orig") || "";
+          if (val === orig) {{
+            targetChip.removeAttribute("data-fixed");
+            targetChip.classList.remove("is-edited");
+            targetChip.textContent = orig;
+          }} else {{
+            targetChip.setAttribute("data-fixed", val);
+            targetChip.classList.add("is-edited");
+            targetChip.textContent = val;
+          }}
+          updateWordEditorStatus(drawer);
+        }}
+        bar.hidden = true;
+        return;
+      }}
+      const resetBtn = ev.target.closest(".word-reset-btn");
+      if (resetBtn) {{
+        const drawer = resetBtn.closest(".word-editor");
+        const bar = drawer.querySelector(".word-edit-bar");
+        const idx = bar.getAttribute("data-active-idx");
+        const targetChip = drawer.querySelector('.word-chip[data-idx="' + idx + '"]');
+        if (targetChip) {{
+          targetChip.removeAttribute("data-fixed");
+          targetChip.classList.remove("is-edited");
+          targetChip.textContent = targetChip.getAttribute("data-orig") || "";
+          updateWordEditorStatus(drawer);
+        }}
+        bar.hidden = true;
+        return;
+      }}
+      const dlJsonBtn = ev.target.closest(".word-dl-json");
+      if (dlJsonBtn) {{
+        const drawer = dlJsonBtn.closest(".word-editor");
+        const fixes = collectWordFixes(drawer);
+        const clipId = drawer.getAttribute("data-clip-id") || "clip";
+        const payload = JSON.stringify({{clip_id: clipId, fixes}}, null, 2) + "\\n";
+        const blob = new Blob([payload], {{type: "application/json"}});
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = clipId + ".fixes.json";
+        a.click();
+        return;
+      }}
+      const copyCmdBtn = ev.target.closest(".word-copy-cmd");
+      if (copyCmdBtn) {{
+        const drawer = copyCmdBtn.closest(".word-editor");
+        const fixes = collectWordFixes(drawer);
+        const mp4 = drawer.getAttribute("data-mp4") || "clip.v8.mp4";
+        const flags = fixes.map((f) => "--fix " + f.word_index + "=" + f.repaired).join(" ");
+        const cmd = "python -m hawedit.v8 remux-subs " + mp4 + " " + flags;
+        if (navigator.clipboard && navigator.clipboard.writeText) {{
+          navigator.clipboard.writeText(cmd).then(() => {{
+            const prev = copyCmdBtn.textContent;
+            copyCmdBtn.textContent = "Command Copied ✓";
+            setTimeout(() => {{ copyCmdBtn.textContent = prev; }}, 1600);
+          }}).catch(() => {{}});
+        }}
+        return;
       }}
     }});
+    function collectWordFixes(drawer) {{
+      const out = [];
+      for (const c of drawer.querySelectorAll(".word-chip.is-edited")) {{
+        out.push({{
+          word_index: parseInt(c.getAttribute("data-idx") || "0", 10),
+          original: c.getAttribute("data-orig") || "",
+          repaired: c.getAttribute("data-fixed") || "",
+          reason: "human_fix"
+        }});
+      }}
+      return out;
+    }}
+    function updateWordEditorStatus(drawer) {{
+      const fixes = collectWordFixes(drawer);
+      const cnt = drawer.querySelector(".word-fix-count");
+      const dl = drawer.querySelector(".word-dl-json");
+      const cp = drawer.querySelector(".word-copy-cmd");
+      cnt.textContent = fixes.length + (fixes.length === 1 ? " fix queued" : " fixes queued");
+      dl.disabled = fixes.length === 0;
+      cp.disabled = fixes.length === 0;
+    }}
     document.addEventListener("play", (ev) => {{
       if (ev.target && ev.target.tagName === "VIDEO") activeVideo = ev.target;
     }}, true);
