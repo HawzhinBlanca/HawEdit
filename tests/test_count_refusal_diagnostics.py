@@ -56,11 +56,13 @@ def test_count_boundary_preserves_actual_policy_expiry(journal: Path) -> None:
 
     guard = GuardedGeminiTransport(journal, "studio-" + "b" * 64, policy, upstream)
 
+    before = sys.gettrace()
+
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
         if frame.f_code is not GuardedGeminiTransport._send.__code__:
             return None
         if event == "call" and frame.f_locals["url"].endswith(":countTokens"):
-            sys.settrace(None)
+            sys.settrace(before)
             controlled.append(True)
             time.sleep(max(0, policy.expires_at - time.time()) + 0.05)
         return trace
@@ -70,7 +72,7 @@ def test_count_boundary_preserves_actual_policy_expiry(journal: Path) -> None:
         with pytest.raises(ExternalReconciliationError, match="expired before egress"):
             guard(BASE + ":generateContent", PAYLOAD, {})
     finally:
-        sys.settrace(None)
+        sys.settrace(before)
     assert controlled == [True]
     assert calls == []
     with closing(sqlite3.connect(journal)) as connection:
@@ -89,11 +91,13 @@ def test_count_boundary_preserves_actual_storage_refusal(journal: Path) -> None:
         journal, "studio-" + "b" * 64, _policy(int(time.time()) + 3600), upstream
     )
 
+    before = sys.gettrace()
+
     def trace(frame: FrameType, event: str, arg: Any) -> Any:
         if frame.f_code is not GuardedGeminiTransport._send.__code__:
             return None
         if event == "call" and frame.f_locals["url"].endswith(":countTokens"):
-            sys.settrace(None)
+            sys.settrace(before)
             controlled.append(True)
             with closing(sqlite3.connect(journal)) as connection, connection:
                 connection.execute("DROP TABLE calls")
@@ -104,7 +108,7 @@ def test_count_boundary_preserves_actual_storage_refusal(journal: Path) -> None:
         with pytest.raises(ExternalReconciliationError, match="Billing journal refused") as error:
             guard(BASE + ":generateContent", PAYLOAD, {})
     finally:
-        sys.settrace(None)
+        sys.settrace(before)
     assert controlled == [True]
     assert calls == []
     assert isinstance(error.value.__cause__, StudioStorageError)
