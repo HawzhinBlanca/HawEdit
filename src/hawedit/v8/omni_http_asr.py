@@ -291,7 +291,8 @@ def _parse_segment_words(
         for item in raw_words:
             if not isinstance(item, Mapping):
                 continue
-            tok = str(item.get("word", item.get("text", ""))).strip()
+            raw_tok = item.get("word") if isinstance(item.get("word"), str) else item.get("text")
+            tok = raw_tok.strip() if isinstance(raw_tok, str) else ""
             if not tok:
                 continue
             try:
@@ -310,7 +311,8 @@ def _parse_segment_words(
         if out:
             return out
 
-    text = str(payload.get("text", "")).strip()
+    raw_text = payload.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
     if not text:
         return []
     raise OmniHttpAsrError(
@@ -362,8 +364,13 @@ def _resolve_endpoint_pairs(
     if not raw_eps:
         raise OmniHttpAsrError("At least one HTTP OmniASR endpoint URL is required")
     pairs = [parse_asr_endpoint_spec(ep) for ep in raw_eps]
-    clean_aligns = [al.strip().rstrip("/") for al in align_endpoints if al and al.strip()]
-    if clean_aligns:
+    if align_endpoints:
+        clean_aligns = [al.strip().rstrip("/") for al in align_endpoints]
+        if any(not al for al in clean_aligns):
+            raise OmniHttpAsrError(
+                "align_endpoints cannot contain blank URLs "
+                "(zero silent fallback to unaligned timestamps)"
+            )
         if len(clean_aligns) != len(pairs):
             raise OmniHttpAsrError(
                 f"align_endpoints count ({len(clean_aligns)}) must match endpoints ({len(pairs)})"
@@ -452,13 +459,19 @@ def transcribe_episode_via_omni_http(
                 if pair.align_url is None:
                     return seg_idx, _parse_segment_words(doc, s_ms, e_ms)
 
-                text = str(doc.get("text", "")).strip()
+                raw_text = doc.get("text")
+                text = raw_text.strip() if isinstance(raw_text, str) else ""
                 if not text and isinstance(doc.get("words"), list):
-                    text = " ".join(
-                        str(w.get("word", w.get("text", ""))).strip()
-                        for w in doc["words"]
-                        if isinstance(w, Mapping)
-                    ).strip()
+                    word_toks: list[str] = []
+                    for w in doc["words"]:
+                        if not isinstance(w, Mapping):
+                            continue
+                        raw_w = w.get("word") if isinstance(w.get("word"), str) else w.get("text")
+                        if isinstance(raw_w, str):
+                            cleaned_w = raw_w.strip()
+                            if cleaned_w:
+                                word_toks.append(cleaned_w)
+                    text = " ".join(word_toks)
                 if not text:
                     return seg_idx, []
                 expected_tokens = text.split()

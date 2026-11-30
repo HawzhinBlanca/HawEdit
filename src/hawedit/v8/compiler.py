@@ -562,6 +562,38 @@ def _extract_clip_wav(
     return dest_wav
 
 
+def _extract_wav_from_media(media_path: Path, dest_wav: Path, *, ffmpeg: Path) -> Path:
+    """Extract a 16 kHz mono PCM WAV from an already-spliced proxy media file."""
+    proc = subprocess.run(
+        [
+            str(ffmpeg),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(media_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            "-y",
+            str(dest_wav),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120.0,
+    )
+    if proc.returncode != 0 or not dest_wav.is_file() or dest_wav.stat().st_size == 0:
+        raise V8CompileError(
+            f"Failed to extract spliced WAV from {media_path.name}: {proc.stderr.strip()[:400]}"
+        )
+    return dest_wav
+
+
 def _extract_clip_proxy(
     source_mp4: Path,
     clip_in_ms: int,
@@ -728,6 +760,29 @@ class _PreparedTimeline:
     clip_wav_path: Path
     proxy_mp4_path: Path
     director_proxy_mp4: Path | None
+    effective_reaction_spans: tuple[tuple[int, int, str], ...] = ()
+
+
+def _remap_reaction_spans_to_assembly_spans(
+    reactions: Sequence[tuple[int, int, str]],
+    spans: Sequence[AssemblySpan],
+    *,
+    clip_in_ms: int,
+) -> tuple[tuple[int, int, str], ...]:
+    if not reactions or not spans:
+        return ()
+    out: list[tuple[int, int, str]] = []
+    cursor_ms = 0
+    for sp in spans:
+        rel_in = sp.source_in_ms - clip_in_ms
+        rel_out = sp.source_out_ms - clip_in_ms
+        for rs, re_, kind in reactions:
+            seg_s = max(rel_in, rs)
+            seg_e = min(rel_out, re_)
+            if seg_e > seg_s:
+                out.append((cursor_ms + (seg_s - rel_in), cursor_ms + (seg_e - rel_in), kind))
+        cursor_ms += sp.duration_ms
+    return tuple(out)
 
 
 class CachedDirectorScriptBrain:
@@ -1928,6 +1983,14 @@ def _prepare_real_timeline(
                 out_mp4=work_dir / "director_spliced_proxy.mp4",
                 ffmpeg=binary,
             )
+        sem_reactions = (
+            tuple(
+                (r.start_ms, r.end_ms, r.kind)
+                for r in detect_laughter_and_reaction_spans(clip_wav, sem_eff_words)
+            )
+            if clip_wav.is_file() and sem_eff_words
+            else ()
+        )
         return _PreparedTimeline(
             source_width=src_w,
             source_height=src_h,
@@ -1944,6 +2007,7 @@ def _prepare_real_timeline(
             clip_wav_path=clip_wav,
             proxy_mp4_path=proxy_mp4,
             director_proxy_mp4=sem_director_proxy,
+            effective_reaction_spans=sem_reactions,
         )
 
     raw_dur_ms = clip_out_ms - clip_in_ms
@@ -1971,10 +2035,11 @@ def _prepare_real_timeline(
     tightened_words = _tighten_internal_word_silences(
         tighten_ctc_word_onsets(clip_words, clip_wav), clip_wav
     )
-    clip_reaction_spans = tuple(
-        (sp.start_ms, sp.end_ms)
+    raw_reaction_spans = tuple(
+        (sp.start_ms, sp.end_ms, sp.kind)
         for sp in detect_laughter_and_reaction_spans(clip_wav, tightened_words)
     )
+    clip_reaction_spans = tuple((rs, re_) for rs, re_, _ in raw_reaction_spans)
     fillers = KURDISH_FILLER_TOKENS if config.excise_fillers else None
 
     silence_plan: SilencePlan | None = None
@@ -2129,6 +2194,21 @@ def _prepare_real_timeline(
             ffmpeg=binary,
         )
 
+    eff_reactions: tuple[tuple[int, int, str], ...]
+    if assembly_spans is not None:
+        eff_reactions = _remap_reaction_spans_to_assembly_spans(
+            raw_reaction_spans, assembly_spans, clip_in_ms=clip_in_ms
+        )
+    elif silence_plan is not None:
+        eff_reactions = tuple(
+            (ns, ne, kind)
+            for rs, re_, kind in raw_reaction_spans
+            if (ne := remap_timestamp(re_, silence_plan))
+            > (ns := remap_timestamp(rs, silence_plan))
+        )
+    else:
+        eff_reactions = raw_reaction_spans
+
     return _PreparedTimeline(
         source_width=src_w,
         source_height=src_h,
@@ -2143,6 +2223,7 @@ def _prepare_real_timeline(
         clip_wav_path=clip_wav,
         proxy_mp4_path=proxy_mp4,
         director_proxy_mp4=director_proxy,
+        effective_reaction_spans=eff_reactions,
     )
 
 
@@ -3062,31 +3143,28 @@ def compile_v8_clip(
             if (use_real_media and prepared is not None and active_cfg.enable_local_vlm)
             else None
         )
-        # Merge CPU acoustic laughter/reaction spans into VisualGroundings so wide 2-shots during
-        # punchline laughs activate 50/50 split-screen even without local VLM (D-401).
-        if prepared is not None and prepared.clip_wav_path.is_file() and effective_words:
-            acoustic_reactions = tuple(
-                (r.start_ms, r.end_ms, r.kind)
-                for r in detect_laughter_and_reaction_spans(prepared.clip_wav_path, effective_words)
-            )
-            if acoustic_reactions:
-                from hawedit.v8.visual_aware import VisualGroundings
+        # Merge CPU acoustic laughter/reaction spans (already mapped to effective timeline) into
+        # VisualGroundings so wide 2-shots during punchline laughs activate 50/50 split-screen
+        # even without local VLM (D-401).
+        if prepared is not None and prepared.effective_reaction_spans:
+            acoustic_reactions = prepared.effective_reaction_spans
+            from hawedit.v8.visual_aware import VisualGroundings
 
-                if visual_groundings is None:
-                    visual_groundings = VisualGroundings(
-                        sv6d_lines=(),
-                        gesture_intervals_ms=(),
-                        models_used=("acoustic_reaction",),
-                        reaction_intervals_ms=acoustic_reactions,
-                    )
-                else:
-                    visual_groundings = replace(
-                        visual_groundings,
-                        reaction_intervals_ms=(
-                            *visual_groundings.reaction_intervals_ms,
-                            *acoustic_reactions,
-                        ),
-                    )
+            if visual_groundings is None:
+                visual_groundings = VisualGroundings(
+                    sv6d_lines=(),
+                    gesture_intervals_ms=(),
+                    models_used=("acoustic_reaction",),
+                    reaction_intervals_ms=acoustic_reactions,
+                )
+            else:
+                visual_groundings = replace(
+                    visual_groundings,
+                    reaction_intervals_ms=(
+                        *visual_groundings.reaction_intervals_ms,
+                        *acoustic_reactions,
+                    ),
+                )
         if visual_groundings is not None and visual_groundings.models_used:
             write_text_atomic(
                 out_dir / f"{clip_id}.visual.json",
@@ -3129,6 +3207,16 @@ def compile_v8_clip(
             polish_backend: Literal["local-omni", "gemini"] = (
                 "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
             )
+            proofread_wav: Path | None = None
+            if active_cfg.enable_audio_proofread and prepared is not None:
+                if not semantic_assembly_spans and prepared.director_proxy_mp4 is not None:
+                    proofread_wav = _extract_wav_from_media(
+                        prepared.director_proxy_mp4,
+                        work_dir / "proofread_effective_16k.wav",
+                        ffmpeg=_resolve_ffmpeg(active_cfg.ffmpeg),
+                    )
+                else:
+                    proofread_wav = prepared.clip_wav_path
             try:
                 editorial_polish_res = polish_clip_editorial_ckb(
                     effective_words,
@@ -3140,11 +3228,7 @@ def compile_v8_clip(
                     base_url=active_cfg.omni_url,
                     include_cards=active_cfg.show_cards,
                     include_visual_cues=active_cfg.enable_broll,
-                    audio_wav=(
-                        prepared.clip_wav_path
-                        if (active_cfg.enable_audio_proofread and prepared is not None)
-                        else None
-                    ),
+                    audio_wav=proofread_wav,
                     local_modality=active_cfg.local_modality,
                 )
             except EditorialPolishError as exc:
@@ -4386,6 +4470,49 @@ def _safe_social_zip_member(name: str) -> PurePosixPath | None:
     return rel
 
 
+def _parse_pos_int_meta(
+    meta: Mapping[str, Any], key: str, default: int, words_json_path: Path
+) -> int:
+    raw = meta.get(key)
+    if raw is None:
+        val = default
+    elif isinstance(raw, bool) or not isinstance(raw, int):
+        raise V8CompileError(
+            f"Invalid {key} in {words_json_path}: expected positive int, got {raw!r}"
+        )
+    else:
+        val = raw
+    if val <= 0:
+        raise V8CompileError(f"Invalid {key} in {words_json_path}: must be positive, got {val!r}")
+    return val
+
+
+def _parse_finite_float_meta(
+    meta: Mapping[str, Any],
+    key: str,
+    default: float,
+    words_json_path: Path,
+    *,
+    strictly_positive: bool = False,
+) -> float:
+    raw = meta.get(key)
+    if raw is None:
+        val = default
+    elif isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise V8CompileError(
+            f"Invalid {key} in {words_json_path}: expected finite number, got {raw!r}"
+        )
+    else:
+        val = float(raw)
+    if (
+        not math.isfinite(val)
+        or (strictly_positive and val <= 0.0)
+        or (not strictly_positive and val < 0.0)
+    ):
+        raise V8CompileError(f"Invalid {key} in {words_json_path}: {val!r}")
+    return val
+
+
 def _resolve_remux_paths(clip_target: Path) -> tuple[str, Path, Path, Path, Path, Path]:
     name = clip_target.name
     if name.endswith(".v8.mp4"):
@@ -4532,51 +4659,125 @@ def remux_v8_clip_subtitles(
         word_repairs=tuple(merged_repairs_map[k] for k in sorted(merged_repairs_map)),
     )
 
-    duration_ms = int(meta.get("duration_ms") or max(w.end_ms for w in new_words))
-    fps = float(meta.get("fps") or 25.0)
-    width = int(meta.get("width") or 1080)
-    height = int(meta.get("height") or 1920)
-    sub_engine_raw = str(meta.get("sub_engine") or "skia")
-    sub_engine: SubtitleEngine = (
-        sub_engine_raw  # type: ignore[assignment]
-        if sub_engine_raw in _SUBTITLE_ENGINES
-        else "skia"
+    duration_ms = _parse_pos_int_meta(
+        meta, "duration_ms", max(w.end_ms for w in new_words), words_json_path
     )
-    style_preset = get_client_style_preset(
-        str(meta.get("style_preset") or "viral_gold"),
-        accent_hex_override=meta.get("brand_accent_hex"),
+    fps = _parse_finite_float_meta(meta, "fps", 25.0, words_json_path, strictly_positive=True)
+    width = _parse_pos_int_meta(meta, "width", 1080, words_json_path)
+    height = _parse_pos_int_meta(meta, "height", 1920, words_json_path)
+    source_width = _parse_pos_int_meta(meta, "source_width", width, words_json_path)
+    source_height = _parse_pos_int_meta(meta, "source_height", height, words_json_path)
+    hook_y_top_px = _parse_finite_float_meta(
+        meta, "hook_y_top_px", 140.0, words_json_path, strictly_positive=False
     )
-    speaker_bio = (
-        (str(meta["speaker_name_ckb"]), meta.get("speaker_role_ckb"))
-        if meta.get("speaker_name_ckb")
-        else None
-    )
-    end_card = (
-        (
-            str(meta["end_card_title_ckb"]),
-            meta.get("end_card_subtitle_ckb"),
-            meta.get("end_card_handle"),
+
+    sub_engine_raw = meta.get("sub_engine")
+    if sub_engine_raw is None:
+        sub_engine: SubtitleEngine = "skia"
+    elif not isinstance(sub_engine_raw, str) or sub_engine_raw not in _SUBTITLE_ENGINES:
+        raise V8CompileError(f"Invalid sub_engine in {words_json_path}: {sub_engine_raw!r}")
+    else:
+        sub_engine = sub_engine_raw  # type: ignore[assignment]
+    if sub_engine == "libass":
+        raise V8CompileError(
+            f"remux-subs requires an overlay-capable subtitle engine, got {sub_engine!r}"
         )
-        if meta.get("end_card_title_ckb")
-        else None
-    )
-    locked_crops = tuple(
-        LockedCropWindow(
-            start_ms=int(c["start_ms"]),
-            end_ms=int(c["end_ms"]),
-            focus_x_px=int(c["focus_x_px"]),
-            face_center_y_px=int(c["face_center_y_px"]),
-            face_height_px=int(c["face_height_px"]),
-            active_track_id=c.get("active_track_id"),
+
+    try:
+        raw_style = meta.get("style_preset")
+        if raw_style is not None and not isinstance(raw_style, str):
+            raise TypeError(f"style_preset must be a string, got {type(raw_style).__name__}")
+        raw_accent = meta.get("brand_accent_hex")
+        if raw_accent is not None and not isinstance(raw_accent, str):
+            raise TypeError(f"brand_accent_hex must be a string, got {type(raw_accent).__name__}")
+        style_preset = get_client_style_preset(
+            raw_style or "viral_gold",
+            accent_hex_override=raw_accent,
         )
-        for c in (meta.get("locked_crops") or ())
-        if isinstance(c, Mapping)
-    )
-    split_timings = [
-        (int(pair[0]), int(pair[1]))
-        for pair in (meta.get("split_screen_windows_ms") or ())
-        if isinstance(pair, list) and len(pair) == 2
-    ]
+
+        raw_speaker_name = meta.get("speaker_name_ckb")
+        raw_speaker_role = meta.get("speaker_role_ckb")
+        if raw_speaker_name is not None and not isinstance(raw_speaker_name, str):
+            raise TypeError("speaker_name_ckb must be a string or null")
+        if raw_speaker_role is not None and not isinstance(raw_speaker_role, str):
+            raise TypeError("speaker_role_ckb must be a string or null")
+        speaker_bio = (raw_speaker_name, raw_speaker_role) if raw_speaker_name else None
+
+        raw_ec_title = meta.get("end_card_title_ckb")
+        raw_ec_sub = meta.get("end_card_subtitle_ckb")
+        raw_ec_handle = meta.get("end_card_handle")
+        if raw_ec_title is not None and not isinstance(raw_ec_title, str):
+            raise TypeError("end_card_title_ckb must be a string or null")
+        if raw_ec_sub is not None and not isinstance(raw_ec_sub, str):
+            raise TypeError("end_card_subtitle_ckb must be a string or null")
+        if raw_ec_handle is not None and not isinstance(raw_ec_handle, str):
+            raise TypeError("end_card_handle must be a string or null")
+        end_card = (raw_ec_title, raw_ec_sub, raw_ec_handle) if raw_ec_title else None
+
+        raw_crops = meta.get("locked_crops")
+        if raw_crops is None:
+            locked_crops: tuple[LockedCropWindow, ...] = ()
+        elif not isinstance(raw_crops, list):
+            raise TypeError(f"locked_crops must be a list, got {type(raw_crops).__name__}")
+        else:
+            parsed_crops: list[LockedCropWindow] = []
+            for c in raw_crops:
+                if not isinstance(c, Mapping):
+                    raise TypeError(f"locked_crops entry must be an object, got {type(c).__name__}")
+                int_vals: dict[str, int] = {}
+                for k in (
+                    "start_ms",
+                    "end_ms",
+                    "focus_x_px",
+                    "face_center_y_px",
+                    "face_height_px",
+                ):
+                    v = c[k]
+                    if isinstance(v, bool) or not isinstance(v, int):
+                        raise TypeError(f"locked_crops.{k} must be int, got {v!r}")
+                    int_vals[k] = v
+                tid = c.get("active_track_id")
+                if tid is not None and (isinstance(tid, bool) or not isinstance(tid, int)):
+                    raise TypeError(
+                        f"locked_crops.active_track_id must be int or null, got {tid!r}"
+                    )
+                parsed_crops.append(
+                    LockedCropWindow(
+                        start_ms=int_vals["start_ms"],
+                        end_ms=int_vals["end_ms"],
+                        focus_x_px=int_vals["focus_x_px"],
+                        face_center_y_px=int_vals["face_center_y_px"],
+                        face_height_px=int_vals["face_height_px"],
+                        active_track_id=tid,
+                    )
+                )
+            locked_crops = tuple(parsed_crops)
+
+        raw_splits = meta.get("split_screen_windows_ms")
+        if raw_splits is None:
+            split_timings: list[tuple[int, int]] = []
+        elif not isinstance(raw_splits, list):
+            raise TypeError(
+                f"split_screen_windows_ms must be a list, got {type(raw_splits).__name__}"
+            )
+        else:
+            split_timings = []
+            for pair in raw_splits:
+                if not isinstance(pair, list) or len(pair) != 2:
+                    raise ValueError(
+                        f"split_screen_windows_ms entry must be [start, end], got {pair!r}"
+                    )
+                s_ms, e_ms = pair[0], pair[1]
+                if (
+                    isinstance(s_ms, bool)
+                    or not isinstance(s_ms, int)
+                    or isinstance(e_ms, bool)
+                    or not isinstance(e_ms, int)
+                ):
+                    raise TypeError(f"split_screen_windows_ms bounds must be ints, got {pair!r}")
+                split_timings.append((s_ms, e_ms))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V8CompileError(f"Malformed metadata in {words_json_path}: {exc}") from exc
 
     raw_co_end = meta.get("cold_open_end_ms")
     cold_open_end_ms: int | None
@@ -4621,113 +4822,125 @@ def remux_v8_clip_subtitles(
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
             show_cards=bool(meta.get("show_cards", False)),
         )
-        src_w = int(meta.get("source_width") or width)
-        src_h = int(meta.get("source_height") or height)
-        default_sub.protect_outro_faces(locked_crops, src_w, src_h, duration_ms, split_timings)
-        default_sub.set_face_boxes(locked_crops, src_w, src_h)
+        default_sub.protect_outro_faces(
+            locked_crops, source_width, source_height, duration_ms, split_timings
+        )
+        default_sub.set_face_boxes(locked_crops, source_width, source_height)
         default_sub.set_split_screen_windows(split_timings)
-        default_sub.set_hook_y_top_px(float(meta.get("hook_y_top_px", 140.0)))
+        default_sub.set_hook_y_top_px(hook_y_top_px)
         default_sub.set_hard_breaks_ms(hard_breaks_ms)
         default_sub.set_cold_open_end_ms(cold_open_end_ms)
         active_sub = default_sub
-
-    sub_art = active_sub.render_subtitles(
-        words=new_words,
-        script=updated_script,
-        clip_duration_ms=duration_ms,
-        out_dir=out_dir,
-        engine=sub_engine,
-    )
-    if sub_art.overlay_path is None:
-        raise V8CompileError(
-            f"remux-subs requires an overlay-capable subtitle engine, got {sub_engine!r}"
-        )
-    overlay_path = sub_art.overlay_path
 
     staged_mp4 = out_dir / f"{clip_id}.remux_stage.mp4"
     staged_mp4.unlink(missing_ok=True)
     grill_passed: bool | None = None
     measured_vmaf: float | None = None
     grill_report: VideoGrillReport | None = None
-    try:
-        composite_subtitle_overlay_onto_clean_base(
-            clean_base_path,
-            overlay_path,
-            staged_mp4,
-            encoder=encoder,
-            crf=20,
-            fps=fps,
-            deliverable=True,
-            ffmpeg=ffmpeg,
+    with tempfile.TemporaryDirectory(prefix=f".{clip_id}_remux_sub_", dir=out_dir) as sub_tmp:
+        sub_stage_dir = Path(sub_tmp)
+        sub_art = active_sub.render_subtitles(
+            words=new_words,
+            script=updated_script,
+            clip_duration_ms=duration_ms,
+            out_dir=sub_stage_dir,
+            engine=sub_engine,
         )
-
-        if enable_grill:
-            power_indices = frozenset(
-                b.power_word_index
-                for b in updated_script.caption_beats
-                if b.power_word_index is not None
+        if sub_art.overlay_path is None:
+            raise V8CompileError(
+                f"remux-subs requires an overlay-capable subtitle engine, got {sub_engine!r}"
             )
-            chunks = pace_viral_captions(
-                new_words,
-                duration_ms=duration_ms,
-                power_word_indices=power_indices,
-                hard_breaks_ms=hard_breaks_ms,
-            )
-            grill_report = grill_rendered_v8_video(
+        overlay_path = sub_art.overlay_path
+        try:
+            composite_subtitle_overlay_onto_clean_base(
+                clean_base_path,
+                overlay_path,
                 staged_mp4,
-                expected_duration_ms=duration_ms,
+                encoder=encoder,
+                crf=20,
+                fps=fps,
+                deliverable=True,
                 ffmpeg=ffmpeg,
-                locked_crops=locked_crops,
-                source_height=int(meta.get("source_height") or height),
-                subtitle_chunks=chunks,
             )
-            grill_passed = grill_report.passed
 
-        if measure_vmaf:
-            with tempfile.TemporaryDirectory(prefix="hawedit_remux_vmaf_") as vtmp:
-                ref_mp4 = composite_subtitle_overlay_onto_clean_base(
-                    clean_base_path,
-                    overlay_path,
-                    Path(vtmp) / f"{clip_id}.ref.mp4",
-                    encoder="libx264",
-                    crf=4,
-                    fps=fps,
-                    deliverable=True,
-                    ffmpeg=ffmpeg,
+            if enable_grill:
+                power_indices = frozenset(
+                    b.power_word_index
+                    for b in updated_script.caption_beats
+                    if b.power_word_index is not None
                 )
-                measured_vmaf = measure_clip_vmaf(staged_mp4, ref_mp4, ffmpeg=ffmpeg)
-            if measured_vmaf is None:
-                raise ReelQualityError(f"remux-subs VMAF probe failed for {clip_id}")
-            if grill_report is not None:
-                v_defects = list(grill_report.defects)
-                if measured_vmaf < VMAF_MIN_SCORE:
-                    v_defects.append(
-                        f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
-                    )
-                grill_report = replace(
-                    grill_report,
-                    vmaf_score=measured_vmaf,
-                    passed=not v_defects,
-                    defects=tuple(v_defects),
+                chunks = pace_viral_captions(
+                    new_words,
+                    duration_ms=duration_ms,
+                    power_word_indices=power_indices,
+                    hard_breaks_ms=hard_breaks_ms,
+                )
+                grill_report = grill_rendered_v8_video(
+                    staged_mp4,
+                    expected_duration_ms=duration_ms,
+                    ffmpeg=ffmpeg,
+                    locked_crops=locked_crops,
+                    source_height=source_height,
+                    subtitle_chunks=chunks,
                 )
                 grill_passed = grill_report.passed
-            if measured_vmaf < VMAF_MIN_SCORE:
+
+            if measure_vmaf:
+                with tempfile.TemporaryDirectory(prefix="hawedit_remux_vmaf_") as vtmp:
+                    ref_mp4 = composite_subtitle_overlay_onto_clean_base(
+                        clean_base_path,
+                        overlay_path,
+                        Path(vtmp) / f"{clip_id}.ref.mp4",
+                        encoder="libx264",
+                        crf=4,
+                        fps=fps,
+                        deliverable=True,
+                        ffmpeg=ffmpeg,
+                    )
+                    measured_vmaf = measure_clip_vmaf(staged_mp4, ref_mp4, ffmpeg=ffmpeg)
+                if measured_vmaf is None:
+                    raise ReelQualityError(f"remux-subs VMAF probe failed for {clip_id}")
+                if grill_report is not None:
+                    v_defects = list(grill_report.defects)
+                    if measured_vmaf < VMAF_MIN_SCORE:
+                        v_defects.append(
+                            f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                        )
+                    grill_report = replace(
+                        grill_report,
+                        vmaf_score=measured_vmaf,
+                        passed=not v_defects,
+                        defects=tuple(v_defects),
+                    )
+                    grill_passed = grill_report.passed
+                if measured_vmaf < VMAF_MIN_SCORE:
+                    raise ReelQualityError(
+                        f"remux-subs VMAF failed for {clip_id}: "
+                        f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                    )
+
+            if grill_report is not None and not grill_report.passed:
                 raise ReelQualityError(
-                    f"remux-subs VMAF failed for {clip_id}: "
-                    f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                    f"remux-subs forensic grill failed for {clip_id}: "
+                    + "; ".join(grill_report.defects)
                 )
 
-        if grill_report is not None and not grill_report.passed:
-            raise ReelQualityError(
-                f"remux-subs forensic grill failed for {clip_id}: "
-                + "; ".join(grill_report.defects)
-            )
-
-        staged_mp4.replace(mp4_path)
-    finally:
-        staged_mp4.unlink(missing_ok=True)
-        if not keep_overlay:
-            overlay_path.unlink(missing_ok=True)
+            staged_mp4.replace(mp4_path)
+            final_ass = out_dir / f"{clip_id}.v8.ass"
+            if (
+                sub_art.ass_path is not None
+                and sub_art.ass_path.is_file()
+                and sub_art.ass_path.resolve() != final_ass.resolve()
+            ):
+                sub_art.ass_path.replace(final_ass)
+            if keep_overlay:
+                final_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
+                if overlay_path.is_file() and overlay_path.resolve() != final_overlay.resolve():
+                    overlay_path.replace(final_overlay)
+        finally:
+            staged_mp4.unlink(missing_ok=True)
+            if not keep_overlay:
+                overlay_path.unlink(missing_ok=True)
 
     if grill_report is not None:
         write_text_atomic(

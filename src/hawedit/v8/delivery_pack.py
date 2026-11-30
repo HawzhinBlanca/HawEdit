@@ -1359,7 +1359,10 @@ def write_client_review_html(
         const idx = bar.getAttribute("data-active-idx");
         const inp = drawer.querySelector(".word-edit-input");
         const val =
-          (inp.value || "").replace(/[\\r\\n\\0]/g, "").trim().split(/\\s+/)[0] || "";
+          (inp.value || "")
+            .replace(/[\\x00-\\x1f\\x7f\\u0085\\u2028\\u2029]/g, "")
+            .trim()
+            .split(/\\s+/)[0] || "";
         const targetChip = drawer.querySelector('.word-chip[data-idx="' + idx + '"]');
         if (targetChip && val) {{
           const orig = targetChip.getAttribute("data-orig") || "";
@@ -1411,7 +1414,12 @@ def write_client_review_html(
       if (copyCmdBtn) {{
         const drawer = copyCmdBtn.closest(".word-editor");
         const fixes = collectWordFixes(drawer);
-        const mp4 = drawer.getAttribute("data-mp4") || "clip.v8.mp4";
+        let mp4 = (drawer.getAttribute("data-mp4") || "clip.v8.mp4").replace(
+          /[\\x00-\\x1f\\x7f\\u0085\\u2028\\u2029]/g,
+          ""
+        );
+        if (!mp4) mp4 = "clip.v8.mp4";
+        if (mp4.startsWith("-")) mp4 = "./" + mp4;
         const flags = fixes
           .map((f) => "--fix " + shellQuote(f.word_index + "=" + f.repaired))
           .join(" ");
@@ -1427,8 +1435,16 @@ def write_client_review_html(
       }}
     }});
     function shellQuote(s) {{
-      const clean = String(s == null ? "" : s).replace(/[\\r\\n\\0]/g, "");
-      return "'" + clean.replace(/'/g, "'\\\\''") + "'";
+      const clean = String(s == null ? "" : s).replace(
+        /[\\x00-\\x1f\\x7f\\u0085\\u2028\\u2029]/g,
+        ""
+      );
+      const isWin =
+        typeof navigator !== "undefined" &&
+        /Win/i.test(navigator.platform || navigator.userAgent || "");
+      return isWin
+        ? "'" + clean.replace(/'/g, "''") + "'"
+        : "'" + clean.replace(/'/g, "'\\\\''") + "'";
     }}
     function collectWordFixes(drawer) {{
       const out = [];

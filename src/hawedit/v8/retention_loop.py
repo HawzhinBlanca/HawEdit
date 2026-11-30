@@ -207,7 +207,7 @@ class RetentionCalibrationProfile:
                     "Calibration profile source_clip_shas entries must be non-empty strings, "
                     f"got {sha!r}"
                 )
-            normalized_shas.add(sha.strip().lower())
+            normalized_shas.add(_validate_sha256(sha))
         if len(normalized_shas) < self.sample_count:
             raise RetentionLoopError(
                 f"Calibration profile has only {len(normalized_shas)} distinct source_clip_shas "
@@ -317,7 +317,7 @@ def extract_manifest_features(manifest_paths: Sequence[Path]) -> dict[str, dict[
         except (OSError, ValueError) as exc:
             raise RetentionLoopError(f"Malformed manifest JSON {mp}: {exc}") from exc
         if not isinstance(doc, Mapping):
-            continue
+            raise RetentionLoopError(f"Manifest JSON must be a JSON object: {mp}")
         raw_clips = doc.get("clips")
         clips: list[Any] = raw_clips if isinstance(raw_clips, list) else [doc]
         for entry in clips:

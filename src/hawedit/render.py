@@ -2663,7 +2663,7 @@ def render_clip(
         # so the artifact cannot claim speaker/face tracking without time-varying points.
         reframe=effective_reframe,
         encoder=encoder,
-        captions_burned_in=True,
+        captions_burned_in=burn_subtitles,
         ffmpeg_version=version,
         loudness_pass1=loudness_p1,
         loudness_pass2=loudness_p2,

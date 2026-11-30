@@ -10,6 +10,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -19,12 +20,15 @@ from typing import Any
 
 import pytest
 
-from hawedit.audio_signals import detect_laughter_and_reaction_spans
+from hawedit.assembly import AssemblySpan
+from hawedit.audio_signals import ReactionAudioSpan, detect_laughter_and_reaction_spans
 from hawedit.boundary import BoundaryInputs, fuse_boundary
+from hawedit.captions import build_ass
 from hawedit.clip import Clip, ClipTranscript, DiscoveryPath, Editorial, Output, Provenance, Qc
 from hawedit.ingest import SpeechSegment
 from hawedit.judge import KURDISH_EDITORIAL_JUDGE
-from hawedit.render import ProvenanceViolation, render_clip
+from hawedit.render import Encoder, ProvenanceViolation, render_clip
+from hawedit.sentences import Sentence
 from hawedit.silence import plan_silence_tightening
 from hawedit.sound_design import _load_pcm_wav_mono_float, write_cinema_sfx_wav
 from hawedit.transcripts import AsrProvenance, Word
@@ -45,7 +49,11 @@ from hawedit.v8.compiler import (
     SubtitleArtifact,
     V8CompileConfig,
     V8CompileError,
+    _prepare_real_timeline,
+    _PreparedTimeline,
+    _remap_reaction_spans_to_assembly_spans,
     _safe_social_zip_member,
+    compile_v8_clip,
     parse_word_fix_specs,
     remux_v8_clip_subtitles,
 )
@@ -55,6 +63,8 @@ from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, compile_v8_episo
 from hawedit.v8.omni_http_asr import (
     OmniHttpAsrError,
     _parse_aligned_words,
+    _parse_segment_words,
+    _resolve_endpoint_pairs,
     parse_asr_endpoint_spec,
     transcribe_episode_via_omni_http,
 )
@@ -1246,7 +1256,7 @@ def test_parse_word_fix_specs_rejects_null_repaired_and_non_string_fields(tmp_pa
 
 
 def test_client_review_html_shell_quotes_remux_subs_command(tmp_path: Path) -> None:
-    """Fix #5: Copy remux-subs Command quotes mp4 and --fix args via JS shellQuote."""
+    """Fix #5 / Round-2 High #1: Copy remux-subs Command quotes safely on Windows & POSIX."""
     clip_id = "quote-r01"
     pack = _make_review_pack(tmp_path, clip_id, mp4_name="quote-r01 clip '1' $(id);a.v8.mp4")
     (tmp_path / f"{clip_id}.words.json").write_text(
@@ -1265,44 +1275,88 @@ def test_client_review_html_shell_quotes_remux_subs_command(tmp_path: Path) -> N
     assert "function shellQuote(s)" in html_text
     assert "shellQuote(mp4)" in html_text
     assert 'shellQuote(f.word_index + "=" + f.repaired)' in html_text
+    assert 'if (mp4.startsWith("-")) mp4 = "./" + mp4;' in html_text
+    assert html_text.count(r"/[\x00-\x1f\x7f\u0085\u2028\u2029]/g") >= 3
 
     fn_match = re.search(r"function shellQuote\(s\)\s*\{.*?\n\s*\}", html_text, re.DOTALL)
     assert fn_match is not None
     shell_quote_js = fn_match.group(0)
-    assert r'.replace(/[\r\n\0]/g, "")' in shell_quote_js
+    assert r"/[\x00-\x1f\x7f\u0085\u2028\u2029]/g" in shell_quote_js
+    assert """replace(/'/g, "''")""" in shell_quote_js
     assert r"""replace(/'/g, "'\\''")""" in shell_quote_js
+
+    copy_match = re.search(
+        r"let mp4 = \(drawer\.getAttribute\(\"data-mp4\"\).*?const cmd = .*?;",
+        html_text,
+        re.DOTALL,
+    )
+    assert copy_match is not None
+    copy_block_js = copy_match.group(0)
 
     node_bin = shutil.which("node")
     if node_bin is not None:
-        mp4_val = "my clip $(whoami); rm -rf '/tmp/x' \"q\"\nevil\r\x00.v8.mp4"
-        fix_val = "0=سڵاو'$(id);echo\nhi"
-        js_probe = (
-            shell_quote_js
-            + "\n"
-            + f"const mp4 = {json.dumps(mp4_val)};\n"
-            + f"const fix = {json.dumps(fix_val)};\n"
-            + 'const cmd = "python -m hawedit.v8 remux-subs " + shellQuote(mp4) '
-            + '+ " --fix " + shellQuote(fix);\n'
-            + "process.stdout.write(cmd);\n"
-        )
-        proc = subprocess.run(
-            [node_bin, "-e", js_probe],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=True,
-        )
-        cmd = proc.stdout
-        assert "\n" not in cmd and "\r" not in cmd and "\x00" not in cmd
-        tokens = shlex.split(cmd, posix=True)
-        assert tokens == [
+        raw_mp4 = "\x1b-foo'; calc; #\u2028\u2029\u0085\x7f\r\n\x00.v8.mp4"
+        raw_fix_word = "سڵاو';calc\u2028\x1b"
+        forbidden_ctrl = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]")
+
+        def _eval_cmd(platform: str) -> str:
+            js_probe = (
+                "Object.defineProperty(globalThis, 'navigator', {"
+                f" value: {{ platform: {json.dumps(platform)}, userAgent: '' }},"
+                " configurable: true });\n"
+                + shell_quote_js
+                + "\n"
+                + f"const drawer = {{ getAttribute: () => {json.dumps(raw_mp4)} }};\n"
+                + f"const fixes = [{{ word_index: 0, repaired: {json.dumps(raw_fix_word)} }}];\n"
+                + copy_block_js
+                + "\n"
+                + "process.stdout.write(cmd);\n"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", js_probe],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            return proc.stdout
+
+        win_cmd = _eval_cmd("Win32")
+        assert forbidden_ctrl.search(win_cmd) is None
+        assert "'./-foo''; calc; #.v8.mp4'" in win_cmd
+        assert "'0=سڵاو'';calc'" in win_cmd
+        assert len(shlex.split(win_cmd, posix=True)) == 7
+
+        ps_bin = shutil.which("powershell")
+        if sys.platform == "win32" and ps_bin is not None:
+            ps_script = (
+                "$cmd = [Console]::In.ReadToEnd()\n"
+                "$tokens = $null; $errors = $null\n"
+                "$ast = [System.Management.Automation.Language.Parser]::ParseInput("
+                "$cmd, [ref]$tokens, [ref]$errors)\n"
+                'Write-Output "$($errors.Count):$($ast.EndBlock.Statements.Count)"\n'
+            )
+            ps_proc = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                input=win_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            assert ps_proc.stdout.strip() == "0:1"
+
+        posix_cmd = _eval_cmd("Linux x86_64")
+        assert forbidden_ctrl.search(posix_cmd) is None
+        assert r"'./-foo'\''; calc; #.v8.mp4'" in posix_cmd
+        assert shlex.split(posix_cmd, posix=True) == [
             "python",
             "-m",
             "hawedit.v8",
             "remux-subs",
-            "my clip $(whoami); rm -rf '/tmp/x' \"q\"evil.v8.mp4",
+            "./-foo'; calc; #.v8.mp4",
             "--fix",
-            "0=سڵاو'$(id);echohi",
+            "0=سڵاو';calc",
         ]
 
 
@@ -1811,3 +1865,541 @@ def test_malformed_words_json_revoke_object_url_and_calibration_sha_uniqueness(
     )
     with pytest.raises(RetentionLoopError, match="only 9 distinct source_clip_shas"):
         RetentionCalibrationProfile.load(case_dup_path)
+
+
+# ---------------------------------------------------------------------------
+# V22 Round-2 Adversarial Review Regressions (#11 / #15 / #16 / #17, D-401)
+# ---------------------------------------------------------------------------
+
+
+def test_remux_subs_stages_ass_and_overlay_and_rejects_libass_before_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Medium #2: reject libass pre-render; preserve .v8.ass/.overlay.mov on failure."""
+    clip_id = "stage-r02"
+    mp4 = tmp_path / f"{clip_id}.v8.mp4"
+    clean = tmp_path / f"{clip_id}.v8.clean.mp4"
+    ass_pub = tmp_path / f"{clip_id}.v8.ass"
+    ov_pub = tmp_path / f"{clip_id}.v8.overlay.mov"
+    words_json = tmp_path / f"{clip_id}.words.json"
+    script_json = tmp_path / f"{clip_id}.director.json"
+
+    mp4.write_bytes(b"orig-mp4-bytes")
+    clean.write_bytes(b"clean-base-bytes")
+    ass_pub.write_bytes(b"original-published-ass")
+    ov_pub.write_bytes(b"original-published-overlay")
+    script_json.write_text(
+        DirectorScript(clip_id=clip_id, hook_title_ckb="سڵاو").to_json(indent=2),
+        encoding="utf-8",
+    )
+
+    def _write_words_meta(sub_engine: str) -> None:
+        words_json.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "clip_id": clip_id,
+                    "duration_ms": 2_000,
+                    "fps": 25.0,
+                    "width": 1080,
+                    "height": 1920,
+                    "sub_engine": sub_engine,
+                    "style_preset": "viral_gold",
+                    "words": [
+                        {"idx": 0, "w": "مانگە", "start_ms": 100, "end_ms": 500, "conf": 0.98},
+                    ],
+                    "locked_crops": [],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. sub_engine="libass" must fail BEFORE rendering or touching out_dir.
+    _write_words_meta("libass")
+
+    class _ForbidRenderSub:
+        def render_subtitles(self, **_kw: Any) -> SubtitleArtifact:
+            raise AssertionError("render_subtitles must not be called for sub_engine='libass'")
+
+    with pytest.raises(V8CompileError, match="overlay-capable"):
+        remux_v8_clip_subtitles(
+            mp4,
+            [WordRepair(0, "مانگە", "مانگ", "fix")],
+            subtitle_renderer=_ForbidRenderSub(),
+        )
+    assert ass_pub.read_bytes() == b"original-published-ass"
+    assert ov_pub.read_bytes() == b"original-published-overlay"
+
+    # 2. On grill failure, pre-existing .v8.ass and .v8.overlay.mov bytes remain intact.
+    _write_words_meta("skia")
+    render_dirs: list[Path] = []
+
+    class _StagedSub:
+        def render_subtitles(
+            self,
+            *,
+            words: Any,
+            script: DirectorScript,
+            clip_duration_ms: int,
+            out_dir: Path,
+            engine: Any,
+        ) -> SubtitleArtifact:
+            render_dirs.append(out_dir)
+            ov = out_dir / f"{script.clip_id}.v8.overlay.mov"
+            ov.write_bytes(b"new-staged-overlay")
+            ass = out_dir / f"{script.clip_id}.v8.ass"
+            ass.write_bytes(b"new-staged-ass")
+            return SubtitleArtifact(engine=engine, ass_path=ass, overlay_path=ov, chunk_count=1)
+
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.composite_subtitle_overlay_onto_clean_base",
+        lambda _c, _ov, out, **_kw: (out.write_bytes(b"new-remuxed-mp4"), out)[1],
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.grill_rendered_v8_video",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ReelQualityError("grill fail")),
+    )
+
+    with pytest.raises(ReelQualityError, match="grill fail"):
+        remux_v8_clip_subtitles(
+            mp4,
+            [WordRepair(0, "مانگە", "مانگ", "fix")],
+            enable_grill=True,
+            subtitle_renderer=_StagedSub(),
+        )
+    assert render_dirs and render_dirs[0] != tmp_path
+    assert mp4.read_bytes() == b"orig-mp4-bytes"
+    assert ass_pub.read_bytes() == b"original-published-ass"
+    assert ov_pub.read_bytes() == b"original-published-overlay"
+    assert not list(tmp_path.glob(f".{clip_id}_remux_sub_*"))
+
+    # 3. On success, .v8.ass is atomically promoted alongside the new MP4.
+    monkeypatch.setattr(
+        "hawedit.v8.delivery_pack.extract_v8_cover_png",
+        lambda _m, out_png, **_kw: (out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16), out_png)[
+            1
+        ],
+    )
+    res = remux_v8_clip_subtitles(
+        mp4,
+        [WordRepair(0, "مانگە", "مانگ", "fix")],
+        enable_grill=False,
+        subtitle_renderer=_StagedSub(),
+    )
+    assert res.mp4_path.read_bytes() == b"new-remuxed-mp4"
+    assert ass_pub.read_bytes() == b"new-staged-ass"
+
+
+def test_remux_subs_validates_words_json_metadata_and_defaults_null_hook_y(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Medium #3: malformed .words.json metadata raises V8CompileError; null hook_y=140."""
+    clip_id = "meta-r02"
+    mp4 = tmp_path / f"{clip_id}.v8.mp4"
+    clean = tmp_path / f"{clip_id}.v8.clean.mp4"
+    words_json = tmp_path / f"{clip_id}.words.json"
+    script_json = tmp_path / f"{clip_id}.director.json"
+
+    mp4.write_bytes(b"orig-mp4")
+    clean.write_bytes(b"clean-base")
+    script_json.write_text(
+        DirectorScript(clip_id=clip_id, hook_title_ckb="سڵاو").to_json(indent=2),
+        encoding="utf-8",
+    )
+
+    def _base_meta(**overrides: Any) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "schema_version": 1,
+            "clip_id": clip_id,
+            "duration_ms": 2_000,
+            "fps": 25.0,
+            "width": 1080,
+            "height": 1920,
+            "sub_engine": "skia",
+            "style_preset": "viral_gold",
+            "words": [{"idx": 0, "w": "مانگە", "start_ms": 100, "end_ms": 500, "conf": 0.99}],
+            "locked_crops": [],
+        }
+        doc.update(overrides)
+        return doc
+
+    bad_overrides: list[dict[str, Any]] = [
+        {"fps": "nan"},
+        {"fps": 0},
+        {"duration_ms": 0},
+        {"duration_ms": True},
+        {"width": True},
+        {"height": -10},
+        {"source_width": "bad"},
+        {"locked_crops": [{}]},
+        {"split_screen_windows_ms": [[True, 1_000]]},
+        {"hook_y_top_px": "inf"},
+    ]
+    for override in bad_overrides:
+        words_json.write_text(
+            json.dumps(_base_meta(**override), ensure_ascii=False), encoding="utf-8"
+        )
+        with pytest.raises(V8CompileError):
+            remux_v8_clip_subtitles(
+                mp4, [WordRepair(0, "مانگە", "مانگ", "fix")], enable_grill=False
+            )
+
+    # Valid JSON with hook_y_top_px: null must succeed and default to 140.0 on renderer.
+    words_json.write_text(
+        json.dumps(_base_meta(hook_y_top_px=None), ensure_ascii=False), encoding="utf-8"
+    )
+    seen_hook_y: list[float] = []
+
+    def _spy_render(
+        self: DefaultV8SubtitleRenderer,
+        *,
+        words: Any,
+        script: DirectorScript,
+        clip_duration_ms: int,
+        out_dir: Path,
+        engine: Any,
+    ) -> SubtitleArtifact:
+        seen_hook_y.append(self._hook_y_top_px)
+        ov = out_dir / f"{script.clip_id}.v8.overlay.mov"
+        ov.write_bytes(b"ov")
+        ass = out_dir / f"{script.clip_id}.v8.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(engine=engine, ass_path=ass, overlay_path=ov, chunk_count=1)
+
+    monkeypatch.setattr(DefaultV8SubtitleRenderer, "render_subtitles", _spy_render)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.composite_subtitle_overlay_onto_clean_base",
+        lambda _c, _ov, out, **_kw: (out.write_bytes(b"remuxed"), out)[1],
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.delivery_pack.extract_v8_cover_png",
+        lambda _m, out_png, **_kw: (out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16), out_png)[
+            1
+        ],
+    )
+
+    remux_v8_clip_subtitles(mp4, [WordRepair(0, "مانگە", "مانگ", "fix")], enable_grill=False)
+    assert seen_hook_y == [140.0]
+
+
+def test_render_clip_burn_subtitles_false_reports_honest_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Medium #4: render_clip(..., burn_subtitles=False) sets captions_burned_in=False."""
+    clip = _make_renderable_clip_for_provenance()
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"fake-source")
+    ass_path = tmp_path / "captions.ass"
+    ass_path.write_text(
+        build_ass((Sentence(words=(Word("سڵاو", 0, 800, 0.95),), complete=True),)),
+        encoding="utf-8",
+    )
+    fonts_dir = tmp_path / "fonts"
+    fonts_dir.mkdir()
+
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="ffmpeg version 8.1.1-fake\n", stderr=""
+            )
+        if "-buildconf" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="--enable-libass\n", stderr="")
+        recorded_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"encoded-mp4-bytes")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("hawedit.render.subprocess.run", _fake_run)
+    monkeypatch.setattr("hawedit.render.assert_rtl_stack", lambda *_a, **_kw: None)
+    monkeypatch.setattr("hawedit.render.linked_libraries", lambda *_a, **_kw: ())
+    monkeypatch.setattr("hawedit.render.encoder_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr("hawedit.render.assert_ass_fonts_cover_kurdish", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "hawedit.render.probe_duration_ms",
+        lambda path, *_a, **_kw: 10_000 if path == source else (clip.out_ms - clip.in_ms),
+    )
+    monkeypatch.setattr("hawedit.render.frame_rate", lambda *_a, **_kw: 25.0)
+    monkeypatch.setattr("hawedit.render.frame_duration_ms", lambda *_a, **_kw: 40.0)
+
+    res_clean = render_clip(
+        clip,
+        source,
+        ass_path,
+        fonts_dir,
+        tmp_path / "clean.mp4",
+        640,
+        360,
+        encoder=Encoder.X264,
+        ffmpeg=tmp_path / "fake-ffmpeg",
+        burn_subtitles=False,
+    )
+    assert res_clean.captions_burned_in is False
+    assert recorded_cmds and "ass=" not in " ".join(recorded_cmds[-1])
+
+    res_burned = render_clip(
+        clip,
+        source,
+        ass_path,
+        fonts_dir,
+        tmp_path / "burned.mp4",
+        640,
+        360,
+        encoder=Encoder.X264,
+        ffmpeg=tmp_path / "fake-ffmpeg",
+        burn_subtitles=True,
+    )
+    assert res_burned.captions_burned_in is True
+    assert "ass=" in " ".join(recorded_cmds[-1])
+
+
+def test_non_semantic_reaction_span_remapping_and_spliced_audio_proofread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Medium #5: non-semantic reaction remapping and spliced audio proofread WAV."""
+    # Part A1: assembly-span remapping (reordered cold-open + body) preserves kind & coordinates.
+    s_co = Sentence(words=(Word("کۆتایی", 2_000, 2_500, 0.99),), complete=True)
+    s_body = Sentence(words=(Word("سڵاو", 0, 500, 0.99),), complete=True)
+    spans = (
+        AssemblySpan(
+            span_index=0,
+            source_in_ms=2_000,
+            source_out_ms=3_500,
+            duration_ms=1_500,
+            sentences=(s_co,),
+            role="cold_open",
+        ),
+        AssemblySpan(
+            span_index=1,
+            source_in_ms=0,
+            source_out_ms=1_500,
+            duration_ms=1_500,
+            sentences=(s_body,),
+            role="body",
+        ),
+    )
+    remapped = _remap_reaction_spans_to_assembly_spans(
+        [(500, 1_200, "laughter"), (2_500, 3_200, "reaction_burst")],
+        spans,
+        clip_in_ms=0,
+    )
+    assert remapped == ((500, 1_200, "reaction_burst"), (2_000, 2_700, "laughter"))
+
+    # Part A2: _prepare_real_timeline remaps raw reaction spans across silence tightening.
+    src_mp4 = tmp_path / "ep.mp4"
+    src_mp4.write_bytes(b"mp4")
+    prep_work = tmp_path / "prep_work"
+    prep_work.mkdir()
+    clip_words = (
+        Word("سڵاو", 100, 600, 0.99),
+        Word("کوردستان", 2_000, 2_500, 0.99),
+        Word("جوانە", 3_200, 3_700, 0.99),
+    )
+    monkeypatch.setattr("hawedit.v8.compiler._resolve_ffmpeg", lambda _f: Path("ffmpeg"))
+    monkeypatch.setattr("hawedit.v8.compiler._probe_video_dims", lambda *_a, **_kw: (1280, 720))
+    monkeypatch.setattr("hawedit.v8.compiler.frame_rate", lambda *_a, **_kw: 25.0)
+    monkeypatch.setattr("hawedit.v8.compiler.probe_duration_ms", lambda *_a, **_kw: 10_000)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler._extract_clip_wav",
+        lambda _s, _i, _o, dst, **_kw: (dst.write_bytes(b"raw-wav"), dst)[1],
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.compiler._extract_clip_proxy",
+        lambda _s, _i, _o, dst, **_kw: (dst.write_bytes(b"proxy"), dst)[1],
+    )
+    monkeypatch.setattr("hawedit.v8.compiler.tighten_ctc_word_onsets", lambda w, _wav: tuple(w))
+    monkeypatch.setattr(
+        "hawedit.v8.compiler._tighten_internal_word_silences", lambda w, _wav: tuple(w)
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.detect_laughter_and_reaction_spans",
+        lambda _wav, _w: (
+            ReactionAudioSpan(start_ms=2_550, end_ms=3_150, kind="laughter", score=2.1),
+        ),
+    )
+    monkeypatch.setattr("hawedit.v8.compiler.detect_exact_shot_cuts_ms", lambda *_a, **_kw: ())
+    monkeypatch.setattr(
+        "hawedit.v8.compiler._build_spliced_director_proxy",
+        lambda _s, *, out_mp4, **_kw: (out_mp4.write_bytes(b"spliced-proxy"), out_mp4)[1],
+    )
+    prepared_sil = _prepare_real_timeline(
+        source_mp4=src_mp4,
+        clip_in_ms=0,
+        clip_out_ms=4_000,
+        clip_words=clip_words,
+        work_dir=prep_work,
+        config=V8CompileConfig(
+            director_backend="local-omni",
+            local_modality="omni",
+            silence_threshold_ms=420,
+            silence_target_gap_ms=140,
+            cold_open=False,
+            condense=False,
+            enable_audio_proofread=True,
+            ffmpeg=Path("ffmpeg"),
+        ),
+        explicit_shot_cuts_ms=(),
+        explicit_jump_cuts_ms=(),
+    )
+    assert prepared_sil.silence_plan is not None
+    assert prepared_sil.silence_plan.total_removed_ms > 0
+    assert prepared_sil.director_proxy_mp4 is not None
+    assert prepared_sil.clip_wav_path.name == "clip_16k.wav"
+    assert len(prepared_sil.effective_reaction_spans) == 1
+    remapped_s, remapped_e, remapped_kind = prepared_sil.effective_reaction_spans[0]
+    assert remapped_kind == "laughter"
+    assert remapped_s == 2_550 - prepared_sil.silence_plan.total_removed_ms
+    assert remapped_e == 3_150 - prepared_sil.silence_plan.total_removed_ms
+
+    # Part B: compile_v8_clip non-semantic --audio-proofread extracts WAV from director_proxy_mp4
+    # and reuses prepared.effective_reaction_spans without re-running raw laughter detection.
+    raw_wav = tmp_path / "raw_clip_16k.wav"
+    raw_wav.write_bytes(b"raw-unspliced-wav")
+    track_proxy = tmp_path / "track_proxy.mp4"
+    track_proxy.write_bytes(b"track-proxy")
+    spliced_proxy = tmp_path / "director_spliced_proxy.mp4"
+    spliced_proxy.write_bytes(b"spliced-proxy")
+
+    fake_prepared = _PreparedTimeline(
+        source_width=1280,
+        source_height=720,
+        source_fps=25.0,
+        effective_duration_ms=2_800,
+        effective_words=(Word("سڵاو", 100, 600, 0.99), Word("کوردستان", 800, 1_400, 0.99)),
+        raw_shot_cuts_ms=(),
+        effective_shot_cuts_ms=(),
+        effective_jump_cuts_ms=(),
+        silence_plan=prepared_sil.silence_plan,
+        assembly_spans=None,
+        clip_wav_path=raw_wav,
+        proxy_mp4_path=track_proxy,
+        director_proxy_mp4=spliced_proxy,
+        effective_reaction_spans=((420, 960, "laughter"),),
+    )
+
+    monkeypatch.setattr("hawedit.v8.compiler._prepare_real_timeline", lambda **_kw: fake_prepared)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.detect_laughter_and_reaction_spans",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("compile_v8_clip must not re-run laughter detection on raw clip_wav")
+        ),
+    )
+
+    class _DummyDir:
+        def direct_clip(self, **_kw: Any) -> DirectorScript:
+            return DirectorScript(clip_id="m5-r01", hook_title_ckb="سڵاو کوردستان")
+
+    monkeypatch.setattr("hawedit.v8.compiler.create_director_brain", lambda *_a, **_kw: _DummyDir())
+
+    extracted_calls: list[tuple[Path, Path]] = []
+
+    def _fake_extract_wav(media_path: Path, out_wav: Path, *, ffmpeg: Path) -> Path:
+        extracted_calls.append((media_path, out_wav))
+        out_wav.write_bytes(b"spliced-proofread-wav")
+        return out_wav
+
+    monkeypatch.setattr("hawedit.v8.compiler._extract_wav_from_media", _fake_extract_wav)
+
+    polish_wavs: list[Path | None] = []
+
+    def _spy_polish(*_args: Any, **kwargs: Any) -> Any:
+        polish_wavs.append(kwargs.get("audio_wav"))
+        raise EditorialPolishError("sentinel_stop_after_capture")
+
+    monkeypatch.setattr("hawedit.v8.editorial_polish.polish_clip_editorial_ckb", _spy_polish)
+
+    class _FakeTracker:
+        def plan_locked_crops(self, **_kw: Any) -> tuple[LockedCropWindow, ...]:
+            return (LockedCropWindow(0, 2_800, 640, 300, 240, 1),)
+
+    out_dir = tmp_path / "compile_out"
+    with pytest.raises(V8CompileError, match="sentinel_stop_after_capture"):
+        compile_v8_clip(
+            source_mp4=src_mp4,
+            clip_id="m5-r01",
+            clip_in_ms=0,
+            clip_out_ms=4_000,
+            words=clip_words,
+            out_dir=out_dir,
+            config=V8CompileConfig(
+                director_backend="local-omni",
+                local_modality="omni",
+                enable_audio_proofread=True,
+                enable_local_vlm=False,
+                enable_grill=False,
+                ffmpeg=Path("ffmpeg"),
+            ),
+            speaker_tracker=_FakeTracker(),
+        )
+
+    assert len(extracted_calls) == 1
+    assert extracted_calls[0][0] == spliced_proxy
+    assert extracted_calls[0][1].name == "proofread_effective_16k.wav"
+    assert polish_wavs == [extracted_calls[0][1]]
+    assert polish_wavs[0] != raw_wav
+    visual_doc = json.loads((out_dir / "m5-r01.visual.json").read_text(encoding="utf-8"))
+    assert visual_doc["reaction_intervals_ms"] == [
+        {"start_ms": 420, "end_ms": 960, "label": "laughter"}
+    ]
+
+
+def test_round2_low_hardening_omni_asr_and_retention_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-2 Low #2-#5: blank align URLs, null ASR text, direct SHA check, list manifest."""
+    # Low #2: blank align_endpoints must fail-stop with OmniHttpAsrError.
+    for bad_align in (("",), ("   ",), ("/",)):
+        with pytest.raises(OmniHttpAsrError, match="blank"):
+            _resolve_endpoint_pairs(("http://127.0.0.1:8000",), align_endpoints=bad_align)
+
+    # Low #3: JSON {"text": null} or null word tokens never materialize literal "None".
+    assert (
+        _parse_segment_words(
+            {"text": None, "words": [{"word": None, "start": 0.1, "end": 0.5}]}, 0, 1_000
+        )
+        == []
+    )
+    src = tmp_path / "ep_null.mp4"
+    src.write_bytes(b"fake-mp4")
+    monkeypatch.setattr("hawedit.v8.omni_http_asr.find_ffmpeg", lambda: Path("ffmpeg"))
+    monkeypatch.setattr(
+        "hawedit.v8.omni_http_asr.extract_audio",
+        lambda _s, dst, **_kw: _write_pcm16_wav(dst, [0.05] * (16_000 * 2), sample_rate=16_000),
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.omni_http_asr.detect_speech", lambda *_a, **_kw: [SpeechSegment(0, 1_500)]
+    )
+    align_called = False
+
+    def _null_text_transport(url: str, _body: bytes | None, _headers: Any) -> tuple[int, bytes]:
+        nonlocal align_called
+        if url.endswith("/align"):
+            align_called = True
+            return 200, json.dumps({"words": [{"word": "None", "start": 0.1, "end": 0.5}]}).encode()
+        return 200, json.dumps({"text": None}).encode("utf-8")
+
+    with pytest.raises(OmniHttpAsrError, match="zero words"):
+        transcribe_episode_via_omni_http(
+            src,
+            tmp_path / "work_null",
+            endpoints=("http://127.0.0.1:8000|http://127.0.0.1:8003",),
+            ffmpeg=Path("ffmpeg"),
+            transport=_null_text_transport,
+        )
+    assert align_called is False
+
+    # Low #4: RetentionCalibrationProfile.__post_init__ rejects non-64-hex SHAs directly.
+    with pytest.raises(RetentionLoopError, match="64-hex"):
+        RetentionCalibrationProfile(
+            sample_count=10,
+            multipliers=dict.fromkeys(CALIBRATION_WEIGHT_KEYS, 1.0),
+            source_clip_shas=tuple(f"not-a-sha-{i}" for i in range(10)),
+            generated_at="2026-11-30T12:00:00Z",
+        )
+
+    # Low #5: non-mapping top-level manifest JSON ([]) raises RetentionLoopError.
+    list_manifest = tmp_path / "list_manifest.json"
+    list_manifest.write_text("[]", encoding="utf-8")
+    with pytest.raises(RetentionLoopError, match="must be a JSON object"):
+        extract_manifest_features([list_manifest])

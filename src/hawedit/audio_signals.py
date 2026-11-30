@@ -539,8 +539,9 @@ def detect_laughter_and_reaction_spans(
     """Detect rhythmic laughter pulses and vocal reaction bursts in inter-word gaps (D-401).
 
     Pure CPU ``wave`` + ``numpy`` analysis (zero external weights): inspects inter-word pauses
-    (and up to 1.2 s after the final word) for rhythmic 3–10 Hz chuckle/laugh syllable bursts
-    above ``-34 dBFS`` with energy modulation ratio ``>= 1.6`` (rejecting flat room hum/noise).
+    (and up to ``max_protected_ms``, default ``1100`` ms, after the final word) for rhythmic
+    3–13 Hz chuckle/laugh syllable bursts above ``-34 dBFS`` with energy modulation ratio
+    ``>= 1.55`` (rejecting flat room hum/noise).
     """
     if not words or not audio_path.is_file():
         return ()
