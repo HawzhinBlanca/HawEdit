@@ -77,6 +77,42 @@ def _validate_sha256(value: str) -> str:
     return cleaned
 
 
+def _parse_finite_float(raw: object, name: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, int | float | str):
+        raise RetentionLoopError(f"Expected numeric value for {name}, got {raw!r}")
+    try:
+        fv = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise RetentionLoopError(f"Malformed numeric value for {name}: {raw!r}") from exc
+    if not math.isfinite(fv):
+        raise RetentionLoopError(f"Non-finite numeric value for {name}: {raw!r}")
+    return fv
+
+
+def _parse_bounded_float(
+    raw: object,
+    name: str,
+    *,
+    lo: float = 0.0,
+    hi: float = 1.0,
+) -> float:
+    fv = _parse_finite_float(raw, name)
+    return max(lo, min(hi, fv))
+
+
+def _parse_int(raw: object, name: str) -> int:
+    if isinstance(raw, bool):
+        raise RetentionLoopError(f"Expected integer for {name}, got {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError as exc:
+            raise RetentionLoopError(f"Malformed integer for {name}: {raw!r}") from exc
+    raise RetentionLoopError(f"Expected integer for {name}, got {raw!r}")
+
+
 def _now_iso() -> str:
     return datetime.now(tz=UTC).isoformat(timespec="seconds")
 
@@ -99,11 +135,9 @@ class RetentionOutcomeRecord:
         if self.source not in ("blind_ballot", "platform_metrics"):
             raise RetentionLoopError(f"Unsupported outcome source: {self.source!r}")
         for k, v in self.scores.items():
-            if not math.isfinite(float(v)):
-                raise RetentionLoopError(f"Non-finite score for {k!r}: {v!r}")
+            _parse_finite_float(v, f"score {k!r}")
         for k, v in self.features.items():
-            if not math.isfinite(float(v)):
-                raise RetentionLoopError(f"Non-finite feature for {k!r}: {v!r}")
+            _parse_finite_float(v, f"feature {k!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,8 +169,10 @@ class RetentionOutcomeRecord:
             recorded_at=str(data.get("recorded_at") or _now_iso()),
             reviewer_or_platform=str(data.get("reviewer_or_platform") or "unknown"),
             verdict=str(data["verdict"]) if data.get("verdict") is not None else None,
-            scores={str(k): float(v) for k, v in raw_scores.items()},
-            features={str(k): float(v) for k, v in raw_features.items()},
+            scores={str(k): _parse_finite_float(v, f"score {k!r}") for k, v in raw_scores.items()},
+            features={
+                str(k): _parse_finite_float(v, f"feature {k!r}") for k, v in raw_features.items()
+            },
         )
 
 
@@ -151,20 +187,37 @@ class RetentionCalibrationProfile:
     schema_version: int = 1
 
     def __post_init__(self) -> None:
-        if self.schema_version != 1:
+        if isinstance(self.schema_version, bool) or self.schema_version != 1:
             raise RetentionLoopError(
                 f"Unsupported calibration schema_version: {self.schema_version}"
             )
-        if self.sample_count < CALIBRATION_MIN_SAMPLES:
+        if (
+            isinstance(self.sample_count, bool)
+            or not isinstance(self.sample_count, int)
+            or self.sample_count < CALIBRATION_MIN_SAMPLES
+        ):
             raise RetentionLoopError(
                 f"Calibration profile sample_count ({self.sample_count}) < "
                 f"{CALIBRATION_MIN_SAMPLES} minimum"
             )
+        normalized_shas: set[str] = set()
+        for sha in self.source_clip_shas:
+            if not isinstance(sha, str) or not sha.strip():
+                raise RetentionLoopError(
+                    "Calibration profile source_clip_shas entries must be non-empty strings, "
+                    f"got {sha!r}"
+                )
+            normalized_shas.add(sha.strip().lower())
+        if len(normalized_shas) < self.sample_count:
+            raise RetentionLoopError(
+                f"Calibration profile has only {len(normalized_shas)} distinct source_clip_shas "
+                f"for sample_count={self.sample_count}"
+            )
         for key in CALIBRATION_WEIGHT_KEYS:
             if key not in self.multipliers:
                 raise RetentionLoopError(f"Calibration profile missing weight multiplier {key!r}")
-            val = float(self.multipliers[key])
-            if not math.isfinite(val) or not (CALIBRATION_MIN_MULT <= val <= CALIBRATION_MAX_MULT):
+            val = _parse_finite_float(self.multipliers[key], f"calibration multiplier {key!r}")
+            if not (CALIBRATION_MIN_MULT <= val <= CALIBRATION_MAX_MULT):
                 raise RetentionLoopError(
                     f"Calibration multiplier {key!r}={val} outside bounded "
                     f"[{CALIBRATION_MIN_MULT}, {CALIBRATION_MAX_MULT}]"
@@ -198,14 +251,25 @@ class RetentionCalibrationProfile:
         mults = raw.get("multipliers")
         if not isinstance(mults, Mapping):
             raise RetentionLoopError(f"Calibration profile missing multipliers mapping: {path}")
-        shas = raw.get("source_clip_shas") or ()
+        shas = raw.get("source_clip_shas", [])
         if not isinstance(shas, list):
             raise RetentionLoopError(f"Calibration profile source_clip_shas must be a list: {path}")
+        validated_shas: list[str] = []
+        for s in shas:
+            if not isinstance(s, str) or not s.strip():
+                raise RetentionLoopError(
+                    f"Calibration profile source_clip_shas entries must be non-empty strings: "
+                    f"{path}"
+                )
+            validated_shas.append(_validate_sha256(s))
         return cls(
-            schema_version=int(raw.get("schema_version", 1)),
-            sample_count=int(raw.get("sample_count", 0)),
-            multipliers={str(k): float(v) for k, v in mults.items()},
-            source_clip_shas=tuple(_validate_sha256(str(s)) for s in shas),
+            schema_version=_parse_int(raw.get("schema_version", 1), "calibration schema_version"),
+            sample_count=_parse_int(raw.get("sample_count", 0), "calibration sample_count"),
+            multipliers={
+                str(k): _parse_finite_float(v, f"calibration multiplier {k!r}")
+                for k, v in mults.items()
+            },
+            source_clip_shas=tuple(validated_shas),
             generated_at=str(raw.get("generated_at") or ""),
         )
 
@@ -259,28 +323,49 @@ def extract_manifest_features(manifest_paths: Sequence[Path]) -> dict[str, dict[
         for entry in clips:
             if not isinstance(entry, Mapping):
                 continue
-            sha = entry.get("clip_sha256") or entry.get("media_sha256")
-            mp4_raw = entry.get("mp4_path") or (
-                entry.get("pack", {}).get("mp4_path")
-                if isinstance(entry.get("pack"), Mapping)
-                else None
+            sha = entry.get("clip_sha256") or entry.get("sha256") or entry.get("media_sha256")
+            delivery_pack = entry.get("delivery_pack")
+            pack = entry.get("pack")
+            mp4_raw = (
+                entry.get("mp4_path")
+                or (delivery_pack.get("mp4_path") if isinstance(delivery_pack, Mapping) else None)
+                or (pack.get("mp4_path") if isinstance(pack, Mapping) else None)
             )
-            if not sha and isinstance(mp4_raw, str):
+            if not sha and isinstance(mp4_raw, str) and mp4_raw.strip():
                 cand = Path(mp4_raw)
+                if not cand.is_file() and not cand.is_absolute():
+                    cand = mp.parent / cand
                 if cand.is_file():
                     with cand.open("rb") as fh:
                         sha = hashlib.file_digest(fh, "sha256").hexdigest()
             if not isinstance(sha, str) or len(sha.strip()) != 64:
                 continue
             clean_sha = _validate_sha256(sha)
+            merged_raw: dict[str, Any] = {}
+            research = entry.get("research_metrics")
+            rubric = research.get("retention_rubric") if isinstance(research, Mapping) else None
+            if isinstance(rubric, Mapping):
+                for k, v in rubric.items():
+                    merged_raw[str(k)] = v
+            elif isinstance(rubric, Sequence) and not isinstance(rubric, str | bytes):
+                for pair in rubric:
+                    if (
+                        isinstance(pair, Sequence)
+                        and not isinstance(pair, str | bytes)
+                        and len(pair) == 2
+                        and isinstance(pair[0], str)
+                    ):
+                        merged_raw[pair[0]] = pair[1]
             raw_feats_obj = entry.get("features")
-            raw_feats: Mapping[str, Any] = (
-                raw_feats_obj if isinstance(raw_feats_obj, Mapping) else {}
-            )
+            if isinstance(raw_feats_obj, Mapping):
+                for k, v in raw_feats_obj.items():
+                    merged_raw[str(k)] = v
             feats: dict[str, float] = {}
             for key in CALIBRATION_WEIGHT_KEYS:
-                if key in raw_feats:
-                    feats[key] = max(0.0, min(1.0, float(raw_feats[key])))
+                if key in merged_raw:
+                    feats[key] = _parse_bounded_float(
+                        merged_raw[key], f"manifest feature {key!r} in {mp}"
+                    )
                 else:
                     feats[key] = 0.5
             feature_map[clean_sha] = feats
@@ -327,7 +412,7 @@ def ingest_blind_ballots(
             scores: dict[str, float] = {}
             for k, v in raw_scores.items():
                 if str(k) in _BALLOT_SCORE_KEYS:
-                    fv = float(v)
+                    fv = _parse_finite_float(v, f"ballot score {k!r} in {path}")
                     if not (1.0 <= fv <= 5.0):
                         raise RetentionLoopError(
                             f"Ballot score {k!r}={fv} out of [1, 5] range in {path}"
@@ -335,7 +420,10 @@ def ingest_blind_ballots(
                     scores[str(k)] = fv
             if not scores:
                 raise RetentionLoopError(f"Review for {sha[:12]} in {path} has zero known scores")
-            feats = {k: float(v) for k, v in resolved_feats.get(sha, {}).items()}
+            feats = {
+                k: _parse_bounded_float(v, f"feature {k!r}")
+                for k, v in resolved_feats.get(sha, {}).items()
+            }
             ingested.append(
                 RetentionOutcomeRecord(
                     clip_sha256=sha,
@@ -389,16 +477,19 @@ def ingest_platform_metrics(
             for key in _PLATFORM_METRIC_KEYS:
                 val = row.get(key)
                 if val is not None and str(val).strip() != "":
-                    scores[key] = float(val)
+                    scores[key] = _parse_finite_float(val, f"platform metric {key!r} in {path}")
             if not scores:
                 raise RetentionLoopError(
                     f"Platform metrics row for {sha[:12]} in {path} has zero recognized metrics"
                 )
-            feats: dict[str, float] = {k: float(v) for k, v in resolved_feats.get(sha, {}).items()}
+            feats: dict[str, float] = {
+                k: _parse_bounded_float(v, f"feature {k!r}")
+                for k, v in resolved_feats.get(sha, {}).items()
+            }
             for key in CALIBRATION_WEIGHT_KEYS:
                 fval = row.get(key)
                 if fval is not None and str(fval).strip() != "":
-                    feats[key] = max(0.0, min(1.0, float(fval)))
+                    feats[key] = _parse_bounded_float(fval, f"platform feature {key!r} in {path}")
             ingested.append(
                 RetentionOutcomeRecord(
                     clip_sha256=sha,

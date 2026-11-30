@@ -268,6 +268,19 @@ class V8EpisodeConfig:
                 "--audio-proofread requires an audio-capable backend "
                 "(--director gemini or --director local-omni --local-modality omni)"
             )
+        if self.calibration_profile is not None:
+            if self.story_mode != "semantic-multicut" or self.director != "local-omni":
+                raise V8EpisodeError(
+                    "calibration_profile is only supported with "
+                    "story_mode='semantic-multicut' and director='local-omni' "
+                    f"(got story_mode={self.story_mode!r}, director={self.director!r})"
+                )
+            from hawedit.v8.retention_loop import RetentionCalibrationProfile, RetentionLoopError
+
+            try:
+                RetentionCalibrationProfile.load(self.calibration_profile)
+            except RetentionLoopError as exc:
+                raise V8EpisodeError(f"Invalid retention calibration profile: {exc}") from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1178,6 +1191,17 @@ def compile_v8_episode(
     """
     t0 = time.monotonic()
     cfg = config if config is not None else V8EpisodeConfig()
+
+    if cfg.calibration_profile is not None and sentence_ranges is not None:
+        raise V8EpisodeError(
+            "calibration_profile cannot be used with explicit sentence_ranges "
+            "(story discovery is bypassed)"
+        )
+    if cfg.calibration_profile is not None and story_recipes is not None:
+        raise V8EpisodeError(
+            "calibration_profile cannot be used with explicit story_recipes "
+            "(story discovery is bypassed)"
+        )
 
     if not source.is_file():
         raise V8EpisodeError(f"Source video not found: {source}")

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -17,7 +18,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Final, Literal, Protocol, TypeVar
 
 from hawedit import measure as _measure
@@ -861,6 +862,7 @@ class DefaultV8SubtitleRenderer:
         self._split_screen_windows_ms: tuple[tuple[int, int], ...] = ()
         self._face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._hard_breaks_ms: tuple[int, ...] = ()
+        self._cold_open_end_ms: int | None = None
         self._ffmpeg = ffmpeg
         self._style_preset = style_preset
         self._speaker_bio = speaker_bio
@@ -946,7 +948,7 @@ class DefaultV8SubtitleRenderer:
         self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
 
     def set_cold_open_end_ms(self, end_ms: int | None) -> None:
-        self._cold_open_end_ms: int | None = int(end_ms) if end_ms and end_ms > 0 else None
+        self._cold_open_end_ms = int(end_ms) if end_ms and end_ms > 0 else None
 
     def render_subtitles(
         self,
@@ -2947,11 +2949,14 @@ def compile_v8_clip(
                 show_cards=active_cfg.show_cards,
             )
         )
-        if semantic_assembly_spans and isinstance(active_sub, DefaultV8SubtitleRenderer):
+        co_end_ms: int | None = None
+        if semantic_assembly_spans:
             co_end = sum(sp.duration_ms for sp in semantic_assembly_spans if sp.role == "cold_open")
             if co_end > 0:
-                active_sub.set_hard_breaks_ms((co_end,))
-                active_sub.set_cold_open_end_ms(co_end)
+                co_end_ms = co_end
+                if isinstance(active_sub, DefaultV8SubtitleRenderer):
+                    active_sub.set_hard_breaks_ms((co_end,))
+                    active_sub.set_cold_open_end_ms(co_end)
 
         active_tracker: V8ActiveSpeakerTrackerProtocol | None = (
             speaker_tracker
@@ -4116,6 +4121,16 @@ def compile_v8_clip(
                 if isinstance(active_sub, DefaultV8SubtitleRenderer)
                 else 140.0
             ),
+            "cold_open_end_ms": (
+                active_sub._cold_open_end_ms
+                if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                else co_end_ms
+            ),
+            "hard_breaks_ms": (
+                list(active_sub._hard_breaks_ms)
+                if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                else ([co_end_ms] if co_end_ms is not None else [])
+            ),
             "split_screen_windows_ms": [[int(s), int(e)] for s, e, _, _ in split_windows],
             "locked_crops": [
                 {
@@ -4290,9 +4305,33 @@ def parse_word_fix_specs(
             idx_val = item.get("word_index", item.get("idx"))
             if isinstance(idx_val, bool) or not isinstance(idx_val, int) or idx_val < 0:
                 raise V8CompileError(f"Invalid word_index in {corrections_json}: {idx_val!r}")
-            repaired = str(item.get("repaired", item.get("corrected", ""))).strip()
-            original = str(item.get("original", "")).strip()
-            reason = str(item.get("reason", "human_fix")).strip() or "human_fix"
+            raw_rep = item.get("repaired") if "repaired" in item else item.get("corrected")
+            if not isinstance(raw_rep, str):
+                raise V8CompileError(
+                    f"Invalid repaired token at index {idx_val} in {corrections_json}: "
+                    f"expected string, got {raw_rep!r}"
+                )
+            repaired = raw_rep.strip()
+            raw_orig = item.get("original")
+            if raw_orig is None:
+                original = ""
+            elif isinstance(raw_orig, str):
+                original = raw_orig.strip()
+            else:
+                raise V8CompileError(
+                    f"Invalid original token at index {idx_val} in {corrections_json}: "
+                    f"expected string or null, got {raw_orig!r}"
+                )
+            raw_reason = item.get("reason")
+            if raw_reason is None:
+                reason = "human_fix"
+            elif isinstance(raw_reason, str):
+                reason = raw_reason.strip() or "human_fix"
+            else:
+                raise V8CompileError(
+                    f"Invalid reason at index {idx_val} in {corrections_json}: "
+                    f"expected string or null, got {raw_reason!r}"
+                )
             if not repaired or any(ch.isspace() for ch in repaired):
                 raise V8CompileError(
                     f"1:1 word repair at index {idx_val} must be a single non-empty token, "
@@ -4327,6 +4366,24 @@ def parse_word_fix_specs(
             "No word fixes supplied (provide --fix IDX=WORD or --corrections JSON)"
         )
     return tuple(by_idx[k] for k in sorted(by_idx))
+
+
+_SOCIAL_ZIP_CORE_ENTRIES: Final[frozenset[str]] = frozenset(
+    {"reel.mp4", "captions.ckb.srt", "cover.png", "post.txt"}
+)
+
+
+def _safe_social_zip_member(name: str) -> PurePosixPath | None:
+    """Validate an archive entry path against zip-slip; return normalized path or None."""
+    if not name or "\x00" in name or "\\" in name or name.startswith("/") or name.endswith("/"):
+        return None
+    rel = PurePosixPath(name)
+    if rel.is_absolute() or not rel.parts or rel.as_posix() != name:
+        return None
+    for part in rel.parts:
+        if part in ("", ".", "..") or ":" in part:
+            return None
+    return rel
 
 
 def _resolve_remux_paths(clip_target: Path) -> tuple[str, Path, Path, Path, Path, Path]:
@@ -4389,19 +4446,41 @@ def remux_v8_clip_subtitles(
     except (OSError, ValueError, DirectorScriptError) as exc:
         raise V8CompileError(f"Failed loading clip metadata for remux-subs: {exc}") from exc
 
+    if not isinstance(meta, dict):
+        raise V8CompileError(
+            f"Word manifest {words_json_path} must be a JSON object, got {type(meta).__name__}"
+        )
+
     raw_words = meta.get("words")
     if not isinstance(raw_words, list) or not raw_words:
         raise V8CompileError(f"Word manifest {words_json_path} contains no words")
 
-    words = tuple(
-        Word(
-            w=str(item["w"]),
-            start_ms=int(item["start_ms"]),
-            end_ms=int(item["end_ms"]),
-            conf=float(item.get("conf", 1.0)),
-        )
-        for item in raw_words
-    )
+    try:
+        parsed_words: list[Word] = []
+        for item in raw_words:
+            if not isinstance(item, Mapping):
+                raise TypeError(f"expected word object, got {type(item).__name__}")
+            raw_w = item["w"]
+            if not isinstance(raw_w, str):
+                raise TypeError(f"word text 'w' must be a string, got {type(raw_w).__name__}")
+            raw_start = item["start_ms"]
+            raw_end = item["end_ms"]
+            if isinstance(raw_start, bool) or isinstance(raw_end, bool):
+                raise TypeError("word timestamps must be integers, not bool")
+            raw_conf = item.get("conf", 1.0)
+            if isinstance(raw_conf, bool):
+                raise TypeError("word conf must be numeric, not bool")
+            parsed_words.append(
+                Word(
+                    w=raw_w,
+                    start_ms=int(raw_start),
+                    end_ms=int(raw_end),
+                    conf=float(raw_conf),
+                )
+            )
+        words = tuple(parsed_words)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise V8CompileError(f"Malformed word record in {words_json_path}: {exc}") from exc
 
     validated_repairs: list[WordRepair] = []
     seen_indices: set[int] = set()
@@ -4499,6 +4578,33 @@ def remux_v8_clip_subtitles(
         if isinstance(pair, list) and len(pair) == 2
     ]
 
+    raw_co_end = meta.get("cold_open_end_ms")
+    cold_open_end_ms: int | None
+    if raw_co_end is None:
+        cold_open_end_ms = None
+    elif isinstance(raw_co_end, bool) or not isinstance(raw_co_end, int) or raw_co_end < 0:
+        raise V8CompileError(f"Invalid cold_open_end_ms in {words_json_path}: {raw_co_end!r}")
+    else:
+        cold_open_end_ms = raw_co_end if raw_co_end > 0 else None
+
+    raw_hard_breaks = meta.get("hard_breaks_ms")
+    hard_breaks_ms: tuple[int, ...]
+    if raw_hard_breaks is None:
+        hard_breaks_ms = ()
+    elif not isinstance(raw_hard_breaks, list):
+        raise V8CompileError(
+            f"Invalid hard_breaks_ms in {words_json_path}: expected list of ints, "
+            f"got {type(raw_hard_breaks).__name__}"
+        )
+    else:
+        parsed_breaks: list[int] = []
+        for br in raw_hard_breaks:
+            if isinstance(br, bool) or not isinstance(br, int) or br < 0:
+                raise V8CompileError(f"Invalid hard_breaks_ms entry in {words_json_path}: {br!r}")
+            if br > 0:
+                parsed_breaks.append(br)
+        hard_breaks_ms = tuple(parsed_breaks)
+
     if subtitle_renderer is not None:
         active_sub: V8SubtitleRendererProtocol = subtitle_renderer
     else:
@@ -4521,6 +4627,8 @@ def remux_v8_clip_subtitles(
         default_sub.set_face_boxes(locked_crops, src_w, src_h)
         default_sub.set_split_screen_windows(split_timings)
         default_sub.set_hook_y_top_px(float(meta.get("hook_y_top_px", 140.0)))
+        default_sub.set_hard_breaks_ms(hard_breaks_ms)
+        default_sub.set_cold_open_end_ms(cold_open_end_ms)
         active_sub = default_sub
 
     sub_art = active_sub.render_subtitles(
@@ -4534,87 +4642,103 @@ def remux_v8_clip_subtitles(
         raise V8CompileError(
             f"remux-subs requires an overlay-capable subtitle engine, got {sub_engine!r}"
         )
+    overlay_path = sub_art.overlay_path
 
-    composite_subtitle_overlay_onto_clean_base(
-        clean_base_path,
-        sub_art.overlay_path,
-        mp4_path,
-        encoder=encoder,
-        crf=20,
-        fps=fps,
-        deliverable=True,
-        ffmpeg=ffmpeg,
-    )
-
+    staged_mp4 = out_dir / f"{clip_id}.remux_stage.mp4"
+    staged_mp4.unlink(missing_ok=True)
     grill_passed: bool | None = None
     measured_vmaf: float | None = None
     grill_report: VideoGrillReport | None = None
-    if enable_grill:
-        power_indices = frozenset(
-            b.power_word_index
-            for b in updated_script.caption_beats
-            if b.power_word_index is not None
-        )
-        chunks = pace_viral_captions(
-            new_words, duration_ms=duration_ms, power_word_indices=power_indices
-        )
-        grill_report = grill_rendered_v8_video(
-            mp4_path,
-            expected_duration_ms=duration_ms,
+    try:
+        composite_subtitle_overlay_onto_clean_base(
+            clean_base_path,
+            overlay_path,
+            staged_mp4,
+            encoder=encoder,
+            crf=20,
+            fps=fps,
+            deliverable=True,
             ffmpeg=ffmpeg,
-            locked_crops=locked_crops,
-            source_height=int(meta.get("source_height") or height),
-            subtitle_chunks=chunks,
         )
-        grill_passed = grill_report.passed
 
-    if measure_vmaf:
-        with tempfile.TemporaryDirectory(prefix="hawedit_remux_vmaf_") as vtmp:
-            ref_mp4 = composite_subtitle_overlay_onto_clean_base(
-                clean_base_path,
-                sub_art.overlay_path,
-                Path(vtmp) / f"{clip_id}.ref.mp4",
-                encoder="libx264",
-                crf=4,
-                fps=fps,
-                deliverable=True,
-                ffmpeg=ffmpeg,
+        if enable_grill:
+            power_indices = frozenset(
+                b.power_word_index
+                for b in updated_script.caption_beats
+                if b.power_word_index is not None
             )
-            measured_vmaf = measure_clip_vmaf(mp4_path, ref_mp4, ffmpeg=ffmpeg)
-        if measured_vmaf is None:
-            raise ReelQualityError(f"remux-subs VMAF probe failed for {clip_id}")
-        if grill_report is not None:
-            v_defects = list(grill_report.defects)
-            if measured_vmaf < VMAF_MIN_SCORE:
-                v_defects.append(f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}")
-            grill_report = replace(
-                grill_report,
-                vmaf_score=measured_vmaf,
-                passed=not v_defects,
-                defects=tuple(v_defects),
+            chunks = pace_viral_captions(
+                new_words,
+                duration_ms=duration_ms,
+                power_word_indices=power_indices,
+                hard_breaks_ms=hard_breaks_ms,
+            )
+            grill_report = grill_rendered_v8_video(
+                staged_mp4,
+                expected_duration_ms=duration_ms,
+                ffmpeg=ffmpeg,
+                locked_crops=locked_crops,
+                source_height=int(meta.get("source_height") or height),
+                subtitle_chunks=chunks,
             )
             grill_passed = grill_report.passed
-        if measured_vmaf < VMAF_MIN_SCORE:
+
+        if measure_vmaf:
+            with tempfile.TemporaryDirectory(prefix="hawedit_remux_vmaf_") as vtmp:
+                ref_mp4 = composite_subtitle_overlay_onto_clean_base(
+                    clean_base_path,
+                    overlay_path,
+                    Path(vtmp) / f"{clip_id}.ref.mp4",
+                    encoder="libx264",
+                    crf=4,
+                    fps=fps,
+                    deliverable=True,
+                    ffmpeg=ffmpeg,
+                )
+                measured_vmaf = measure_clip_vmaf(staged_mp4, ref_mp4, ffmpeg=ffmpeg)
+            if measured_vmaf is None:
+                raise ReelQualityError(f"remux-subs VMAF probe failed for {clip_id}")
+            if grill_report is not None:
+                v_defects = list(grill_report.defects)
+                if measured_vmaf < VMAF_MIN_SCORE:
+                    v_defects.append(
+                        f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                    )
+                grill_report = replace(
+                    grill_report,
+                    vmaf_score=measured_vmaf,
+                    passed=not v_defects,
+                    defects=tuple(v_defects),
+                )
+                grill_passed = grill_report.passed
+            if measured_vmaf < VMAF_MIN_SCORE:
+                raise ReelQualityError(
+                    f"remux-subs VMAF failed for {clip_id}: "
+                    f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                )
+
+        if grill_report is not None and not grill_report.passed:
             raise ReelQualityError(
-                f"remux-subs VMAF failed for {clip_id}: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                f"remux-subs forensic grill failed for {clip_id}: "
+                + "; ".join(grill_report.defects)
             )
+
+        staged_mp4.replace(mp4_path)
+    finally:
+        staged_mp4.unlink(missing_ok=True)
+        if not keep_overlay:
+            overlay_path.unlink(missing_ok=True)
 
     if grill_report is not None:
         write_text_atomic(
             out_dir / f"{clip_id}.grill.json",
             json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
         )
-        if not grill_report.passed:
-            raise ReelQualityError(
-                f"remux-subs forensic grill failed for {clip_id}: "
-                + "; ".join(grill_report.defects)
-            )
-
-    if not keep_overlay and sub_art.overlay_path.is_file():
-        sub_art.overlay_path.unlink()
 
     # Persist updated script & word manifest.
     write_text_atomic(script_path, updated_script.to_json(indent=2) + "\n")
+    meta["cold_open_end_ms"] = cold_open_end_ms
+    meta["hard_breaks_ms"] = list(hard_breaks_ms)
     meta["words"] = [
         {
             "idx": idx,
@@ -4631,7 +4755,12 @@ def remux_v8_clip_subtitles(
     power_idx = frozenset(
         b.power_word_index for b in updated_script.caption_beats if b.power_word_index is not None
     )
-    chunks = pace_viral_captions(new_words, duration_ms=duration_ms, power_word_indices=power_idx)
+    chunks = pace_viral_captions(
+        new_words,
+        duration_ms=duration_ms,
+        power_word_indices=power_idx,
+        hard_breaks_ms=hard_breaks_ms,
+    )
     srt_sentences = tuple(
         Sentence(
             words=tuple(
@@ -4657,14 +4786,42 @@ def remux_v8_clip_subtitles(
 
     social_zip = mp4_path.with_suffix(".social.zip")
     post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
-    if social_zip.is_file():
-        try:
-            with zipfile.ZipFile(social_zip, "r") as zf:
-                if "post.txt" in zf.namelist():
-                    post_text = zf.read("post.txt").decode("utf-8", errors="replace").strip()
-        except (OSError, zipfile.BadZipFile):
-            pass
-    updated_social = write_social_handoff(mp4_path, srt_path, cover_path, post_text)
+    with tempfile.TemporaryDirectory(prefix="hawedit_remux_variants_") as vtmp:
+        variant_root = Path(vtmp).resolve()
+        preserved_variants: list[tuple[Path, str]] = []
+        if social_zip.is_file():
+            try:
+                with zipfile.ZipFile(social_zip, "r") as zf:
+                    if "post.txt" in zf.namelist():
+                        post_text = zf.read("post.txt").decode("utf-8", errors="replace").strip()
+                    seen_variants: set[str] = set()
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                            continue
+                        name = info.filename
+                        if name in _SOCIAL_ZIP_CORE_ENTRIES:
+                            continue
+                        rel = _safe_social_zip_member(name)
+                        if rel is None:
+                            continue
+                        arcname = rel.as_posix()
+                        if arcname in _SOCIAL_ZIP_CORE_ENTRIES or arcname in seen_variants:
+                            continue
+                        dest = (variant_root / Path(*rel.parts)).resolve()
+                        if not dest.is_relative_to(variant_root):
+                            continue
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as src, dest.open("wb") as out:
+                            shutil.copyfileobj(src, out, length=1024 * 1024)
+                        seen_variants.add(arcname)
+                        preserved_variants.append((dest, arcname))
+            except (OSError, zipfile.BadZipFile):
+                preserved_variants = []
+        updated_social = write_social_handoff(
+            mp4_path, srt_path, cover_path, post_text, variants=preserved_variants
+        )
 
     return RemuxSubsResult(
         clip_id=clip_id,

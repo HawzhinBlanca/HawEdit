@@ -35,6 +35,7 @@ _WHOOSH_GAIN: Final[float] = 0.050  # ~ -26 dBFS
 _AMBIENT_BASE_GAIN: Final[float] = 0.036  # ~ -29 dBFS unducked (subtle dark-studio bed)
 _AMBIENT_DUCK_FACTOR: Final[float] = 0.42  # ~ -7.5 dB extra ducking under active speech
 _STEM_TARGET_RMS: Final[float] = 0.050  # ~ -26 dBFS unducked music stem ceiling
+_STEM_PEAK_CEILING: Final[float] = 0.35  # ~ -9.1 dBFS peak headroom so sparse impulses never clip
 _STEM_DUCK_FACTOR: Final[float] = 0.316  # -10 dB smooth ducking under active speech
 _TWO_PI: Final[float] = 2.0 * math.pi
 
@@ -136,8 +137,9 @@ def _load_pcm_wav_mono_float(stem_path: Path, target_rate: int) -> array.array[f
 
     sum_sq = math.fsum(s * s for s in mono)
     rms = math.sqrt(sum_sq / len(mono))
+    peak = max(abs(s) for s in mono)
     if rms > 1e-6:
-        gain = _STEM_TARGET_RMS / rms
+        gain = min(_STEM_TARGET_RMS / rms, _STEM_PEAK_CEILING / max(peak, 1e-6))
         for i in range(len(mono)):
             mono[i] *= gain
     return mono

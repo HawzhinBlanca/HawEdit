@@ -597,7 +597,14 @@ def select_local_vlm_device(
             req_idx = int(spec.split(":", 1)[1])
         except ValueError as exc:
             raise VisualAwareError(f"Invalid CUDA device specifier: {device!r}") from exc
-        if vram:
+        if req_idx < 0:
+            raise VisualAwareError(f"Invalid CUDA device specifier (negative index): {device!r}")
+        if not vram:
+            if min_free_mib > 0:
+                raise VisualAwareError(
+                    f"Cannot verify CUDA VRAM on {device!r}: nvidia-smi returned no GPU telemetry"
+                )
+        else:
             avail = vram.get(req_idx)
             if avail is None:
                 raise VisualAwareError(

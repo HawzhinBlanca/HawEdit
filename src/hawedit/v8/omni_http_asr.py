@@ -250,7 +250,6 @@ def _parse_aligned_words(
     for idx, (item, exp_tok) in enumerate(zip(raw_words, expected_tokens, strict=True)):
         if not isinstance(item, Mapping):
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] must be a JSON object")
-        tok = str(item.get("word", exp_tok)).strip() or exp_tok
         try:
             rel_s = float(item["start"])
             rel_e = float(item["end"])
@@ -267,7 +266,8 @@ def _parse_aligned_words(
         e_ms = min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0))))
         if e_ms <= s_ms:
             e_ms = s_ms + 20
-        out.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
+        # Preserve canonical ASR spelling verbatim; CTC aligner supplies timing only.
+        out.append(Word(w=exp_tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
         prev_end = e_ms
     return out
 

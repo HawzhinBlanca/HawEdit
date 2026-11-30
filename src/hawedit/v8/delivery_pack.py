@@ -910,14 +910,25 @@ def write_client_review_html(
         if words_json_candidate.is_file():
             try:
                 w_doc = json.loads(words_json_candidate.read_text(encoding="utf-8"))
-                for entry in w_doc.get("words") or []:
-                    if isinstance(entry, dict) and isinstance(entry.get("idx"), int):
-                        w_txt = html.escape(str(entry.get("w") or ""), quote=True)
-                        w_s = max(0.0, float(entry.get("start_ms", 0)) / 1000.0)
-                        w_idx = int(entry["idx"])
+                raw_entries = w_doc.get("words") if isinstance(w_doc, dict) else None
+                if isinstance(raw_entries, list):
+                    for entry in raw_entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        raw_idx = entry.get("idx")
+                        if type(raw_idx) is not int or raw_idx < 0:
+                            continue
+                        raw_w = entry.get("w")
+                        w_txt = html.escape(raw_w if isinstance(raw_w, str) else "", quote=True)
+                        raw_start = entry.get("start_ms", 0)
+                        if isinstance(raw_start, bool) or not isinstance(raw_start, int | float):
+                            w_s = 0.0
+                        else:
+                            w_val = float(raw_start) / 1000.0
+                            w_s = max(0.0, w_val) if math.isfinite(w_val) else 0.0
                         word_chips.append(
                             f'<button type="button" class="word-chip" '
-                            f'data-idx="{w_idx}" data-orig="{w_txt}" '
+                            f'data-idx="{raw_idx}" data-orig="{w_txt}" '
                             f'data-seek="{w_s:.2f}">{w_txt}</button>'
                         )
             except (OSError, ValueError, TypeError):
@@ -1347,7 +1358,8 @@ def write_client_review_html(
         const bar = drawer.querySelector(".word-edit-bar");
         const idx = bar.getAttribute("data-active-idx");
         const inp = drawer.querySelector(".word-edit-input");
-        const val = (inp.value || "").trim().split(/\\s+/)[0] || "";
+        const val =
+          (inp.value || "").replace(/[\\r\\n\\0]/g, "").trim().split(/\\s+/)[0] || "";
         const targetChip = drawer.querySelector('.word-chip[data-idx="' + idx + '"]');
         if (targetChip && val) {{
           const orig = targetChip.getAttribute("data-orig") || "";
@@ -1387,10 +1399,12 @@ def write_client_review_html(
         const clipId = drawer.getAttribute("data-clip-id") || "clip";
         const payload = JSON.stringify({{clip_id: clipId, fixes}}, null, 2) + "\\n";
         const blob = new Blob([payload], {{type: "application/json"}});
+        const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
+        a.href = url;
         a.download = clipId + ".fixes.json";
         a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
         return;
       }}
       const copyCmdBtn = ev.target.closest(".word-copy-cmd");
@@ -1398,8 +1412,10 @@ def write_client_review_html(
         const drawer = copyCmdBtn.closest(".word-editor");
         const fixes = collectWordFixes(drawer);
         const mp4 = drawer.getAttribute("data-mp4") || "clip.v8.mp4";
-        const flags = fixes.map((f) => "--fix " + f.word_index + "=" + f.repaired).join(" ");
-        const cmd = "python -m hawedit.v8 remux-subs " + mp4 + " " + flags;
+        const flags = fixes
+          .map((f) => "--fix " + shellQuote(f.word_index + "=" + f.repaired))
+          .join(" ");
+        const cmd = "python -m hawedit.v8 remux-subs " + shellQuote(mp4) + " " + flags;
         if (navigator.clipboard && navigator.clipboard.writeText) {{
           navigator.clipboard.writeText(cmd).then(() => {{
             const prev = copyCmdBtn.textContent;
@@ -1410,6 +1426,10 @@ def write_client_review_html(
         return;
       }}
     }});
+    function shellQuote(s) {{
+      const clean = String(s == null ? "" : s).replace(/[\\r\\n\\0]/g, "");
+      return "'" + clean.replace(/'/g, "'\\\\''") + "'";
+    }}
     function collectWordFixes(drawer) {{
       const out = [];
       for (const c of drawer.querySelectorAll(".word-chip.is-edited")) {{

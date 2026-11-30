@@ -1988,6 +1988,9 @@ def render_clip(
             raise ProvenanceViolation("production profile forbids unvetted background music bed")
         assert_asset_provenance(music_bed_path)
 
+    if cinema_music_stem_path is not None:
+        assert_asset_provenance(cinema_music_stem_path)
+
     for b_item in b_roll:
         assert_asset_provenance(b_item.path)
 

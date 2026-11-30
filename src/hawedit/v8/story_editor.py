@@ -4136,6 +4136,7 @@ def _split_span_on_pcm_silences(
     max_silence_ms: int = 380,
     keep_edge_ms: int = 55,
     floor_db: float = -34.0,
+    protected_intervals_ms: Sequence[tuple[int, int]] = (),
 ) -> list[tuple[int, int]]:
     """Split a source span across any measured 16 kHz silent trough >= ``max_silence_ms``."""
     if span_out - span_in <= max_silence_ms or not samples or sr <= 0:
@@ -4172,6 +4173,16 @@ def _split_span_on_pcm_silences(
             run_s = -1
     if run_s >= 0 and (span_out - run_s) >= max_silence_ms:
         silent_runs.append((run_s, span_out))
+
+    if protected_intervals_ms:
+        silent_runs = [
+            (sil_start, sil_end)
+            for sil_start, sil_end in silent_runs
+            if not any(
+                p_end > p_start and sil_start < p_end and sil_end > p_start
+                for p_start, p_end in protected_intervals_ms
+            )
+        ]
 
     if not silent_runs:
         return [(span_in, span_out)]
@@ -4599,6 +4610,7 @@ def compile_story_to_assembly_spans(
                 pcm[1],
                 max_silence_ms=max_internal_pause_ms,
                 keep_edge_ms=max(40, target_pause_ms // 2),
+                protected_intervals_ms=all_protected,
             )
             if pcm is not None and max_internal_pause_ms > 0
             else [(span_in, span_out)]
