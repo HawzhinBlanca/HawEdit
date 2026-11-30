@@ -2151,6 +2151,22 @@ def plan_local_block_multicut_stories(
 
         target_ms = min(max_duration_ms, max(min_duration_ms, 42_000))
         dur_bonus = 0.05 * max(0.0, 1.0 - abs(est_dur - target_ms) / 20_000.0)
+        # D-400: Acoustic ASR clarity hygiene — when word confidences are calibrated
+        # (episode median >= 0.30), penalize mumbled/garbled stretches so crystal-clear clips win.
+        clarity_pen = 0.0
+        ep_confs = sorted(w.conf for w in words)
+        ep_med_conf = ep_confs[len(ep_confs) // 2] if ep_confs else 0.0
+        if ep_med_conf >= 0.30:
+            sel_word_confs = [
+                words[wi].conf
+                for sp in keeps
+                for wi in range(sp.start_word_idx, sp.end_word_idx + 1)
+                if 0 <= wi < len(words)
+            ]
+            if sel_word_confs:
+                low_thresh = 0.45 * ep_med_conf
+                low_ratio = sum(1 for c in sel_word_confs if c < low_thresh) / len(sel_word_confs)
+                clarity_pen = min(0.18, 0.45 * low_ratio)
         ranked_score = min(
             0.99,
             max(
@@ -2164,7 +2180,8 @@ def plan_local_block_multicut_stories(
                 + min(0.08, climax_blks * 0.04)
                 + dur_bonus
                 + (0.05 if len(runs) >= 2 else 0.0)
-                - meta_blks * 0.20,
+                - meta_blks * 0.20
+                - clarity_pen,
             ),
         )
         hook_clarity = max(
@@ -3145,6 +3162,11 @@ _DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | froz
         "گشتی",
         "تەواوی",
         "تریش",
+        "ئەوەش",
+        "ئەمەش",
+        "ئەوانەش",
+        "دواتریش",
+        "پاشانیش",
         *CKB_TRAILING_DISCOURSE_RESTARTS,
     }
 )
@@ -3177,7 +3199,7 @@ def _trim_cold_open_leading_orphan(words: Sequence[Word], s_idx: int, e_idx: int
 
 
 _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = (
-    _WEAK_OPENING_TAILS | CKB_WEAK_START_WORDS | frozenset({"لەبەر"})
+    _WEAK_OPENING_TAILS | CKB_WEAK_START_WORDS | frozenset({"لەبەر", "و", "وە"})
 )
 _COLD_OPEN_CLIMAX_MARKERS: Final[frozenset[str]] = CKB_CLIMAX_MARKERS
 _PREPOSITION_OBJECT_INTROS: Final[frozenset[str]] = CKB_PREPOSITION_INTROS
@@ -3407,6 +3429,14 @@ def synthesize_cold_open_span(
             ):
                 continue
             if s_tok in {"نابێ", "نابێت", "دەتوانین", "ئەتوانین"}:
+                continue
+            # Never open a cold-open teaser on a hanging relative-clause opener ('1/یەک شت کە...').
+            if (
+                s_tok in {"1", "یەک"}
+                and s_idx + 2 < n_words
+                and words[s_idx + 1].w.strip(_HOOK_EDGE) in {"شت", "شتێک", "شتی"}
+                and words[s_idx + 2].w.strip(_HOOK_EDGE) == "کە"
+            ):
                 continue
             # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...').
             if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in (

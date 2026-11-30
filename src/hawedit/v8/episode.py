@@ -43,6 +43,7 @@ from hawedit.v8.delivery_pack import (
     write_client_delivery_pack,
     write_client_review_html,
 )
+from hawedit.v8.omni_http_asr import OmniHttpAsrError, transcribe_episode_via_omni_http
 from hawedit.v8.schema import WordRepair
 from hawedit.v8.story_editor import (
     MultiCutStoryRecipe,
@@ -216,6 +217,8 @@ class V8EpisodeConfig:
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
     overgenerate_candidates: bool = True
     enable_local_vlm: bool = True
+    measure_vmaf: bool = False
+    asr_urls: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.director not in _DIRECTOR_BACKENDS:
@@ -283,6 +286,8 @@ class V8EpisodeConfig:
             "omni_url": self.omni_url,
             "music_mood": self.music_mood,
             "enable_local_vlm": self.enable_local_vlm,
+            "measure_vmaf": self.measure_vmaf,
+            "asr_urls": list(self.asr_urls),
         }
 
 
@@ -974,6 +979,7 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "enable_banter_split": cfg.enable_banter_split,
         "music_mood": cfg.music_mood,
         "enable_local_vlm": cfg.enable_local_vlm,
+        "measure_vmaf": cfg.measure_vmaf,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }
@@ -1145,9 +1151,10 @@ def compile_v8_episode(
 
     if not source.is_file():
         raise V8EpisodeError(f"Source video not found: {source}")
-    if transcript_path is None and not use_omni_asr:
+    if transcript_path is None and not use_omni_asr and not cfg.asr_urls:
         raise V8EpisodeError(
-            "Must specify either transcript_path or use_omni_asr=True (zero silent fallbacks)"
+            "Must specify either transcript_path or use_omni_asr=True "
+            "(or asr_urls; zero silent fallbacks)"
         )
     if transcript_path is not None and not transcript_path.is_file():
         raise V8EpisodeError(f"Transcript file not found: {transcript_path}")
@@ -1166,6 +1173,18 @@ def compile_v8_episode(
         words = tuple(raw_words)
         if not words:
             raise V8EpisodeError("ASR runner returned zero words")
+    elif cfg.asr_urls:
+        try:
+            words, resolved_transcript_path, stage0_wav = transcribe_episode_via_omni_http(
+                source,
+                work_dir,
+                endpoints=cfg.asr_urls,
+                ffmpeg=cfg.ffmpeg,
+            )
+        except OmniHttpAsrError as exc:
+            raise V8EpisodeError(f"Live HTTP OmniASR failed for {source}: {exc}") from exc
+        if resolved_wav_path is None:
+            resolved_wav_path = stage0_wav
     else:
         words, resolved_transcript_path, stage0_wav = _run_stage1_omni_asr(source, work_dir, cfg)
         if resolved_wav_path is None:

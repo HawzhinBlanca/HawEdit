@@ -280,18 +280,21 @@ def chunk_viral_kurdish_words(
                     prev.is_power_word or is_pw,
                 )
                 continue
-            # Fuse ASR-split 'لای ڤە' -> 'لایڤە' for display without altering 1:1 raw indices.
+            # Fuse ASR-split 'لای ڤە' -> 'لایڤە' and 'ئارکای بی' -> 'ئارکایڤی' for clean display.
             if (
-                _clean(raw) == "ڤە"
-                and items
-                and items[-1].text == "لای"
+                items
                 and not _crosses_break(items[-1].end_ms, w.start_ms)
                 and (w.start_ms - items[-1].end_ms) <= 180
+                and (
+                    (_clean(raw) == "ڤە" and items[-1].text == "لای")
+                    or (_clean(raw) == "بی" and items[-1].text == "ئارکای")
+                )
             ):
                 prev = items[-1]
+                fused_text = "ئارکایڤی" if prev.text == "ئارکای" else f"{prev.text}{raw}"
                 items[-1] = ViralCaptionWord(
                     prev.index,
-                    f"{prev.text}{raw}",
+                    fused_text,
                     prev.start_ms,
                     max(prev.end_ms, w.end_ms),
                     prev.is_power_word or is_pw,
@@ -461,6 +464,13 @@ def pace_viral_captions(
             end = max(std_end, min(start + min_display_ms, ceiling))
         else:
             end = std_end
+        # D-400: Pre-speech lead-in CPS smoothing — if a rapid chunk still sits below comfortable
+        # display duration (~24 CPS), borrow up to 80 ms of silence before start without overlap.
+        if end - start < min_display_ms and start > prev_end:
+            deficit = min_display_ms - (end - start)
+            lead_in = min(80, deficit, start - prev_end)
+            if lead_in > 0:
+                start -= lead_in
         if end < start:
             end = start
         clamped_words = tuple(

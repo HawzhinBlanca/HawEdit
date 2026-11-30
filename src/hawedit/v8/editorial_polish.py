@@ -448,6 +448,10 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
         return False
     if _KURDISH_SCRIPT_RE.search(rep) is None:
         return False
+    # Never strip or rewrite valid Sorani grammatical endings ('ێکی', 'ییە', 'ەکا').
+    for suf in ("ێکی", "ییە", "ەکا"):
+        if orig.endswith(suf) and not rep.endswith(suf) and rep.startswith(orig[: -len(suf)]):
+            return False
     # Never alter numeric tokens.
     return any(ch.isdigit() for ch in orig) == any(ch.isdigit() for ch in rep)
 
@@ -566,17 +570,24 @@ def polish_clip_editorial_ckb(
     raw_hook = str(payload.get("hook_title_ckb") or "").strip().strip('"«»')
     hook_tokens = raw_hook.split()
     hook_clean_toks = [t.strip(_STRIP_EDGE) for t in hook_tokens if t.strip(_STRIP_EDGE)]
-    # Reject 2-sentence stitches or subjectless modal-verb hooks when a clean draft exists.
-    is_clause_stitch = len(current_hook_ckb.strip().split()) >= 3 and (
-        (
-            len(hook_clean_toks) >= 4
-            and hook_clean_toks[0] in {"ئەبمە", "دەبمە", "ئەکەم", "دەکەم", "ئەڵێم", "دەڵێم"}
-            and bool(set(hook_clean_toks[2:]) & {"ئەو", "ئەم", "ئەوەی"})
-        )
-        or (
-            hook_clean_toks
-            and hook_clean_toks[0] in {"ئەتوانێ", "دەتوانێ", "ئەتوانێت", "دەتوانێت"}
-            and bool(set(hook_clean_toks) & {"بات", "باتەوە"})
+    # Reject 2-sentence stitches, clipped AI starts ("ئایەکە"), garbled loanwords, or weak modals.
+    has_clipped_or_garbled_hook = bool(
+        (hook_clean_toks and hook_clean_toks[0] in {"ئایەکە", "ئایەکان"})
+        or ("مۆدەڵە" in hook_clean_toks)
+    )
+    is_clause_stitch = has_clipped_or_garbled_hook or (
+        len(current_hook_ckb.strip().split()) >= 3
+        and (
+            (
+                len(hook_clean_toks) >= 4
+                and hook_clean_toks[0] in {"ئەبمە", "دەبمە", "ئەکەم", "دەکەم", "ئەڵێم", "دەڵێم"}
+                and bool(set(hook_clean_toks[2:]) & {"ئەو", "ئەم", "ئەوەی"})
+            )
+            or (
+                hook_clean_toks
+                and hook_clean_toks[0] in {"ئەتوانێ", "دەتوانێ", "ئەتوانێت", "دەتوانێت"}
+                and bool(set(hook_clean_toks) & {"بات", "باتەوە"})
+            )
         )
     )
     hook_synthesized = False

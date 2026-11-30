@@ -111,6 +111,7 @@ from hawedit.v8.visual_aware import (
 __all__ = [
     "MAX_CRITIQUE_REVISIONS",
     "PATCHABLE_DIRECTOR_FIELDS",
+    "VMAF_MIN_SCORE",
     "CachedDirectorScriptBrain",
     "DefaultV8ActiveSpeakerTracker",
     "DefaultV8ClipRenderer",
@@ -148,6 +149,7 @@ _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "
 _SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
 _LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
 MAX_CRITIQUE_REVISIONS: Final[int] = 1
+VMAF_MIN_SCORE: Final[float] = 90.0
 PATCHABLE_DIRECTOR_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "hook_title_ckb",
@@ -322,6 +324,8 @@ class V8CompileConfig:
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
     enable_local_vlm: bool = True
+    measure_vmaf: bool = False
+    crf_override: int | None = None
 
     def __post_init__(self) -> None:
         if self.director_backend not in _DIRECTOR_BACKENDS:
@@ -1475,6 +1479,7 @@ class DefaultV8ClipRenderer:
             self._source_width,
             self._source_height,
             encoder=encoder,
+            crf=config.crf_override if config.crf_override is not None else 20,
             focus_points=tuple(focus_points),
             ffmpeg=binary,
             reframe=reframe_mode,
@@ -3877,6 +3882,53 @@ def compile_v8_clip(
                         f"Watch-Before-Ship critique rejected {clip_id} after {revisions} "
                         f"revision(s) (score={verdict.score:.2f}): {issues}"
                     )
+
+        if (
+            active_cfg.measure_vmaf
+            and rendered_mp4.is_file()
+            and (grill_report is None or grill_report.passed)
+        ):
+            ref_cfg = replace(active_cfg, encoder="libx264", crf_override=4)
+            with tempfile.TemporaryDirectory(prefix="hawedit_vmaf_ref_") as vmaf_tmp:
+                ref_mp4 = active_rnd.render_clip_media(
+                    source_mp4=source_mp4,
+                    clip_in_ms=clip_in_ms,
+                    clip_out_ms=clip_out_ms,
+                    script=script,
+                    words=repaired_words,
+                    camera_filter=camera_filter,
+                    camera_jump_cuts_ms=camera_jumps,
+                    subtitles=subtitles,
+                    locked_crops=locked_crops,
+                    output_mp4=Path(vmaf_tmp) / f"{clip_id}.ref.mp4",
+                    config=ref_cfg,
+                )
+                measured_vmaf = measure_clip_vmaf(rendered_mp4, ref_mp4, ffmpeg=active_cfg.ffmpeg)
+            if measured_vmaf is None:
+                raise ReelQualityError(
+                    f"Per-clip VMAF probe failed for {clip_id} (strict fail-stop)"
+                )
+            if grill_report is not None:
+                vmaf_defects = list(grill_report.defects)
+                if measured_vmaf < VMAF_MIN_SCORE:
+                    vmaf_defects.append(
+                        f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                    )
+                grill_report = replace(
+                    grill_report,
+                    vmaf_score=measured_vmaf,
+                    passed=not vmaf_defects,
+                    defects=tuple(vmaf_defects),
+                )
+                write_text_atomic(
+                    grill_path,
+                    json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+                )
+            if measured_vmaf < VMAF_MIN_SCORE:
+                raise ReelQualityError(
+                    f"Per-clip VMAF failed for {clip_id}: "
+                    f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                )
 
         if (
             use_real_media

@@ -142,6 +142,17 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "سبەینە": "سبەینێ",
     "ئاسای": "ئاسایی",
     "نیورەلینک": "نیورالینک",
+    # D-400: Verified real kurdish-omniasr-7b colloquial & tech orthography slips (1:1).
+    "داخەڵکردن": "داخڵکردن",
+    "ڕەزیلیە": "ڕەزیلییە",
+    "ئینگلیزیە": "ئینگلیزییە",
+    "پەیڕۆ": "پەیڕەو",
+    "ئینجنیەریم": "ئینجینیرینگ",
+    "ئێنەیت": "ئەهێنیت",
+    "داتەکانت": "داتاکانت",
+    "کۆمەڵایەتەکان": "کۆمەڵایەتییەکان",
+    "کیلۆک": "کیلۆیەک",
+    "ئارتمیز": "ئارتمیس",
 }
 
 # D-381: General Sorani double-yaa orthography rule for nouns ending in consonant + vowel `ی`
@@ -172,6 +183,21 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     ("بەلاو", "جوانە"): ("بەلاوە", "جوانە"),
     ("بەلاو", "ئاسایە"): ("بەلاوە", "ئاسایە"),
     ("بەلاو", "ئاساییە"): ("بەلاوە", "ئاساییە"),
+    # D-400: Real-audio-verified Sorani context homophone repair ('plain language', not 'legal').
+    ("زمانی", "یاسای"): ("زمانی", "ئاسایی"),
+    ("زمانی", "ئاسای"): ("زمانی", "ئاسایی"),
+    # D-400: Restore spoken Kurdish 'یەک' when OmniASR v12 normalizes indefinite '1 <noun>'.
+    ("1", "شت"): ("یەک", "شت"),
+    ("1", "شتی"): ("یەک", "شتی"),
+    ("1", "شتە"): ("یەک", "شتە"),
+    ("1", "کاتە"): ("یەک", "کاتە"),
+    ("1", "کۆمێنتم"): ("یەک", "کۆمێنتم"),
+    ("1", "جار"): ("یەک", "جار"),
+    ("1", "دانە"): ("یەک", "دانە"),
+    ("1", "کەس"): ("یەک", "کەس"),
+    ("1", "جۆر"): ("یەک", "جۆر"),
+    ("1", "بەش"): ("یەک", "بەش"),
+    ("1", "دەقە"): ("یەک", "دەقە"),
 }
 
 # D-399: Context-aware 3-word tech brand ASR repairs preserving strict 1-to-1 token count.

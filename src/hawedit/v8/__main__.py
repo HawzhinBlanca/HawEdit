@@ -115,6 +115,11 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Keep bulky intermediate .v8.overlay.mov after successful encode & grill.",
     )
+    p.add_argument(
+        "--measure-vmaf",
+        action="store_true",
+        help="Measure true per-clip libvmaf against a temporary CRF-4 reference (D-400).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -190,6 +195,13 @@ def build_episode_parser() -> argparse.ArgumentParser:
         "--use-omni-asr",
         action="store_true",
         help="Run Stage 0/1 WSL OmniASR automatically when --transcript is omitted.",
+    )
+    p.add_argument(
+        "--asr-url",
+        type=str,
+        action="append",
+        default=[],
+        help="Live Kurdish OmniASR 7B HTTP endpoint URL (repeatable for load-balancing, D-400).",
     )
     p.add_argument("--subtitles", choices=("ar", "en"), action="append", default=[])
     p.add_argument("--dub", choices=("ar", "en"), action="append", default=[])
@@ -375,6 +387,8 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
             music_mood=music_mood,
             overgenerate_candidates=not args.no_overgenerate,
             enable_local_vlm=not args.no_local_vlm,
+            measure_vmaf=bool(args.measure_vmaf),
+            asr_urls=tuple(args.asr_url),
         )
         result = compile_v8_episode(
             source=source,
@@ -504,6 +518,7 @@ def main(
                 end_card_subtitle_ckb=args.end_card_subtitle,
                 end_card_handle=args.end_card_handle,
                 music_mood=music_mood,
+                measure_vmaf=bool(args.measure_vmaf),
                 # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                 keep_overlay=True if args.client_pack else args.keep_overlay,
             ),
