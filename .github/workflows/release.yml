@@ -119,6 +119,7 @@ jobs:
           required = (
               FONTS_DIR / "NotoNaskhArabic-Regular.ttf",
               FONTS_DIR / "OFL.txt",
+              FONTS_DIR / "Vazirmatn.ttf",
               INSTALLED_SOURCES,
               INSTALLED_REVISIONS,
               INSTALLED_INTEGRITY,
@@ -131,15 +132,19 @@ jobs:
           for command in \
             hawedit \
             hawedit-asr-bench \
-            hawedit-editorial-bench \
             hawedit-asr-setup \
             hawedit-credentials \
+            hawedit-durable \
+            hawedit-editorial-bench \
             hawedit-fetch-models \
             hawedit-ffmpeg-setup \
             hawedit-owner-decisions \
             hawedit-release \
             hawedit-release-approval \
+            hawedit-revise \
+            hawedit-setup \
             hawedit-vertex-acceptance \
+            hawedit-workflow \
             hawedit-wsl-vex
           do
             "$SMOKE_ROOT/bin/$command" --help >/dev/null

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import sys
 import types
 from dataclasses import dataclass
@@ -171,39 +172,147 @@ def get_executable_lines(code: types.CodeType) -> set[int]:
 
 
 class CoverageTracer:
-    """Zero-dependency line coverage tracer scoped to target modules."""
+    """Zero-dependency line coverage tracer scoped to exact target module files."""
 
-    def __init__(self, target_names: tuple[str, ...] = TARGET_COVERAGE_MODULES) -> None:
+    def __init__(
+        self,
+        target_names: tuple[str, ...] = TARGET_COVERAGE_MODULES,
+        *,
+        src_dir: Path | None = None,
+    ) -> None:
         self.target_names: tuple[str, ...] = target_names
+        self._target_basenames: frozenset[str] = frozenset(
+            os.path.normcase(name) for name in target_names
+        )
+        resolved_src_dir = (
+            Path(__file__).resolve().parent if src_dir is None else Path(src_dir).resolve()
+        )
+        self._src_dir: Path = resolved_src_dir
+        self._target_paths: dict[str, str] = {
+            os.path.normcase(os.path.realpath(resolved_src_dir / name)): name
+            for name in target_names
+        }
+        self._filename_cache: dict[str, str | None] = {}
         self.covered_lines: dict[str, set[int]] = {name: set() for name in target_names}
+        self._line_tracers: dict[str, Any] = {}
         self._active: bool = False
+        self._monitoring_tool_id: int | None = None
+        self._monitored_codes: set[types.CodeType] = set()
+        self._previous_trace: Any = None
 
-    def _line_tracer(self, frame: types.FrameType, event: str, arg: Any) -> Any:
-        if event == "line":
-            fn = frame.f_code.co_filename
-            for name in self.target_names:
-                if fn.endswith(name):
-                    self.covered_lines[name].add(frame.f_lineno)
-                    break
-        return self._line_tracer
+    def _resolve_filename(self, fn: str) -> str | None:
+        if fn in self._filename_cache:
+            return self._filename_cache[fn]
+        if not fn or fn.startswith("<"):
+            self._filename_cache[fn] = None
+            return None
+        if os.path.normcase(os.path.basename(fn)) not in self._target_basenames:
+            self._filename_cache[fn] = None
+            return None
+        normalized = os.path.normcase(os.path.realpath(fn))
+        target = self._target_paths.get(normalized)
+        self._filename_cache[fn] = target
+        return target
+
+    def _build_line_tracer(self, lines: set[int]) -> Any:
+        def _trace_lines(frame: types.FrameType, event: str, arg: Any) -> Any:
+            if event == "line":
+                lines.add(frame.f_lineno)
+            return _trace_lines
+
+        return _trace_lines
 
     def _call_tracer(self, frame: types.FrameType, event: str, arg: Any) -> Any:
         if event == "call":
-            fn = frame.f_code.co_filename
-            for name in self.target_names:
-                if fn.endswith(name):
-                    return self._line_tracer
+            target = self._resolve_filename(frame.f_code.co_filename)
+            if target is not None:
+                return self._line_tracers[target]
         return None
 
+    def _start_monitoring(self) -> bool:
+        mon: Any = getattr(sys, "monitoring", None)
+        if mon is None:
+            return False
+        events = mon.events
+        disable = mon.DISABLE
+        candidate_ids = (mon.COVERAGE_ID, 3, 4, mon.PROFILER_ID)
+        tool_id: int | None = None
+        for candidate in candidate_ids:
+            if mon.get_tool(candidate) is None:
+                try:
+                    mon.use_tool_id(candidate, "hawedit-coverage")
+                except ValueError:
+                    continue
+                tool_id = candidate
+                break
+        if tool_id is None:
+            return False
+
+        self._monitoring_tool_id = tool_id
+        self._monitored_codes = set()
+        resolve = self._resolve_filename
+        covered_lines = self.covered_lines
+        monitored_codes = self._monitored_codes
+        line_event = events.LINE
+
+        def _on_code_enter(code: types.CodeType, _instruction_offset: int) -> Any:
+            if not self._active:
+                return None
+            target = resolve(code.co_filename)
+            if target is not None:
+                monitored_codes.add(code)
+                try:
+                    mon.set_local_events(tool_id, code, line_event)
+                except ValueError:
+                    return None
+            return disable
+
+        def _on_line(code: types.CodeType, line_number: int) -> Any:
+            target = resolve(code.co_filename)
+            if target is not None:
+                covered_lines[target].add(line_number)
+            return disable
+
+        mon.register_callback(tool_id, events.PY_START, _on_code_enter)
+        mon.register_callback(tool_id, events.PY_RESUME, _on_code_enter)
+        mon.register_callback(tool_id, events.LINE, _on_line)
+        mon.set_events(tool_id, events.PY_START | events.PY_RESUME)
+        mon.restart_events()
+        return True
+
     def start(self) -> None:
+        if self._active:
+            self.stop()
         self.covered_lines = {name: set() for name in self.target_names}
+        self._line_tracers = {
+            name: self._build_line_tracer(lines) for name, lines in self.covered_lines.items()
+        }
         self._active = True
-        sys.settrace(self._call_tracer)
+        if not self._start_monitoring():
+            self._previous_trace = sys.gettrace()
+            sys.settrace(self._call_tracer)
 
     def stop(self) -> None:
-        if self._active:
-            sys.settrace(None)
-            self._active = False
+        if not self._active:
+            return
+        self._active = False
+        if self._monitoring_tool_id is not None:
+            mon: Any = getattr(sys, "monitoring", None)
+            tool_id = self._monitoring_tool_id
+            self._monitoring_tool_id = None
+            if mon is not None:
+                events = mon.events
+                mon.set_events(tool_id, 0)
+                for code in list(self._monitored_codes):
+                    mon.set_local_events(tool_id, code, 0)
+                self._monitored_codes.clear()
+                mon.register_callback(tool_id, events.PY_START, None)
+                mon.register_callback(tool_id, events.PY_RESUME, None)
+                mon.register_callback(tool_id, events.LINE, None)
+                mon.free_tool_id(tool_id)
+        else:
+            sys.settrace(self._previous_trace)
+            self._previous_trace = None
 
     def compute_evidence(self, project_root: Path) -> CoverageEvidence:
         total_covered = 0

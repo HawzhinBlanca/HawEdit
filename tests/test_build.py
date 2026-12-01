@@ -160,7 +160,10 @@ def test_build_script_reports_the_hash_locked_private_builder(
     assert first["sha256"] == second["sha256"]
 
 
-def test_the_wheel_contains_every_file_the_audit_report_says_it_does(tmp_path: Path) -> None:
+@needs_build
+def test_the_wheel_contains_every_file_the_audit_report_says_it_does(
+    committed_builds: tuple[tuple[Path, dict[str, object]], tuple[Path, dict[str, object]]],
+) -> None:
     """ "Wheel contains the Kurdish font/OFL, model-source manifest, WSL worker and setup
     module … verified by listing the archive."
 
@@ -190,7 +193,7 @@ def test_the_wheel_contains_every_file_the_audit_report_says_it_does(tmp_path: P
         f"to ship: {sorted(obliged - claimed)}"
     )
 
-    wheel, _metadata = build(tmp_path / "contents")
+    wheel, _metadata = committed_builds[0]
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
     missing = [path for path in sorted(claimed) if not any(n.endswith(path) for n in names)]
