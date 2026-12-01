@@ -764,7 +764,15 @@ def test_write_text_atomic_retries_transient_permission_error_on_windows(
             raise PermissionError("transient Windows lock")
         return orig_replace(self, dest)
 
-    monkeypatch.setattr(os, "name", "nt")
+    if os.name != "nt":
+        os_proxy = types.SimpleNamespace(**vars(os))
+        os_proxy.name = "nt"
+        monkeypatch.setattr(studio_private, "os", os_proxy)
+        monkeypatch.setattr(
+            studio_private,
+            "assert_private_windows_path",
+            lambda *_args, **_kwargs: None,
+        )
     monkeypatch.setattr(time, "sleep", sleeps.append)
     monkeypatch.setattr(Path, "replace", _flaky_replace)
 
