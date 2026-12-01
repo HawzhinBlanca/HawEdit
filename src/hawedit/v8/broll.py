@@ -23,17 +23,15 @@ import os
 import re
 import subprocess
 import tempfile
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import write_bytes_atomic, write_text_atomic
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
@@ -78,7 +76,10 @@ DEFAULT_EMBEDDING_MODEL: Final[str] = "gemini-embedding-2"
 DEFAULT_IMAGE_GEN_MODEL: Final[str] = "gemini-nano-banana-2.1"
 DEFAULT_BROLL_MIN_SIMILARITY: Final[float] = 0.26
 DEFAULT_LOCAL_VISION_MIN_SCORE: Final[float] = 0.70
-DEFAULT_BROLL_CACHE_DIR: Final[Path] = Path(r"D:\HawEdit-media\broll_cache")
+DEFAULT_BROLL_CACHE_DIR: Final[Path] = Path(
+    (os.environ.get("HAWEDIT_BROLL_CACHE_DIR") or "").strip()
+    or (Path.home() / ".cache" / "hawedit" / "broll_cache")
+)
 MAX_BROLL_DOWNLOAD_BYTES: Final[int] = 25 * 1024 * 1024
 MAX_API_RESPONSE_BYTES: Final[int] = 8 * 1024 * 1024
 
@@ -201,25 +202,7 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
-def _write_bytes_atomic(path: Path, data: bytes) -> None:
-    """Write binary cache asset atomically via sibling temp file + ``os.replace``."""
-    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        with staging.open("wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(staging, path)
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 7:
-                    raise
-                time.sleep(0.005 * (attempt + 1))
-    except BaseException:
-        staging.unlink(missing_ok=True)
-        raise
+_write_bytes_atomic = write_bytes_atomic
 
 
 def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) -> bytes:

@@ -27,8 +27,9 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Final, cast
+from typing import Final, cast
 
+from hawedit.atomic_fs import canonical_json_bytes, exclusive_file_lock, write_bytes_atomic
 from hawedit.cli import program_name, use_utf8_streams
 from hawedit.wsl_asr_locks import (
     BUILD_LOCK_SHA256,
@@ -546,43 +547,11 @@ def _integer(document: Mapping[str, object], key: str, label: str) -> int:
 
 
 def _atomic_json(path: Path, document: Mapping[str, object]) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            prefix=f".{path.name}-",
-            dir=path.parent,
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(document, stream, ensure_ascii=False, sort_keys=True, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_bytes_atomic(path, canonical_json_bytes(document))
 
 
 def _atomic_bytes(path: Path, payload: bytes) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w+b", prefix=f".{path.name}-", dir=path.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_bytes_atomic(path, payload)
 
 
 def _generation_lock_directory(generation_root: Path) -> Path:
@@ -782,121 +751,6 @@ def _unlink_owned_runtime_candidate(path: Path, identity: tuple[int, int]) -> No
             path.unlink()
 
 
-def _validate_lock_file(stream: BinaryIO, lock_path: Path) -> None:
-    descriptor = stream.fileno()
-    opened = os.fstat(descriptor)
-    try:
-        named = os.lstat(lock_path)
-    except OSError as exc:
-        raise WslRuntimeError(f"OmniASR setup lock path disappeared: {lock_path}") from exc
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    attributes = getattr(named, "st_file_attributes", 0)
-    if (
-        not stat.S_ISREG(opened.st_mode)
-        or not stat.S_ISREG(named.st_mode)
-        or opened.st_nlink != 1
-        or named.st_nlink != 1
-        or attributes & reparse_flag
-        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
-    ):
-        raise WslRuntimeError(
-            f"OmniASR setup lock must be one unlinked regular file without reparse points: "
-            f"{lock_path}"
-        )
-
-
-@contextmanager
-def _open_lock_file(lock_path: Path) -> Iterator[BinaryIO]:
-    flags = os.O_RDWR | os.O_CREAT
-    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise WslRuntimeError(f"cannot safely open OmniASR setup lock {lock_path}: {exc}") from exc
-    try:
-        with os.fdopen(descriptor, "r+b") as stream:
-            descriptor = -1
-            _validate_lock_file(stream, lock_path)
-            try:
-                if stream.seek(0, os.SEEK_END) == 0:
-                    stream.write(b"\0")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    _validate_lock_file(stream, lock_path)
-                stream.seek(0)
-            except OSError as exc:
-                raise WslRuntimeError(
-                    f"cannot initialize OmniASR setup lock {lock_path}: {exc}"
-                ) from exc
-            yield stream
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _unlock_windows_file(stream: BinaryIO, msvcrt: object) -> None:
-    stream.seek(0)
-    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-
-
-@contextmanager
-def _windows_file_lock(stream: BinaryIO, lock_path: Path, msvcrt: object) -> Iterator[None]:
-    deadline = time.monotonic() + _WINDOWS_LOCK_TIMEOUT_SECONDS
-    while True:
-        try:
-            stream.seek(0)
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot position OmniASR setup lock {lock_path}: {exc}") from exc
-        try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-            break
-        except OSError as exc:
-            # The Windows CRT's EDEADLOCK is 36, unlike POSIX errno.EDEADLK.
-            if exc.errno not in (errno.EACCES, 36):
-                raise WslRuntimeError(
-                    f"cannot acquire OmniASR setup lock {lock_path}: {exc}; "
-                    "choose a local runtime directory supporting file locks"
-                ) from exc
-            if time.monotonic() >= deadline:
-                raise WslRuntimeError(
-                    f"timed out waiting for OmniASR setup lock {lock_path}"
-                ) from exc
-            time.sleep(0.25)
-    try:
-        _validate_lock_file(stream, lock_path)
-        yield
-    except BaseException:
-        with suppress(OSError):
-            _unlock_windows_file(stream, msvcrt)
-        raise
-    else:
-        try:
-            _unlock_windows_file(stream, msvcrt)
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot release OmniASR setup lock {lock_path}: {exc}") from exc
-
-
-@contextmanager
-def _posix_file_lock(stream: BinaryIO, lock_path: Path, fcntl: object) -> Iterator[None]:
-    try:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
-    except OSError as exc:
-        raise WslRuntimeError(f"cannot acquire OmniASR setup lock {lock_path}: {exc}") from exc
-    try:
-        _validate_lock_file(stream, lock_path)
-        yield
-    except BaseException:
-        with suppress(OSError):
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
-        raise
-    else:
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot release OmniASR setup lock {lock_path}: {exc}") from exc
-
-
 @contextmanager
 def _runtime_transaction_lock(runtime: Path) -> Iterator[None]:
     """Serialize every source, venv and receipt mutation across threads and processes."""
@@ -904,17 +758,21 @@ def _runtime_transaction_lock(runtime: Path) -> Iterator[None]:
     resolved.mkdir(parents=True, exist_ok=True)
     with _LOCKS_GUARD:
         local_lock = _PROCESS_LOCKS.setdefault(resolved, threading.Lock())
-    with local_lock:
-        lock_path = resolved / ".setup.lock"
-        with _open_lock_file(lock_path) as stream:
-            if _WINDOWS_HOST:
-                msvcrt = importlib.import_module("msvcrt")
-                with _windows_file_lock(stream, lock_path, msvcrt):
-                    yield
-            else:
-                fcntl = importlib.import_module("fcntl")
-                with _posix_file_lock(stream, lock_path, fcntl):
-                    yield
+    with (
+        local_lock,
+        exclusive_file_lock(
+            resolved / ".setup.lock",
+            label="OmniASR setup lock",
+            error_cls=WslRuntimeError,
+            timeout_s=_WINDOWS_LOCK_TIMEOUT_SECONDS,
+            retry_s=0.25,
+            windows_host=_WINDOWS_HOST,
+            retry_errnos=(errno.EACCES, 36),
+            import_module=importlib.import_module,
+            sleep=time.sleep,
+        ),
+    ):
+        yield
 
 
 def _environment_digest() -> str:

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import inspect
 import json
 import math
 import os
 import re
-import shutil
 import struct
 import subprocess
 import tempfile
@@ -49,7 +49,7 @@ from hawedit.silence import (
     remap_timestamp,
     tighten_ctc_word_onsets,
 )
-from hawedit.transcripts import AsrProvenance, Word
+from hawedit.transcripts import AsrProvenance, Word, validate_media_id
 from hawedit.v8.asd import (
     ActiveSpeakerError,
     ActiveSpeakerScore,
@@ -171,7 +171,6 @@ PATCHABLE_DIRECTOR_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 _SENTENCE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[sS]?(\d+)(?:-(\d+))?$")
-_SHOWINFO_PTS_RE: Final[re.Pattern[str]] = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 _SILENCE_START_RE: Final[re.Pattern[str]] = re.compile(r"silence_start:\s*([0-9]+(?:\.[0-9]+)?)")
 _SILENCE_END_RE: Final[re.Pattern[str]] = re.compile(r"silence_end:\s*([0-9]+(?:\.[0-9]+)?)")
 _FLAT_FACTOR_RE: Final[re.Pattern[str]] = re.compile(
@@ -528,52 +527,22 @@ def _resolve_fonts_dir(fonts_dir: Path | None) -> Path:
     return candidate
 
 
-def _extract_clip_wav(
-    source_mp4: Path, clip_in_ms: int, clip_out_ms: int, dest_wav: Path, *, ffmpeg: Path
+def _extract_pcm16_wav(
+    media_path: Path,
+    dest_wav: Path,
+    *,
+    ffmpeg: Path,
+    span_ms: tuple[int, int] | None = None,
 ) -> Path:
-    dur_s = (clip_out_ms - clip_in_ms) / 1000.0
-    proc = subprocess.run(
+    cmd = [str(ffmpeg), "-hide_banner", "-loglevel", "error"]
+    timeout_s = 120.0
+    if span_ms is not None:
+        start_ms, end_ms = span_ms
+        dur_s = (end_ms - start_ms) / 1000.0
+        cmd.extend(["-ss", f"{start_ms / 1000.0:.3f}", "-t", f"{dur_s:.3f}"])
+        timeout_s = max(60.0, dur_s * 3.0)
+    cmd.extend(
         [
-            str(ffmpeg),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{clip_in_ms / 1000.0:.3f}",
-            "-t",
-            f"{dur_s:.3f}",
-            "-i",
-            str(source_mp4),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "-y",
-            str(dest_wav),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=max(60.0, dur_s * 3.0),
-    )
-    if proc.returncode != 0 or not dest_wav.is_file() or dest_wav.stat().st_size == 0:
-        raise V8CompileError(f"Failed to extract clip WAV: {proc.stderr.strip()[:400]}")
-    return dest_wav
-
-
-def _extract_wav_from_media(media_path: Path, dest_wav: Path, *, ffmpeg: Path) -> Path:
-    """Extract a 16 kHz mono PCM WAV from an already-spliced proxy media file."""
-    proc = subprocess.run(
-        [
-            str(ffmpeg),
-            "-hide_banner",
-            "-loglevel",
-            "error",
             "-i",
             str(media_path),
             "-vn",
@@ -585,19 +554,34 @@ def _extract_wav_from_media(media_path: Path, dest_wav: Path, *, ffmpeg: Path) -
             "pcm_s16le",
             "-y",
             str(dest_wav),
-        ],
+        ]
+    )
+    proc = subprocess.run(
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
         errors="replace",
         check=False,
-        timeout=120.0,
+        timeout=timeout_s,
     )
     if proc.returncode != 0 or not dest_wav.is_file() or dest_wav.stat().st_size == 0:
-        raise V8CompileError(
-            f"Failed to extract spliced WAV from {media_path.name}: {proc.stderr.strip()[:400]}"
-        )
+        label = "clip WAV" if span_ms is not None else f"spliced WAV from {media_path.name}"
+        raise V8CompileError(f"Failed to extract {label}: {proc.stderr.strip()[:400]}")
     return dest_wav
+
+
+def _extract_clip_wav(
+    source_mp4: Path, clip_in_ms: int, clip_out_ms: int, dest_wav: Path, *, ffmpeg: Path
+) -> Path:
+    return _extract_pcm16_wav(
+        source_mp4, dest_wav, ffmpeg=ffmpeg, span_ms=(clip_in_ms, clip_out_ms)
+    )
+
+
+def _extract_wav_from_media(media_path: Path, dest_wav: Path, *, ffmpeg: Path) -> Path:
+    """Extract a 16 kHz mono PCM WAV from an already-spliced proxy media file."""
+    return _extract_pcm16_wav(media_path, dest_wav, ffmpeg=ffmpeg)
 
 
 def _extract_clip_proxy(
@@ -647,40 +631,6 @@ def _extract_clip_proxy(
     if proc.returncode != 0 or not dest_mp4.is_file() or dest_mp4.stat().st_size == 0:
         raise V8CompileError(f"Failed to extract clip tracking proxy: {proc.stderr.strip()[:400]}")
     return dest_mp4
-
-
-def _detect_clip_shot_cuts_ms(
-    proxy_mp4: Path, *, ffmpeg: Path, threshold: float = 0.30
-) -> tuple[int, ...]:
-    proc = subprocess.run(
-        [
-            str(ffmpeg),
-            "-hide_banner",
-            "-i",
-            str(proxy_mp4),
-            "-vf",
-            f"select='gt(scene,{threshold:.2f})',showinfo",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=60.0,
-    )
-    if proc.returncode != 0:
-        raise V8CompileError(
-            f"Shot-cut detection failed on {proxy_mp4}: {proc.stderr.strip()[:400]}"
-        )
-    cuts: list[int] = []
-    for match in _SHOWINFO_PTS_RE.finditer(proc.stderr):
-        at_ms = int(round(float(match.group(1)) * 1000.0))
-        if at_ms > 250 and (not cuts or at_ms - cuts[-1] >= 400):
-            cuts.append(at_ms)
-    return tuple(cuts)
 
 
 def _probe_video_dims(source_mp4: Path, *, ffmpeg: Path) -> tuple[int, int]:
@@ -1428,6 +1378,51 @@ class DefaultV8ActiveSpeakerTracker:
             )
 
 
+_WINDOWS_RESERVED_MEDIA_STEMS: Final[frozenset[str]] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{prefix}{n}" for prefix in ("COM", "LPT") for n in range(1, 10)}
+)
+_MAX_SOCIAL_POST_BYTES: Final[int] = 64 * 1024
+_MAX_SOCIAL_VARIANT_TOTAL_BYTES: Final[int] = 512 * 1024 * 1024
+
+
+def _safe_clip_media_id(stem: str) -> str:
+    """Sanitize and UTF-8-byte-cap ``source_mp4.stem`` into a valid ``validate_media_id``."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip()
+    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(". ")
+    if not cleaned:
+        cleaned = "clip"
+    if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
+        cleaned = f"clip_{cleaned}"
+    raw = cleaned.encode("utf-8")
+    if len(raw) > 180:
+        digest = hashlib.sha256(stem.encode("utf-8", errors="replace")).hexdigest()[:12]
+        prefix = raw[: 180 - 1 - len(digest) - 5].decode("utf-8", errors="ignore").rstrip(". ")
+        cleaned = f"{prefix}-{digest}" if prefix else f"clip-{digest}"
+        cleaned = re.sub(r"\.{2,}", ".", cleaned).lstrip(". ")
+        if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
+            cleaned = f"clip_{cleaned}"
+    return validate_media_id(cleaned)
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_source_sha256(resolved_path: str, mtime_ns: int, size: int) -> str:
+    _ = (mtime_ns, size)
+    with Path(resolved_path).open("rb") as media_fh:
+        return hashlib.file_digest(media_fh, "sha256").hexdigest()
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    for attempt in range(8):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
 class DefaultV8ClipRenderer:
     """Default V8 NVENC/x264 clip renderer wired to ``hawedit.render.render_clip``."""
 
@@ -1490,11 +1485,11 @@ class DefaultV8ClipRenderer:
         encoder = resolve_encoder(config.encoder, binary)
 
         raw_text = " ".join(w.w for w in words)
-        with source_mp4.open("rb") as media_fh:
-            media_sha256 = hashlib.file_digest(media_fh, "sha256").hexdigest()
+        st = source_mp4.stat()
+        media_sha256 = _cached_source_sha256(str(source_mp4.resolve()), st.st_mtime_ns, st.st_size)
         clip_obj = Clip(
             clip_id=script.clip_id,
-            media_id=source_mp4.stem,
+            media_id=_safe_clip_media_id(source_mp4.stem),
             media_sha256=media_sha256,
             in_ms=clip_in_ms,
             out_ms=clip_out_ms,
@@ -5074,6 +5069,10 @@ def remux_v8_clip_subtitles(
 
     staged_mp4 = out_dir / f"{clip_id}.remux_stage.mp4"
     staged_mp4.unlink(missing_ok=True)
+    staged_social_zip: Path | None = None
+    srt_path = out_dir / f"{clip_id}.v8.srt"
+    cover_path = out_dir / f"{clip_id}.v8.cover.png"
+    social_zip = mp4_path.with_suffix(".social.zip")
     grill_passed: bool | None = None
     measured_vmaf: float | None = None
     grill_report: VideoGrillReport | None = None
@@ -5165,20 +5164,127 @@ def remux_v8_clip_subtitles(
                     + "; ".join(grill_report.defects)
                 )
 
-            staged_mp4.replace(mp4_path)
+            # Stage .v8.srt, .v8.cover.png (from staged_mp4), and .v8.social.zip BEFORE promoting
+            # live mp4_path so any FFmpeg/IO failure leaves live deliverables untouched.
+            power_idx = frozenset(
+                b.power_word_index
+                for b in updated_script.caption_beats
+                if b.power_word_index is not None
+            )
+            srt_chunks = pace_viral_captions(
+                new_words,
+                duration_ms=duration_ms,
+                power_word_indices=power_idx,
+                hard_breaks_ms=hard_breaks_ms,
+            )
+            srt_sentences = tuple(
+                Sentence(
+                    words=tuple(
+                        Word(
+                            w.text,
+                            w.start_ms,
+                            chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                            new_words[w.index].conf,
+                        )
+                        for i, w in enumerate(chunk.words)
+                    ),
+                    complete=True,
+                )
+                for chunk in srt_chunks
+            )
+            staged_srt = sub_stage_dir / f"{clip_id}.v8.srt"
+            write_text_atomic(
+                staged_srt, build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
+            )
+            staged_cover = sub_stage_dir / f"{clip_id}.v8.cover.png"
+            extract_v8_cover_png(staged_mp4, staged_cover, at_seconds=0.6, ffmpeg=ffmpeg)
+
+            post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
+            variant_root = (sub_stage_dir / "variants").resolve()
+            variant_root.mkdir(parents=True, exist_ok=True)
+            preserved_variants: list[tuple[Path, str]] = []
+            if social_zip.is_file():
+                try:
+                    with zipfile.ZipFile(social_zip, "r") as zf:
+                        if "post.txt" in zf.namelist():
+                            post_info = zf.getinfo("post.txt")
+                            if post_info.file_size > _MAX_SOCIAL_POST_BYTES:
+                                raise V8CompileError(
+                                    f"post.txt in {social_zip.name} exceeds "
+                                    f"{_MAX_SOCIAL_POST_BYTES} bytes"
+                                )
+                            with zf.open(post_info, "r") as pf:
+                                raw_post = pf.read(_MAX_SOCIAL_POST_BYTES + 1)
+                            if len(raw_post) > _MAX_SOCIAL_POST_BYTES:
+                                raise V8CompileError(
+                                    f"post.txt in {social_zip.name} exceeds "
+                                    f"{_MAX_SOCIAL_POST_BYTES} bytes"
+                                )
+                            post_text = raw_post.decode("utf-8", errors="replace").strip()
+                        seen_variants: set[str] = set()
+                        variant_bytes = 0
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                                continue
+                            name = info.filename
+                            if name in _SOCIAL_ZIP_CORE_ENTRIES:
+                                continue
+                            rel = _safe_social_zip_member(name)
+                            if rel is None:
+                                continue
+                            arcname = rel.as_posix()
+                            if arcname in _SOCIAL_ZIP_CORE_ENTRIES or arcname in seen_variants:
+                                continue
+                            if (
+                                info.file_size > _MAX_SOCIAL_VARIANT_TOTAL_BYTES
+                                or variant_bytes + info.file_size > _MAX_SOCIAL_VARIANT_TOTAL_BYTES
+                            ):
+                                raise V8CompileError(
+                                    f"Preserved social zip variants exceed "
+                                    f"{_MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
+                                )
+                            dest = (variant_root / Path(*rel.parts)).resolve()
+                            if not dest.is_relative_to(variant_root):
+                                continue
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            with zf.open(info, "r") as src, dest.open("wb") as out:
+                                while chunk := src.read(1024 * 1024):
+                                    variant_bytes += len(chunk)
+                                    if variant_bytes > _MAX_SOCIAL_VARIANT_TOTAL_BYTES:
+                                        raise V8CompileError(
+                                            f"Preserved social zip variants exceed "
+                                            f"{_MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
+                                        )
+                                    out.write(chunk)
+                            seen_variants.add(arcname)
+                            preserved_variants.append((dest, arcname))
+                except (OSError, zipfile.BadZipFile):
+                    preserved_variants = []
+            staged_social_zip = write_social_handoff(
+                staged_mp4, staged_srt, staged_cover, post_text, variants=preserved_variants
+            )
+
+            _replace_with_retry(staged_mp4, mp4_path)
+            _replace_with_retry(staged_srt, srt_path)
+            _replace_with_retry(staged_cover, cover_path)
+            _replace_with_retry(staged_social_zip, social_zip)
             final_ass = out_dir / f"{clip_id}.v8.ass"
             if (
                 sub_art.ass_path is not None
                 and sub_art.ass_path.is_file()
                 and sub_art.ass_path.resolve() != final_ass.resolve()
             ):
-                sub_art.ass_path.replace(final_ass)
+                _replace_with_retry(sub_art.ass_path, final_ass)
             if keep_overlay:
                 final_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if overlay_path.is_file() and overlay_path.resolve() != final_overlay.resolve():
-                    overlay_path.replace(final_overlay)
+                    _replace_with_retry(overlay_path, final_overlay)
         finally:
             staged_mp4.unlink(missing_ok=True)
+            if staged_social_zip is not None:
+                staged_social_zip.unlink(missing_ok=True)
             if not keep_overlay:
                 overlay_path.unlink(missing_ok=True)
 
@@ -5204,78 +5310,6 @@ def remux_v8_clip_subtitles(
     ]
     write_text_atomic(words_json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
-    # Regenerate .v8.srt, .v8.cover.png, and .v8.social.zip cleanly.
-    power_idx = frozenset(
-        b.power_word_index for b in updated_script.caption_beats if b.power_word_index is not None
-    )
-    chunks = pace_viral_captions(
-        new_words,
-        duration_ms=duration_ms,
-        power_word_indices=power_idx,
-        hard_breaks_ms=hard_breaks_ms,
-    )
-    srt_sentences = tuple(
-        Sentence(
-            words=tuple(
-                Word(
-                    w.text,
-                    w.start_ms,
-                    chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
-                    new_words[w.index].conf,
-                )
-                for i, w in enumerate(chunk.words)
-            ),
-            complete=True,
-        )
-        for chunk in chunks
-    )
-    srt_path = out_dir / f"{clip_id}.v8.srt"
-    write_text_atomic(
-        srt_path, build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
-    )
-
-    cover_path = out_dir / f"{clip_id}.v8.cover.png"
-    extract_v8_cover_png(mp4_path, cover_path, at_seconds=0.6, ffmpeg=ffmpeg)
-
-    social_zip = mp4_path.with_suffix(".social.zip")
-    post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
-    with tempfile.TemporaryDirectory(prefix="hawedit_remux_variants_") as vtmp:
-        variant_root = Path(vtmp).resolve()
-        preserved_variants: list[tuple[Path, str]] = []
-        if social_zip.is_file():
-            try:
-                with zipfile.ZipFile(social_zip, "r") as zf:
-                    if "post.txt" in zf.namelist():
-                        post_text = zf.read("post.txt").decode("utf-8", errors="replace").strip()
-                    seen_variants: set[str] = set()
-                    for info in zf.infolist():
-                        if info.is_dir():
-                            continue
-                        if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                            continue
-                        name = info.filename
-                        if name in _SOCIAL_ZIP_CORE_ENTRIES:
-                            continue
-                        rel = _safe_social_zip_member(name)
-                        if rel is None:
-                            continue
-                        arcname = rel.as_posix()
-                        if arcname in _SOCIAL_ZIP_CORE_ENTRIES or arcname in seen_variants:
-                            continue
-                        dest = (variant_root / Path(*rel.parts)).resolve()
-                        if not dest.is_relative_to(variant_root):
-                            continue
-                        dest.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(info, "r") as src, dest.open("wb") as out:
-                            shutil.copyfileobj(src, out, length=1024 * 1024)
-                        seen_variants.add(arcname)
-                        preserved_variants.append((dest, arcname))
-            except (OSError, zipfile.BadZipFile):
-                preserved_variants = []
-        updated_social = write_social_handoff(
-            mp4_path, srt_path, cover_path, post_text, variants=preserved_variants
-        )
-
     return RemuxSubsResult(
         clip_id=clip_id,
         mp4_path=mp4_path,
@@ -5284,7 +5318,7 @@ def remux_v8_clip_subtitles(
         cover_png_path=cover_path,
         words_json_path=words_json_path,
         director_json_path=script_path,
-        social_zip_path=updated_social,
+        social_zip_path=social_zip,
         repairs_applied=tuple(validated_repairs),
         wall_seconds=time.monotonic() - t0,
         grill_passed=grill_passed,

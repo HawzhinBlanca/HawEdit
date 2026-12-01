@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import re
 import subprocess
 import sys
@@ -18,6 +17,7 @@ from typing import Any, Final
 import cv2
 import numpy as np
 
+from hawedit.atomic_fs import write_bytes_atomic
 from hawedit.captions import ffprobe_for, find_ffmpeg
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.edit_plan import VisualEditPlan
@@ -356,14 +356,7 @@ def _atomic_write_jpg(path: Path, canvas: np.ndarray[Any, np.dtype[np.uint8]]) -
     if not ok or encoded is None:
         raise RuntimeError(f"Failed encoding contact sheet JPEG for {path}")
     payload = encoded.tobytes()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f".cs-{os.getpid()}.tmp")
-    try:
-        tmp_path.write_bytes(payload)
-        os.replace(tmp_path, path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    write_bytes_atomic(path, payload)
     return hashlib.sha256(payload).hexdigest()
 
 

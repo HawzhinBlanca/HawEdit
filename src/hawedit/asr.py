@@ -1545,6 +1545,47 @@ class AsrProductionFailure(RuntimeError):
         )
 
 
+@contextmanager
+def _open_canonical_pcm16_wav(audio_path: Path) -> Iterator[tuple[wave.Wave_read, int] | None]:
+    """Yield ``(stream, total_frames)`` when ``audio_path`` is 16 kHz mono PCM16 WAV."""
+    opened = False
+    try:
+        with wave.open(str(audio_path), "rb") as stream:
+            opened = True
+            if (
+                stream.getnchannels(),
+                stream.getsampwidth(),
+                stream.getframerate(),
+                stream.getcomptype(),
+            ) == (1, 2, 16_000, "NONE"):
+                yield (stream, stream.getnframes())
+            else:
+                yield None
+    except (OSError, wave.Error):
+        if opened:
+            raise
+        yield None
+
+
+def _write_pcm16_wav_atomic(destination: Path, raw_frames: bytes) -> None:
+    """Atomically materialize one 16 kHz mono PCM16 WAV slice."""
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.", suffix=".tmp", dir=str(destination.parent)
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with wave.open(str(tmp_path), "wb") as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16_000)
+            out.writeframes(raw_frames)
+        os.replace(tmp_path, destination)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _cut_speech_regions(
     audio_path: Path,
     speech_segments: Sequence[SpeechSegment],
@@ -1552,75 +1593,93 @@ def _cut_speech_regions(
     ffmpeg: Path | None,
 ) -> tuple[_PreparedSpeechSegment, ...]:
     """Materialize Stage 0's bounded regions once for either local or WSL inference."""
-    binary = ffmpeg or find_ffmpeg()
-    if binary is None:
-        raise RuntimeError("canonical ASR needs ffmpeg to cut Stage 0 speech regions")
     if not speech_segments:
         raise RuntimeError("canonical ASR received no Stage 0 speech regions")
-    work_dir.mkdir(parents=True, exist_ok=True)
-    prepared: list[_PreparedSpeechSegment] = []
-    for index, segment in enumerate(speech_segments):
-        start_ms = int(segment.start_ms)
-        end_ms = int(segment.end_ms)
-        duration_s = (end_ms - start_ms) / 1_000
-        if not 0 < duration_s <= LONG_AUDIO_THRESHOLD_S:
-            raise ValueError(
-                f"speech segment {index} is {duration_s:.3f}s; OmniASR accepts at most "
-                f"{LONG_AUDIO_THRESHOLD_S:.0f}s"
+    with _open_canonical_pcm16_wav(audio_path) as pcm_opened:
+        binary: Path | None = None
+        if pcm_opened is None:
+            binary = ffmpeg or find_ffmpeg()
+            if binary is None:
+                raise RuntimeError("canonical ASR needs ffmpeg to cut Stage 0 speech regions")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        prepared: list[_PreparedSpeechSegment] = []
+        for index, segment in enumerate(speech_segments):
+            start_ms = int(segment.start_ms)
+            end_ms = int(segment.end_ms)
+            duration_s = (end_ms - start_ms) / 1_000
+            if not 0 < duration_s <= LONG_AUDIO_THRESHOLD_S:
+                raise ValueError(
+                    f"speech segment {index} is {duration_s:.3f}s; OmniASR accepts at most "
+                    f"{LONG_AUDIO_THRESHOLD_S:.0f}s"
+                )
+            segment_path = work_dir / f"speech-{index:04d}.wav"
+            if pcm_opened is not None:
+                pcm_stream, total_frames = pcm_opened
+                start_frame = max(0, round(start_ms * 16))
+                end_frame = min(total_frames, round(end_ms * 16))
+                if start_frame >= total_frames or end_frame <= start_frame:
+                    raise RuntimeError(
+                        f"WAV slice produced no PCM frames for ASR segment {index} "
+                        f"({start_ms}..{end_ms} ms)"
+                    )
+                pcm_stream.setpos(start_frame)
+                _write_pcm16_wav_atomic(
+                    segment_path, pcm_stream.readframes(end_frame - start_frame)
+                )
+            else:
+                assert binary is not None
+                result = subprocess.run(
+                    [
+                        str(binary),
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{start_ms / 1_000:.3f}",
+                        "-t",
+                        f"{duration_s:.3f}",
+                        "-i",
+                        str(audio_path),
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "pcm_s16le",
+                        "-y",
+                        str(segment_path),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=max(30.0, 10.0 + 2.0 * duration_s),
+                )
+                if result.returncode != 0 or not segment_path.exists():
+                    raise RuntimeError(
+                        f"ffmpeg failed to cut ASR segment {index}: "
+                        f"{result.stderr.decode('utf-8', 'replace')[-400:]}"
+                    )
+            actual_duration_ms = _pcm_duration_ms(segment_path)
+            requested_duration_ms = end_ms - start_ms
+            if actual_duration_ms > requested_duration_ms + 1:
+                raise RuntimeError(
+                    f"ffmpeg emitted {actual_duration_ms}ms for ASR segment {index}, longer than "
+                    f"the requested {requested_duration_ms}ms"
+                )
+            actual_end_ms = start_ms + actual_duration_ms
+            raw_subs = tuple(
+                (s_start, min(s_end, actual_end_ms))
+                for s_start, s_end in getattr(segment, "constituents", ())
+                if s_start >= start_ms and min(s_end, actual_end_ms) > s_start
             )
-        segment_path = work_dir / f"speech-{index:04d}.wav"
-        result = subprocess.run(
-            [
-                str(binary),
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{start_ms / 1_000:.3f}",
-                "-t",
-                f"{duration_s:.3f}",
-                "-i",
-                str(audio_path),
-                "-ac",
-                "1",
-                "-ar",
-                "16000",
-                "-c:a",
-                "pcm_s16le",
-                "-y",
-                str(segment_path),
-            ],
-            capture_output=True,
-            check=False,
-            timeout=max(30.0, 10.0 + 2.0 * duration_s),
-        )
-        if result.returncode != 0 or not segment_path.exists():
-            raise RuntimeError(
-                f"ffmpeg failed to cut ASR segment {index}: "
-                f"{result.stderr.decode('utf-8', 'replace')[-400:]}"
+            prepared.append(
+                _PreparedSpeechSegment(
+                    segment_path,
+                    start_ms,
+                    actual_end_ms,
+                    sub_segments=raw_subs if len(raw_subs) >= 2 else (),
+                )
             )
-        actual_duration_ms = _pcm_duration_ms(segment_path)
-        requested_duration_ms = end_ms - start_ms
-        if actual_duration_ms > requested_duration_ms + 1:
-            raise RuntimeError(
-                f"ffmpeg emitted {actual_duration_ms}ms for ASR segment {index}, longer than "
-                f"the requested {requested_duration_ms}ms"
-            )
-        actual_end_ms = start_ms + actual_duration_ms
-        raw_subs = tuple(
-            (s_start, min(s_end, actual_end_ms))
-            for s_start, s_end in getattr(segment, "constituents", ())
-            if s_start >= start_ms and min(s_end, actual_end_ms) > s_start
-        )
-        prepared.append(
-            _PreparedSpeechSegment(
-                segment_path,
-                start_ms,
-                actual_end_ms,
-                sub_segments=raw_subs if len(raw_subs) >= 2 else (),
-            )
-        )
-    return tuple(prepared)
+        return tuple(prepared)
 
 
 SINGLETON_DIP_MIN_DURATION_MS: Final = 8_000
@@ -1708,23 +1767,9 @@ def _write_pcm_slices(
                 f"{tag} sub-segment {idx} ({sub_start}..{sub_end} ms) produced no PCM frames"
             )
         sub_path = segment.path.with_name(f"{segment.path.stem}-{tag}-{idx:02d}.wav")
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=f".{sub_path.name}.", suffix=".tmp", dir=str(sub_path.parent)
+        _write_pcm16_wav_atomic(
+            sub_path, raw_frames[start_frame * bytes_per_frame : end_frame * bytes_per_frame]
         )
-        os.close(fd)
-        tmp_path = Path(tmp_name)
-        try:
-            with wave.open(str(tmp_path), "wb") as out:
-                out.setnchannels(1)
-                out.setsampwidth(2)
-                out.setframerate(16_000)
-                out.writeframes(
-                    raw_frames[start_frame * bytes_per_frame : end_frame * bytes_per_frame]
-                )
-            os.replace(tmp_path, sub_path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
         actual_ms = _pcm_duration_ms(sub_path)
         sub_prepared.append(_PreparedSpeechSegment(sub_path, sub_start, sub_start + actual_ms))
     return tuple(sub_prepared)

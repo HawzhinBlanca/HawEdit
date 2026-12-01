@@ -10,21 +10,21 @@ again before either model pipeline is constructed.
 from __future__ import annotations
 
 import hashlib
-import importlib
 import importlib.metadata
 import os
 import shutil
 import stat
 import sys
 import tempfile
-import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Final
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+
+from hawedit.atomic_fs import exclusive_file_lock
 
 __all__ = [
     "CANONICAL_CTC_CARD",
@@ -475,148 +475,21 @@ def assert_omni_asset_integrity(
 @contextmanager
 def _exclusive_file_lock(path: Path) -> Iterator[None]:
     """Serialize long-running provisioning without trusting the predictable lock name."""
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        resolved = path.parent.resolve(strict=True) / path.name
-    except OSError as exc:
-        raise OmniAssetError(f"cannot prepare OmniASR provision lock {path}: {exc}") from exc
-    with _open_provision_lock(resolved) as stream:
-        if _WINDOWS_HOST:
-            # The Linux typeshed intentionally has no ``msvcrt.locking`` members even
-            # though mypy still checks this runtime-only Windows branch in CI.
-            msvcrt = importlib.import_module("msvcrt")
-            deadline = time.monotonic() + _PROVISION_LOCK_TIMEOUT_S
-            while True:
-                try:
-                    stream.seek(0)
-                except OSError as exc:
-                    raise OmniAssetError(
-                        f"cannot position OmniASR provision lock {resolved}: {exc}"
-                    ) from exc
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise OmniAssetError(
-                            f"timed out after {_PROVISION_LOCK_TIMEOUT_S / 3600:.0f}h waiting "
-                            f"for OmniASR provision lock {resolved}"
-                        ) from exc
-                    time.sleep(_PROVISION_LOCK_RETRY_S)
-            try:
-                _validate_provision_lock(stream, resolved)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                raise
-            else:
-                try:
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError as exc:
-                    raise OmniAssetError(
-                        f"cannot release OmniASR provision lock {resolved}: {exc}"
-                    ) from exc
-        else:
-            # typeshed intentionally hides POSIX fcntl members while mypy runs on the
-            # Windows host; this branch executes only inside the Linux/WSL ASR runtime.
-            fcntl = importlib.import_module("fcntl")
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            except OSError as exc:
-                raise OmniAssetError(
-                    f"cannot acquire OmniASR provision lock {resolved}: {exc}"
-                ) from exc
-            try:
-                _validate_provision_lock(stream, resolved)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                raise
-            else:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                except OSError as exc:
-                    raise OmniAssetError(
-                        f"cannot release OmniASR provision lock {resolved}: {exc}"
-                    ) from exc
-
-
-def _invalid_provision_lock(metadata: os.stat_result) -> bool:
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_nlink != 1
-        or bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
-    )
-
-
-def _validate_provision_lock(stream: BinaryIO, path: Path) -> None:
-    try:
-        opened = os.fstat(stream.fileno())
-        named = os.lstat(path)
-    except OSError as exc:
-        raise OmniAssetError(f"cannot inspect OmniASR provision lock {path}: {exc}") from exc
-    if (
-        _invalid_provision_lock(opened)
-        or _invalid_provision_lock(named)
-        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    with exclusive_file_lock(
+        path,
+        label="OmniASR provision lock",
+        error_cls=OmniAssetError,
+        timeout_s=_PROVISION_LOCK_TIMEOUT_S,
+        retry_s=_PROVISION_LOCK_RETRY_S,
+        create_parent=True,
+        resolve_strict=True,
+        windows_host=_WINDOWS_HOST,
+        timeout_message=(
+            f"timed out after {_PROVISION_LOCK_TIMEOUT_S / 3600:.0f}h waiting "
+            f"for OmniASR provision lock {path}"
+        ),
     ):
-        raise OmniAssetError(
-            "OmniASR provision lock must be one unlinked regular file without symlinks or "
-            f"reparse points and remain bound to its opened descriptor: {path}"
-        )
-
-
-def _open_provision_lock(path: Path) -> BinaryIO:
-    """Open the final component without following or modifying an unsafe existing object."""
-    try:
-        checked = os.lstat(path)
-    except FileNotFoundError:
-        checked = None
-    except OSError as exc:
-        raise OmniAssetError(f"cannot inspect OmniASR provision lock {path}: {exc}") from exc
-    if checked is not None and _invalid_provision_lock(checked):
-        raise OmniAssetError(
-            "OmniASR provision lock must be one unlinked regular file without symlinks or "
-            f"reparse points: {path}"
-        )
-
-    flags = os.O_RDWR | os.O_CREAT
-    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise OmniAssetError(f"cannot safely open OmniASR provision lock {path}: {exc}") from exc
-    try:
-        stream = os.fdopen(descriptor, "r+b")
-        descriptor = -1
-        _validate_provision_lock(stream, path)
-        opened = os.fstat(stream.fileno())
-        if checked is not None and (checked.st_dev, checked.st_ino) != (
-            opened.st_dev,
-            opened.st_ino,
-        ):
-            raise OmniAssetError(f"OmniASR provision lock was replaced before open: {path}")
-        if stream.seek(0, os.SEEK_END) == 0:
-            stream.write(b"\0")
-            stream.flush()
-            os.fsync(stream.fileno())
-            _validate_provision_lock(stream, path)
-        stream.seek(0)
-        return stream
-    except BaseException as exc:
-        if descriptor >= 0:
-            os.close(descriptor)
-        else:
-            stream.close()
-        if isinstance(exc, OSError):
-            raise OmniAssetError(f"cannot initialize OmniASR provision lock {path}: {exc}") from exc
-        raise
+        yield
 
 
 def _download_response(request: Request, timeout: float) -> Any:

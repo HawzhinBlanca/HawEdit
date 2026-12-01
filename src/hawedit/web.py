@@ -1346,17 +1346,108 @@ class JobManager:
             return None
         return resolved if sha256_file(resolved) == expected_sha256 else None
 
-    def _load_cached_v8_asr(self, source_sha256: str) -> tuple[Path, Path | None] | None:
+    @staticmethod
+    def _v8_asr_cache_identity(ep_config: Any = None) -> dict[str, str]:
+        """Resolve the active V8 ASR model/adapter/checkpoint/aligner identity for cache keying."""
+        asr_urls = getattr(ep_config, "asr_urls", ()) if ep_config is not None else ()
+        if asr_urls:
+            align_urls = getattr(ep_config, "align_urls", ())
+            return {
+                "canonical_model": "omni_http:" + ",".join(str(u) for u in asr_urls),
+                "adapter_or_checkpoint": (
+                    os.environ.get("HAWEDIT_CHAMPION_CHECKPOINT", "").strip()
+                    or os.environ.get("HAWEDIT_CHAMPION_ADAPTER", "").strip()
+                    or "http_server"
+                ),
+                "aligner": (
+                    "http_align:" + ",".join(str(u) for u in align_urls)
+                    if align_urls
+                    else "omni_http_default"
+                ),
+            }
+
+        from hawedit.alignment import CTC_VITERBI
+        from hawedit.asr import (
+            CHAMPION_ADAPTER_ENV,
+            CHAMPION_CHECKPOINT_ENV,
+            ChampionUnavailable,
+            OmniAsrAdapter,
+            adapter_fingerprint,
+            discover_default_champion_checkpoint,
+            fused_checkpoint_asset,
+            resolve_champion_adapter,
+            resolve_champion_checkpoint,
+        )
+
+        canonical_model = OmniAsrAdapter.model_id
+        env_adapter = os.environ.get(CHAMPION_ADAPTER_ENV, "").strip()
+        adapter_or_checkpoint = ""
+        try:
+            checkpoint = resolve_champion_checkpoint() or discover_default_champion_checkpoint()
+        except (ChampionUnavailable, OSError):
+            checkpoint = None
+            env_ckpt = os.environ.get(CHAMPION_CHECKPOINT_ENV, "").strip()
+            if env_ckpt:
+                adapter_or_checkpoint = f"checkpoint_env:{env_ckpt}"
+        if checkpoint is not None:
+            try:
+                asset = fused_checkpoint_asset(checkpoint)
+                adapter_or_checkpoint = f"checkpoint:{asset.filename}:{asset.sha256}"
+            except (ChampionUnavailable, OSError):
+                adapter_or_checkpoint = f"checkpoint_path:{checkpoint.resolve()}"
+        elif not adapter_or_checkpoint:
+            try:
+                adapter = resolve_champion_adapter()
+                try:
+                    adapter_or_checkpoint = f"adapter:{adapter_fingerprint(adapter)}"
+                except OSError:
+                    adapter_or_checkpoint = f"adapter_path:{adapter.resolve()}"
+            except (ChampionUnavailable, OSError):
+                adapter_or_checkpoint = (
+                    f"adapter_env:{env_adapter}" if env_adapter else "base_or_unset"
+                )
+        if env_adapter and not adapter_or_checkpoint.startswith("adapter_env:"):
+            adapter_or_checkpoint = f"{adapter_or_checkpoint}|adapter_env:{env_adapter}"
+        return {
+            "canonical_model": canonical_model,
+            "adapter_or_checkpoint": adapter_or_checkpoint,
+            "aligner": CTC_VITERBI,
+        }
+
+    @classmethod
+    def _v8_asr_cache_key(cls, source_sha256: str, identity: Mapping[str, str]) -> str:
+        payload = "\0".join(
+            (
+                source_sha256,
+                identity["canonical_model"],
+                identity["adapter_or_checkpoint"],
+                identity["aligner"],
+            )
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _load_cached_v8_asr(
+        self, source_sha256: str, *, ep_config: Any = None
+    ) -> tuple[Path, Path | None] | None:
         if not re.fullmatch(r"[a-f0-9]{64}", source_sha256):
             return None
-        entry = self._v8_asr_cache_dir() / f"{source_sha256}.json"
+        identity = self._v8_asr_cache_identity(ep_config)
+        cache_key = self._v8_asr_cache_key(source_sha256, identity)
+        entry = self._v8_asr_cache_dir() / f"{cache_key}.json"
         if not entry.is_file() or entry.is_symlink():
             return None
         try:
             doc = json.loads(entry.read_text(encoding="utf-8"))
         except (OSError, ValueError, UnicodeError):
             return None
-        if not isinstance(doc, dict) or doc.get("source_sha256") != source_sha256:
+        if (
+            not isinstance(doc, dict)
+            or doc.get("cache_key") != cache_key
+            or doc.get("source_sha256") != source_sha256
+            or doc.get("canonical_model") != identity["canonical_model"]
+            or doc.get("adapter_or_checkpoint") != identity["adapter_or_checkpoint"]
+            or doc.get("aligner") != identity["aligner"]
+        ):
             return None
         t_rel = doc.get("transcript_rel")
         t_sha = doc.get("transcript_sha256")
@@ -1373,7 +1464,12 @@ class JobManager:
         return transcript, audio
 
     def _store_cached_v8_asr(
-        self, source_sha256: str, transcript_path: Path, audio_wav_path: Path | None
+        self,
+        source_sha256: str,
+        transcript_path: Path,
+        audio_wav_path: Path | None,
+        *,
+        ep_config: Any = None,
     ) -> None:
         jobs_root = self._jobs_dir.resolve()
         try:
@@ -1386,8 +1482,14 @@ class JobManager:
             or not t_res.is_file()
         ):
             return
+        identity = self._v8_asr_cache_identity(ep_config)
+        cache_key = self._v8_asr_cache_key(source_sha256, identity)
         payload: dict[str, str] = {
+            "cache_key": cache_key,
             "source_sha256": source_sha256,
+            "canonical_model": identity["canonical_model"],
+            "adapter_or_checkpoint": identity["adapter_or_checkpoint"],
+            "aligner": identity["aligner"],
             "transcript_rel": t_res.relative_to(jobs_root).as_posix(),
             "transcript_sha256": sha256_file(t_res),
         }
@@ -1402,7 +1504,7 @@ class JobManager:
         cache_dir = self._v8_asr_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
         write_text_atomic(
-            cache_dir / f"{source_sha256}.json",
+            cache_dir / f"{cache_key}.json",
             json.dumps(payload, indent=2, allow_nan=False) + "\n",
         )
         self.prune_asr_cache()
@@ -1509,7 +1611,7 @@ class JobManager:
             else:
                 source_sha256 = sha256_file(source_file) if use_omni_asr else ""
             cached_asr = (
-                self._load_cached_v8_asr(source_sha256)
+                self._load_cached_v8_asr(source_sha256, ep_config=ep_config)
                 if (use_omni_asr and source_sha256)
                 else None
             )
@@ -1538,6 +1640,7 @@ class JobManager:
                         source_sha256,
                         raw_transcript,
                         stage0_audio if stage0_audio.is_file() else None,
+                        ep_config=ep_config,
                     )
 
             review_rel = _job_relative_parts(
@@ -2393,11 +2496,6 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             except ValueError:
                 self._json_reply(400, {"error": "Malformed studio identifier encoding"})
                 return
-            if self._v8_report_data(job_id) is not None:
-                self._serve_v8_clip_artifact(job_id, clip_id, "mp4", as_preview=True)
-                return
-            self._json_reply(404, {"error": "Job not found"})
-            return
         if self._v8_report_data(job_id) is not None:
             self._serve_v8_clip_artifact(job_id, clip_id, "mp4", as_preview=True)
             return

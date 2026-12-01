@@ -131,33 +131,6 @@ def _decode_pcm_mono_float32(
     return samples
 
 
-def _read_pcm_mono_float32(audio_path: Path) -> tuple[Any, int]:
-    """Read a mono or multi-channel PCM WAV into a normalized 1-D float32 numpy array."""
-    import numpy as np
-
-    try:
-        with wave.open(str(audio_path), "rb") as wf:
-            sample_rate = wf.getframerate()
-            n_channels = wf.getnchannels()
-            sampwidth = wf.getsampwidth()
-            n_frames = wf.getnframes()
-            if sample_rate <= 0:
-                raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
-            if n_channels < 1:
-                raise ValueError(f"Invalid WAV channel count: {n_channels}")
-            if sampwidth not in (1, 2, 3, 4):
-                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
-            if n_frames == 0:
-                return np.empty(0, dtype=np.float32), sample_rate
-            raw_bytes = wf.readframes(n_frames)
-    except wave.Error as exc:
-        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
-
-    return _decode_pcm_mono_float32(raw_bytes, n_channels=n_channels, sampwidth=sampwidth), (
-        sample_rate
-    )
-
-
 def _count_local_peaks_above(values: Sequence[float], threshold: float) -> int:
     """Count distinct local maxima (including flat peak plateaus) strictly above ``threshold``."""
     n = len(values)

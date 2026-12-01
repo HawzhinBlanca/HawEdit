@@ -27,6 +27,7 @@ a viewer must see what was said, spelled as the speaker's transcript spells it.
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import re
@@ -630,6 +631,22 @@ def assert_rtl_stack(buildconf: str, linked_libraries: str = "") -> RtlStackRepo
     )
 
 
+@lru_cache(maxsize=64)
+def _cached_font_cmap(resolved_path: str, mtime_ns: int, size: int) -> frozenset[int]:
+    del mtime_ns, size
+    from fontTools.ttLib import TTFont, TTLibError  # imported lazily: only rendering needs it
+
+    font_path = Path(resolved_path)
+    try:
+        with TTFont(font_path, lazy=True) as font:
+            cmap = font.getBestCmap()
+    except (OSError, TypeError, ValueError, TTLibError) as exc:
+        raise FontCoverageError(f"cannot inspect font {font_path.name}: {exc}") from exc
+    if cmap is None:
+        raise FontCoverageError(f"{font_path.name} has no usable Unicode character map")
+    return frozenset(cmap.keys())
+
+
 def assert_font_covers_kurdish(
     font_path: Path,
     required: frozenset[str] = KURDISH_REQUIRED_GLYPHS,
@@ -643,18 +660,14 @@ def assert_font_covers_kurdish(
         FileNotFoundError: no font at `font_path`.
         FontCoverageError: one or more required characters have no glyph.
     """
-    if not font_path.exists():
-        raise FileNotFoundError(f"no font at {font_path}")
-
-    from fontTools.ttLib import TTFont, TTLibError  # imported lazily: only rendering needs it
-
     try:
-        with TTFont(font_path, lazy=True) as font:
-            cmap = font.getBestCmap()
-    except (OSError, TypeError, ValueError, TTLibError) as exc:
+        st = font_path.stat()
+        resolved = str(font_path.resolve())
+    except FileNotFoundError:
+        raise FileNotFoundError(f"no font at {font_path}") from None
+    except OSError as exc:
         raise FontCoverageError(f"cannot inspect font {font_path.name}: {exc}") from exc
-    if cmap is None:
-        raise FontCoverageError(f"{font_path.name} has no usable Unicode character map")
+    cmap = _cached_font_cmap(resolved, st.st_mtime_ns, st.st_size)
     missing = sorted(char for char in required if ord(char) not in cmap)
     if missing:
         raise FontCoverageError(
@@ -806,14 +819,12 @@ def _used_ass_font_families_and_latin(
     return tuple(families), {k: frozenset(v) for k, v in latin_by_family.items()}
 
 
-def _used_ass_font_families(ass_text: str) -> tuple[str, ...]:
-    """Return the declared family for every style used by a Dialogue event."""
-    return _used_ass_font_families_and_latin(ass_text)[0]
-
-
-def _font_family_names(font_path: Path) -> frozenset[str]:
+@lru_cache(maxsize=64)
+def _cached_font_family_names(resolved_path: str, mtime_ns: int, size: int) -> frozenset[str]:
+    del mtime_ns, size
     from fontTools.ttLib import TTFont, TTLibError
 
+    font_path = Path(resolved_path)
     try:
         with TTFont(font_path, lazy=True) as font:
             names = {
@@ -828,6 +839,17 @@ def _font_family_names(font_path: Path) -> frozenset[str]:
     if not names:
         raise FontCoverageError(f"{font_path.name} has no family name in name-table ID 1 or 16")
     return frozenset(names)
+
+
+def _font_family_names(font_path: Path) -> frozenset[str]:
+    try:
+        st = font_path.stat()
+        resolved = str(font_path.resolve())
+    except OSError as exc:
+        raise FontCoverageError(
+            f"cannot read font family names from {font_path.name}: {exc}"
+        ) from exc
+    return _cached_font_family_names(resolved, st.st_mtime_ns, st.st_size)
 
 
 def assert_ass_fonts_cover_kurdish(
@@ -1189,51 +1211,79 @@ def _measure_word_boxes(
                 raise CaptionVerificationError(
                     "caption word-box measurement decoded extent differs from canvas"
                 )
-            stride = play_res_x * 3
-            zero_row = b"\x00" * stride
             pal_unit = [
                 (r / n, g / n, b / n)
                 for r, g, b in batch_pal
                 if (n := math.sqrt(r * r + g * g + b * b)) > 0.0
             ]
             pal_count = len(pal_unit)
-            word_min_x = [play_res_x] * pal_count
-            word_min_y = [play_res_y] * pal_count
-            word_max_x = [-1] * pal_count
-            word_max_y = [-1] * pal_count
-            for y in range(play_res_y):
-                row_start = y * stride
-                row = raw[row_start : row_start + stride]
-                if row == zero_row or max(row) <= 40:
-                    continue
-                for x in range(play_res_x):
-                    p = x * 3
-                    r_v, g_v, b_v = row[p], row[p + 1], row[p + 2]
-                    if r_v <= 40 and g_v <= 40 and b_v <= 40:
-                        continue
-                    best_k = 0
-                    best_dot = r_v * pal_unit[0][0] + g_v * pal_unit[0][1] + b_v * pal_unit[0][2]
-                    for k in range(1, pal_count):
-                        dot = r_v * pal_unit[k][0] + g_v * pal_unit[k][1] + b_v * pal_unit[k][2]
-                        if dot > best_dot:
-                            best_dot = dot
-                            best_k = k
-                    if x < word_min_x[best_k]:
-                        word_min_x[best_k] = x
-                    if x > word_max_x[best_k]:
-                        word_max_x[best_k] = x
-                    if y < word_min_y[best_k]:
-                        word_min_y[best_k] = y
-                    if y > word_max_y[best_k]:
-                        word_max_y[best_k] = y
-            for local_idx in range(pal_count):
-                if word_max_x[local_idx] >= word_min_x[local_idx]:
-                    raw_boxes[batch_start + local_idx] = (
-                        word_min_x[local_idx],
-                        word_min_y[local_idx],
-                        word_max_x[local_idx] + 1,
-                        word_max_y[local_idx] + 1,
-                    )
+            if pal_count > 0:
+                try:
+                    np = importlib.import_module("numpy")
+                except ImportError:
+                    stride = play_res_x * 3
+                    zero_row = b"\x00" * stride
+                    word_min_x = [play_res_x] * pal_count
+                    word_min_y = [play_res_y] * pal_count
+                    word_max_x = [-1] * pal_count
+                    word_max_y = [-1] * pal_count
+                    for y in range(play_res_y):
+                        row_start = y * stride
+                        row = raw[row_start : row_start + stride]
+                        if row == zero_row or max(row) <= 40:
+                            continue
+                        for x in range(play_res_x):
+                            p = x * 3
+                            r_v, g_v, b_v = row[p], row[p + 1], row[p + 2]
+                            if r_v <= 40 and g_v <= 40 and b_v <= 40:
+                                continue
+                            best_k = 0
+                            best_dot = (
+                                r_v * pal_unit[0][0] + g_v * pal_unit[0][1] + b_v * pal_unit[0][2]
+                            )
+                            for k in range(1, pal_count):
+                                dot = (
+                                    r_v * pal_unit[k][0]
+                                    + g_v * pal_unit[k][1]
+                                    + b_v * pal_unit[k][2]
+                                )
+                                if dot > best_dot:
+                                    best_dot = dot
+                                    best_k = k
+                            if x < word_min_x[best_k]:
+                                word_min_x[best_k] = x
+                            if x > word_max_x[best_k]:
+                                word_max_x[best_k] = x
+                            if y < word_min_y[best_k]:
+                                word_min_y[best_k] = y
+                            if y > word_max_y[best_k]:
+                                word_max_y[best_k] = y
+                    for local_idx in range(pal_count):
+                        if word_max_x[local_idx] >= word_min_x[local_idx]:
+                            raw_boxes[batch_start + local_idx] = (
+                                word_min_x[local_idx],
+                                word_min_y[local_idx],
+                                word_max_x[local_idx] + 1,
+                                word_max_y[local_idx] + 1,
+                            )
+                else:
+                    img = np.frombuffer(raw, dtype=np.uint8).reshape(play_res_y, play_res_x, 3)
+                    ys, xs = np.nonzero(np.any(img > 40, axis=2))
+                    if ys.size > 0:
+                        pixels = img[ys, xs].astype(np.float64)
+                        pal_mat = np.asarray(pal_unit, dtype=np.float64)
+                        best_ks = np.argmax(pixels @ pal_mat.T, axis=1)
+                        for local_idx in range(pal_count):
+                            mask = best_ks == local_idx
+                            if np.any(mask):
+                                kx = xs[mask]
+                                ky = ys[mask]
+                                raw_boxes[batch_start + local_idx] = (
+                                    int(kx.min()),
+                                    int(ky.min()),
+                                    int(kx.max()) + 1,
+                                    int(ky.max()) + 1,
+                                )
     finally:
         vf_template_dir.cleanup()
 
@@ -2306,33 +2356,6 @@ def emphasis_index(words: Sequence[Word]) -> int | None:
     if len(words) < 2:
         return None
     return max(range(len(words)), key=lambda index: (len(words[index].w), -index))
-
-
-def _karaoke(words: Sequence[Word], start_ms: int) -> str:
-    """Karaoke spans for one run of words, tiling every gap so the sweep tracks the voice.
-
-    Durations must tile the whole run, gaps included. Emitting only word durations makes the
-    highlight run ahead by the length of every pause, so it drifts further from the speech
-    with each silence. Reported by audit finding #7.
-    """
-    parts: list[str] = []
-    cursor = start_ms
-    accent = emphasis_index(words)
-    for index, word in enumerate(words):
-        gap_cs = max(0, (word.start_ms - cursor) // 10)
-        if gap_cs:
-            # An empty karaoke span holds the highlight through the silence.
-            parts.append(f"{{\\kf{gap_cs}}}")
-        span_cs = max(1, (word.end_ms - word.start_ms) // 10)
-        text = _escape_ass_text(word.w)
-        if index == accent:
-            # A style override around the word, never a change to the word. The text a viewer
-            # reads is the raw surface form either way — Kurdish invariant #1 governs the
-            # transcript, and a caption that edits it to look better is editing the transcript.
-            text = f"{{\\fscx{EMPHASIS_SCALE}\\fscy{EMPHASIS_SCALE}}}{text}{{\\fscx100\\fscy100}}"
-        parts.append(f"{{\\kf{span_cs}}}{text} ")
-        cursor = word.end_ms
-    return "".join(parts).strip()
 
 
 def compute_rtl_word_positions(

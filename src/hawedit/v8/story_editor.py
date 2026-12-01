@@ -1921,6 +1921,8 @@ def plan_local_block_multicut_stories(
         raise StoryEditorError("Local DOM block planner returned zero stories")
 
     parsed: list[MultiCutStoryRecipe] = []
+    ep_confs = sorted(w.conf for w in words)
+    ep_med_conf = ep_confs[len(ep_confs) // 2] if ep_confs else 0.0
     for s_idx, item in enumerate(raw_stories):
         if not isinstance(item, Mapping):
             continue
@@ -2161,8 +2163,6 @@ def plan_local_block_multicut_stories(
         # D-400: Acoustic ASR clarity hygiene — when word confidences are calibrated
         # (episode median >= 0.30), penalize mumbled/garbled stretches so crystal-clear clips win.
         clarity_pen = 0.0
-        ep_confs = sorted(w.conf for w in words)
-        ep_med_conf = ep_confs[len(ep_confs) // 2] if ep_confs else 0.0
         if ep_med_conf >= 0.30:
             sel_word_confs = [
                 words[wi].conf
@@ -2948,6 +2948,38 @@ def verify_story_meaning_preservation(
             model_id=used_model,
         ),
     )
+
+
+def _load_pcm16_mono_slice(
+    audio_wav: Path, start_ms: int, end_ms: int
+) -> tuple[Sequence[int], int, int] | None:
+    """Read a bounded PCM16 mono WAV window aligned to whole seconds (zero index drift)."""
+    if not audio_wav.is_file() or end_ms <= start_ms:
+        return None
+    offset_ms = (max(0, start_ms) // 1000) * 1000
+    try:
+        with wave.open(str(audio_wav), "rb") as wf:
+            if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+                return None
+            sr = wf.getframerate()
+            if sr <= 0:
+                return None
+            total_frames = wf.getnframes()
+            start_f = min(total_frames, (offset_ms // 1000) * sr)
+            end_f = min(total_frames, max(start_f, int(math.ceil(end_ms * sr / 1000.0))))
+            if end_f <= start_f:
+                return None
+            wf.setpos(start_f)
+            raw = wf.readframes(end_f - start_f)
+    except (wave.Error, OSError, EOFError):
+        return None
+    if not raw:
+        return None
+    samples: array[int] = array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return samples, sr, offset_ms
 
 
 def _load_pcm16_mono(audio_wav: Path) -> tuple[Sequence[int], int] | None:
@@ -4075,6 +4107,7 @@ def _extend_end_to_pcm_release(
     *,
     max_end_ms: int,
     release_pad_ms: int = 65,
+    offset_ms: int = 0,
 ) -> int:
     """Follow active PCM voice past a tight CTC spike so final syllables are never clipped."""
     if not samples or sr <= 0 or max_end_ms <= word_end_ms:
@@ -4084,7 +4117,7 @@ def _extend_end_to_pcm_release(
     total_n = len(samples)
 
     def _rms(ms: int) -> float:
-        i0 = max(0, min(total_n - 1, int(ms * sr // 1000)))
+        i0 = max(0, min(total_n - 1, int((ms - offset_ms) * sr // 1000)))
         i1 = min(total_n, i0 + step_n)
         if i1 <= i0:
             return 0.0
@@ -4124,6 +4157,7 @@ def _split_span_on_pcm_silences(
     keep_edge_ms: int = 55,
     floor_db: float = -34.0,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
+    offset_ms: int = 0,
 ) -> list[tuple[int, int]]:
     """Split a source span across any measured 16 kHz silent trough >= ``max_silence_ms``."""
     if span_out - span_in <= max_silence_ms or not samples or sr <= 0:
@@ -4133,7 +4167,7 @@ def _split_span_on_pcm_silences(
     frame_rms: list[tuple[int, float]] = []
     t = span_in
     while t < span_out:
-        i0 = max(0, min(len(samples) - 1, int(t * sr // 1000)))
+        i0 = max(0, min(len(samples) - 1, int((t - offset_ms) * sr // 1000)))
         i1 = min(len(samples), i0 + step_n)
         rms = math.sqrt(sum(s * s for s in samples[i0:i1]) / max(1, i1 - i0))
         frame_rms.append((t, rms))
@@ -4212,7 +4246,35 @@ def compile_story_to_assembly_spans(
     if auto_prune_fillers:
         dropped.update(_detect_spoken_filler_indices(words, effective_keep_spans))
 
-    pcm = _load_pcm16_mono(audio_wav) if audio_wav is not None else None
+    spans_to_tighten = (
+        (recipe.cold_open_span, *effective_keep_spans)
+        if recipe.cold_open_span is not None
+        else effective_keep_spans
+    )
+    pcm: tuple[Sequence[int], int, int] | None = None
+    if audio_wav is not None:
+        span_starts = [
+            words[idx].start_ms
+            for sp in spans_to_tighten
+            for idx in range(sp.start_word_idx, sp.end_word_idx + 1)
+            if 0 <= idx < len(words)
+        ]
+        span_ends = [
+            words[idx].end_ms
+            for sp in spans_to_tighten
+            for idx in range(sp.start_word_idx, sp.end_word_idx + 1)
+            if 0 <= idx < len(words)
+        ]
+        if span_starts and span_ends:
+            pad_before = (
+                max(clip_pad_before_ms, voice_clearance_ms, target_pause_ms // 2, 500) + 250
+            )
+            pad_after = max(clip_pad_after_ms, 420, target_pause_ms // 2, 500) + 250
+            pcm = _load_pcm16_mono_slice(
+                audio_wav,
+                max(0, min(span_starts) - pad_before),
+                max(span_ends) + pad_after,
+            )
     max_source_ms = (
         source_duration_ms
         if source_duration_ms is not None
@@ -4222,23 +4284,18 @@ def compile_story_to_assembly_spans(
     # Tighten CTC-smeared silence edges and trim swallowed voiced 'umm/uh' islands against PCM.
     eff_src_words = list(words)
     if pcm is not None:
-        samples, sr = pcm
+        samples, sr, pcm_offset_ms = pcm
         floor_rms = 32768.0 * (10.0 ** (-35.0 / 20.0))
         step_n = max(1, (sr * 20) // 1000)
 
         def _win_rms(ms: int) -> float:
-            i0 = max(0, min(len(samples) - 1, int(ms * sr // 1000)))
+            i0 = max(0, min(len(samples) - 1, int((ms - pcm_offset_ms) * sr // 1000)))
             i1 = min(len(samples), i0 + step_n)
             if i1 <= i0:
                 return 0.0
             sq = sum(s * s for s in samples[i0:i1])
             return math.sqrt(sq / (i1 - i0))
 
-        spans_to_tighten = (
-            (recipe.cold_open_span, *effective_keep_spans)
-            if recipe.cold_open_span is not None
-            else effective_keep_spans
-        )
         for sp in spans_to_tighten:
             for idx in range(sp.start_word_idx, sp.end_word_idx + 1):
                 if idx in dropped:
@@ -4521,7 +4578,12 @@ def compile_story_to_assembly_spans(
                     end_cap = min(end_cap, max(last_w.end_ms + 25, next_src_start))
             if pcm is not None:
                 rel_out = _extend_end_to_pcm_release(
-                    pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=140
+                    pcm[0],
+                    pcm[1],
+                    last_w.end_ms,
+                    max_end_ms=end_cap,
+                    release_pad_ms=140,
+                    offset_ms=pcm[2],
                 )
                 raw_out = rel_out
                 min_out = max(last_w.end_ms, rel_out - 40)
@@ -4538,7 +4600,12 @@ def compile_story_to_assembly_spans(
                 if pcm is not None and safe_tail > 0:
                     end_cap = min(max_source_ms, last_w.end_ms + min(240, safe_tail))
                     rel_out = _extend_end_to_pcm_release(
-                        pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=55
+                        pcm[0],
+                        pcm[1],
+                        last_w.end_ms,
+                        max_end_ms=end_cap,
+                        release_pad_ms=55,
+                        offset_ms=pcm[2],
                     )
                     raw_out = rel_out
                     min_out = max(last_w.end_ms, rel_out - 30)
@@ -4558,7 +4625,12 @@ def compile_story_to_assembly_spans(
                         max_source_ms, last_w.end_ms + min(240, max(half_pause_pad, gap_after - 40))
                     )
                     rel_out = _extend_end_to_pcm_release(
-                        pcm[0], pcm[1], last_w.end_ms, max_end_ms=end_cap, release_pad_ms=55
+                        pcm[0],
+                        pcm[1],
+                        last_w.end_ms,
+                        max_end_ms=end_cap,
+                        release_pad_ms=55,
+                        offset_ms=pcm[2],
                     )
                     raw_out = rel_out
                     min_out = max(last_w.end_ms, rel_out - 30)
@@ -4574,9 +4646,27 @@ def compile_story_to_assembly_spans(
                     )
 
         if pcm is not None:
-            samples, sr = pcm
-            span_in = snap_cut_to_rms_valley(samples, sr, raw_in, min_ms=min_in, max_ms=max_in)
-            span_out = snap_cut_to_rms_valley(samples, sr, raw_out, min_ms=min_out, max_ms=max_out)
+            samples, sr, pcm_offset_ms = pcm
+            span_in = (
+                snap_cut_to_rms_valley(
+                    samples,
+                    sr,
+                    raw_in - pcm_offset_ms,
+                    min_ms=min_in - pcm_offset_ms,
+                    max_ms=max_in - pcm_offset_ms,
+                )
+                + pcm_offset_ms
+            )
+            span_out = (
+                snap_cut_to_rms_valley(
+                    samples,
+                    sr,
+                    raw_out - pcm_offset_ms,
+                    min_ms=min_out - pcm_offset_ms,
+                    max_ms=max_out - pcm_offset_ms,
+                )
+                + pcm_offset_ms
+            )
         else:
             span_in, span_out = raw_in, raw_out
 
@@ -4600,6 +4690,7 @@ def compile_story_to_assembly_spans(
                 max_silence_ms=max_internal_pause_ms,
                 keep_edge_ms=max(40, target_pause_ms // 2),
                 protected_intervals_ms=all_protected,
+                offset_ms=pcm[2],
             )
             if pcm is not None and max_internal_pause_ms > 0
             else [(span_in, span_out)]

@@ -26,6 +26,7 @@ from typing import Any
 from hawedit.delivery import ms_to_srt_time, parse_srt_times
 from hawedit.studio_artifacts import UnsatisfiableRange, byte_range
 from hawedit.studio_private import PrivateDirectory
+from hawedit.transcripts import validate_media_id
 from hawedit.v8.blind_review import _CRITERIA
 
 _MAX_REVIEW_MEDIA_BYTES = 512 * 1024 * 1024
@@ -186,8 +187,13 @@ def load_release_candidates(episode: Path, snapshot: Path) -> dict[str, ReviewCl
         clip_id = item["clip_id"]
         if item.get("grill_passed") is not True:
             continue
-        if not re.fullmatch(r"[a-zA-Z0-9_-]+", clip_id):
+        if (
+            not isinstance(clip_id, str)
+            or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", clip_id)
+            or ".." in clip_id
+        ):
             raise ValueError("Invalid candidate identifier")
+        validate_media_id(clip_id)
         src = episode / (clip_id + ".v8.social.zip")
         package = snapshot / (clip_id + ".zip")
         shutil.copyfile(src, package)
@@ -459,7 +465,14 @@ def team_cli(argv: list[str]) -> int:
         address = ipaddress.IPv4Address(args.bind)
     except ipaddress.AddressValueError as exc:
         parser.error(f"Invalid IPv4 bind address: {exc}")
-    if not address.is_loopback and (not address.is_private or not args.tls_cert):
+    if not address.is_loopback and (
+        not address.is_private
+        or address.is_unspecified
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or not args.tls_cert
+    ):
         parser.error("A mobile listener requires a private interface and TLS")
     tls = None
     if args.tls_cert:

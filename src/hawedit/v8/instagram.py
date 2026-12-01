@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -19,6 +20,25 @@ from typing import IO, Any
 from urllib.parse import urlencode
 
 from hawedit.v8.team_review import ReviewStore
+
+_MAX_META_RESPONSE_BYTES = 256 * 1024
+_MAX_POST_TEXT_BYTES = 64 * 1024
+_DEFAULT_STALE_LEASE_S = 1800.0
+
+
+class InstagramError(ValueError):
+    """Raised when Meta Graph/upload responses or publish state fail validation."""
+
+
+def _read_bounded_post_caption(archive: zipfile.ZipFile) -> str:
+    info = archive.getinfo("post.txt")
+    if info.file_size > _MAX_POST_TEXT_BYTES:
+        raise ValueError(f"post.txt exceeds {_MAX_POST_TEXT_BYTES} bytes")
+    with archive.open(info) as stream:
+        raw = stream.read(_MAX_POST_TEXT_BYTES + 1)
+    if len(raw) > _MAX_POST_TEXT_BYTES:
+        raise ValueError(f"post.txt exceeds {_MAX_POST_TEXT_BYTES} bytes")
+    return raw.decode("utf-8").strip()
 
 
 class InstagramClient:
@@ -37,15 +57,24 @@ class InstagramClient:
         try:
             conn.request(method, route, body=body, headers=dict(headers))
             result = conn.getresponse()
-            raw = result.read(256 * 1024)
+            raw = result.read(_MAX_META_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_META_RESPONSE_BYTES:
+                raise InstagramError(
+                    f"Meta response exceeded {_MAX_META_RESPONSE_BYTES} bytes on "
+                    f"{method} {route.split('?')[0]}"
+                )
+            if not (200 <= result.status < 300):
+                raise InstagramError(
+                    f"Meta returned HTTP {result.status} on {method} {route.split('?')[0]}"
+                )
             try:
                 payload = json.loads(raw)
             except (ValueError, UnicodeError) as exc:
-                raise ValueError(
+                raise InstagramError(
                     f"Meta returned HTTP {result.status} non-JSON on {method} {route.split('?')[0]}"
                 ) from exc
-            if not isinstance(payload, dict) or result.status >= 400:
-                raise ValueError(
+            if not isinstance(payload, dict):
+                raise InstagramError(
                     f"Meta returned HTTP {result.status} on {method} {route.split('?')[0]}"
                 )
             return payload
@@ -82,9 +111,18 @@ class InstagramClient:
             raise ValueError("Instagram did not confirm upload")
 
 
-def publish_approved(store: ReviewStore, package: Path, account: str, api: InstagramClient) -> str:
+def publish_approved(
+    store: ReviewStore,
+    package: Path,
+    account: str,
+    api: InstagramClient,
+    *,
+    stale_lease_s: float = _DEFAULT_STALE_LEASE_S,
+) -> str:
     if not re.fullmatch(r"[0-9]+", account):
         raise ValueError("Supply the Instagram professional account ID")
+    if isinstance(stale_lease_s, bool) or not math.isfinite(stale_lease_s) or stale_lease_s < 0:
+        raise ValueError("stale_lease_s must be a non-negative finite number")
     with package.open("rb") as stream, tempfile.TemporaryFile() as snapshot:
         digest = hashlib.sha256()
         while block := stream.read(1024 * 1024):
@@ -99,20 +137,49 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
         ):
             db.execute("""CREATE TABLE IF NOT EXISTS instagram(
                 bundle TEXT, account TEXT, container TEXT, phase TEXT, receipt TEXT,
+                phase_updated_at REAL DEFAULT 0.0,
                 PRIMARY KEY(bundle,account))""")
+            cols = {r[1] for r in db.execute("PRAGMA table_info(instagram)").fetchall()}
+            if "phase_updated_at" not in cols:
+                db.execute("ALTER TABLE instagram ADD COLUMN phase_updated_at REAL DEFAULT 0.0")
+            now = time.time()
             db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                "SELECT container,phase,receipt FROM instagram WHERE bundle=? AND account=?",
+                "SELECT container,phase,receipt,COALESCE(phase_updated_at, 0.0) "
+                "FROM instagram WHERE bundle=? AND account=?",
                 (bundle, account),
             ).fetchone()
+            need_create = False
+            container = ""
             if row is None:
                 db.execute(
-                    "INSERT INTO instagram VALUES(?,?,?,?,?)",
-                    (bundle, account, "", "creating", ""),
+                    "INSERT INTO instagram(bundle,account,container,phase,receipt,phase_updated_at)"
+                    " VALUES(?,?,?,?,?,?)",
+                    (bundle, account, "", "creating", "", now),
                 )
                 db.commit()
+                need_create = True
+            else:
+                container, phase, receipt, updated_at = row
+                if phase == "published":
+                    db.commit()
+                    return str(receipt)
+                if phase == "creating":
+                    if (now - float(updated_at)) < stale_lease_s:
+                        db.commit()
+                        raise ValueError("Instagram container creation already in progress")
+                    db.execute(
+                        "UPDATE instagram SET container='', phase='creating', phase_updated_at=? "
+                        "WHERE bundle=? AND account=? AND phase='creating'",
+                        (now, bundle, account),
+                    )
+                    db.commit()
+                    need_create = True
+                else:
+                    db.commit()
+            if need_create:
                 try:
-                    caption = archive.read("post.txt").decode("utf-8").strip()
+                    caption = _read_bounded_post_caption(archive)
                     resp = api.graph(
                         account + "/media",
                         {
@@ -133,33 +200,70 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
                     db.commit()
                     raise
                 db.execute(
-                    "UPDATE instagram SET container=?, phase='new' "
+                    "UPDATE instagram SET container=?, phase='new', phase_updated_at=? "
                     "WHERE bundle=? AND account=? AND phase='creating'",
-                    (container, bundle, account),
+                    (container, time.time(), bundle, account),
                 )
                 db.commit()
-            else:
-                container, phase, receipt = row
-                db.commit()
-                if phase == "published":
-                    return str(receipt)
-                if phase == "creating":
-                    raise ValueError("Instagram container creation already in progress")
             # Serialize upload attempts without holding a SQLite write lock across network I/O.
+            now = time.time()
             db.execute("BEGIN IMMEDIATE")
-            phase = db.execute(
-                "SELECT phase FROM instagram WHERE bundle=? AND account=?", (bundle, account)
-            ).fetchone()[0]
-            if phase == "uploading":
+            phase, updated_at = db.execute(
+                "SELECT phase, COALESCE(phase_updated_at, 0.0) FROM instagram "
+                "WHERE bundle=? AND account=?",
+                (bundle, account),
+            ).fetchone()
+            stale_uploading = phase == "uploading" and (now - float(updated_at)) >= stale_lease_s
+            if phase == "uploading" and not stale_uploading:
                 db.commit()
                 raise ValueError("Instagram upload already in progress for this container")
             should_upload = phase == "new"
-            if should_upload:
+            if should_upload or stale_uploading:
                 db.execute(
-                    "UPDATE instagram SET phase='uploading' WHERE bundle=? AND account=?",
-                    (bundle, account),
+                    "UPDATE instagram SET phase='uploading', phase_updated_at=? "
+                    "WHERE bundle=? AND account=?",
+                    (now, bundle, account),
                 )
             db.commit()
+            if stale_uploading:
+                if not container:
+                    db.execute(
+                        "DELETE FROM instagram WHERE bundle=? AND account=? AND phase='uploading'",
+                        (bundle, account),
+                    )
+                    db.commit()
+                    raise ValueError("Stale Instagram upload missing container ID")
+                try:
+                    recovered_status = api.graph(container + "?fields=status_code").get(
+                        "status_code"
+                    )
+                except Exception:
+                    db.execute(
+                        "UPDATE instagram SET phase_updated_at=? "
+                        "WHERE bundle=? AND account=? AND phase='uploading'",
+                        (float(updated_at), bundle, account),
+                    )
+                    db.commit()
+                    raise
+                if recovered_status in {"PUBLISHED", "FINISHED", "IN_PROGRESS"}:
+                    db.execute(
+                        "UPDATE instagram SET phase='uploaded', phase_updated_at=? "
+                        "WHERE bundle=? AND account=? AND phase='uploading'",
+                        (time.time(), bundle, account),
+                    )
+                    db.commit()
+                    should_upload = False
+                elif recovered_status in {"EXPIRED", "ERROR"}:
+                    db.execute(
+                        "DELETE FROM instagram WHERE bundle=? AND account=? AND phase='uploading'",
+                        (bundle, account),
+                    )
+                    db.commit()
+                    raise InstagramError(
+                        f"Instagram container {container} has status {recovered_status!r}"
+                    )
+                else:
+                    should_upload = True
             if should_upload:
                 try:
                     member = archive.getinfo("reel.mp4")
@@ -167,16 +271,16 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
                         api.upload(container, movie, member.file_size)
                 except Exception:
                     db.execute(
-                        "UPDATE instagram SET phase='new' "
+                        "UPDATE instagram SET phase='new', phase_updated_at=? "
                         "WHERE bundle=? AND account=? AND phase='uploading'",
-                        (bundle, account),
+                        (time.time(), bundle, account),
                     )
                     db.commit()
                     raise
                 db.execute(
-                    "UPDATE instagram SET phase='uploaded' "
+                    "UPDATE instagram SET phase='uploaded', phase_updated_at=? "
                     "WHERE bundle=? AND account=? AND phase='uploading'",
-                    (bundle, account),
+                    (time.time(), bundle, account),
                 )
                 db.commit()
             for attempt in range(6):
@@ -184,10 +288,10 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
                 if status == "PUBLISHED":
                     receipt = "Published container " + container
                     db.execute(
-                        "UPDATE instagram SET phase='published',"
+                        "UPDATE instagram SET phase='published', phase_updated_at=?,"
                         "receipt=CASE WHEN receipt='' THEN ? ELSE receipt END "
                         "WHERE bundle=? AND account=?",
-                        (receipt, bundle, account),
+                        (time.time(), receipt, bundle, account),
                     )
                     db.commit()
                     return str(
@@ -209,9 +313,9 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
                 db.rollback()
                 raise ValueError("Editorial approval has been withdrawn")
             changed = db.execute(
-                "UPDATE instagram SET phase='publishing' WHERE bundle=? AND account=? "
-                "AND phase='uploaded'",
-                (bundle, account),
+                "UPDATE instagram SET phase='publishing', phase_updated_at=? "
+                "WHERE bundle=? AND account=? AND phase='uploaded'",
+                (time.time(), bundle, account),
             ).rowcount
             db.commit()
             if not changed:
@@ -223,8 +327,9 @@ def publish_approved(store: ReviewStore, package: Path, account: str, api: Insta
             if not media_id or not media_id.isascii() or not media_id.isdecimal():
                 raise ValueError("Invalid Instagram publish response")
             db.execute(
-                "UPDATE instagram SET phase='published',receipt=? WHERE bundle=? AND account=?",
-                (media_id, bundle, account),
+                "UPDATE instagram SET phase='published', receipt=?, phase_updated_at=? "
+                "WHERE bundle=? AND account=?",
+                (media_id, time.time(), bundle, account),
             )
             db.commit()
             return media_id

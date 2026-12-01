@@ -94,7 +94,12 @@ def _default_transport(timeout_s: float = 120.0) -> MultipartTransport:
         req = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
         try:
             with open_without_redirects(req, timeout=timeout_s) as resp:
-                return int(resp.status), resp.read(_MAX_RESPONSE_BYTES)
+                raw = resp.read(_MAX_RESPONSE_BYTES + 1)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    raise OmniHttpAsrError(
+                        f"HTTP ASR response from {url} exceeded {_MAX_RESPONSE_BYTES} bytes"
+                    )
+                return int(resp.status), raw
         except urllib.error.HTTPError as exc:
             return int(exc.code), exc.read(4096)
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -239,12 +244,15 @@ def _parse_aligned_words(
     seg_end_ms: int,
 ) -> list[Word]:
     """Validate 1-to-1 CTC Viterbi aligned word spans (strict fail-stop, zero fallback)."""
+    if seg_start_ms < 0 or seg_end_ms <= seg_start_ms:
+        raise OmniHttpAsrError(f"Invalid ASR segment bounds: [{seg_start_ms}, {seg_end_ms}]")
     raw_words = payload.get("words")
     if not isinstance(raw_words, list) or len(raw_words) != len(expected_tokens):
         got = len(raw_words) if isinstance(raw_words, list) else type(raw_words).__name__
         raise OmniHttpAsrError(
             f"CTC aligner token count mismatch: expected {len(expected_tokens)}, got {got}"
         )
+    seg_dur_s = (seg_end_ms - seg_start_ms) / 1000.0
     out: list[Word] = []
     prev_end = seg_start_ms
     for idx, (item, exp_tok) in enumerate(zip(raw_words, expected_tokens, strict=True)):
@@ -257,15 +265,26 @@ def _parse_aligned_words(
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] missing numeric start/end") from exc
         if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] non-finite timing")
+        if (
+            rel_s < -0.5
+            or rel_e < -0.5
+            or rel_s > seg_dur_s + 0.5
+            or rel_e > seg_dur_s + 0.5
+            or rel_s > rel_e + 0.5
+        ):
+            raise OmniHttpAsrError(
+                f"CTC aligner word[{idx}] timing [{rel_s:.3f}, {rel_e:.3f}] "
+                f"outside segment duration {seg_dur_s:.3f}s"
+            )
         raw_conf = item.get("confidence", item.get("score", 0.92))
         try:
             conf = max(0.0, min(1.0, float(raw_conf)))
         except (TypeError, ValueError):
             conf = 0.92
-        s_ms = max(prev_end, seg_start_ms + int(round(rel_s * 1000.0)))
-        e_ms = min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0))))
-        if e_ms <= s_ms:
-            e_ms = s_ms + 20
+        raw_s_ms = seg_start_ms + int(round(rel_s * 1000.0))
+        raw_e_ms = seg_start_ms + int(round(rel_e * 1000.0))
+        s_ms = max(seg_start_ms, min(seg_end_ms - 1, max(prev_end, raw_s_ms)))
+        e_ms = max(s_ms + 1, min(seg_end_ms, max(s_ms + 20, raw_e_ms)))
         # Preserve canonical ASR spelling verbatim; CTC aligner supplies timing only.
         out.append(Word(w=exp_tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
         prev_end = e_ms
@@ -349,6 +368,26 @@ def _parse_segment_words(
 def _cut_wav_slice(
     ffmpeg: Path, audio_wav: Path, start_ms: int, end_ms: int, out_wav: Path
 ) -> bytes:
+    if end_ms <= start_ms:
+        raise OmniHttpAsrError(f"Invalid WAV slice bounds: [{start_ms}, {end_ms}]")
+    try:
+        with wave.open(str(audio_wav), "rb") as wf:
+            if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 16_000:
+                total_frames = wf.getnframes()
+                start_f = max(0, min(total_frames, int(round(start_ms * 16.0))))
+                end_f = max(start_f, min(total_frames, int(round(end_ms * 16.0))))
+                if end_f > start_f:
+                    wf.setpos(start_f)
+                    pcm = wf.readframes(end_f - start_f)
+                    if pcm:
+                        with wave.open(str(out_wav), "wb") as out_wf:
+                            out_wf.setnchannels(1)
+                            out_wf.setsampwidth(2)
+                            out_wf.setframerate(16_000)
+                            out_wf.writeframes(pcm)
+                        return out_wav.read_bytes()
+    except (wave.Error, OSError, EOFError):
+        pass
     dur_s = max(0.05, (end_ms - start_ms) / 1000.0)
     proc = subprocess.run(
         [

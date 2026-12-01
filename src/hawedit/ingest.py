@@ -30,6 +30,7 @@ model ran and found no turns, while `None` still means it did not run.
 
 from __future__ import annotations
 
+import functools
 import gc
 import hashlib
 import importlib
@@ -49,6 +50,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Final, Protocol, runtime_checkable
 
+from hawedit.atomic_fs import write_bytes_atomic
 from hawedit.captions import ffprobe_for, find_ffmpeg
 from hawedit.diarization import OverlappingSegments, Segment, assert_exclusive
 
@@ -358,23 +360,10 @@ def _source_digest(source: Path) -> str:
 
 
 def _atomic_json(path: Path, document: dict[str, object]) -> None:
-    temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
-        ) as handle:
-            temporary = Path(handle.name)
-            json.dump(document, handle, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-        temporary = None
+        write_bytes_atomic(path, (json.dumps(document, indent=2) + "\n").encode("utf-8"))
     except OSError as exc:
         raise IngestError(f"cannot publish Stage 0 provenance {path}: {exc}") from exc
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
 
 
 def _extract_once(
@@ -613,6 +602,14 @@ def detect_shots(source: Path, threshold: float = CONTENT_DETECTOR_THRESHOLD) ->
     return tuple(all_cuts)
 
 
+_SILERO_VAD_LOCK = threading.Lock()
+
+
+@functools.lru_cache(maxsize=1)
+def _cached_silero_vad(loader: Callable[..., Any]) -> Any:
+    return loader(onnx=True)
+
+
 def detect_speech(
     wav_path: Path, max_speech_duration_s: float = MAX_SPEECH_DURATION_S
 ) -> tuple[SpeechSegment, ...]:
@@ -629,12 +626,15 @@ def detect_speech(
         frames = handle.readframes(handle.getnframes())
     audio = torch.from_numpy(np.frombuffer(frames, dtype="<i2").astype("float32") / 32768.0)
 
-    stamps = get_speech_timestamps(
-        audio,
-        load_silero_vad(onnx=True),
-        sampling_rate=TARGET_SAMPLE_RATE,
-        max_speech_duration_s=max_speech_duration_s,
-    )
+    model = _cached_silero_vad(load_silero_vad)
+    # OnnxWrapper stores mutable RNN state on the instance, so serialize calls across threads.
+    with _SILERO_VAD_LOCK:
+        stamps = get_speech_timestamps(
+            audio,
+            model,
+            sampling_rate=TARGET_SAMPLE_RATE,
+            max_speech_duration_s=max_speech_duration_s,
+        )
     return tuple(
         SpeechSegment(
             start_ms=round(s["start"] / TARGET_SAMPLE_RATE * 1000),

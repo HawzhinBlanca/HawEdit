@@ -11,17 +11,20 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import importlib
 import json
 import os
 import stat
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 __all__ = [
     "canonical_json_bytes",
+    "exclusive_file_lock",
     "file_identity",
     "is_reparse_point",
     "read_bound_file",
@@ -29,6 +32,7 @@ __all__ = [
     "rename_directory_noreplace",
     "sha256_file",
     "strict_json_object",
+    "write_bytes_atomic",
     "write_text_atomic",
 ]
 
@@ -143,6 +147,198 @@ def read_bound_file(
     ):
         raise error_cls(f"{label} path changed while being read: {path}")
     return b"".join(chunks)
+
+
+def write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Atomically write raw bytes through a sibling staging file and fsync+replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with staging.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(staging, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
+def _invalid_lock_metadata(metadata: os.stat_result) -> bool:
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return (
+        not stat.S_ISREG(metadata.st_mode)
+        or metadata.st_nlink != 1
+        or bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
+    )
+
+
+def _validate_lock_identity(
+    stream: BinaryIO,
+    path: Path,
+    *,
+    label: str,
+    error_cls: type[Exception],
+) -> None:
+    try:
+        opened = os.fstat(stream.fileno())
+        named = os.lstat(path)
+    except OSError as exc:
+        raise error_cls(f"cannot inspect {label} {path}: {exc}") from exc
+    if (
+        _invalid_lock_metadata(opened)
+        or _invalid_lock_metadata(named)
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise error_cls(
+            f"{label} must be one regular link (one unlinked regular file) without symlinks "
+            f"or reparse points and remain bound to its opened descriptor: {path}"
+        )
+
+
+def _open_exclusive_lock_file(
+    path: Path,
+    *,
+    label: str,
+    error_cls: type[Exception],
+) -> BinaryIO:
+    try:
+        checked = os.lstat(path)
+    except FileNotFoundError:
+        checked = None
+    except OSError as exc:
+        raise error_cls(f"cannot inspect {label} {path}: {exc}") from exc
+    if checked is not None and _invalid_lock_metadata(checked):
+        raise error_cls(
+            f"{label} must be one regular link (one unlinked regular file) without symlinks "
+            f"or reparse points: {path}"
+        )
+
+    flags = os.O_RDWR | os.O_CREAT
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise error_cls(f"cannot safely open {label} {path}: {exc}") from exc
+    stream: BinaryIO | None = None
+    try:
+        stream = os.fdopen(descriptor, "r+b")
+        descriptor = -1
+        _validate_lock_identity(stream, path, label=label, error_cls=error_cls)
+        opened = os.fstat(stream.fileno())
+        if checked is not None and (checked.st_dev, checked.st_ino) != (
+            opened.st_dev,
+            opened.st_ino,
+        ):
+            raise error_cls(f"{label} was replaced before open: {path}")
+        if stream.seek(0, os.SEEK_END) == 0:
+            stream.write(b"\0")
+            stream.flush()
+            os.fsync(stream.fileno())
+            _validate_lock_identity(stream, path, label=label, error_cls=error_cls)
+        stream.seek(0)
+        return stream
+    except BaseException as exc:
+        if descriptor >= 0:
+            with suppress(OSError):
+                os.close(descriptor)
+        elif stream is not None:
+            with suppress(OSError):
+                stream.close()
+        if isinstance(exc, OSError):
+            raise error_cls(f"cannot initialize {label} {path}: {exc}") from exc
+        raise
+
+
+@contextmanager
+def exclusive_file_lock(
+    path: Path,
+    *,
+    label: str,
+    error_cls: type[Exception] = OSError,
+    timeout_s: float = 60.0,
+    retry_s: float = 0.25,
+    create_parent: bool = False,
+    resolve_strict: bool = False,
+    windows_host: bool | None = None,
+    retry_errnos: Collection[int] | None = None,
+    timeout_message: str | None = None,
+    import_module: Callable[[str], Any] | None = None,
+    sleep: Callable[[float], None] | None = None,
+) -> Iterator[None]:
+    """Serialize across processes using an O_NOFOLLOW, inode-verified exclusive file lock."""
+    try:
+        if create_parent:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        resolved = path.parent.resolve(strict=resolve_strict) / path.name
+    except OSError as exc:
+        raise error_cls(f"cannot prepare {label} {path}: {exc}") from exc
+    is_windows = (os.name == "nt") if windows_host is None else windows_host
+    loader = importlib.import_module if import_module is None else import_module
+    sleeper = time.sleep if sleep is None else sleep
+    with _open_exclusive_lock_file(resolved, label=label, error_cls=error_cls) as stream:
+        if is_windows:
+            msvcrt = loader("msvcrt")
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    stream.seek(0)
+                except OSError as exc:
+                    raise error_cls(f"cannot position {label} {resolved}: {exc}") from exc
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if retry_errnos is not None and exc.errno not in retry_errnos:
+                        raise error_cls(
+                            f"cannot acquire {label} {resolved}: {exc}; "
+                            "choose a local runtime directory supporting file locks"
+                        ) from exc
+                    if time.monotonic() >= deadline:
+                        raise error_cls(
+                            timeout_message or f"timed out waiting for {label} {resolved}"
+                        ) from exc
+                    sleeper(retry_s)
+            try:
+                _validate_lock_identity(stream, resolved, label=label, error_cls=error_cls)
+                yield
+            except BaseException:
+                with suppress(OSError):
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                raise
+            else:
+                try:
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError as exc:
+                    raise error_cls(f"cannot release {label} {resolved}: {exc}") from exc
+        else:
+            fcntl = loader("fcntl")
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+            except OSError as exc:
+                raise error_cls(f"cannot acquire {label} {resolved}: {exc}") from exc
+            try:
+                _validate_lock_identity(stream, resolved, label=label, error_cls=error_cls)
+                yield
+            except BaseException:
+                with suppress(OSError):
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                raise
+            else:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                except OSError as exc:
+                    raise error_cls(f"cannot release {label} {resolved}: {exc}") from exc
 
 
 def write_text_atomic(path: Path, text: str) -> None:

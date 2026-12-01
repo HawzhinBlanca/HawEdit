@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
-import os
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
 
+from hawedit.atomic_fs import write_bytes_atomic
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.comparison_kit import wilson_score_interval
 
@@ -184,18 +185,12 @@ def load_verdict_rows(csv_path: Path) -> list[VerdictRow]:
 
 
 def _atomic_write_csv(csv_path: Path, rows: Sequence[VerdictRow]) -> None:
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = csv_path.with_name(f".{csv_path.name}.{os.getpid()}.tmp")
-    try:
-        with tmp_path.open("w", encoding="utf-8", newline="") as handle:
-            writer = csv.DictWriter(handle, fieldnames=list(CSV_COLUMNS))
-            writer.writeheader()
-            for row in rows:
-                writer.writerow(asdict(row))
-        os.replace(tmp_path, csv_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(buffer, fieldnames=list(CSV_COLUMNS))
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(asdict(row))
+    write_bytes_atomic(csv_path, buffer.getvalue().encode("utf-8"))
 
 
 def record_verdict(

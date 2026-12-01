@@ -2894,6 +2894,674 @@ def _ensure_clip_cover_image(
     return cover_path
 
 
+def _render_selected_clip(
+    *,
+    clip: Clip,
+    bundle: ArtifactBundle,
+    source: Path,
+    identifier: str,
+    ingested: IngestResult,
+    transcript: RawTranscript,
+    sentences: tuple[Sentence, ...],
+    selected: tuple[Sentence, ...],
+    clip_words: tuple[Word, ...],
+    boundary: Boundary,
+    camera: _CameraResolution,
+    assembly_spans: tuple[AssemblySpan, ...] | None,
+    payoff_at_ms: int | None,
+    first_frame_gate: bool,
+    min_face_share: float | None,
+    eased_push: bool,
+    two_person_split: str,
+    brand_kit: BrandKit | None,
+    resolved_caption_style: CaptionStyle,
+    caption_margin_v: int | None,
+    hook_banner: HookBannerConfig | None,
+    keyword_emphasis: bool,
+    silence_threshold_ms: int,
+    silence_target_gap_ms: int,
+    excise_fillers: bool,
+    filler_tokens: Collection[str] | None,
+    music_bed_path: Path | str | None,
+    music_ducking_volume: float,
+    b_roll: Sequence[BRollItem],
+    profile: str,
+    is_review_render: bool,
+    auto_select: bool,
+    ffmpeg: Path | None,
+    source_dimensions: tuple[int, int] | None,
+    fps: float | None,
+    config: EffectiveConfiguration,
+    encoder: Encoder | str,
+    always_resolve_encoder: bool,
+    always_broadcast_mastering: bool,
+    polish_captions: bool,
+    polish_client: StructuredJsonClient | None,
+    audio_metrics: Sequence[SentenceAudioMetrics] | None,
+    condense: bool,
+    cold_open: bool,
+    relation_ids: tuple[str, ...] = (),
+    on_rendered: Callable[[RenderResult], None] | None = None,
+    before_publish: Callable[[], None] | None = None,
+    after_publish: Callable[[Path], Any] | None = None,
+) -> tuple[Clip, RenderResult]:
+    """Shared Stage 6 render, reconciliation, critic, and bundle publication flow."""
+    ass_path = bundle.staged_path("ass")
+    render_path = bundle.staged_path("mp4")
+
+    focus_points = camera.focus_points
+    split_crops = camera.split_crops
+    face_center_y = camera.face_center_y
+    face_height = camera.face_height
+    reframe_mode = camera.mode
+    measured_speaker_turns = tuple(
+        (turn.start_ms, turn.end_ms, turn.speaker) for turn in camera.speaker_turns
+    )
+
+    edl_min_dur, edl_max_dur = pipeline_edl_duration_bounds(
+        content_type=config.content_type,
+        preset=config.preset,
+        min_clip_ms=config.min_clip_ms,
+        media_duration_ms=ingested.duration_ms,
+        auto_select=auto_select,
+    )
+    edl_min_pad, edl_max_in_pad, edl_max_out_pad = pipeline_edl_padding_bounds(
+        in_extended_by=boundary.in_extended_by,
+        out_extended_by=boundary.out_extended_by,
+        shot_cut_window_ms=SHOT_CUT_WINDOW_MS,
+        silence_threshold_ms=silence_threshold_ms,
+        silence_target_gap_ms=silence_target_gap_ms,
+        min_duration_ms=edl_min_dur,
+    )
+
+    silence_plan: SilencePlan | None = None
+    render_selected = selected
+    render_duration_ms = clip.out_ms - clip.in_ms
+    effective_clip = clip
+    vad_selected = selected
+    vad_clip = clip
+    edl_clip_words = clip_words
+    audio_wav_path = Path(ingested.audio_path) if ingested.audio_path else None
+
+    resolved_fillers = (
+        KURDISH_FILLER_TOKENS if (excise_fillers or filler_tokens is not None) else None
+    )
+    if filler_tokens is not None:
+        resolved_fillers = frozenset(filler_tokens)
+
+    use_silence_trim = silence_threshold_ms > 0 or excise_fillers or filler_tokens is not None
+    if use_silence_trim and assembly_spans is None:
+        vad_selected, vad_clip, edl_clip_words = _tighten_clip_word_onsets(
+            selected,
+            clip,
+            audio_wav_path,
+            max_outer_in_pad_ms=edl_max_in_pad,
+            max_outer_out_pad_ms=edl_max_out_pad,
+        )
+        render_selected = vad_selected
+        effective_clip = vad_clip
+
+    all_shot_cuts_ms = (
+        tuple(sorted({*ingested.shot_cuts_ms, *camera.intra_shot_switches_ms}))
+        if camera.intra_shot_switches_ms
+        else ingested.shot_cuts_ms
+    )
+    raw_excited_for_story = (
+        _excited_caption_intervals_ms(
+            sentences,
+            audio_metrics,
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            silence_plan=None,
+            selected_sentences=vad_selected,
+            audio_path=audio_wav_path,
+            payoff_at_ms=payoff_at_ms,
+        )
+        if (assembly_spans is None and (condense or cold_open))
+        else ()
+    )
+    story_assembly = (
+        _prepare_viral_story_assembly(
+            selected=vad_selected,
+            clip=vad_clip,
+            all_shot_cuts_ms=all_shot_cuts_ms,
+            focus_points=focus_points,
+            per_shot_boxes=camera.per_shot_boxes,
+            raw_excited_intervals_ms=raw_excited_for_story,
+            payoff_at_ms=payoff_at_ms,
+            condense=condense,
+            cold_open=cold_open,
+            silence_threshold_ms=silence_threshold_ms,
+            silence_target_gap_ms=silence_target_gap_ms,
+            excise_fillers=excise_fillers,
+            filler_tokens=filler_tokens,
+        )
+        if assembly_spans is None
+        else None
+    )
+
+    effective_assembly_spans = assembly_spans
+    critic_assembly_spans = assembly_spans
+    ass_clip_in_ms = clip.in_ms
+    active_focus_points = focus_points
+    active_per_shot_boxes = camera.per_shot_boxes
+    story_jump_cuts_ms: tuple[int, ...] = ()
+
+    if story_assembly is not None:
+        effective_assembly_spans = story_assembly.final_spans
+        critic_assembly_spans = story_assembly.critic_spans
+        render_selected = story_assembly.remapped_sentences
+        render_duration_ms = story_assembly.total_output_ms
+        ass_clip_in_ms = 0
+        active_focus_points = story_assembly.remapped_focus_points
+        active_per_shot_boxes = story_assembly.remapped_per_shot_boxes
+        story_jump_cuts_ms = story_assembly.jump_cuts_rel_ms
+        remapped_words = tuple(w for s in render_selected for w in s.words)
+        remapped_raw_text = " ".join(s.text for s in render_selected)
+        effective_clip = replace(
+            vad_clip,
+            in_ms=0,
+            out_ms=render_duration_ms,
+            boundary=replace(
+                vad_clip.boundary,
+                anchor_in_ms=0,
+                anchor_out_ms=render_duration_ms,
+                final_in_ms=0,
+                final_out_ms=render_duration_ms,
+            ),
+            transcript=replace(
+                vad_clip.transcript,
+                raw_ckb=remapped_raw_text,
+                norm_ckb=normalize_sorani(remapped_raw_text),
+                words=remapped_words,
+            ),
+            output=(
+                replace(
+                    vad_clip.output,
+                    durations=(max(1, round(render_duration_ms / 1000)),),
+                    silence_removed_ms=0,
+                )
+                if vad_clip.output is not None
+                else None
+            ),
+        )
+    elif use_silence_trim:
+        effective_threshold = (
+            silence_threshold_ms if silence_threshold_ms > 0 else DEFAULT_SILENCE_THRESHOLD_MS
+        )
+        silence_plan = plan_silence_tightening(
+            edl_clip_words,
+            clip_in_ms=vad_clip.in_ms,
+            clip_out_ms=vad_clip.out_ms,
+            threshold_ms=effective_threshold,
+            target_gap_ms=silence_target_gap_ms,
+            filler_tokens=resolved_fillers,
+            preserve_emphatic_repeats=True,
+        )
+        if silence_plan.total_removed_ms > 0:
+            render_selected, _ = tighten_sentences(
+                vad_selected,
+                threshold_ms=effective_threshold,
+                target_gap_ms=silence_target_gap_ms,
+                filler_tokens=resolved_fillers,
+                preserve_emphatic_repeats=True,
+            )
+            render_duration_ms = silence_plan.effective_duration_ms
+            effective_clip, _ = tighten_clip(
+                vad_clip,
+                threshold_ms=effective_threshold,
+                target_gap_ms=silence_target_gap_ms,
+                filler_tokens=resolved_fillers,
+                preserve_emphatic_repeats=True,
+            )
+            if effective_clip.output is not None:
+                effective_clip = replace(
+                    effective_clip,
+                    output=replace(
+                        effective_clip.output,
+                        durations=(max(1, round(render_duration_ms / 1000)),),
+                    ),
+                )
+
+    speaker_turns = (
+        [(turn.start_ms, turn.end_ms, turn.speaker) for turn in ingested.diarization]
+        if (ingested.diarization is not None and brand_kit is not None)
+        else None
+    )
+    speaker_meta = brand_kit.speaker_metadata if brand_kit is not None else None
+    end_card = brand_kit.end_card if brand_kit is not None else None
+
+    resolved_dims = (
+        source_dimensions if source_dimensions is not None else proxy_dimensions(source, ffmpeg)
+    )
+    width, height = resolved_dims
+    resolved_fps = fps if fps is not None else frame_rate(source, ffmpeg)
+    effective_max_words = (
+        4
+        if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
+        else (2 if resolved_caption_style is CaptionStyle.VIRAL_POPUP else POPUP_MAX_WORDS)
+    )
+    if polish_captions:
+        render_selected = polish_clip_sentences(
+            render_selected,
+            client=polish_client,
+        ).sentences
+    avoidance_intervals = _resolve_caption_avoidance_intervals(
+        source,
+        effective_clip if story_assembly is not None else clip,
+        render_selected,
+        silence_plan=None if story_assembly is not None else silence_plan,
+        source_dimensions=resolved_dims,
+        focus_points=active_focus_points,
+        per_shot_boxes=active_per_shot_boxes,
+        face_center_y=face_center_y,
+        face_height=face_height,
+        max_words_per_event=effective_max_words,
+        ffmpeg=ffmpeg,
+    )
+
+    if story_assembly is not None:
+        excited_intervals_ms = story_assembly.remapped_excited_ms
+    else:
+        excited_intervals_ms = _excited_caption_intervals_ms(
+            sentences,
+            audio_metrics,
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            silence_plan=silence_plan,
+            selected_sentences=vad_selected,
+            audio_path=audio_wav_path,
+            payoff_at_ms=payoff_at_ms,
+        )
+
+    cut_pts = cut_points_ms(
+        tuple(word for sentence in render_selected for word in sentence.words),
+        ass_clip_in_ms,
+    )
+    raw_source_cuts = [
+        cut_ms - clip.in_ms for cut_ms in all_shot_cuts_ms if clip.in_ms <= cut_ms <= clip.out_ms
+    ]
+    raw_focus_points = tuple((point.at_ms, point.center_x) for point in active_focus_points)
+    if story_assembly is not None:
+        source_cuts = list(story_assembly.source_cuts_rel_ms)
+        if story_assembly.jump_cuts_rel_ms:
+            cut_pts = tuple(sorted(set(cut_pts + story_assembly.jump_cuts_rel_ms)))
+    elif silence_plan is not None and silence_plan.total_removed_ms > 0:
+        source_cuts = [
+            remap_timestamp(cut_ms, silence_plan)
+            for cut_ms in all_shot_cuts_ms
+            if clip.in_ms <= cut_ms <= clip.out_ms
+        ]
+        if silence_plan.cut_points_ms:
+            cut_pts = tuple(sorted(set(cut_pts + silence_plan.cut_points_ms)))
+    else:
+        source_cuts = raw_source_cuts
+
+    cinema_plan = _resolve_cinema_motion(
+        eased_push=eased_push,
+        profile=profile,
+        config=config,
+        reframe_mode=reframe_mode,
+        render_duration_ms=render_duration_ms,
+        source_cuts=source_cuts,
+        silence_plan=silence_plan,
+        excited_intervals_ms=excited_intervals_ms,
+        clip_in_ms=ass_clip_in_ms,
+        payoff_at_ms=(
+            story_assembly.remapped_payoff_ms if story_assembly is not None else payoff_at_ms
+        ),
+        fps=resolved_fps,
+        face_center_y=face_center_y,
+        source_height=height,
+        extra_jump_cuts_ms=story_jump_cuts_ms,
+    )
+    callout_cards = (
+        extract_kurdish_callout_cards(
+            render_selected,
+            excited_intervals_ms,
+            clip_in_ms=ass_clip_in_ms,
+            clip_duration_ms=render_duration_ms,
+        )
+        if cinema_plan is not None
+        else ()
+    )
+    bundle.write_text(
+        "ass",
+        build_ass(
+            render_selected,
+            font_size=(
+                72 if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO else VIRAL_FONT_SIZE
+            ),
+            style=resolved_caption_style,
+            clip_in_ms=ass_clip_in_ms,
+            clip_duration_ms=render_duration_ms,
+            theme=(
+                BROADCAST_THEME
+                if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
+                else VIRAL_THEME
+            ),
+            title_ckb=effective_clip.output.title_ckb if effective_clip.output else None,
+            max_chars_per_line=POPUP_MAX_CHARS,
+            max_words_per_event=effective_max_words,
+            max_popup_width_px=POPUP_MAX_WIDTH_PX,
+            face_intervals=avoidance_intervals or None,
+            speaker_turns=speaker_turns,
+            speaker_metadata=speaker_meta,
+            end_card=end_card,
+            hook_banner=hook_banner,
+            keyword_emphasis=keyword_emphasis,
+            margin_v=caption_margin_v,
+            merge_short_orphans=True,
+            excited_intervals_ms=excited_intervals_ms,
+            callout_cards=callout_cards,
+            kinetic_entrance=(cinema_plan is not None),
+        ),
+    )
+    expected_caption_text = " ".join(s.text for s in render_selected)
+    verify_caption_integrity(
+        ass_path,
+        expected_text=expected_caption_text,
+        fonts_dir=FONTS_DIR,
+    )
+
+    planned_punch_ins = _build_clip_punch_ins(
+        cut_pts,
+        render_duration_ms,
+        source_cuts,
+        config=config,
+        eased_push=eased_push,
+        profile=profile,
+        sentences=sentences,
+        audio_metrics=audio_metrics,
+        clip_in_ms=clip.in_ms,
+        clip_out_ms=clip.out_ms,
+        payoff_at_ms=payoff_at_ms,
+        silence_plan=silence_plan,
+    )
+    if silence_plan is not None and silence_plan.total_removed_ms > 0:
+        raw_cut_pts = cut_points_ms(
+            tuple(word for sentence in vad_selected for word in sentence.words),
+            clip.in_ms,
+        )
+        render_punch_ins = _build_clip_punch_ins(
+            raw_cut_pts,
+            clip.out_ms - clip.in_ms,
+            raw_source_cuts,
+            config=config,
+            eased_push=eased_push,
+            profile=profile,
+            sentences=sentences,
+            audio_metrics=audio_metrics,
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            payoff_at_ms=payoff_at_ms,
+            silence_plan=None,
+        )
+    else:
+        render_punch_ins = planned_punch_ins
+
+    retained_intervals: tuple[tuple[int, int], ...] | None = None
+    edl_retained_intervals: tuple[tuple[int, int], ...] | None = None
+    if story_assembly is not None:
+        retained_intervals = story_assembly.body_retained_intervals_ms
+        edl_retained_intervals = tuple(
+            (sp.source_in_ms, sp.source_out_ms) for sp in story_assembly.final_spans
+        )
+    elif silence_plan is not None and silence_plan.total_removed_ms > 0:
+        retained_intervals = tuple(
+            (start + clip.in_ms, end + clip.in_ms)
+            for start, end in silence_plan.retained_intervals_ms
+        )
+        edl_retained_intervals = retained_intervals
+
+    brief = EditorialBrief(
+        viewer_takeaway=(
+            effective_clip.output.title_ckb if effective_clip.output else "Kurdish highlight clip"
+        ),
+        content_type=config.content_type,
+        target_duration_ms=(
+            config.min_clip_ms,
+            max(config.min_clip_ms, clip.out_ms - clip.in_ms),
+        ),
+        protected_regions=("lower_third_captions", "speaker_face"),
+        relation_ids=relation_ids,
+    )
+    reframe_str = reframe_mode.value if hasattr(reframe_mode, "value") else str(reframe_mode)
+    visual_config = VisualEffectiveConfiguration.resolve(
+        content_type=config.content_type,
+        caption_style=resolved_caption_style,
+        reframe_mode=reframe_str,
+        silence_threshold_ms=silence_threshold_ms,
+        silence_target_gap_ms=silence_target_gap_ms,
+        punch_in_cadence_ms=config.punch_in_cadence_ms,
+        eased_push=eased_push or config.eased_push,
+        two_person_split=two_person_split,
+        keyword_emphasis=keyword_emphasis,
+        fps=resolved_fps,
+    )
+    if retained_intervals is not None:
+        time_mapping = SourceTimeMapping(
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            retained_intervals_ms=retained_intervals,
+        )
+    else:
+        time_mapping = SourceTimeMapping.continuous(clip.in_ms, clip.out_ms)
+
+    visual_edit_plan = VisualEditPlan(
+        version=CURRENT_PLAN_VERSION,
+        clip_id=clip.clip_id,
+        media_id=clip.media_id,
+        media_sha256=clip.media_sha256 or (ingested.source_sha256 or ""),
+        brief=brief,
+        config=visual_config,
+        time_mapping=time_mapping,
+        shot_cuts_ms=tuple(source_cuts),
+        punch_in_ms=tuple(p[0] for p in planned_punch_ins),
+        speaker_turns=measured_speaker_turns,
+        sentences=tuple(vad_selected),
+        relation_ids=relation_ids,
+        filler_cut_edges_ms=(
+            story_assembly.body_filler_edges_ms
+            if story_assembly is not None
+            else (silence_plan.filler_cut_edges_ms if silence_plan is not None else ())
+        ),
+    )
+    edl_outside_words = tuple(
+        w for w in transcript.words if w.end_ms <= clip.in_ms or w.start_ms >= clip.out_ms
+    )
+    if story_assembly is not None:
+        edl_check_words = story_assembly.body_words
+        edl_check_outside = edl_outside_words + story_assembly.dropped_words
+        if render_duration_ms >= edl_min_dur:
+            edl_min_dur = min(edl_min_dur, time_mapping.output_duration_ms)
+    else:
+        edl_check_words = edl_clip_words
+        edl_check_outside = edl_outside_words
+    validate_edl(
+        visual_edit_plan,
+        words=edl_check_words,
+        all_words=edl_check_outside,
+        media_duration_ms=ingested.duration_ms,
+        min_padding_ms=edl_min_pad,
+        max_outer_in_padding_ms=edl_max_in_pad,
+        max_outer_out_padding_ms=edl_max_out_pad,
+        min_duration_ms=edl_min_dur,
+        max_duration_ms=edl_max_dur,
+    )
+    resolved_encoder = (
+        encoder
+        if (isinstance(encoder, Encoder) and not always_resolve_encoder)
+        else resolve_encoder(encoder, ffmpeg)
+    )
+    use_broadcast_mastering = (
+        always_broadcast_mastering
+        or profile == "production"
+        or eased_push
+        or config.eased_push
+        or render_duration_ms >= 10_000
+    )
+    rendered = render_clip(
+        effective_clip,
+        source,
+        ass_path,
+        FONTS_DIR,
+        render_path,
+        source_width=width,
+        source_height=height,
+        encoder=resolved_encoder,
+        focus_points=raw_focus_points,
+        face_center_y=face_center_y,
+        face_height=face_height,
+        punch_ins=() if cinema_plan is not None else render_punch_ins,
+        reframe=reframe_mode,
+        ffmpeg=ffmpeg,
+        fps=resolved_fps,
+        deliverable=(profile == "production"),
+        speech_chain=(True if use_broadcast_mastering else None),
+        two_pass_loudness=use_broadcast_mastering,
+        silence_plan=silence_plan,
+        split_crops=split_crops,
+        brand_kit=brand_kit,
+        music_bed_path=(Path(music_bed_path) if music_bed_path else None),
+        music_ducking_volume=music_ducking_volume,
+        b_roll=b_roll,
+        for_review=is_review_render,
+        assembly_spans=effective_assembly_spans,
+        plan=visual_edit_plan,
+        per_shot_boxes=active_per_shot_boxes,
+        cinema_motion=(cinema_plan.filter_str if cinema_plan is not None else None),
+        cinema_sfx_events_ms=(cinema_plan.jump_cuts_ms if cinema_plan is not None else None),
+    )
+    if on_rendered is not None:
+        on_rendered(rendered)
+
+    try:
+        if rendered.loudness_pass1 is not None:
+            loudness_dict: dict[str, Any] = {
+                "pass1": rendered.loudness_pass1.to_dict(),
+            }
+            if rendered.loudness_pass2 is not None:
+                loudness_dict["pass2"] = rendered.loudness_pass2.to_dict()
+            if effective_clip.output is not None:
+                effective_clip = replace(
+                    effective_clip,
+                    output=replace(effective_clip.output, loudness=loudness_dict),
+                )
+        editing_json = json.dumps(effective_clip.to_dict(), ensure_ascii=False, indent=2)
+        srt = build_srt(
+            render_selected,
+            clip_in_ms=ass_clip_in_ms,
+            clip_duration_ms=render_duration_ms,
+        )
+        edl = build_edl(
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            fps=resolved_fps,
+            title=f"{identifier} {clip.clip_id}",
+            retained_intervals=edl_retained_intervals,
+        )
+        bundle.write_text("json", editing_json)
+        bundle.write_text("srt", srt)
+        bundle.write_text("edl", edl)
+        bundle.write_text("edit_plan.json", visual_edit_plan.to_json())
+
+        measurement = measure_clip(render_path, ass_path=ass_path, ffmpeg=ffmpeg)
+        bundle.write_text("measured.json", measurement.to_json())
+        reconcile_source_cuts = build_effective_source_cuts(
+            effective_clip.in_ms,
+            () if story_assembly is not None else ingested.shot_cuts_ms,
+            edit_plan_cuts=(
+                (*visual_edit_plan.shot_cuts_ms, *cinema_plan.jump_cuts_ms)
+                if cinema_plan is not None
+                else visual_edit_plan.shot_cuts_ms
+            ),
+            silence_cuts=(
+                silence_plan.cut_points_ms
+                if (silence_plan is not None and silence_plan.total_removed_ms > 0)
+                else ()
+            ),
+            ass_path=ass_path,
+        )
+        reconcile_delivery(
+            clip=effective_clip,
+            measurement=measurement,
+            captions_burned_in=rendered.captions_burned_in,
+            planned_punch_ins=() if cinema_plan is not None else planned_punch_ins,
+            source_shot_cuts_ms=reconcile_source_cuts,
+            fps=resolved_fps,
+            for_review=is_review_render,
+            speaker_turns=measured_speaker_turns,
+            min_face_share=min_face_share,
+            min_first_frame_face_share=0.08 if first_frame_gate else None,
+        )
+
+        from hawedit.render_critic import (
+            RenderedSequenceContext,
+            inspect_rendered_sequence,
+        )
+
+        critic_context = RenderedSequenceContext(
+            render_path=render_path,
+            duration_ms=int(measurement.video.duration_ms),
+            fps=resolved_fps,
+            source_video_path=source,
+            expected_sha256=measurement.file.sha256,
+            sentences=tuple(vad_selected),
+            assembly_spans=critic_assembly_spans,
+            edit_plan=visual_edit_plan,
+            edl_words=edl_check_words,
+            edl_all_words=edl_check_outside,
+            edl_media_duration_ms=ingested.duration_ms,
+            edl_min_duration_ms=edl_min_dur,
+            edl_max_duration_ms=edl_max_dur,
+            edl_min_padding_ms=edl_min_pad,
+            edl_max_outer_in_padding_ms=edl_max_in_pad,
+            edl_max_outer_out_padding_ms=edl_max_out_pad,
+        )
+        critique_result = inspect_rendered_sequence(critic_context, claim_all_clear=True)
+        if critique_result.has_critical_defects or critique_result.all_clear_refused:
+            obs = "; ".join(d.observation for d in critique_result.critical_defects)
+            n_defects = len(critique_result.critical_defects)
+            raise DeliveryError(
+                f"Render critic rejected output sequence with {n_defects} critical defect(s): "
+                f"{obs}; {critique_result.refusal_reason or 'grounded defects detected'}"
+            )
+
+        if before_publish is not None:
+            before_publish()
+        bundle.publish()
+        final_mp4 = bundle.final_dir / f"{clip.clip_id}.mp4"
+        if after_publish is not None:
+            after_publish(final_mp4)
+        from hawedit.contact_sheet import render_reel_contact_sheet
+
+        render_reel_contact_sheet(
+            final_mp4,
+            ass_path=bundle.final_dir / f"{clip.clip_id}.ass",
+            edit_plan=visual_edit_plan,
+            ffmpeg=ffmpeg,
+        )
+    except (
+        DeliveryError,
+        UndeliverableOrder,
+        RenderError,
+        BundleError,
+        OSError,
+        ValueError,
+    ) as exc:
+        try:
+            bundle.discard()
+        except BundleError as cleanup_error:
+            raise DeliveryError(
+                "private bundle cleanup also failed: "
+                f"{_safe_exception_text(str(cleanup_error), budget=512)}; original failure: "
+                f"{_safe_exception_text(str(exc), budget=512)}"
+            ) from exc
+        raise
+    return effective_clip, rendered
+
+
 def _render_episode_single_clip(
     *,
     candidate: MergedCandidate,
@@ -3025,14 +3693,7 @@ def _render_episode_single_clip(
     )
     if isinstance(camera, StageSkipped):
         raise RenderError(camera.reason)
-    focus_points = camera.focus_points
-    split_crops = camera.split_crops
-    face_center_y = camera.face_center_y
-    face_height = camera.face_height
     reframe_mode = camera.mode
-    measured_speaker_turns = tuple(
-        (turn.start_ms, turn.end_ms, turn.speaker) for turn in camera.speaker_turns
-    )
 
     crop_target = {
         Reframe.STATIC_CENTRE: "static_centre",
@@ -3071,590 +3732,66 @@ def _render_episode_single_clip(
 
     bundle_root = work_dir / "review" if is_review_render else work_dir
     bundle = ArtifactBundle.create(bundle_root, clip.clip_id, private=True)
-    ass_path = bundle.staged_path("ass")
-    render_path = bundle.staged_path("mp4")
 
-    edl_min_dur, edl_max_dur = pipeline_edl_duration_bounds(
-        content_type=config.content_type,
-        preset=config.preset,
-        min_clip_ms=config.min_clip_ms,
-        media_duration_ms=ingested.duration_ms,
-        auto_select=True,
-    )
-    edl_min_pad, edl_max_in_pad, edl_max_out_pad = pipeline_edl_padding_bounds(
-        in_extended_by=boundary.in_extended_by,
-        out_extended_by=boundary.out_extended_by,
-        shot_cut_window_ms=SHOT_CUT_WINDOW_MS,
-        silence_threshold_ms=silence_threshold_ms,
-        silence_target_gap_ms=silence_target_gap_ms,
-        min_duration_ms=edl_min_dur,
-    )
-
-    silence_plan: SilencePlan | None = None
-    render_selected = selected
-    render_duration_ms = clip.out_ms - clip.in_ms
-    effective_clip = clip
-    vad_selected = selected
-    vad_clip = clip
-    edl_clip_words = clip_words
-    audio_wav_path = Path(ingested.audio_path) if ingested.audio_path else None
-
-    resolved_fillers = (
-        KURDISH_FILLER_TOKENS if (excise_fillers or filler_tokens is not None) else None
-    )
-    if filler_tokens is not None:
-        resolved_fillers = frozenset(filler_tokens)
-
-    use_silence_trim = silence_threshold_ms > 0 or excise_fillers or filler_tokens is not None
-    if use_silence_trim and assembly_spans is None:
-        vad_selected, vad_clip, edl_clip_words = _tighten_clip_word_onsets(
-            selected,
-            clip,
-            audio_wav_path,
-            max_outer_in_pad_ms=edl_max_in_pad,
-            max_outer_out_pad_ms=edl_max_out_pad,
-        )
-        render_selected = vad_selected
-        effective_clip = vad_clip
-
-    all_shot_cuts_ms = (
-        tuple(sorted({*ingested.shot_cuts_ms, *camera.intra_shot_switches_ms}))
-        if camera.intra_shot_switches_ms
-        else ingested.shot_cuts_ms
-    )
-    raw_excited_for_story = (
-        _excited_caption_intervals_ms(
-            sentences,
-            audio_metrics,
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            silence_plan=None,
-            selected_sentences=vad_selected,
-            audio_path=audio_wav_path,
-            payoff_at_ms=verdict.payoff_at_ms if verdict is not None else None,
-        )
-        if (assembly_spans is None and (condense or cold_open))
-        else ()
-    )
-    story_assembly = (
-        _prepare_viral_story_assembly(
-            selected=vad_selected,
-            clip=vad_clip,
-            all_shot_cuts_ms=all_shot_cuts_ms,
-            focus_points=focus_points,
-            per_shot_boxes=camera.per_shot_boxes,
-            raw_excited_intervals_ms=raw_excited_for_story,
-            payoff_at_ms=verdict.payoff_at_ms if verdict is not None else None,
-            condense=condense,
-            cold_open=cold_open,
+    try:
+        effective_clip, rendered = _render_selected_clip(
+            clip=clip,
+            bundle=bundle,
+            source=source,
+            identifier=identifier,
+            ingested=ingested,
+            transcript=transcript,
+            sentences=sentences,
+            selected=selected,
+            clip_words=clip_words,
+            boundary=boundary,
+            camera=camera,
+            assembly_spans=assembly_spans,
+            payoff_at_ms=verdict.payoff_at_ms,
+            first_frame_gate=first_frame_gate,
+            min_face_share=min_face_share,
+            eased_push=eased_push,
+            two_person_split=two_person_split,
+            brand_kit=brand_kit,
+            resolved_caption_style=resolved_caption_style,
+            caption_margin_v=(
+                480
+                if resolved_caption_style
+                in (CaptionStyle.BROADCAST_STUDIO, CaptionStyle.KINETIC_POP)
+                else None
+            ),
+            hook_banner=None,
+            keyword_emphasis=keyword_emphasis,
             silence_threshold_ms=silence_threshold_ms,
             silence_target_gap_ms=silence_target_gap_ms,
             excise_fillers=excise_fillers,
             filler_tokens=filler_tokens,
-        )
-        if assembly_spans is None
-        else None
-    )
-
-    effective_assembly_spans = assembly_spans
-    critic_assembly_spans = assembly_spans
-    ass_clip_in_ms = clip.in_ms
-    active_focus_points = focus_points
-    active_per_shot_boxes = camera.per_shot_boxes
-    story_jump_cuts_ms: tuple[int, ...] = ()
-
-    if story_assembly is not None:
-        effective_assembly_spans = story_assembly.final_spans
-        critic_assembly_spans = story_assembly.critic_spans
-        render_selected = story_assembly.remapped_sentences
-        render_duration_ms = story_assembly.total_output_ms
-        ass_clip_in_ms = 0
-        active_focus_points = story_assembly.remapped_focus_points
-        active_per_shot_boxes = story_assembly.remapped_per_shot_boxes
-        story_jump_cuts_ms = story_assembly.jump_cuts_rel_ms
-        remapped_words = tuple(w for s in render_selected for w in s.words)
-        remapped_raw_text = " ".join(s.text for s in render_selected)
-        effective_clip = replace(
-            vad_clip,
-            in_ms=0,
-            out_ms=render_duration_ms,
-            boundary=replace(
-                vad_clip.boundary,
-                anchor_in_ms=0,
-                anchor_out_ms=render_duration_ms,
-                final_in_ms=0,
-                final_out_ms=render_duration_ms,
-            ),
-            transcript=replace(
-                vad_clip.transcript,
-                raw_ckb=remapped_raw_text,
-                norm_ckb=normalize_sorani(remapped_raw_text),
-                words=remapped_words,
-            ),
-            output=(
-                replace(
-                    vad_clip.output,
-                    durations=(max(1, round(render_duration_ms / 1000)),),
-                    silence_removed_ms=0,
-                )
-                if vad_clip.output is not None
-                else None
-            ),
-        )
-    elif use_silence_trim:
-        effective_threshold = (
-            silence_threshold_ms if silence_threshold_ms > 0 else DEFAULT_SILENCE_THRESHOLD_MS
-        )
-        silence_plan = plan_silence_tightening(
-            edl_clip_words,
-            clip_in_ms=vad_clip.in_ms,
-            clip_out_ms=vad_clip.out_ms,
-            threshold_ms=effective_threshold,
-            target_gap_ms=silence_target_gap_ms,
-            filler_tokens=resolved_fillers,
-            preserve_emphatic_repeats=True,
-        )
-        if silence_plan.total_removed_ms > 0:
-            render_selected, _ = tighten_sentences(
-                vad_selected,
-                threshold_ms=effective_threshold,
-                target_gap_ms=silence_target_gap_ms,
-                filler_tokens=resolved_fillers,
-                preserve_emphatic_repeats=True,
-            )
-            render_duration_ms = silence_plan.effective_duration_ms
-            effective_clip, _ = tighten_clip(
-                vad_clip,
-                threshold_ms=effective_threshold,
-                target_gap_ms=silence_target_gap_ms,
-                filler_tokens=resolved_fillers,
-                preserve_emphatic_repeats=True,
-            )
-            if effective_clip.output is not None:
-                effective_clip = replace(
-                    effective_clip,
-                    output=replace(
-                        effective_clip.output,
-                        durations=(max(1, round(render_duration_ms / 1000)),),
-                    ),
-                )
-
-    width, height = proxy_dimensions(source, ffmpeg)
-    cut_pts = cut_points_ms(
-        tuple(word for sentence in render_selected for word in sentence.words),
-        ass_clip_in_ms,
-    )
-    raw_source_cuts = [
-        cut_ms - clip.in_ms for cut_ms in all_shot_cuts_ms if clip.in_ms <= cut_ms <= clip.out_ms
-    ]
-    raw_focus_points = tuple((point.at_ms, point.center_x) for point in active_focus_points)
-    if story_assembly is not None:
-        source_cuts = list(story_assembly.source_cuts_rel_ms)
-        if story_assembly.jump_cuts_rel_ms:
-            cut_pts = tuple(sorted(set(cut_pts + story_assembly.jump_cuts_rel_ms)))
-    elif silence_plan is not None and silence_plan.total_removed_ms > 0:
-        source_cuts = [
-            remap_timestamp(cut_ms, silence_plan)
-            for cut_ms in all_shot_cuts_ms
-            if clip.in_ms <= cut_ms <= clip.out_ms
-        ]
-        if silence_plan.cut_points_ms:
-            cut_pts = tuple(sorted(set(cut_pts + silence_plan.cut_points_ms)))
-    else:
-        source_cuts = raw_source_cuts
-
-    planned_punch_ins = _build_clip_punch_ins(
-        cut_pts,
-        render_duration_ms,
-        source_cuts,
-        config=config,
-        eased_push=eased_push,
-        profile=profile,
-        sentences=sentences,
-        audio_metrics=audio_metrics,
-        clip_in_ms=clip.in_ms,
-        clip_out_ms=clip.out_ms,
-        payoff_at_ms=verdict.payoff_at_ms,
-        silence_plan=silence_plan,
-    )
-    if silence_plan is not None and silence_plan.total_removed_ms > 0:
-        raw_cut_pts = cut_points_ms(
-            tuple(word for sentence in vad_selected for word in sentence.words),
-            clip.in_ms,
-        )
-        render_punch_ins = _build_clip_punch_ins(
-            raw_cut_pts,
-            clip.out_ms - clip.in_ms,
-            raw_source_cuts,
-            config=config,
-            eased_push=eased_push,
-            profile=profile,
-            sentences=sentences,
-            audio_metrics=audio_metrics,
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            payoff_at_ms=verdict.payoff_at_ms,
-            silence_plan=None,
-        )
-    else:
-        render_punch_ins = planned_punch_ins
-
-    retained_intervals: tuple[tuple[int, int], ...] | None = None
-    edl_retained_intervals: tuple[tuple[int, int], ...] | None = None
-    if story_assembly is not None:
-        retained_intervals = story_assembly.body_retained_intervals_ms
-        edl_retained_intervals = tuple(
-            (sp.source_in_ms, sp.source_out_ms) for sp in story_assembly.final_spans
-        )
-    elif silence_plan is not None and silence_plan.total_removed_ms > 0:
-        retained_intervals = tuple(
-            (start + clip.in_ms, end + clip.in_ms)
-            for start, end in silence_plan.retained_intervals_ms
-        )
-        edl_retained_intervals = retained_intervals
-
-    brief = EditorialBrief(
-        viewer_takeaway=(
-            effective_clip.output.title_ckb if effective_clip.output else "Kurdish highlight clip"
-        ),
-        content_type=config.content_type,
-        target_duration_ms=(
-            config.min_clip_ms,
-            max(config.min_clip_ms, clip.out_ms - clip.in_ms),
-        ),
-        protected_regions=("lower_third_captions", "speaker_face"),
-        relation_ids=(),
-    )
-    reframe_str = reframe_mode.value if hasattr(reframe_mode, "value") else str(reframe_mode)
-    visual_config = VisualEffectiveConfiguration.resolve(
-        content_type=config.content_type,
-        caption_style=resolved_caption_style,
-        reframe_mode=reframe_str,
-        silence_threshold_ms=silence_threshold_ms,
-        silence_target_gap_ms=silence_target_gap_ms,
-        punch_in_cadence_ms=config.punch_in_cadence_ms,
-        eased_push=eased_push or config.eased_push,
-        two_person_split=two_person_split,
-        keyword_emphasis=keyword_emphasis,
-        fps=fps,
-    )
-    if retained_intervals is not None:
-        time_mapping = SourceTimeMapping(
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            retained_intervals_ms=retained_intervals,
-        )
-    else:
-        time_mapping = SourceTimeMapping.continuous(clip.in_ms, clip.out_ms)
-
-    visual_edit_plan = VisualEditPlan(
-        version=CURRENT_PLAN_VERSION,
-        clip_id=clip.clip_id,
-        media_id=clip.media_id,
-        media_sha256=clip.media_sha256 or (ingested.source_sha256 or ""),
-        brief=brief,
-        config=visual_config,
-        time_mapping=time_mapping,
-        shot_cuts_ms=tuple(source_cuts),
-        punch_in_ms=tuple(p[0] for p in planned_punch_ins),
-        speaker_turns=measured_speaker_turns,
-        sentences=tuple(vad_selected),
-        relation_ids=(),
-        filler_cut_edges_ms=(
-            story_assembly.body_filler_edges_ms
-            if story_assembly is not None
-            else (silence_plan.filler_cut_edges_ms if silence_plan is not None else ())
-        ),
-    )
-
-    edl_outside_words = tuple(
-        w for w in transcript.words if w.end_ms <= clip.in_ms or w.start_ms >= clip.out_ms
-    )
-    if story_assembly is not None:
-        edl_check_words = story_assembly.body_words
-        edl_check_outside = edl_outside_words + story_assembly.dropped_words
-        if render_duration_ms >= edl_min_dur:
-            edl_min_dur = min(edl_min_dur, time_mapping.output_duration_ms)
-    else:
-        edl_check_words = edl_clip_words
-        edl_check_outside = edl_outside_words
-
-    try:
-        validate_edl(
-            visual_edit_plan,
-            words=edl_check_words,
-            all_words=edl_check_outside,
-            media_duration_ms=ingested.duration_ms,
-            min_padding_ms=edl_min_pad,
-            max_outer_in_padding_ms=edl_max_in_pad,
-            max_outer_out_padding_ms=edl_max_out_pad,
-            min_duration_ms=edl_min_dur,
-            max_duration_ms=edl_max_dur,
-        )
-        speaker_turns = (
-            [(turn.start_ms, turn.end_ms, turn.speaker) for turn in ingested.diarization]
-            if (ingested.diarization is not None and brand_kit is not None)
-            else None
-        )
-        speaker_meta = brand_kit.speaker_metadata if brand_kit is not None else None
-        end_card = brand_kit.end_card if brand_kit is not None else None
-        effective_max_words = (
-            4
-            if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-            else (2 if resolved_caption_style is CaptionStyle.VIRAL_POPUP else POPUP_MAX_WORDS)
-        )
-        if polish_captions:
-            render_selected = polish_clip_sentences(
-                render_selected,
-                client=polish_client,
-            ).sentences
-        avoidance_intervals = _resolve_caption_avoidance_intervals(
-            source,
-            effective_clip if story_assembly is not None else clip,
-            render_selected,
-            silence_plan=None if story_assembly is not None else silence_plan,
-            source_dimensions=(width, height),
-            focus_points=active_focus_points,
-            per_shot_boxes=active_per_shot_boxes,
-            face_center_y=face_center_y,
-            face_height=face_height,
-            max_words_per_event=effective_max_words,
-            ffmpeg=ffmpeg,
-        )
-
-        if story_assembly is not None:
-            excited_intervals_ms = story_assembly.remapped_excited_ms
-        else:
-            excited_intervals_ms = _excited_caption_intervals_ms(
-                sentences,
-                audio_metrics,
-                clip_in_ms=clip.in_ms,
-                clip_out_ms=clip.out_ms,
-                silence_plan=silence_plan,
-                selected_sentences=vad_selected,
-                audio_path=audio_wav_path,
-                payoff_at_ms=verdict.payoff_at_ms if verdict is not None else None,
-            )
-        cinema_plan = _resolve_cinema_motion(
-            eased_push=eased_push,
-            profile=profile,
-            config=config,
-            reframe_mode=reframe_mode,
-            render_duration_ms=render_duration_ms,
-            source_cuts=source_cuts,
-            silence_plan=silence_plan,
-            excited_intervals_ms=excited_intervals_ms,
-            clip_in_ms=ass_clip_in_ms,
-            payoff_at_ms=(
-                story_assembly.remapped_payoff_ms
-                if story_assembly is not None
-                else (verdict.payoff_at_ms if verdict is not None else None)
-            ),
-            fps=fps,
-            face_center_y=face_center_y,
-            source_height=height,
-            extra_jump_cuts_ms=story_jump_cuts_ms,
-        )
-        callout_cards = (
-            extract_kurdish_callout_cards(
-                render_selected,
-                excited_intervals_ms,
-                clip_in_ms=ass_clip_in_ms,
-                clip_duration_ms=render_duration_ms,
-            )
-            if cinema_plan is not None
-            else ()
-        )
-        bundle.write_text(
-            "ass",
-            build_ass(
-                render_selected,
-                font_size=(
-                    72
-                    if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-                    else VIRAL_FONT_SIZE
-                ),
-                style=resolved_caption_style,
-                clip_in_ms=ass_clip_in_ms,
-                clip_duration_ms=render_duration_ms,
-                theme=(
-                    BROADCAST_THEME
-                    if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-                    else VIRAL_THEME
-                ),
-                title_ckb=effective_clip.output.title_ckb if effective_clip.output else None,
-                max_chars_per_line=POPUP_MAX_CHARS,
-                max_words_per_event=effective_max_words,
-                max_popup_width_px=POPUP_MAX_WIDTH_PX,
-                face_intervals=avoidance_intervals or None,
-                speaker_turns=speaker_turns,
-                speaker_metadata=speaker_meta,
-                end_card=end_card,
-                keyword_emphasis=keyword_emphasis,
-                margin_v=(
-                    480
-                    if resolved_caption_style
-                    in (CaptionStyle.BROADCAST_STUDIO, CaptionStyle.KINETIC_POP)
-                    else None
-                ),
-                merge_short_orphans=True,
-                excited_intervals_ms=excited_intervals_ms,
-                callout_cards=callout_cards,
-                kinetic_entrance=(cinema_plan is not None),
-            ),
-        )
-        expected_caption_text = " ".join(s.text for s in render_selected)
-        verify_caption_integrity(
-            ass_path,
-            expected_text=expected_caption_text,
-            fonts_dir=FONTS_DIR,
-        )
-
-        resolved_encoder = (
-            encoder if isinstance(encoder, Encoder) else resolve_encoder(encoder, ffmpeg)
-        )
-        rendered = render_clip(
-            effective_clip,
-            source,
-            ass_path,
-            FONTS_DIR,
-            render_path,
-            source_width=width,
-            source_height=height,
-            encoder=resolved_encoder,
-            focus_points=raw_focus_points,
-            face_center_y=face_center_y,
-            face_height=face_height,
-            punch_ins=() if cinema_plan is not None else render_punch_ins,
-            reframe=reframe_mode,
-            ffmpeg=ffmpeg,
-            fps=fps,
-            deliverable=(profile == "production"),
-            speech_chain=True,
-            two_pass_loudness=True,
-            silence_plan=silence_plan,
-            split_crops=split_crops,
-            brand_kit=brand_kit,
-            music_bed_path=(Path(music_bed_path) if music_bed_path else None),
+            music_bed_path=music_bed_path,
             music_ducking_volume=music_ducking_volume,
             b_roll=b_roll,
-            for_review=is_review_render,
-            assembly_spans=effective_assembly_spans,
-            plan=visual_edit_plan,
-            per_shot_boxes=active_per_shot_boxes,
-            cinema_motion=(cinema_plan.filter_str if cinema_plan is not None else None),
-            cinema_sfx_events_ms=(cinema_plan.jump_cuts_ms if cinema_plan is not None else None),
-        )
-
-        if rendered.loudness_pass1 is not None:
-            loudness_dict: dict[str, Any] = {
-                "pass1": rendered.loudness_pass1.to_dict(),
-            }
-            if rendered.loudness_pass2 is not None:
-                loudness_dict["pass2"] = rendered.loudness_pass2.to_dict()
-            if effective_clip.output is not None:
-                effective_clip = replace(
-                    effective_clip,
-                    output=replace(effective_clip.output, loudness=loudness_dict),
-                )
-
-        editing_json = json.dumps(effective_clip.to_dict(), ensure_ascii=False, indent=2)
-        srt = build_srt(
-            render_selected,
-            clip_in_ms=ass_clip_in_ms,
-            clip_duration_ms=render_duration_ms,
-        )
-        edl = build_edl(
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            fps=fps,
-            title=f"{identifier} {clip.clip_id}",
-            retained_intervals=edl_retained_intervals,
-        )
-        bundle.write_text("json", editing_json)
-        bundle.write_text("srt", srt)
-        bundle.write_text("edl", edl)
-        bundle.write_text("edit_plan.json", visual_edit_plan.to_json())
-
-        measurement = measure_clip(render_path, ass_path=ass_path, ffmpeg=ffmpeg)
-        bundle.write_text("measured.json", measurement.to_json())
-        reconcile_source_cuts = build_effective_source_cuts(
-            effective_clip.in_ms,
-            () if story_assembly is not None else ingested.shot_cuts_ms,
-            edit_plan_cuts=(
-                (*visual_edit_plan.shot_cuts_ms, *cinema_plan.jump_cuts_ms)
-                if cinema_plan is not None
-                else visual_edit_plan.shot_cuts_ms
-            ),
-            silence_cuts=(
-                silence_plan.cut_points_ms
-                if (silence_plan is not None and silence_plan.total_removed_ms > 0)
-                else ()
-            ),
-            ass_path=ass_path,
-        )
-        reconcile_delivery(
-            clip=effective_clip,
-            measurement=measurement,
-            captions_burned_in=rendered.captions_burned_in,
-            planned_punch_ins=() if cinema_plan is not None else planned_punch_ins,
-            source_shot_cuts_ms=reconcile_source_cuts,
-            fps=fps,
-            for_review=is_review_render,
-            speaker_turns=measured_speaker_turns,
-            min_face_share=min_face_share,
-            min_first_frame_face_share=0.08 if first_frame_gate else None,
-        )
-
-        from hawedit.render_critic import (
-            RenderedSequenceContext,
-            inspect_rendered_sequence,
-        )
-
-        critic_context = RenderedSequenceContext(
-            render_path=render_path,
-            duration_ms=int(measurement.video.duration_ms),
-            fps=fps,
-            source_video_path=source,
-            expected_sha256=measurement.file.sha256,
-            sentences=tuple(vad_selected),
-            assembly_spans=critic_assembly_spans,
-            edit_plan=visual_edit_plan,
-            edl_words=edl_check_words,
-            edl_all_words=edl_check_outside,
-            edl_media_duration_ms=ingested.duration_ms,
-            edl_min_duration_ms=edl_min_dur,
-            edl_max_duration_ms=edl_max_dur,
-            edl_min_padding_ms=edl_min_pad,
-            edl_max_outer_in_padding_ms=edl_max_in_pad,
-            edl_max_outer_out_padding_ms=edl_max_out_pad,
-        )
-        critique_result = inspect_rendered_sequence(critic_context, claim_all_clear=True)
-        if critique_result.has_critical_defects or critique_result.all_clear_refused:
-            obs = "; ".join(d.observation for d in critique_result.critical_defects)
-            n_defects = len(critique_result.critical_defects)
-            raise DeliveryError(
-                f"Render critic rejected output sequence with {n_defects} critical defect(s): "
-                f"{obs}; {critique_result.refusal_reason or 'grounded defects detected'}"
-            )
-
-        bundle.publish()
-        final_mp4 = bundle.final_dir / f"{clip.clip_id}.mp4"
-        rendered = replace(rendered, path=str(final_mp4))
-        _ensure_clip_cover_image(
-            bundle.final_dir,
-            clip.clip_id,
-            final_mp4,
-            cover_ms=verdict.payoff_at_ms,
-        )
-        from hawedit.contact_sheet import render_reel_contact_sheet
-
-        render_reel_contact_sheet(
-            final_mp4,
-            ass_path=bundle.final_dir / f"{clip.clip_id}.ass",
-            edit_plan=visual_edit_plan,
+            profile=profile,
+            is_review_render=is_review_render,
+            auto_select=True,
             ffmpeg=ffmpeg,
+            source_dimensions=None,
+            fps=fps,
+            config=config,
+            encoder=encoder,
+            always_resolve_encoder=False,
+            always_broadcast_mastering=True,
+            polish_captions=polish_captions,
+            polish_client=polish_client,
+            audio_metrics=audio_metrics,
+            condense=condense,
+            cold_open=cold_open,
+            after_publish=lambda final_mp4: _ensure_clip_cover_image(
+                bundle.final_dir,
+                clip.clip_id,
+                final_mp4,
+                cover_ms=verdict.payoff_at_ms,
+            ),
         )
+        rendered = replace(rendered, path=str(bundle.final_dir / f"{clip.clip_id}.mp4"))
     except (
         DeliveryError,
         UndeliverableOrder,
@@ -5574,11 +5711,7 @@ def _run_pipeline_impl(
     )
     if isinstance(camera, StageSkipped):
         return replace(run, boundary=boundary, render=camera)
-    focus_points = camera.focus_points
-    split_crops = camera.split_crops
     source_dimensions = camera.source_dimensions
-    face_center_y = camera.face_center_y
-    face_height = camera.face_height
     reframe_mode = camera.mode
 
     crop_target = {
@@ -5829,577 +5962,22 @@ def _run_pipeline_impl(
                 blocked_by=("§2 atomic delivery bundle",),
             ),
         )
-    ass_path = bundle.staged_path("ass")
-    render_path = bundle.staged_path("mp4")
+    phase = "render"
 
-    edl_min_dur, edl_max_dur = pipeline_edl_duration_bounds(
-        content_type=config.content_type,
-        preset=config.preset,
-        min_clip_ms=config.min_clip_ms,
-        media_duration_ms=ingested.duration_ms,
-        auto_select=auto_select,
-    )
-    edl_min_pad, edl_max_in_pad, edl_max_out_pad = pipeline_edl_padding_bounds(
-        in_extended_by=boundary.in_extended_by,
-        out_extended_by=boundary.out_extended_by,
-        shot_cut_window_ms=SHOT_CUT_WINDOW_MS,
-        silence_threshold_ms=silence_threshold_ms,
-        silence_target_gap_ms=silence_target_gap_ms,
-        min_duration_ms=edl_min_dur,
-    )
-
-    silence_plan: SilencePlan | None = None
-    render_selected = selected
-    render_duration_ms = clip.out_ms - clip.in_ms
-    effective_clip = clip
-    vad_selected = selected
-    vad_clip = clip
-    edl_clip_words = clip_words
-    audio_wav_path = Path(ingested.audio_path) if ingested.audio_path else None
-
-    resolved_fillers = (
-        KURDISH_FILLER_TOKENS if (excise_fillers or filler_tokens is not None) else None
-    )
-    if filler_tokens is not None:
-        resolved_fillers = frozenset(filler_tokens)
-
-    use_silence_trim = silence_threshold_ms > 0 or excise_fillers or filler_tokens is not None
-    if use_silence_trim and assembly_spans is None:
-        vad_selected, vad_clip, edl_clip_words = _tighten_clip_word_onsets(
-            selected,
-            clip,
-            audio_wav_path,
-            max_outer_in_pad_ms=edl_max_in_pad,
-            max_outer_out_pad_ms=edl_max_out_pad,
-        )
-        render_selected = vad_selected
-        effective_clip = vad_clip
-
-    all_shot_cuts_ms = (
-        tuple(sorted({*ingested.shot_cuts_ms, *camera.intra_shot_switches_ms}))
-        if camera.intra_shot_switches_ms
-        else ingested.shot_cuts_ms
-    )
-    clip_payoff_at_ms = verdict.payoff_at_ms if verdict is not None else None
-    raw_excited_for_story = (
-        _excited_caption_intervals_ms(
-            sentences,
-            audio_metrics,
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            silence_plan=None,
-            selected_sentences=vad_selected,
-            audio_path=audio_wav_path,
-            payoff_at_ms=clip_payoff_at_ms,
-        )
-        if (assembly_spans is None and (condense or cold_open))
-        else ()
-    )
-    story_assembly = (
-        _prepare_viral_story_assembly(
-            selected=vad_selected,
-            clip=vad_clip,
-            all_shot_cuts_ms=all_shot_cuts_ms,
-            focus_points=focus_points,
-            per_shot_boxes=camera.per_shot_boxes,
-            raw_excited_intervals_ms=raw_excited_for_story,
-            payoff_at_ms=clip_payoff_at_ms,
-            condense=condense,
-            cold_open=cold_open,
-            silence_threshold_ms=silence_threshold_ms,
-            silence_target_gap_ms=silence_target_gap_ms,
-            excise_fillers=excise_fillers,
-            filler_tokens=filler_tokens,
-        )
-        if assembly_spans is None
-        else None
-    )
-
-    effective_assembly_spans = assembly_spans
-    critic_assembly_spans = assembly_spans
-    ass_clip_in_ms = clip.in_ms
-    active_focus_points = focus_points
-    active_per_shot_boxes = camera.per_shot_boxes
-    story_jump_cuts_ms: tuple[int, ...] = ()
-
-    if story_assembly is not None:
-        effective_assembly_spans = story_assembly.final_spans
-        critic_assembly_spans = story_assembly.critic_spans
-        render_selected = story_assembly.remapped_sentences
-        render_duration_ms = story_assembly.total_output_ms
-        ass_clip_in_ms = 0
-        active_focus_points = story_assembly.remapped_focus_points
-        active_per_shot_boxes = story_assembly.remapped_per_shot_boxes
-        story_jump_cuts_ms = story_assembly.jump_cuts_rel_ms
-        remapped_words = tuple(w for s in render_selected for w in s.words)
-        remapped_raw_text = " ".join(s.text for s in render_selected)
-        effective_clip = replace(
-            vad_clip,
-            in_ms=0,
-            out_ms=render_duration_ms,
-            boundary=replace(
-                vad_clip.boundary,
-                anchor_in_ms=0,
-                anchor_out_ms=render_duration_ms,
-                final_in_ms=0,
-                final_out_ms=render_duration_ms,
-            ),
-            transcript=replace(
-                vad_clip.transcript,
-                raw_ckb=remapped_raw_text,
-                norm_ckb=normalize_sorani(remapped_raw_text),
-                words=remapped_words,
-            ),
-            output=(
-                replace(
-                    vad_clip.output,
-                    durations=(max(1, round(render_duration_ms / 1000)),),
-                    silence_removed_ms=0,
-                )
-                if vad_clip.output is not None
-                else None
-            ),
-        )
-    elif use_silence_trim:
-        effective_threshold = (
-            silence_threshold_ms if silence_threshold_ms > 0 else DEFAULT_SILENCE_THRESHOLD_MS
-        )
-        silence_plan = plan_silence_tightening(
-            edl_clip_words,
-            clip_in_ms=vad_clip.in_ms,
-            clip_out_ms=vad_clip.out_ms,
-            threshold_ms=effective_threshold,
-            target_gap_ms=silence_target_gap_ms,
-            filler_tokens=resolved_fillers,
-            preserve_emphatic_repeats=True,
-        )
-        if silence_plan.total_removed_ms > 0:
-            render_selected, _ = tighten_sentences(
-                vad_selected,
-                threshold_ms=effective_threshold,
-                target_gap_ms=silence_target_gap_ms,
-                filler_tokens=resolved_fillers,
-                preserve_emphatic_repeats=True,
-            )
-            render_duration_ms = silence_plan.effective_duration_ms
-            effective_clip, _ = tighten_clip(
-                vad_clip,
-                threshold_ms=effective_threshold,
-                target_gap_ms=silence_target_gap_ms,
-                filler_tokens=resolved_fillers,
-                preserve_emphatic_repeats=True,
-            )
-            if effective_clip.output is not None:
-                effective_clip = replace(
-                    effective_clip,
-                    output=replace(
-                        effective_clip.output,
-                        durations=(max(1, round(render_duration_ms / 1000)),),
-                    ),
-                )
-
-    try:
-        speaker_turns = (
-            [(turn.start_ms, turn.end_ms, turn.speaker) for turn in ingested.diarization]
-            if (ingested.diarization is not None and brand_kit is not None)
-            else None
-        )
-        speaker_meta = brand_kit.speaker_metadata if brand_kit is not None else None
-        end_card = brand_kit.end_card if brand_kit is not None else None
-
-        resolved_hook_banner: HookBannerConfig | None = None
-        if isinstance(hook_banner, HookBannerConfig):
-            resolved_hook_banner = hook_banner
-        elif hook_banner is True:
-            banner_text = (
-                hook_text
-                or (effective_clip.output.title_ckb if effective_clip.output else None)
-                or "گرنگترین وتەکان"
-            )
-            resolved_hook_banner = HookBannerConfig(text_ckb=banner_text)
-
-        if source_dimensions is None:
-            source_dimensions = proxy_dimensions(source, ffmpeg)
-        width, height = source_dimensions
-        fps = frame_rate(source, ffmpeg)
-        effective_max_words = (
-            4
-            if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-            else (2 if resolved_caption_style is CaptionStyle.VIRAL_POPUP else POPUP_MAX_WORDS)
-        )
-        if polish_captions:
-            polish_client = _resolve_polish_client(judge)
-            render_selected = polish_clip_sentences(
-                render_selected,
-                client=polish_client,
-            ).sentences
-        avoidance_intervals = _resolve_caption_avoidance_intervals(
-            source,
-            effective_clip if story_assembly is not None else clip,
-            render_selected,
-            silence_plan=None if story_assembly is not None else silence_plan,
-            source_dimensions=source_dimensions,
-            focus_points=active_focus_points,
-            per_shot_boxes=active_per_shot_boxes,
-            face_center_y=face_center_y,
-            face_height=face_height,
-            max_words_per_event=effective_max_words,
-            ffmpeg=ffmpeg,
-        )
-
-        if story_assembly is not None:
-            excited_intervals_ms = story_assembly.remapped_excited_ms
-        else:
-            excited_intervals_ms = _excited_caption_intervals_ms(
-                sentences,
-                audio_metrics,
-                clip_in_ms=clip.in_ms,
-                clip_out_ms=clip.out_ms,
-                silence_plan=silence_plan,
-                selected_sentences=vad_selected,
-                audio_path=audio_wav_path,
-                payoff_at_ms=clip_payoff_at_ms,
-            )
-
-        cut_pts = cut_points_ms(
-            tuple(word for sentence in render_selected for word in sentence.words),
-            ass_clip_in_ms,
-        )
-        raw_source_cuts = [
-            cut_ms - clip.in_ms
-            for cut_ms in all_shot_cuts_ms
-            if clip.in_ms <= cut_ms <= clip.out_ms
-        ]
-        raw_focus_points = tuple((point.at_ms, point.center_x) for point in active_focus_points)
-        if story_assembly is not None:
-            source_cuts = list(story_assembly.source_cuts_rel_ms)
-            if story_assembly.jump_cuts_rel_ms:
-                cut_pts = tuple(sorted(set(cut_pts + story_assembly.jump_cuts_rel_ms)))
-        elif silence_plan is not None and silence_plan.total_removed_ms > 0:
-            source_cuts = [
-                remap_timestamp(cut_ms, silence_plan)
-                for cut_ms in all_shot_cuts_ms
-                if clip.in_ms <= cut_ms <= clip.out_ms
-            ]
-            if silence_plan.cut_points_ms:
-                cut_pts = tuple(sorted(set(cut_pts + silence_plan.cut_points_ms)))
-        else:
-            source_cuts = raw_source_cuts
-
-        cinema_plan = _resolve_cinema_motion(
-            eased_push=eased_push,
-            profile=profile,
-            config=config,
-            reframe_mode=reframe_mode,
-            render_duration_ms=render_duration_ms,
-            source_cuts=source_cuts,
-            silence_plan=silence_plan,
-            excited_intervals_ms=excited_intervals_ms,
-            clip_in_ms=ass_clip_in_ms,
-            payoff_at_ms=(
-                story_assembly.remapped_payoff_ms
-                if story_assembly is not None
-                else clip_payoff_at_ms
-            ),
-            fps=fps,
-            face_center_y=face_center_y,
-            source_height=height,
-            extra_jump_cuts_ms=story_jump_cuts_ms,
-        )
-        callout_cards = (
-            extract_kurdish_callout_cards(
-                render_selected,
-                excited_intervals_ms,
-                clip_in_ms=ass_clip_in_ms,
-                clip_duration_ms=render_duration_ms,
-            )
-            if cinema_plan is not None
-            else ()
-        )
-        bundle.write_text(
-            "ass",
-            # The clip's own timeline. Without this every caption is scheduled at its source
-            # time, lands past the end of a clip cut from mid-episode, and libass draws
-            # nothing — a playable MP4 with no captions and no error.
-            build_ass(
-                render_selected,
-                font_size=(
-                    72
-                    if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-                    else VIRAL_FONT_SIZE
-                ),
-                style=resolved_caption_style,
-                clip_in_ms=ass_clip_in_ms,
-                clip_duration_ms=render_duration_ms,
-                theme=(
-                    BROADCAST_THEME
-                    if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO
-                    else VIRAL_THEME
-                ),
-                title_ckb=effective_clip.output.title_ckb if effective_clip.output else None,
-                max_chars_per_line=POPUP_MAX_CHARS,
-                max_words_per_event=effective_max_words,
-                max_popup_width_px=POPUP_MAX_WIDTH_PX,
-                face_intervals=avoidance_intervals or None,
-                speaker_turns=speaker_turns,
-                speaker_metadata=speaker_meta,
-                end_card=end_card,
-                hook_banner=resolved_hook_banner,
-                keyword_emphasis=keyword_emphasis,
-                margin_v=(440 if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO else None),
-                merge_short_orphans=True,
-                excited_intervals_ms=excited_intervals_ms,
-                callout_cards=callout_cards,
-                kinetic_entrance=(cinema_plan is not None),
-            ),
-        )
-        expected_caption_text = " ".join(s.text for s in render_selected)
-        try:
-            verify_caption_integrity(
-                ass_path,
-                expected_text=expected_caption_text,
-                fonts_dir=FONTS_DIR,
-            )
-        except CaptionVerificationError as exc:
-            with suppress(BundleError):
-                bundle.discard()
-            log.finished("render", f"caption integrity verification failed: {exc}")
-            return replace(
-                run,
-                render=StageSkipped(
-                    stage="render",
-                    reason=f"caption integrity verification failed: {exc}",
-                    blocked_by=("§4 caption integrity",),
-                ),
-                delivery=StageSkipped(
-                    stage="delivery",
-                    reason=f"caption integrity verification failed: {exc}",
-                    blocked_by=("§4 caption integrity",),
-                ),
-            )
-
-        planned_punch_ins = _build_clip_punch_ins(
-            cut_pts,
-            render_duration_ms,
-            source_cuts,
-            config=config,
-            eased_push=eased_push,
-            profile=profile,
-            sentences=sentences,
-            audio_metrics=audio_metrics,
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            payoff_at_ms=clip_payoff_at_ms,
-            silence_plan=silence_plan,
-        )
-        if silence_plan is not None and silence_plan.total_removed_ms > 0:
-            raw_cut_pts = cut_points_ms(
-                tuple(word for sentence in vad_selected for word in sentence.words),
-                clip.in_ms,
-            )
-            render_punch_ins = _build_clip_punch_ins(
-                raw_cut_pts,
-                clip.out_ms - clip.in_ms,
-                raw_source_cuts,
-                config=config,
-                eased_push=eased_push,
-                profile=profile,
-                sentences=sentences,
-                audio_metrics=audio_metrics,
-                clip_in_ms=clip.in_ms,
-                clip_out_ms=clip.out_ms,
-                payoff_at_ms=clip_payoff_at_ms,
-                silence_plan=None,
-            )
-        else:
-            render_punch_ins = planned_punch_ins
-
-        retained_intervals: tuple[tuple[int, int], ...] | None = None
-        edl_retained_intervals: tuple[tuple[int, int], ...] | None = None
-        if story_assembly is not None:
-            retained_intervals = story_assembly.body_retained_intervals_ms
-            edl_retained_intervals = tuple(
-                (sp.source_in_ms, sp.source_out_ms) for sp in story_assembly.final_spans
-            )
-        elif silence_plan is not None and silence_plan.total_removed_ms > 0:
-            retained_intervals = tuple(
-                (start + clip.in_ms, end + clip.in_ms)
-                for start, end in silence_plan.retained_intervals_ms
-            )
-            edl_retained_intervals = retained_intervals
-
-        active_relation_ids: tuple[str, ...] = ()
-        if transcript is not None and sentences:
-            story_rels = produce_story_relations(transcript, sentences)
-            if assembly_spans is not None and len(assembly_spans) > 1:
-                runs = _partition_into_contiguous_spans(select_sentences)
-                span_groups = [[sentences[i] for i in run] for run in runs]
-                _, active_relation_ids = order_moments_by_story_map(
-                    span_groups, story_rels, all_sentences=sentences
-                )
-            elif story_rels:
-                active_relation_ids = tuple(r.relation_id for r in story_rels[:1])
-
-        brief = EditorialBrief(
-            viewer_takeaway=(
-                effective_clip.output.title_ckb
-                if effective_clip.output
-                else "Kurdish highlight clip"
-            ),
-            content_type=config.content_type,
-            target_duration_ms=(
-                config.min_clip_ms,
-                max(config.min_clip_ms, clip.out_ms - clip.in_ms),
-            ),
-            protected_regions=("lower_third_captions", "speaker_face"),
-            relation_ids=active_relation_ids,
-        )
-        reframe_str = reframe_mode.value if hasattr(reframe_mode, "value") else str(reframe_mode)
-        visual_config = VisualEffectiveConfiguration.resolve(
-            content_type=config.content_type,
-            caption_style=resolved_caption_style,
-            reframe_mode=reframe_str,
-            silence_threshold_ms=silence_threshold_ms,
-            silence_target_gap_ms=silence_target_gap_ms,
-            punch_in_cadence_ms=config.punch_in_cadence_ms,
-            eased_push=eased_push or config.eased_push,
-            two_person_split=two_person_split,
-            keyword_emphasis=keyword_emphasis,
-            fps=fps,
-        )
-        if retained_intervals is not None:
-            time_mapping = SourceTimeMapping(
-                clip_in_ms=clip.in_ms,
-                clip_out_ms=clip.out_ms,
-                retained_intervals_ms=retained_intervals,
-            )
-        else:
-            time_mapping = SourceTimeMapping.continuous(clip.in_ms, clip.out_ms)
-
-        spk_turns = tuple(
-            (turn.start_ms, turn.end_ms, turn.speaker) for turn in camera.speaker_turns
-        )
-        visual_edit_plan = VisualEditPlan(
-            version=CURRENT_PLAN_VERSION,
-            clip_id=clip.clip_id,
-            media_id=clip.media_id,
-            media_sha256=clip.media_sha256 or (ingested.source_sha256 or ""),
-            brief=brief,
-            config=visual_config,
-            time_mapping=time_mapping,
-            shot_cuts_ms=tuple(source_cuts),
-            punch_in_ms=tuple(p[0] for p in planned_punch_ins),
-            speaker_turns=spk_turns,
-            sentences=tuple(vad_selected),
-            relation_ids=active_relation_ids,
-            filler_cut_edges_ms=(
-                story_assembly.body_filler_edges_ms
-                if story_assembly is not None
-                else (silence_plan.filler_cut_edges_ms if silence_plan is not None else ())
-            ),
-        )
-        edl_outside_words = tuple(
-            w for w in transcript.words if w.end_ms <= clip.in_ms or w.start_ms >= clip.out_ms
-        )
-        if story_assembly is not None:
-            edl_check_words = story_assembly.body_words
-            edl_check_outside = edl_outside_words + story_assembly.dropped_words
-            if render_duration_ms >= edl_min_dur:
-                edl_min_dur = min(edl_min_dur, time_mapping.output_duration_ms)
-        else:
-            edl_check_words = edl_clip_words
-            edl_check_outside = edl_outside_words
-        validate_edl(
-            visual_edit_plan,
-            words=edl_check_words,
-            all_words=edl_check_outside,
-            media_duration_ms=ingested.duration_ms,
-            min_padding_ms=edl_min_pad,
-            max_outer_in_padding_ms=edl_max_in_pad,
-            max_outer_out_padding_ms=edl_max_out_pad,
-            min_duration_ms=edl_min_dur,
-            max_duration_ms=edl_max_dur,
-        )
-        resolved_encoder = resolve_encoder(encoder, ffmpeg)
-        use_broadcast_mastering = (
-            profile == "production"
-            or eased_push
-            or config.eased_push
-            or render_duration_ms >= 10_000
-        )
-        rendered = render_clip(
-            effective_clip,
-            source,
-            ass_path,
-            FONTS_DIR,
-            render_path,
-            source_width=width,
-            source_height=height,
-            encoder=resolved_encoder,
-            focus_points=raw_focus_points,
-            # From the *raw* track rather than the stabilized keyframes: `stabilize` answers
-            # "where should the camera be", which is a question about the horizontal axis only,
-            # and its keyframes carry no face box. D-258.
-            face_center_y=face_center_y,
-            face_height=face_height,
-            # Every sentence start after the first is a legal instant to change framing; the
-            # schedule drops the ones too close together to hold. A clip whose sentences are all
-            # shorter than MIN_SHOT_MS gets an empty schedule and the single framing it had
-            # before, which is the honest answer rather than a strobe. D-259.
-            punch_ins=() if cinema_plan is not None else render_punch_ins,
-            reframe=reframe_mode,
-            ffmpeg=ffmpeg,
-            fps=fps,
-            deliverable=(profile == "production"),
-            speech_chain=(True if use_broadcast_mastering else None),
-            two_pass_loudness=use_broadcast_mastering,
-            silence_plan=silence_plan,
-            split_crops=split_crops,
-            brand_kit=brand_kit,
-            music_bed_path=(Path(music_bed_path) if music_bed_path else None),
-            music_ducking_volume=music_ducking_volume,
-            b_roll=resolved_b_roll,
-            for_review=is_review_render,
-            assembly_spans=effective_assembly_spans,
-            plan=visual_edit_plan,
-            per_shot_boxes=active_per_shot_boxes,
-            cinema_motion=(cinema_plan.filter_str if cinema_plan is not None else None),
-            cinema_sfx_events_ms=(cinema_plan.jump_cuts_ms if cinema_plan is not None else None),
-        )
+    def _on_rendered(_rendered: RenderResult) -> None:
+        nonlocal phase
         _assert_source_unchanged(source, ingested.source_sha256, "Stage 6 render completion")
         if current_render_request() != render_request_sha256:
             raise RenderError("render request changed during native rendering")
-    except (IngestError, RenderError, BundleError, OSError, ValueError, BrandKitError) as exc:
-        try:
-            bundle.discard()
-        except BundleError as cleanup_error:
-            exc = RenderError(
-                "private bundle cleanup also failed: "
-                f"{_safe_exception_text(str(cleanup_error), budget=512)}; original failure: "
-                f"{_safe_exception_text(str(exc), budget=512)}"
-            )
-        log.finished("render", str(exc))
-        return replace(
-            run,
-            render=StageSkipped(
-                stage="render",
-                reason=_safe_exception_text(str(exc), budget=1_024),
-                blocked_by=("Stage 6 render runtime",),
-            ),
+        phase = "delivery"
+        log.finished("render")
+        save_stage_checkpoint(
+            work_dir,
+            "stage6_render",
+            {"output": str(final_render.name)},
+            metadata={"output_path": str(final_render)},
         )
-
-    log.finished("render")
-    save_stage_checkpoint(
-        work_dir,
-        "stage6_render",
-        {"output": str(final_render.name)},
-        metadata={"output_path": str(final_render)},
-    )
-
-    # --- §2's delivery set: MP4 · SRT/ASS · editing JSON · EDL · measured.json ------------
-    # Nothing is public yet: the render and all sidecars live in one private sibling directory.
-    log.started("delivery")
-    try:
+        log.started("delivery")
         _assert_source_unchanged(source, ingested.source_sha256, "delivery publication")
         if profile == "production" and not is_review_render:
             if qc is None or not qc.human_reviewed or not qc.reviewed_sha256:
@@ -6416,126 +5994,139 @@ def _run_pipeline_impl(
                     expected="zero skipped stages in production profile",
                     measured=f"skipped stages: {skipped_names}",
                 )
-        # Build all three before writing any. This used to write the JSON, then the SRT, then
-        # build the EDL — formerly an NTSC 29.97 fps source legitimately refused because
-        # drop-frame support did not exist. The build-first ordering remains load-bearing for
-        # Record two-pass linear loudnorm metrics in the editing contract (Task T3.1)
-        if rendered.loudness_pass1 is not None:
-            loudness_dict: dict[str, Any] = {
-                "pass1": rendered.loudness_pass1.to_dict(),
-            }
-            if rendered.loudness_pass2 is not None:
-                loudness_dict["pass2"] = rendered.loudness_pass2.to_dict()
-            if effective_clip.output is not None:
-                effective_clip = replace(
-                    effective_clip,
-                    output=replace(effective_clip.output, loudness=loudness_dict),
-                )
-        editing_json = json.dumps(effective_clip.to_dict(), ensure_ascii=False, indent=2)
-        srt = build_srt(
-            render_selected,
-            clip_in_ms=ass_clip_in_ms,
-            clip_duration_ms=render_duration_ms,
-        )
-        # The EDL's source timecodes are the *source's* timeline — where this clip was cut
-        # from — so it takes the source's own frame rate. NTSC 30000/1001 selects SMPTE
-        # drop-frame numbering; unsupported rates land here instead of silently drifting.
-        edl = build_edl(
-            clip_in_ms=clip.in_ms,
-            clip_out_ms=clip.out_ms,
-            fps=fps,
-            title=f"{identifier} {clip.clip_id}",
-            retained_intervals=edl_retained_intervals,
-        )
-        bundle.write_text("json", editing_json)
-        bundle.write_text("srt", srt)
-        bundle.write_text("edl", edl)
-        bundle.write_text("edit_plan.json", visual_edit_plan.to_json())
 
-        # Independent Level C reconciliation gate before publication (T1.2 / ADR D-263)
-        measurement = measure_clip(render_path, ass_path=ass_path, ffmpeg=ffmpeg)
-        bundle.write_text("measured.json", measurement.to_json())
-        reconcile_source_cuts = build_effective_source_cuts(
-            effective_clip.in_ms,
-            () if story_assembly is not None else ingested.shot_cuts_ms,
-            edit_plan_cuts=(
-                (*visual_edit_plan.shot_cuts_ms, *cinema_plan.jump_cuts_ms)
-                if cinema_plan is not None
-                else visual_edit_plan.shot_cuts_ms
-            ),
-            silence_cuts=(
-                silence_plan.cut_points_ms
-                if (silence_plan is not None and silence_plan.total_removed_ms > 0)
-                else ()
-            ),
-            ass_path=ass_path,
-        )
-        reconcile_delivery(
-            clip=effective_clip,
-            measurement=measurement,
-            captions_burned_in=rendered.captions_burned_in,
-            planned_punch_ins=() if cinema_plan is not None else planned_punch_ins,
-            source_shot_cuts_ms=reconcile_source_cuts,
-            fps=fps,
-            for_review=is_review_render,
-            speaker_turns=spk_turns,
-            min_face_share=min_face_share,
-            min_first_frame_face_share=0.08 if first_frame_gate else None,
-        )
-
-        # Stage 6.5 Post-render sequence critique & join verification (B1 / VE-11)
-        from hawedit.render_critic import (
-            RenderedSequenceContext,
-            inspect_rendered_sequence,
-        )
-
-        critic_context = RenderedSequenceContext(
-            render_path=render_path,
-            duration_ms=int(measurement.video.duration_ms),
-            fps=fps,
-            source_video_path=source,
-            expected_sha256=measurement.file.sha256,
-            sentences=tuple(vad_selected),
-            assembly_spans=critic_assembly_spans,
-            edit_plan=visual_edit_plan,
-            edl_words=edl_check_words,
-            edl_all_words=edl_check_outside,
-            edl_media_duration_ms=ingested.duration_ms,
-            edl_min_duration_ms=edl_min_dur,
-            edl_max_duration_ms=edl_max_dur,
-            edl_min_padding_ms=edl_min_pad,
-            edl_max_outer_in_padding_ms=edl_max_in_pad,
-            edl_max_outer_out_padding_ms=edl_max_out_pad,
-        )
-        critique_result = inspect_rendered_sequence(critic_context, claim_all_clear=True)
-        if critique_result.has_critical_defects or critique_result.all_clear_refused:
-            obs = "; ".join(d.observation for d in critique_result.critical_defects)
-            n_defects = len(critique_result.critical_defects)
-            raise DeliveryError(
-                f"Render critic rejected output sequence with {n_defects} critical defect(s): "
-                f"{obs}; {critique_result.refusal_reason or 'grounded defects detected'}"
-            )
-
+    def _before_publish() -> None:
         _assert_source_unchanged(source, ingested.source_sha256, "delivery publication")
         if current_render_request() != render_request_sha256:
             raise DeliveryError("render request changed before private candidate freeze")
-        bundle.publish()
-        from hawedit.contact_sheet import render_reel_contact_sheet
 
-        render_reel_contact_sheet(
-            bundle.final_dir / f"{clip.clip_id}.mp4",
-            ass_path=bundle.final_dir / f"{clip.clip_id}.ass",
-            edit_plan=visual_edit_plan,
+    try:
+        resolved_hook_banner: HookBannerConfig | None = None
+        if isinstance(hook_banner, HookBannerConfig):
+            resolved_hook_banner = hook_banner
+        elif hook_banner is True:
+            banner_text = (
+                hook_text or (clip.output.title_ckb if clip.output else None) or "گرنگترین وتەکان"
+            )
+            resolved_hook_banner = HookBannerConfig(text_ckb=banner_text)
+
+        active_relation_ids: tuple[str, ...] = ()
+        if sentences:
+            story_rels = produce_story_relations(transcript, sentences)
+            if assembly_spans is not None and len(assembly_spans) > 1:
+                runs = _partition_into_contiguous_spans(select_sentences)
+                span_groups = [[sentences[i] for i in run] for run in runs]
+                _, active_relation_ids = order_moments_by_story_map(
+                    span_groups, story_rels, all_sentences=sentences
+                )
+            elif story_rels:
+                active_relation_ids = tuple(r.relation_id for r in story_rels[:1])
+
+        effective_clip, rendered = _render_selected_clip(
+            clip=clip,
+            bundle=bundle,
+            source=source,
+            identifier=identifier,
+            ingested=ingested,
+            transcript=transcript,
+            sentences=sentences,
+            selected=selected,
+            clip_words=clip_words,
+            boundary=boundary,
+            camera=camera,
+            assembly_spans=assembly_spans,
+            payoff_at_ms=verdict.payoff_at_ms if verdict is not None else None,
+            first_frame_gate=first_frame_gate,
+            min_face_share=min_face_share,
+            eased_push=eased_push,
+            two_person_split=two_person_split,
+            brand_kit=brand_kit,
+            resolved_caption_style=resolved_caption_style,
+            caption_margin_v=(
+                440 if resolved_caption_style is CaptionStyle.BROADCAST_STUDIO else None
+            ),
+            hook_banner=resolved_hook_banner,
+            keyword_emphasis=keyword_emphasis,
+            silence_threshold_ms=silence_threshold_ms,
+            silence_target_gap_ms=silence_target_gap_ms,
+            excise_fillers=excise_fillers,
+            filler_tokens=filler_tokens,
+            music_bed_path=music_bed_path,
+            music_ducking_volume=music_ducking_volume,
+            b_roll=resolved_b_roll,
+            profile=profile,
+            is_review_render=is_review_render,
+            auto_select=auto_select,
             ffmpeg=ffmpeg,
+            source_dimensions=source_dimensions,
+            fps=None,
+            config=config,
+            encoder=encoder,
+            always_resolve_encoder=True,
+            always_broadcast_mastering=False,
+            polish_captions=polish_captions,
+            polish_client=_resolve_polish_client(judge) if polish_captions else None,
+            audio_metrics=audio_metrics,
+            condense=condense,
+            cold_open=cold_open,
+            relation_ids=active_relation_ids,
+            on_rendered=_on_rendered,
+            before_publish=_before_publish,
+        )
+    except CaptionVerificationError as exc:
+        with suppress(BundleError):
+            bundle.discard()
+        log.finished("render", f"caption integrity verification failed: {exc}")
+        return replace(
+            run,
+            render=StageSkipped(
+                stage="render",
+                reason=f"caption integrity verification failed: {exc}",
+                blocked_by=("§4 caption integrity",),
+            ),
+            delivery=StageSkipped(
+                stage="delivery",
+                reason=f"caption integrity verification failed: {exc}",
+                blocked_by=("§4 caption integrity",),
+            ),
         )
     except (
+        IngestError,
         DeliveryError,
         UndeliverableOrder,
         RenderError,
         BundleError,
         OSError,
         ValueError,
+        BrandKitError,
     ) as exc:
+        if phase == "render":
+            if not isinstance(
+                exc, IngestError | RenderError | BundleError | OSError | ValueError | BrandKitError
+            ):
+                raise
+            try:
+                bundle.discard()
+            except BundleError as cleanup_error:
+                exc = RenderError(
+                    "private bundle cleanup also failed: "
+                    f"{_safe_exception_text(str(cleanup_error), budget=512)}; original failure: "
+                    f"{_safe_exception_text(str(exc), budget=512)}"
+                )
+            log.finished("render", str(exc))
+            return replace(
+                run,
+                render=StageSkipped(
+                    stage="render",
+                    reason=_safe_exception_text(str(exc), budget=1_024),
+                    blocked_by=("Stage 6 render runtime",),
+                ),
+            )
+        if not isinstance(
+            exc,
+            DeliveryError | UndeliverableOrder | RenderError | BundleError | OSError | ValueError,
+        ):
+            raise
         try:
             bundle.discard()
         except BundleError as cleanup_error:

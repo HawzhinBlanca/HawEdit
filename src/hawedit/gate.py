@@ -25,6 +25,7 @@ a suite that quietly got smaller between two green runs.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
 import os
@@ -159,8 +160,58 @@ class CoverageEvidence:
         return (self.total_covered / self.total_executable) * 100.0
 
 
-def get_executable_lines(code: types.CodeType) -> set[int]:
-    """Recursively collect line numbers from CPython's bytecode line table (`co_lines`)."""
+def _version_dependent_lines(source: str, filename: str) -> set[int]:
+    """Lines whose `co_lines()` presence differs across CPython 3.11 and 3.12."""
+    tree = ast.parse(source, filename=filename)
+    excluded: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.body:
+            first_stmt = node.body[0]
+            first_body = first_stmt.lineno
+            if (
+                isinstance(first_stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                and first_stmt.decorator_list
+            ):
+                first_body = min(first_body, *(dec.lineno for dec in first_stmt.decorator_list))
+            default_lines: set[int] = set()
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    default_lines.update(
+                        range(default.lineno, (default.end_lineno or default.lineno) + 1)
+                    )
+            for line_no in range(node.lineno + 1, first_body):
+                if line_no not in default_lines:
+                    excluded.add(line_no)
+            if node.returns is not None and node.returns.lineno > node.lineno:
+                excluded.update(
+                    range(
+                        node.returns.lineno,
+                        (node.returns.end_lineno or node.returns.lineno) + 1,
+                    )
+                )
+        elif isinstance(node, ast.If | ast.While):
+            if node.test.lineno > node.lineno:
+                excluded.add(node.lineno)
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            if node.items and node.items[0].context_expr.lineno > node.lineno:
+                excluded.add(node.lineno)
+        elif isinstance(node, ast.JoinedStr):
+            end_line = node.end_lineno or node.lineno
+            if end_line > node.lineno:
+                expr_lines: set[int] = set()
+                for value in node.values:
+                    if isinstance(value, ast.FormattedValue):
+                        expr_lines.update(
+                            range(value.lineno, (value.end_lineno or value.lineno) + 1)
+                        )
+                for line_no in range(node.lineno + 1, end_line + 1):
+                    if line_no not in expr_lines:
+                        excluded.add(line_no)
+    return excluded
+
+
+def get_executable_lines(code: types.CodeType, *, source: str | None = None) -> set[int]:
+    """Recursively collect executable line numbers, normalized across Python 3.11/3.12."""
     lines: set[int] = set()
     for _, _, line in code.co_lines():
         if line is not None:
@@ -168,6 +219,8 @@ def get_executable_lines(code: types.CodeType) -> set[int]:
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
             lines |= get_executable_lines(const)
+    if source is not None:
+        lines -= _version_dependent_lines(source, code.co_filename)
     return lines
 
 
@@ -332,8 +385,9 @@ class CoverageTracer:
             module_path = src_dir / name
             if not module_path.is_file():
                 continue
-            code = compile(module_path.read_text(encoding="utf-8"), str(module_path), "exec")
-            executable = get_executable_lines(code)
+            source = module_path.read_text(encoding="utf-8")
+            code = compile(source, str(module_path), "exec")
+            executable = get_executable_lines(code, source=source)
             covered = self.covered_lines.get(name, set()) & executable
             cov_count = len(covered)
             exec_count = len(executable)
