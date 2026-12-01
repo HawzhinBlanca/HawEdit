@@ -663,7 +663,7 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
     if stripped.startswith("LIST:"):
         rest = stripped[5:]
         head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        title = head.strip() or "خاڵە گرنگەکان"
+        title = " ".join(head.replace(";;", " ").split()) or "خاڵە گرنگەکان"
         items = [it.strip() for it in body.split(";;") if it.strip()][:3]
         if items:
             return _ParsedInterruptCard(
@@ -675,7 +675,7 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
     if stripped.startswith("VS:"):
         rest = stripped[3:]
         head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        title = head.strip() or "بەراورد"
+        title = " ".join(head.replace(";;", " ").split()) or "بەراورد"
         items = [it.strip() for it in body.split(";;") if it.strip()][:2]
         if items:
             return _ParsedInterruptCard(
@@ -686,17 +686,29 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(title,))
     if " | " in stripped:
         hero_raw, label_raw = (part.strip() for part in stripped.split(" | ", 1))
-        if hero_raw and label_raw:
+        hero_clean = " ".join(hero_raw.replace(";;", " ").split())
+        if hero_clean:
             if ";;" in label_raw:
                 parts = [p.strip() for p in label_raw.split(";;") if p.strip()][:3]
-                body_lines = tuple(f"• {p}" for p in parts)
-            else:
-                body_lines = tuple(_balance_hook_lines(label_raw.split(), max_single_line_chars=24))
-            return _ParsedInterruptCard(kind="stat", hero=hero_raw, body_lines=body_lines)
+                if parts:
+                    return _ParsedInterruptCard(
+                        kind="stat",
+                        hero=hero_clean,
+                        body_lines=tuple(f"• {p}" for p in parts),
+                    )
+                return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(hero_clean,))
+            if label_raw:
+                return _ParsedInterruptCard(
+                    kind="stat",
+                    hero=hero_clean,
+                    body_lines=tuple(
+                        _balance_hook_lines(label_raw.split(), max_single_line_chars=24)
+                    ),
+                )
+            return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(hero_clean,))
     if ";;" in stripped:
         parts = [p.strip() for p in stripped.split(";;") if p.strip()][:3]
-        if parts:
-            return _ParsedInterruptCard(kind="plain", hero=None, body_lines=tuple(parts))
+        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=tuple(parts))
     return _ParsedInterruptCard(
         kind="plain",
         hero=None,
@@ -840,7 +852,11 @@ class _SkiaHarfBuzzShaper:
         skia, hb, scale = self.skia, self._hb, size_px / self._upem
         clean_text = self.sanitize_decorative_text(text)
         if not clean_text:
-            raise TikTokSubtitleError(f"HarfBuzz emitted .notdef for {text!r}")
+            if any(ch in self._decorative_map for ch in text) and all(
+                ch.isspace() or ch in self._decorative_map for ch in text
+            ):
+                return _ShapedWord(None, 0.0, 0.0, 0.0, 0.0, 0.0)
+            raise TikTokSubtitleError(f"HarfBuzz shaped zero glyphs for {text!r}")
         runs = _split_directional_runs(clean_text, base_rtl=base_rtl)
         glyphs: list[int] = []
         positions: list[Any] = []
@@ -1068,6 +1084,8 @@ class _SkiaHarfBuzzShaper:
             )
 
         lines_text = list(card.body_lines)
+        if not lines_text:
+            raise ValueError("visual_interrupt text_ckb has no renderable content")
         max_w, pad_x, pad_y, size = float(width - 160), 34.0, 20.0, 48.0
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
@@ -1468,6 +1486,8 @@ def _draw_hook_title(
     t_fg = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 255, 255))
     t_gold = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 215, 0))
     for line_idx, (shaped, bx, by) in enumerate(hook.lines):
+        if shaped.blob is None:
+            continue
         canvas.drawTextBlob(shaped.blob, bx, by + 3.0, t_sh)
         paint = t_gold if hook.accent_line_index == line_idx else t_fg
         canvas.drawTextBlob(shaped.blob, bx, by, paint)
@@ -1540,6 +1560,8 @@ def _draw_caption_chunk(
     )
     fill = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *white_rgb))
     for lw in layout.words:
+        if lw.shaped.blob is None:
+            continue
         canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.0, sh)
         canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, stroke)
         canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, fill)
@@ -1555,9 +1577,13 @@ def _draw_caption_chunk(
             MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 3.0),
         )
         for lw in layout.words:
+            if lw.shaped.blob is None:
+                continue
             canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
     ink = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *active_ink_rgb))
     for lw in layout.words:
+        if lw.shaped.blob is None:
+            continue
         canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
     canvas.restore()
     canvas.restore()
@@ -1720,18 +1746,19 @@ def _draw_visual_interrupt(
     )
     if item.stat_hero is not None:
         hero_s, hx, hy = item.stat_hero
-        hero_glow = skia.Paint(
-            AntiAlias=True,
-            Color=skia.ColorSetARGB(round(125 * alpha), *item.border_rgb),
-            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 10.0),
-        )
-        hero_fg = skia.Paint(
-            AntiAlias=True,
-            Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), *item.border_rgb),
-        )
-        canvas.drawTextBlob(hero_s.blob, hx, hy + 4.0, t_sh)
-        canvas.drawTextBlob(hero_s.blob, hx, hy, hero_glow)
-        canvas.drawTextBlob(hero_s.blob, hx, hy, hero_fg)
+        if hero_s.blob is not None:
+            hero_glow = skia.Paint(
+                AntiAlias=True,
+                Color=skia.ColorSetARGB(round(125 * alpha), *item.border_rgb),
+                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 10.0),
+            )
+            hero_fg = skia.Paint(
+                AntiAlias=True,
+                Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), *item.border_rgb),
+            )
+            canvas.drawTextBlob(hero_s.blob, hx, hy + 4.0, t_sh)
+            canvas.drawTextBlob(hero_s.blob, hx, hy, hero_glow)
+            canvas.drawTextBlob(hero_s.blob, hx, hy, hero_fg)
     if item.divider_rect is not None:
         dl, dt_, dr, db = item.divider_rect
         canvas.drawRRect(
@@ -1754,6 +1781,8 @@ def _draw_visual_interrupt(
         AntiAlias=True, Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), 255, 255, 255)
     )
     for shaped, bx, by in item.lines:
+        if shaped.blob is None:
+            continue
         canvas.drawTextBlob(shaped.blob, bx, by + 3.0, t_sh)
         canvas.drawTextBlob(shaped.blob, bx, by, t_fg)
     canvas.restore()
@@ -1831,15 +1860,17 @@ def _draw_speaker_bio(
     )
     name_fg = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, 255, 255, 255))
     name_s, nx, ny = bio.name_line
-    canvas.drawTextBlob(name_s.blob, nx, ny + 2.5, t_sh)
-    canvas.drawTextBlob(name_s.blob, nx, ny, name_fg)
+    if name_s.blob is not None:
+        canvas.drawTextBlob(name_s.blob, nx, ny + 2.5, t_sh)
+        canvas.drawTextBlob(name_s.blob, nx, ny, name_fg)
     if bio.role_line is not None:
         role_s, rx, ry = bio.role_line
-        role_fg = skia.Paint(
-            AntiAlias=True, Color=skia.ColorSetARGB(round(235 * alpha), 216, 224, 238)
-        )
-        canvas.drawTextBlob(role_s.blob, rx, ry + 2.0, t_sh)
-        canvas.drawTextBlob(role_s.blob, rx, ry, role_fg)
+        if role_s.blob is not None:
+            role_fg = skia.Paint(
+                AntiAlias=True, Color=skia.ColorSetARGB(round(235 * alpha), 216, 224, 238)
+            )
+            canvas.drawTextBlob(role_s.blob, rx, ry + 2.0, t_sh)
+            canvas.drawTextBlob(role_s.blob, rx, ry, role_fg)
     canvas.restore()
 
 
@@ -1906,6 +1937,8 @@ def _draw_end_card(
     )
     t_fg = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, 255, 255, 255))
     for shaped, bx, by in card.title_lines:
+        if shaped.blob is None:
+            continue
         canvas.drawTextBlob(shaped.blob, bx, by + 3.0, t_sh)
         canvas.drawTextBlob(shaped.blob, bx, by, t_fg)
 
@@ -1914,6 +1947,8 @@ def _draw_end_card(
             AntiAlias=True, Color=skia.ColorSetARGB(round(235 * alpha), 216, 223, 236)
         )
         for shaped, bx, by in card.subtitle_lines:
+            if shaped.blob is None:
+                continue
             canvas.drawTextBlob(shaped.blob, bx, by + 2.0, t_sh)
             canvas.drawTextBlob(shaped.blob, bx, by, s_fg)
 
@@ -1941,15 +1976,16 @@ def _draw_end_card(
             )
         h_ink_rgb = _hex_to_rgb(preset.active_text_hex)
         h_shaped, hx, hy = card.handle_line
-        h_luma = 0.2126 * h_ink_rgb[0] + 0.7152 * h_ink_rgb[1] + 0.0722 * h_ink_rgb[2]
-        if h_luma > 140.0:
-            canvas.drawTextBlob(h_shaped.blob, hx, hy + 2.0, t_sh)
-        canvas.drawTextBlob(
-            h_shaped.blob,
-            hx,
-            hy,
-            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *h_ink_rgb)),
-        )
+        if h_shaped.blob is not None:
+            h_luma = 0.2126 * h_ink_rgb[0] + 0.7152 * h_ink_rgb[1] + 0.0722 * h_ink_rgb[2]
+            if h_luma > 140.0:
+                canvas.drawTextBlob(h_shaped.blob, hx, hy + 2.0, t_sh)
+            canvas.drawTextBlob(
+                h_shaped.blob,
+                hx,
+                hy,
+                skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *h_ink_rgb)),
+            )
     canvas.restore()
 
 
@@ -2656,6 +2692,7 @@ def build_viral_tiktok_ass(
                 f"Dialogue: 1,{_ass_ts(0)},{_ass_ts(h_end)},HookTitle,,0,0,0,,{anim}{body}"
             )
 
+    omit_bullet = font_name.strip().lower() == "noto naskh arabic"
     int_anim = r"{\fscx86\fscy86\t(0,70,\fscx104\fscy104)\t(70,140,\fscx100\fscy100)\fad(40,200)}"
     for i_start, i_end, i_text, i_pos in norm_interrupts:
         s_ms = max(VISUAL_INTERRUPT_MIN_START_MS, clamp(i_start))
@@ -2665,14 +2702,19 @@ def build_viral_tiktok_ass(
         style_name = "InterruptTop" if i_pos == "top" else "InterruptChest"
         int_accent = int_top_bgr if i_pos == "top" else int_chest_bgr
         card = _parse_visual_interrupt_card(i_text)
+        body_lines = tuple(
+            cleaned
+            for line in card.body_lines
+            if (cleaned := (line.removeprefix("• ").strip() if omit_bullet else line))
+        )
+        if card.hero is None and not body_lines:
+            continue
         if card.hero is not None:
             ass_parts = [rf"{{\c{int_accent}&}}{RTL_MARK}{_esc_ass(card.hero)}"]
-            ass_parts.extend(
-                rf"{{\c{white}&}}{RTL_MARK}{_esc_ass(line)}" for line in card.body_lines
-            )
+            ass_parts.extend(rf"{{\c{white}&}}{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
             i_body = r"\N".join(ass_parts)
         else:
-            i_body = r"\N".join(f"{RTL_MARK}{_esc_ass(line)}" for line in card.body_lines)
+            i_body = r"\N".join(f"{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
         lines.append(
             f"Dialogue: 2,{_ass_ts(s_ms)},{_ass_ts(e_ms)},{style_name},,0,0,0,,{int_anim}{i_body}"
         )

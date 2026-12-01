@@ -26,6 +26,7 @@ from hawedit.ingest import extract_audio, ingest, probe_duration_ms
 from hawedit.normalize import normalize_sorani
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence, segment_sentences
 from hawedit.transcripts import NormalizedTranscript, TranscriptStore, Word
+from hawedit.v8.asd import ActiveSpeakerError
 from hawedit.v8.compiler import (
     DirectorBackend,
     ReelQualityError,
@@ -35,6 +36,7 @@ from hawedit.v8.compiler import (
     V8CompileResult,
     compile_v8_clip,
     load_transcript_words,
+    rebase_words_to_clip,
 )
 from hawedit.v8.delivery_pack import (
     ClientDeliveryPack,
@@ -1458,7 +1460,7 @@ def compile_v8_episode(
                     cover_extractor=cover_extractor,
                 )
                 verify_client_pack_complete(pack)
-            except (StoryEditorError, V8CompileError, DeliveryPackError) as exc:
+            except (StoryEditorError, V8CompileError, ActiveSpeakerError, DeliveryPackError) as exc:
                 if not cfg.overgenerate_candidates:
                     raise V8EpisodeError(
                         f"V10.2 semantic compile failed for {raw_recipe.story_id}: {exc}"
@@ -1647,14 +1649,26 @@ def compile_v8_episode(
                 )
         else:
             clip_out_ms = raw_clip_out_ms
-        clip_words = tuple(
-            Word(
-                w=w.w,
-                start_ms=max(0, w.start_ms - clip_in_ms),
-                end_ms=max(1, w.end_ms - clip_in_ms),
-                conf=w.conf,
+        try:
+            clip_words = rebase_words_to_clip(
+                span_words, clip_in_ms=clip_in_ms, clip_out_ms=clip_out_ms
             )
-            for w in span_words
+        except V8CompileError as exc:
+            raise V8EpisodeError(
+                f"Selected span [{clip_in_ms}, {clip_out_ms}] has no usable words: {exc}"
+            ) from exc
+        clamped_selected_sentences = tuple(
+            Sentence(words=cw, complete=sent.complete)
+            for sent in selected_sentences
+            if (
+                cw := tuple(
+                    Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
+                    for w in sent.words
+                    if w.end_ms > clip_in_ms
+                    and w.start_ms < clip_out_ms
+                    and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
+                )
+            )
         )
         clip_id = f"{media_id}-r{rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
 
@@ -1667,7 +1681,7 @@ def compile_v8_episode(
                 words=clip_words,
                 out_dir=out_dir,
                 config=compile_cfg,
-                source_sentences=selected_sentences,
+                source_sentences=clamped_selected_sentences,
             )
         except ReelQualityError as exc:
             if not use_reserves:

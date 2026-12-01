@@ -20,17 +20,24 @@ import pytest
 from numpy.typing import NDArray
 
 from hawedit.captions import FontCoverageError, find_ffmpeg
+from hawedit.ingest import IngestError
 from hawedit.render import RenderError
+from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
+from hawedit.v8 import (
+    __main__ as v8_main_mod,
+)
 from hawedit.v8 import (
     broll,
     delivery_pack,
     editorial_polish,
+    episode,
     hyperframes_subs,
     omni_http_asr,
     visual_aware,
 )
-from hawedit.v8.__main__ import build_parser
+from hawedit.v8.__main__ import build_episode_parser, build_parser
+from hawedit.v8.__main__ import main as v8_cli_main
 from hawedit.v8.asd import (
     ActiveSpeakerError,
     FaceDetectionFrame,
@@ -71,6 +78,7 @@ from hawedit.v8.editorial_polish import (
     _clean_single_line,
     polish_clip_editorial_ckb,
 )
+from hawedit.v8.episode import V8EpisodeConfig, compile_v8_episode
 from hawedit.v8.omni_http_asr import (
     OmniHttpAsrError,
     _parse_segment_words,
@@ -91,13 +99,18 @@ from hawedit.v8.story_editor import (
 from hawedit.v8.styles import get_client_style_preset
 from hawedit.v8.tiktok_subs import (
     TikTokSubtitleError,
+    _draw_caption_chunk,
     _parse_visual_interrupt_card,
     _SkiaHarfBuzzShaper,
     build_viral_tiktok_ass,
     pace_viral_captions,
     render_tiktok_overlay_video,
 )
-from hawedit.v8.visual_aware import _LOCAL_GPU_GROUNDING_WORKER, run_local_video_awareness
+from hawedit.v8.visual_aware import (
+    _LOCAL_GPU_GROUNDING_WORKER,
+    VisualAwareError,
+    run_local_video_awareness,
+)
 
 _FONTS_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
 _VAZIRMATN_TTF = _FONTS_DIR / "Vazirmatn.ttf"
@@ -1365,3 +1378,561 @@ def test_compiler_overlay_cleanup_on_error_and_single_clip_no_local_vlm_cli(
         )
     assert not (out_dir / "ov-boom.v8.overlay.mov").exists()
     assert list(out_dir.glob("*.tmp.mov")) == []
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 4 Round-2 Adversarial Review & Live E2E Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_asd_detect_exact_assembled_cuts_real_ffmpeg_zero_cut_and_stderr_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CRITICAL #1: Real-FFmpeg 0-cut assembled clip with audio returns () and keeps tail stderr."""
+    src = _make_solid_mp4(tmp_path / "zero_cut.mp4", duration_s=3.0)
+    # Single-span and multi-span assembled runs on a constant-color clip with include_audio=True
+    # must exit 0 and return () under FFmpeg 8 (sinking [ac] via anullsink).
+    assert detect_exact_assembled_cuts_ms(src, [(200, 2_600)], fps=25.0, include_audio=True) == ()
+    assert (
+        detect_exact_assembled_cuts_ms(
+            src, [(200, 1_300), (1_700, 2_700)], fps=25.0, include_audio=True
+        )
+        == ()
+    )
+
+    # Error diagnostic preserves stderr[-400:] rather than banner head [:400].
+    banner_head = "Input #0, mov,mp4 metadata " + ("x" * 500)
+    tail_error = "REAL_FFMPEG_TAIL_FAILURE_SENTINEL"
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr=f"{banner_head}\n{tail_error}"
+        ),
+    )
+    with pytest.raises(ActiveSpeakerError) as exc_info:
+        detect_exact_assembled_cuts_ms(src, [(200, 1_300)], fps=25.0, include_audio=True)
+    assert tail_error in str(exc_info.value)
+    assert "Input #0" not in str(exc_info.value)
+
+
+def test_single_clip_cli_clamps_tail_padding_and_maps_ingest_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH #2 (CLI): Single-clip main() clamps tail pad to source duration; IngestError -> 2."""
+    src = _make_solid_mp4(tmp_path / "tail_2s.mp4", duration_s=2.0)
+    # Final word ends at 1950 ms so default +150 ms pad would exceed 2000 ms without clamping.
+    words = (
+        Word("کۆمەڵگەی", 200, 700, 0.99),
+        Word("کوردی", 750, 1_300, 0.99),
+        Word("گرنگە.", 1_350, 1_950, 0.99),
+    )
+    transcript_json = tmp_path / "transcript.json"
+    transcript_json.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf}
+                    for w in words
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_clamped"
+    rc = v8_cli_main(
+        [
+            str(src),
+            "--transcript",
+            str(transcript_json),
+            "--sentences",
+            "0-0",
+            "--out-dir",
+            str(out_dir),
+            "--director",
+            "offline",
+            "--sub-engine",
+            "libass",
+            "--encoder",
+            "libx264",
+            "--silence-threshold-ms",
+            "0",
+            "--no-asd",
+            "--no-local-vlm",
+            "--no-critique",
+        ]
+    )
+    assert rc == 0
+    assert (out_dir / "tail_2s-s0-0.v8.mp4").is_file()
+
+    # IngestError raised during duration probe must map cleanly to CLI exit code 2.
+    monkeypatch.setattr(
+        v8_main_mod,
+        "probe_duration_ms",
+        lambda *_a, **_kw: (_ for _ in ()).throw(IngestError("corrupt moov atom")),
+    )
+    rc_err = v8_cli_main(
+        [
+            str(src),
+            "--transcript",
+            str(transcript_json),
+            "--sentences",
+            "0-0",
+            "--out-dir",
+            str(tmp_path / "out_err"),
+            "--director",
+            "offline",
+            "--no-asd",
+            "--no-local-vlm",
+        ]
+    )
+    assert rc_err == 2
+
+
+def test_legacy_episode_clamps_clip_words_and_selected_sentences_to_source_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH #2 (episode): Legacy compile_v8_episode clamps clip_words & source_sentences."""
+    src = _make_solid_mp4(tmp_path / "ep_2s.mp4", duration_s=2.0)
+    # Final word ends slightly past the 2000 ms container duration (2080 ms).
+    words = (
+        Word("سەرەتا", 200, 800, 0.99),
+        Word("کوردی", 850, 1_400, 0.99),
+        Word("کۆتایی.", 1_450, 2_080, 0.99),
+    )
+    transcript_json = tmp_path / "ep_transcript.json"
+    transcript_json.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf}
+                    for w in words
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    captured: dict[str, Any] = {}
+
+    def _spy_compile_v8_clip(**kwargs: Any) -> V8CompileResult:
+        captured.update(kwargs)
+        out_dir = Path(kwargs["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cid = str(kwargs["clip_id"])
+        mp4 = out_dir / f"{cid}.v8.mp4"
+        mp4.write_bytes(b"fake-mp4")
+        ass = out_dir / f"{cid}.v8.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+        script = DirectorScript(clip_id=cid, hook_title_ckb="سەرەتا و کۆتایی")
+        sp = out_dir / f"{cid}.director.json"
+        sp.write_text(script.to_json(indent=2), encoding="utf-8")
+        return V8CompileResult(
+            clip_id=cid,
+            output_mp4=mp4,
+            script=script,
+            script_path=sp,
+            repaired_words=tuple(kwargs["words"]),
+            camera_filter="",
+            camera_jump_cuts_ms=(),
+            subtitles=SubtitleArtifact(engine="libass", ass_path=ass, overlay_path=None),
+            locked_crops=(),
+            critique=None,
+            critique_revisions=0,
+            director_backend="offline",
+            sub_engine="libass",
+            effective_fps=25.0,
+        )
+
+    # Monkeypatch episode.compile_v8_clip (clip_compiler=None) so legacy_source_ms is probed.
+    monkeypatch.setattr(episode, "compile_v8_clip", _spy_compile_v8_clip)
+
+    def _fake_cover(_mp4: Path, dst: Path, _at: float) -> Path:
+        dst.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return dst
+
+    out_dir = tmp_path / "ep_out"
+    res = compile_v8_episode(
+        src,
+        out_dir,
+        transcript_path=transcript_json,
+        sentence_ranges=[(0,)],
+        config=V8EpisodeConfig(
+            director="offline",
+            story_mode="legacy",
+            max_clips=1,
+            enable_asd=False,
+            enable_local_vlm=False,
+        ),
+        cover_extractor=_fake_cover,
+    )
+    assert len(res.clips) == 1
+    clip_in = int(captured["clip_in_ms"])
+    clip_out = int(captured["clip_out_ms"])
+    assert clip_out == 2_000
+    rebased_words: tuple[Word, ...] = tuple(captured["words"])
+    assert rebased_words and max(w.end_ms for w in rebased_words) <= (clip_out - clip_in)
+    src_sents: tuple[Sentence, ...] = tuple(captured["source_sentences"])
+    assert src_sents
+    for sent in src_sents:
+        for w in sent.words:
+            assert clip_in <= w.start_ms < w.end_ms <= clip_out
+
+
+def test_semantic_episode_quarantines_active_speaker_error_but_propagates_visual_aware_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HIGH #3: Semantic quarantine catches ActiveSpeakerError while VisualAwareError is fatal."""
+    src = _make_solid_mp4(tmp_path / "sem_ep.mp4", duration_s=3.0)
+    words = _make_words(
+        ["ئەمە", "چیرۆکی", "یەکەمە", "بەڕاستی.", "ئەمە", "چیرۆکی", "دووەمە", "تەواو."],
+        start_ms=100,
+        step_ms=300,
+    )
+    transcript_json = tmp_path / "sem_transcript.json"
+    transcript_json.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf}
+                    for w in words
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(episode, "refine_story_pruning", lambda _w, rec, **_kw: rec)
+    monkeypatch.setattr(
+        episode,
+        "verify_story_meaning_preservation",
+        lambda _w, rec, **_kw: (rec, types.SimpleNamespace(restored_drop_indices=())),
+    )
+
+    recipes = (
+        MultiCutStoryRecipe(
+            story_id="cand-zero-face",
+            hook_title_ckb="چیرۆکی یەکەم بەڕاستی",
+            keep_spans=(WordSpan(0, 3, "hook"),),
+            drop_ranges=(),
+            visual_cues=(),
+            viral_score=0.95,
+            rationale_ckb="c1",
+        ),
+        MultiCutStoryRecipe(
+            story_id="cand-good",
+            hook_title_ckb="چیرۆکی دووەم تەواو",
+            keep_spans=(WordSpan(4, 7, "hook"),),
+            drop_ranges=(),
+            visual_cues=(),
+            viral_score=0.90,
+            rationale_ckb="c2",
+        ),
+    )
+
+    def _fake_cover(_mp4: Path, dst: Path, _at: float) -> Path:
+        dst.write_bytes(b"\x89PNG\r\n\x1a\n")
+        return dst
+
+    # 1. ActiveSpeakerError on candidate 1 -> quarantined, candidate 2 promoted cleanly.
+    attempts: list[str] = []
+
+    def _compiler_asd_then_ok(**kwargs: Any) -> V8CompileResult:
+        attempts.append(str(kwargs["semantic_hook_title_ckb"]))
+        if len(attempts) == 1:
+            raise ActiveSpeakerError("zero faces in candidate 1 slide")
+        out_dir = Path(kwargs["out_dir"])
+        out_dir.mkdir(parents=True, exist_ok=True)
+        cid = str(kwargs["clip_id"])
+        mp4 = out_dir / f"{cid}.v8.mp4"
+        mp4.write_bytes(b"mp4")
+        ass = out_dir / f"{cid}.v8.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+        script = DirectorScript(clip_id=cid, hook_title_ckb=str(kwargs["semantic_hook_title_ckb"]))
+        sp = out_dir / f"{cid}.director.json"
+        sp.write_text(script.to_json(indent=2), encoding="utf-8")
+        return V8CompileResult(
+            clip_id=cid,
+            output_mp4=mp4,
+            script=script,
+            script_path=sp,
+            repaired_words=tuple(kwargs["words"]),
+            camera_filter="",
+            camera_jump_cuts_ms=(),
+            subtitles=SubtitleArtifact(engine="libass", ass_path=ass, overlay_path=None),
+            locked_crops=(),
+            critique=None,
+            critique_revisions=0,
+            director_backend="local-omni",
+            sub_engine="libass",
+            effective_fps=25.0,
+        )
+
+    out_q = tmp_path / "sem_out_q"
+    ep_res = compile_v8_episode(
+        src,
+        out_q,
+        transcript_path=transcript_json,
+        story_recipes=recipes,
+        config=V8EpisodeConfig(
+            director="local-omni",
+            story_mode="semantic-multicut",
+            max_clips=1,
+            overgenerate_candidates=True,
+            cold_open=False,
+        ),
+        clip_compiler=_compiler_asd_then_ok,
+        cover_extractor=_fake_cover,
+    )
+    assert len(ep_res.clips) == 1
+    assert len(ep_res.quarantined) == 1
+    assert len(attempts) == 2
+    q_files = list((out_q / "quarantine").glob("*.quarantine.json"))
+    assert len(q_files) == 1
+    q_doc = json.loads(q_files[0].read_text(encoding="utf-8"))
+    assert "zero faces in candidate 1 slide" in q_doc["error"]
+
+    # 2. VisualAwareError is episode-fatal and MUST NOT be quarantined.
+    def _compiler_vlm_fatal(**_kwargs: Any) -> V8CompileResult:
+        raise VisualAwareError("VRAM below 9000 MiB")
+
+    with pytest.raises(VisualAwareError, match="VRAM below 9000 MiB"):
+        compile_v8_episode(
+            src,
+            tmp_path / "sem_out_vlm_fatal",
+            transcript_path=transcript_json,
+            story_recipes=recipes,
+            config=V8EpisodeConfig(
+                director="local-omni",
+                story_mode="semantic-multicut",
+                max_clips=1,
+                overgenerate_candidates=True,
+                cold_open=False,
+            ),
+            clip_compiler=_compiler_vlm_fatal,
+            cover_extractor=_fake_cover,
+        )
+
+
+def test_episode_parser_format_help_renders_calibration_percent_cleanly() -> None:
+    """LIVE BUG #94: build_episode_parser().format_help() renders ±15% with zero Action dict."""
+    help_text = build_episode_parser().format_help()
+    assert "±15%" in help_text
+    assert "{'option_strings'" not in help_text
+
+
+def test_wire_token_edge_cases_skia_libass_and_hyperframes() -> None:
+    """MEDIUM #4: '50% | ;;', bare ';;', and 1-item LIST:/VS: never crash or leak raw tokens."""
+    # Skia & libass edge cases.
+    parsed_50 = _parse_visual_interrupt_card("50% | ;;")
+    assert parsed_50.kind == "plain"
+    assert parsed_50.hero is None
+    assert parsed_50.body_lines == ("50%",)
+
+    shaper = _SkiaHarfBuzzShaper(_VAZIRMATN_TTF)
+    preset = get_client_style_preset("viral_gold")
+    lay_50 = shaper.layout_visual_interrupt(
+        3_000,
+        5_000,
+        "50% | ;;",
+        "chest",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+    )
+    assert len(lay_50.lines) == 1
+
+    parsed_bare = _parse_visual_interrupt_card(";;")
+    assert parsed_bare.body_lines == ()
+    with pytest.raises(ValueError, match="no renderable content"):
+        shaper.layout_visual_interrupt(
+            3_000,
+            5_000,
+            ";;",
+            "chest",
+            width=1080,
+            height=1920,
+            y_center_px=1380,
+            preset=preset,
+        )
+
+    words = _make_words(["کۆمەڵگەی", "کوردی", "گرنگە", "زۆر"])
+    chunks = pace_viral_captions(words, duration_ms=8_000)
+    ass_doc = build_viral_tiktok_ass(
+        chunks,
+        clip_duration_ms=8_000,
+        visual_interrupts=((3_000, 4_500, "50% | ;;", "chest"), (5_000, 6_500, ";;", "top")),
+    )
+    assert ";;" not in ass_doc
+    assert "50%" in ass_doc
+
+    # HyperFrames _parse_stat_card and overlay payload edge cases.
+    hf_list_1 = hyperframes_subs._parse_stat_card("LIST:تواناکان | یەکەم")
+    assert hf_list_1["card_kind"] == "checklist"
+    assert hf_list_1["hero"] == "تواناکان"
+    assert hf_list_1["items"] == ["یەکەم"]
+    assert "LIST:" not in json.dumps(hf_list_1, ensure_ascii=False)
+
+    hf_vs_1 = hyperframes_subs._parse_stat_card("VS:بەراورد | یەکەم")
+    assert hf_vs_1["card_kind"] == "vs"
+    assert hf_vs_1["hero"] == "بەراورد"
+    assert hf_vs_1["items"] == ["یەکەم"]
+    assert "VS:" not in json.dumps(hf_vs_1, ensure_ascii=False)
+
+    for stray in ("یەکەم ;; دووەم", "50% | یەکەم ;; دووەم"):
+        parsed_stray = hyperframes_subs._parse_stat_card(stray)
+        assert ";;" not in json.dumps(parsed_stray, ensure_ascii=False)
+
+    hf_bare = hyperframes_subs._parse_stat_card(";;")
+    assert not hf_bare["hero"] and not hf_bare["label"] and not hf_bare["items"]
+
+    hf_payload = hyperframes_subs._build_overlay_payload(
+        chunks,
+        duration_ms=8_000,
+        hook_title_ckb=None,
+        visual_interrupts=(
+            (3_000, 4_500, "LIST:تواناکان | یەکەم", "chest"),
+            (4_800, 6_000, "VS:بەراورد | یەکەم", "chest"),
+            (6_200, 7_500, ";;", "top"),
+        ),
+        style=preset,
+        speaker_bio=None,
+        end_card=None,
+        fps=25.0,
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        hook_y_top_px=160.0,
+        split_screen_windows_ms=(),
+        cold_open_end_ms=None,
+    )
+    # Bare ";;" interrupt is skipped completely (only 2 rendered interrupts).
+    assert len(hf_payload["interrupts"]) == 2
+    for item in hf_payload["interrupts"]:
+        for rendered_val in (item["hero"], item["label"], *item["items"]):
+            assert "LIST:" not in rendered_val
+            assert "VS:" not in rendered_val
+            assert ";;" not in rendered_val
+    hf_html = hyperframes_subs.build_hyperframes_overlay_html(
+        chunks,
+        duration_ms=8_000,
+        font_filename=_VAZIRMATN_TTF.name,
+        gsap_filename="gsap.min.js",
+        visual_interrupts=((6_200, 7_500, ";;", "top"),),
+    )
+    assert ";;" not in hf_html
+
+
+def test_noto_standalone_decorative_tokens_and_libass_omits_bullet() -> None:
+    """MEDIUM #5: Standalone decorative marks under Noto return empty _ShapedWord; ASS drops •."""
+    noto = _SkiaHarfBuzzShaper(_NOTO_NASKH_TTF)
+    for sym in ("—", "–", "-", "•", "✓", "✔"):
+        shaped = noto.shape_token(sym, 48.0, base_rtl=True)
+        assert shaped.blob is None
+        assert shaped.advance_px == 0.0
+
+    # Drawing a caption chunk containing a standalone em-dash under Noto succeeds cleanly.
+    dash_words = _make_words(["کوردستان", "—", "هەولێر"])
+    dash_chunks = pace_viral_captions(dash_words, duration_ms=3_000)
+    layout = noto.layout_chunk(dash_chunks[0], width=1080, y_center_px=1380)
+    surface = noto.skia.Surface.MakeRaster(
+        noto.skia.ImageInfo.Make(
+            1080,
+            1920,
+            noto.skia.ColorType.kRGBA_8888_ColorType,
+            noto.skia.AlphaType.kPremul_AlphaType,
+        )
+    )
+    assert surface is not None
+    _draw_caption_chunk(
+        noto.skia,
+        surface.getCanvas(),
+        layout,
+        float(dash_chunks[0].start_ms + 80),
+        get_client_style_preset("viral_gold"),
+    )
+
+    # Non-decorative uncovered glyphs still fail-stop strictly.
+    with pytest.raises(TikTokSubtitleError, match=r"\.notdef"):
+        noto.shape_token("𓀀", 48.0, base_rtl=True)
+
+    # build_viral_tiktok_ass omits '• ' when font_name == 'Noto Naskh Arabic'.
+    ass_noto = build_viral_tiktok_ass(
+        dash_chunks,
+        clip_duration_ms=6_000,
+        font_name="Noto Naskh Arabic",
+        visual_interrupts=((3_000, 5_000, "LIST:تواناکان | کاری خێرا ;; داهاتی زیاتر", "chest"),),
+    )
+    assert "•" not in ass_noto
+    assert "کاری خێرا" in ass_noto and "داهاتی زیاتر" in ass_noto
+
+    ass_vazir = build_viral_tiktok_ass(
+        dash_chunks,
+        clip_duration_ms=6_000,
+        font_name="Vazirmatn",
+        visual_interrupts=((3_000, 5_000, "LIST:تواناکان | کاری خێرا ;; داهاتی زیاتر", "chest"),),
+    )
+    assert "• کاری خێرا" in ass_vazir
+
+
+def test_editorial_polish_strips_wire_delimiters_from_card_fields() -> None:
+    """LOW: Stray '|' and ';;' in LLM-returned card fields are stripped before wire encoding."""
+    assert _clean_single_line("توانا | یەکەم ;; دووەم", strip_wire_delims=True) == (
+        "توانا یەکەم دووەم"
+    )
+
+    words = _make_words(
+        [
+            "سیستەمی",
+            "زیرەکی",
+            "دەستکرد",
+            "ئابووری",
+            "کوردستان",
+            "بە",
+            "خێرایی",
+            "دەگۆڕێت",
+            "لە",
+            "داهاتوودا.",
+        ]
+    )
+    payload = {
+        "hook_title_ckb": "زیرەکی دەستکرد ئابووری کوردستان دەگۆڕێت",
+        "word_repairs": [],
+        "insight_cards": [
+            {
+                "anchor_word_idx": 4,
+                "card_type": "checklist",
+                "kicker_ckb": "توانا | گرنگ ;;",
+                "headline_ckb": "کاری خێرا | پاک ;;",
+                "stat_hero": "",
+                "bullets_ckb": ["کاری | خێرا", "داهاتی ;; زیاتر"],
+            }
+        ],
+        "visual_cues": [],
+    }
+    res = polish_clip_editorial_ckb(
+        words,
+        duration_ms=12_000,
+        backend="local-omni",
+        model_id="qwen-test",
+        base_url="http://127.0.0.1:9999/v1",
+        transport=lambda _u, _b, _h: (
+            200,
+            json.dumps({"choices": [{"message": {"content": json.dumps(payload)}}]}).encode(
+                "utf-8"
+            ),
+        ),
+    )
+    assert res.insight_interrupts
+    encoded = res.insight_interrupts[0].text_ckb
+    # Wire format is "LIST:<kicker> | <b1> ;; <b2>": exactly 1 '|' and 1 ';;', none inside fields.
+    assert encoded.startswith("LIST:")
+    assert encoded.count("|") == 1
+    assert encoded.count(";;") == 1
+    parsed = _parse_visual_interrupt_card(encoded)
+    assert parsed.hero is not None and "|" not in parsed.hero and ";;" not in parsed.hero
+    assert all("|" not in line and ";;" not in line for line in parsed.body_lines)

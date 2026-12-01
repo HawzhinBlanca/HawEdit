@@ -1000,11 +1000,10 @@ def detect_exact_assembled_cuts_ms(
             concat_inputs.append(f"[v{idx}]")
 
     if include_audio:
-        concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac]"
-        map_args = ["-map", "[vo]", "-map", "[ac]"]
+        concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac];[ac]anullsink"
     else:
         concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0[vc]"
-        map_args = ["-map", "[vo]"]
+    map_args = ["-map", "[vo]"]
     fc = (
         f"{';'.join(parts)};{concat_clause};"
         f"[vc]fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo[vo]"
@@ -1022,7 +1021,7 @@ def detect_exact_assembled_cuts_ms(
     )
     if proc.returncode != 0:
         raise ActiveSpeakerError(
-            f"Assembled CFR shot-cut detection failed on {src}: {proc.stderr.strip()[:400]}"
+            f"Assembled CFR shot-cut detection failed on {src}: {proc.stderr.strip()[-400:]}"
         )
     return _parse_showinfo_cuts_ms(proc.stderr, min_shot_gap_ms=gap_ms)
 

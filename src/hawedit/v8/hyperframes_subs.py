@@ -197,12 +197,14 @@ def _detect_content_icon(text: str) -> str:
 def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     """Parse ``'HERO | LABEL'``, ``'LIST:TITLE | a ;; b'``, or ``'VS:TITLE | a ;; b'``."""
     stripped = text_ckb.strip()
-    if stripped.startswith("LIST:") and "|" in stripped:
-        head, body = stripped[5:].split("|", 1)
+    if stripped.startswith("LIST:"):
+        rest = stripped[5:]
+        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
+        hero = " ".join(head.replace(";;", " ").split()) or "خاڵە گرنگەکان"
         items = [it.strip() for it in body.split(";;") if it.strip()][:3]
-        if len(items) >= 2:
+        if items:
             return {
-                "hero": head.strip() or "خاڵە گرنگەکان",
+                "hero": hero,
                 "label": "",
                 "is_stat": False,
                 "is_pct": False,
@@ -212,12 +214,25 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
                 "items": items,
                 "icon_kind": "check",
             }
-    if stripped.startswith("VS:") and "|" in stripped:
-        head, body = stripped[3:].split("|", 1)
+        return {
+            "hero": hero,
+            "label": "",
+            "is_stat": False,
+            "is_pct": False,
+            "nums": [],
+            "bar_pct": None,
+            "card_kind": "insight",
+            "items": [],
+            "icon_kind": _detect_content_icon(hero),
+        }
+    if stripped.startswith("VS:"):
+        rest = stripped[3:]
+        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
+        hero = " ".join(head.replace(";;", " ").split()) or "بەراورد"
         items = [it.strip() for it in body.split(";;") if it.strip()][:2]
-        if len(items) == 2:
+        if items:
             return {
-                "hero": head.strip() or "بەراورد",
+                "hero": hero,
                 "label": "",
                 "is_stat": False,
                 "is_pct": False,
@@ -227,9 +242,24 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
                 "items": items,
                 "icon_kind": "chart",
             }
+        return {
+            "hero": hero,
+            "label": "",
+            "is_stat": False,
+            "is_pct": False,
+            "nums": [],
+            "bar_pct": None,
+            "card_kind": "insight",
+            "items": [],
+            "icon_kind": _detect_content_icon(hero),
+        }
     parts = [p.strip() for p in stripped.split("|", 1)]
-    hero = parts[0] if parts else stripped
-    label = parts[1] if len(parts) > 1 else ""
+    hero_parts = [p.strip() for p in (parts[0] if parts else stripped).split(";;") if p.strip()]
+    label_parts = [p.strip() for p in (parts[1] if len(parts) > 1 else "").split(";;") if p.strip()]
+    hero = " · ".join(hero_parts)
+    label = " · ".join(label_parts)
+    if not hero and label:
+        hero, label = label, ""
     nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
     is_pct = "%" in hero or "٪" in hero
     target_val = nums[-1] if nums else None
@@ -253,7 +283,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         "bar_pct": bar_pct,
         "card_kind": card_kind,
         "items": [],
-        "icon_kind": _detect_content_icon(stripped),
+        "icon_kind": _detect_content_icon(f"{hero} {label}".strip() or stripped),
     }
 
 
@@ -354,6 +384,8 @@ def _build_overlay_payload(
         if e_ms <= s_ms or not text_ckb.strip():
             continue
         parsed = _parse_stat_card(text_ckb)
+        if not parsed["hero"] and not parsed["label"] and not parsed["items"]:
+            continue
         kind = str(parsed["card_kind"])
         is_chest_card = kind in ("insight", "checklist", "vs")
         card_h = (

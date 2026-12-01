@@ -267,11 +267,15 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _clean_single_line(value: object, *, strip_edge: str = "") -> str:
+def _clean_single_line(
+    value: object, *, strip_edge: str = "", strip_wire_delims: bool = False
+) -> str:
     """Collapse newlines/whitespace and strip uncovered decorative checkmarks."""
     raw = str(value or "")
     for ch in _UNSUPPORTED_DECORATIVE_CHARS:
         raw = raw.replace(ch, "")
+    if strip_wire_delims:
+        raw = raw.replace(";;", " ").replace("|", " ")
     collapsed = " ".join(raw.split())
     return collapsed.strip(strip_edge) if strip_edge else collapsed
 
@@ -283,7 +287,7 @@ def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[s
         "vs": "بەراورد",
         "stat": "ئاماری گرنگ",
     }
-    clean = _clean_single_line(kicker, strip_edge='"«» ')
+    clean = _clean_single_line(kicker, strip_edge='"«» ', strip_wire_delims=True)
     if (
         clean
         and _KURDISH_SCRIPT_RE.search(clean) is not None
@@ -675,14 +679,16 @@ def polish_clip_editorial_ckb(
             if type(aidx) is not int or not (0 <= aidx < len(words)):
                 continue
             card_type = _clean_single_line(card.get("card_type") or "insight").lower()
-            raw_kicker = _clean_single_line(card.get("kicker_ckb"))[:24]
-            headline = _clean_single_line(card.get("headline_ckb"), strip_edge='"«»')
-            stat_hero = _clean_single_line(card.get("stat_hero"))[:16]
+            raw_kicker = _clean_single_line(card.get("kicker_ckb"), strip_wire_delims=True)[:24]
+            headline = _clean_single_line(
+                card.get("headline_ckb"), strip_edge='"«»', strip_wire_delims=True
+            )
+            stat_hero = _clean_single_line(card.get("stat_hero"), strip_wire_delims=True)[:16]
             raw_bullets = card.get("bullets_ckb")
             clean_bullets: list[str] = []
             if isinstance(raw_bullets, list):
                 for b in raw_bullets:
-                    bt = _clean_single_line(b, strip_edge='"«»•- ')
+                    bt = _clean_single_line(b, strip_edge='"«»•- ', strip_wire_delims=True)
                     if bt and _is_clean_card_bullet(bt, garbled_originals):
                         clean_bullets.append(bt)
 

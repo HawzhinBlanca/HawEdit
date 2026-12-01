@@ -9,10 +9,13 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from hawedit.captions import find_ffmpeg
 from hawedit.cli import machine_readable_stdout, use_utf8_streams
 from hawedit.delivery import DeliveryError
+from hawedit.ingest import IngestError, probe_duration_ms
 from hawedit.render import RenderError
-from hawedit.sentences import segment_sentences
+from hawedit.sentences import Sentence, segment_sentences
+from hawedit.transcripts import Word
 from hawedit.v8.asd import ActiveSpeakerError
 from hawedit.v8.broll import BRollError
 from hawedit.v8.compiler import (
@@ -63,6 +66,8 @@ __all__ = [
 
 _STYLE_CHOICES = tuple(CLIENT_STYLE_PRESETS.keys())
 
+_REAL_COMPILE_V8_CLIP = compile_v8_clip
+
 _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     OSError,
     ValueError,
@@ -73,6 +78,7 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     DirectorScriptError,
     DirectorUnavailable,
     EditorialPolishError,
+    IngestError,
     OmniHttpAsrError,
     ReelQualityError,
     RenderError,
@@ -370,7 +376,7 @@ def build_episode_parser() -> argparse.ArgumentParser:
         "--calibration-profile",
         type=Path,
         default=None,
-        help="Optional bounded ±15% retention calibration profile JSON (D-401).",
+        help="Optional bounded ±15%% retention calibration profile JSON (D-401).",
     )
     p.add_argument(
         "--pro",
@@ -724,11 +730,42 @@ def main(
         try:
             words = load_transcript_words(args.transcript)
             sentence_indices = parse_sentence_indices(args.sentences)
-            clip_in_ms, clip_out_ms, clip_words = select_clip_span_from_sentences(
-                words, sentence_indices
-            )
+            source_ms: int | None = None
+            if clip_renderer is None and compile_v8_clip is _REAL_COMPILE_V8_CLIP:
+                ffmpeg_bin = find_ffmpeg()
+                if ffmpeg_bin is not None:
+                    source_ms = probe_duration_ms(args.source, ffmpeg_bin)
+            if source_ms is not None:
+                clip_in_ms, clip_out_ms, clip_words = select_clip_span_from_sentences(
+                    words, sentence_indices, max_duration_ms=source_ms
+                )
+            else:
+                clip_in_ms, clip_out_ms, clip_words = select_clip_span_from_sentences(
+                    words, sentence_indices
+                )
             all_sentences = segment_sentences(words)
-            selected_sentences = tuple(all_sentences[idx] for idx in sorted(sentence_indices))
+            raw_selected = tuple(all_sentences[idx] for idx in sorted(sentence_indices))
+            if source_ms is not None and any(
+                w.start_ms < clip_in_ms or w.end_ms > clip_out_ms
+                for sent in raw_selected
+                for w in sent.words
+            ):
+                clamped_sents: list[Sentence] = []
+                for sent in raw_selected:
+                    clamped_words = tuple(
+                        Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
+                        for w in sent.words
+                        if w.end_ms > clip_in_ms
+                        and w.start_ms < clip_out_ms
+                        and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
+                    )
+                    if clamped_words:
+                        clamped_sents.append(
+                            Sentence(words=clamped_words, complete=getattr(sent, "complete", True))
+                        )
+                selected_sentences: tuple[Sentence, ...] = tuple(clamped_sents)
+            else:
+                selected_sentences = raw_selected
             clip_id = (
                 args.clip_id or f"{args.source.stem}-s{sentence_indices[0]}-{sentence_indices[-1]}"
             )
