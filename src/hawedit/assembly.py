@@ -420,6 +420,11 @@ def render_assembled_reel(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise RenderError(f"failed to probe ffmpeg {binary}: {exc}") from exc
+    if buildconf_proc.returncode != 0:
+        raise RenderError(
+            f"failed to read ffmpeg build configuration from {binary} "
+            f"(exit {buildconf_proc.returncode})"
+        )
     assert_rtl_stack(buildconf_proc.stdout, linked_libraries(binary))
 
     resolved_fonts = fonts_dir or (Path(__file__).resolve().parents[2] / "assets" / "fonts")

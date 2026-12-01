@@ -33,6 +33,7 @@ difference is real on this build rather than theoretical.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -56,7 +57,6 @@ from hawedit.atomic_fs import (
     is_reparse_point,
     read_bound_file,
     reject_duplicate_json_keys,
-    sha256_file,
 )
 from hawedit.brand import BrandKit, _validate_ffmpeg_color, logo_overlay_coordinates
 from hawedit.captions import (
@@ -1550,10 +1550,13 @@ class RenderResult:
 _MIN_FRAME_RATE_FPS: Final[float] = 1.0
 _MAX_FRAME_RATE_FPS: Final[float] = 240.0
 _MAX_PROVENANCE_SIDECAR_BYTES: Final[int] = 64 * 1024
+_MAX_FONT_NOTICE_BYTES: Final[int] = 256 * 1024
 _SHA256_HEX_RE: Final = re.compile(r"^[0-9a-fA-F]{64}$")
 _FONT_PROVENANCE_SUFFIXES: Final[frozenset[str]] = frozenset(
-    {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
+    {".ttf", ".otf", ".ttc", ".otc", ".woff", ".woff2", ".pfb", ".pfa", ".dfont"}
 )
+_FONT_NOTICE_SUFFIXES: Final[frozenset[str]] = frozenset({".txt", ".md"})
+_DISGUISED_FONT_PREFIXES: Final[tuple[str, ...]] = ("%!PS", "%!Font", "STARTFONT ")
 
 
 def _parse_frame_rate_ratio(raw: str) -> float | None:
@@ -1700,16 +1703,56 @@ def assert_asset_provenance(asset_path: Path) -> None:
         raise ProvenanceViolation(
             f"provenance sidecar for {asset_path.name} is missing a valid 64-hex 'sha256' field"
         )
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_BINARY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
-        actual_sha256 = sha256_file(asset_path)
+        descriptor = os.open(asset_path, flags)
+    except OSError as exc:
+        raise ProvenanceViolation(f"cannot open asset {asset_path.name}: {exc}") from exc
+    try:
+        try:
+            before_fd = os.fstat(descriptor)
+        except OSError as exc:
+            raise ProvenanceViolation(
+                f"cannot inspect open asset {asset_path.name}: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISREG(before_fd.st_mode)
+            or before_fd.st_nlink != 1
+            or file_identity(before_fd) != file_identity(before_asset)
+        ):
+            raise ProvenanceViolation(
+                f"asset {asset_path.name} changed or is not a regular file while opening"
+            )
+        digest = hashlib.sha256()
+        try:
+            while chunk := os.read(descriptor, 1024 * 1024):
+                digest.update(chunk)
+            after_fd = os.fstat(descriptor)
+        except OSError as exc:
+            raise ProvenanceViolation(f"cannot read asset {asset_path.name}: {exc}") from exc
+        if (
+            file_identity(after_fd) != file_identity(before_fd)
+            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
+        ):
+            raise ProvenanceViolation(f"asset {asset_path.name} changed while being verified")
+        actual_sha256 = digest.hexdigest()
+    finally:
+        os.close(descriptor)
+
+    try:
         after_asset = os.lstat(asset_path)
     except OSError as exc:
-        raise ProvenanceViolation(f"cannot read asset {asset_path.name}: {exc}") from exc
+        raise ProvenanceViolation(f"cannot re-inspect asset {asset_path.name}: {exc}") from exc
     if (
         file_identity(after_asset) != file_identity(before_asset)
         or after_asset.st_ctime_ns != before_asset.st_ctime_ns
     ):
-        raise ProvenanceViolation(f"asset {asset_path.name} changed while being verified")
+        raise ProvenanceViolation(f"asset {asset_path.name} path changed while being verified")
     if actual_sha256.lower() != expected_sha256.lower():
         raise ProvenanceViolation(
             f"provenance sha256 mismatch for {asset_path.name}: "
@@ -1718,7 +1761,7 @@ def assert_asset_provenance(asset_path: Path) -> None:
 
 
 def _assert_fonts_dir_provenance(fonts_dir: Path) -> None:
-    """Verify provenance for every font file under ``fonts_dir`` and refuse symlinks."""
+    """Verify every entry under ``fonts_dir`` is a provenanced font, sidecar, or UTF-8 notice."""
     try:
         root_stat = os.lstat(fonts_dir)
     except OSError as exc:
@@ -1730,6 +1773,8 @@ def _assert_fonts_dir_provenance(fonts_dir: Path) -> None:
     if not stat.S_ISDIR(root_stat.st_mode):
         raise ProvenanceViolation(f"fonts directory is not a directory: {fonts_dir}")
 
+    verified_sidecars: set[Path] = set()
+    seen_sidecars: list[Path] = []
     for entry in sorted(fonts_dir.rglob("*")):
         try:
             entry_stat = os.lstat(entry)
@@ -1743,8 +1788,45 @@ def _assert_fonts_dir_provenance(fonts_dir: Path) -> None:
             )
         if stat.S_ISDIR(entry_stat.st_mode):
             continue
-        if entry.suffix.lower() in _FONT_PROVENANCE_SUFFIXES:
+        if not stat.S_ISREG(entry_stat.st_mode) or entry_stat.st_nlink != 1:
+            raise ProvenanceViolation(
+                f"non-regular or hardlinked file refused inside fonts directory: {entry}"
+            )
+        suffix_lower = entry.suffix.lower()
+        if suffix_lower in _FONT_PROVENANCE_SUFFIXES:
             assert_asset_provenance(entry)
+            verified_sidecars.add(entry.with_name(f"{entry.name}.provenance.json"))
+        elif entry.name.endswith(".provenance.json"):
+            seen_sidecars.append(entry)
+        elif suffix_lower in _FONT_NOTICE_SUFFIXES:
+            raw_notice = read_bound_file(
+                entry,
+                f"font notice file {entry.name}",
+                max_bytes=_MAX_FONT_NOTICE_BYTES,
+                error_cls=ProvenanceViolation,
+            )
+            if b"\x00" in raw_notice:
+                raise ProvenanceViolation(
+                    f"binary data refused in font notice file inside fonts directory: {entry}"
+                )
+            try:
+                notice_text = raw_notice.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ProvenanceViolation(
+                    f"non-UTF-8 font notice file refused inside fonts directory: {entry}"
+                ) from exc
+            if notice_text.lstrip("\ufeff").lstrip().startswith(_DISGUISED_FONT_PREFIXES):
+                raise ProvenanceViolation(
+                    f"disguised font payload refused in notice file inside fonts directory: {entry}"
+                )
+        else:
+            raise ProvenanceViolation(f"unverified file refused inside fonts directory: {entry}")
+
+    for sidecar in seen_sidecars:
+        if sidecar not in verified_sidecars:
+            raise ProvenanceViolation(
+                f"orphan provenance sidecar refused inside fonts directory: {sidecar}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2241,11 +2323,11 @@ def render_clip(
     # clip. A file carrying source-absolute stamps draws nothing and ships a caption-free MP4;
     # checked here on whatever file arrives, not only where `build_ass` writes one.
     assert_captions_within_clip(ass_text, duration_ms)
+    _assert_fonts_dir_provenance(fonts_dir)
     try:
         assert_ass_fonts_cover_kurdish(ass_text, fonts_dir)
     except FontCoverageError as exc:
         raise RenderError(str(exc)) from exc
-    _assert_fonts_dir_provenance(fonts_dir)
     # Measured on the real fixture: asking for 0..8000 ms of a 4162 ms source makes ffmpeg
     # exit 0 and write 4180 ms. Nothing in the numbers is wrong — the clip is internally
     # consistent — so the only place to catch it is against the media itself, before encoding.

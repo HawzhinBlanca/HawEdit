@@ -668,10 +668,10 @@ def silence_trim_filter(
     n = len(retained_intervals_ms)
     if n == 1:
         start_ms, end_ms = retained_intervals_ms[0]
-        if start_ms <= 0 and (clip_duration_ms is None or end_ms >= clip_duration_ms):
-            return ""
         if start_ms < 0 or end_ms <= start_ms:
             raise ValueError(f"invalid retained silence interval: ({start_ms}, {end_ms})")
+        if start_ms == 0 and (clip_duration_ms is None or end_ms >= clip_duration_ms):
+            return ""
         s_sec = start_ms / 1000.0
         e_sec = end_ms / 1000.0
         return (
@@ -686,6 +686,8 @@ def silence_trim_filter(
         split_pads = "".join(f"[v_in_{idx}]" for idx in range(n))
         parts.append(f"{video_in}split={n}{split_pads}")
     for idx, (start_ms, end_ms) in enumerate(retained_intervals_ms):
+        if start_ms < 0 or end_ms <= start_ms:
+            raise ValueError(f"invalid retained silence interval: ({start_ms}, {end_ms})")
         s_sec = start_ms / 1000.0
         e_sec = end_ms / 1000.0
         fades = audio_cut_fade_filters(end_ms - start_ms, fade_in=(idx > 0), fade_out=(idx < n - 1))

@@ -614,79 +614,114 @@ def detect_laughter_and_reaction_spans(
     """
     if not words:
         return ()
-    min_start_ms = max(0, min(min(w.start_ms, w.end_ms) for w in words))
-    max_end_ms = max(max(w.start_ms, w.end_ms) for w in words) + max(0, max_protected_ms)
-    samples, sr, start_frame = _read_pcm_mono_slice_float32(audio_path, min_start_ms, max_end_ms)
-    slice_samples = int(samples.shape[0])
-    if slice_samples == 0 or sr <= 0:
-        return ()
-    audio_dur_ms = int(round((start_frame + slice_samples) * 1000.0 / sr))
-
-    # Candidate windows: inter-word pauses >= min_gap_ms plus trailing post-punchline reaction beat.
-    candidates: list[tuple[int, int]] = []
-    for i in range(len(words) - 1):
-        gs, ge = words[i].end_ms, words[i + 1].start_ms
-        if ge - gs >= min_gap_ms:
-            candidates.append((max(0, gs), min(audio_dur_ms, ge)))
-    tail_s = words[-1].end_ms
-    tail_e = min(audio_dur_ms, tail_s + max_protected_ms)
-    if tail_e - tail_s >= min_gap_ms:
-        candidates.append((max(0, tail_s), tail_e))
 
     frame_ms = 25
-    frame_n = max(1, int(round(sr * frame_ms / 1000.0)))
     detected: list[ReactionAudioSpan] = []
 
-    for gs, ge in candidates:
-        s0 = max(0, min(slice_samples, int(round(gs * sr / 1000.0)) - start_frame))
-        s1 = max(s0, min(slice_samples, int(round(ge * sr / 1000.0)) - start_frame))
-        seg = samples[s0:s1]
-        n_frames = int(seg.shape[0]) // frame_n
-        if n_frames < 8:
-            continue
-        blocks = seg[: n_frames * frame_n].reshape(n_frames, frame_n)
-        rms = (blocks * blocks).mean(axis=1) ** 0.5
-        rms_vals = [float(v) for v in rms]
-        peak_rms = max(rms_vals)
-        if peak_rms <= _EPS:
-            continue
-        peak_db = 20.0 * math.log10(peak_rms)
-        if peak_db < -34.0:
-            continue
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sr <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sr}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            if total_frames <= 0:
+                return ()
 
-        ordered_rms = sorted(rms_vals)
-        med_rms = max(_EPS, ordered_rms[len(ordered_rms) // 2])
-        mod_ratio = peak_rms / med_rms
-        # Reject steady room hum / flat HVAC noise with low envelope modulation.
-        if mod_ratio < 1.55:
-            continue
+            audio_dur_ms = int(round(total_frames * 1000.0 / sr))
 
-        # Count rhythmic burst peaks separated by >= 75 ms (3 frames @ 25 ms -> 3..13 Hz).
-        thresh = max(10.0 ** (-34.0 / 20.0), med_rms * 1.45)
-        peak_indices: list[int] = []
-        for idx in range(1, n_frames - 1):
-            v = rms_vals[idx]
-            if (
-                v >= thresh
-                and v >= rms_vals[idx - 1]
-                and v >= rms_vals[idx + 1]
-                and (not peak_indices or (idx - peak_indices[-1]) >= 3)
-            ):
-                peak_indices.append(idx)
+            # Candidate windows: inter-word pauses >= min_gap_ms plus trailing post-punchline beat.
+            candidates: list[tuple[int, int]] = []
+            for i in range(len(words) - 1):
+                gs, ge = words[i].end_ms, words[i + 1].start_ms
+                if ge - gs >= min_gap_ms:
+                    candidates.append((max(0, gs), min(audio_dur_ms, ge)))
+            tail_s = words[-1].end_ms
+            tail_e = min(audio_dur_ms, tail_s + max_protected_ms)
+            if tail_e - tail_s >= min_gap_ms:
+                candidates.append((max(0, tail_s), tail_e))
 
-        active_indices = [i for i, v in enumerate(rms_vals) if v >= 10.0 ** (-36.0 / 20.0)]
-        if not active_indices:
-            continue
-        act_s = gs + active_indices[0] * frame_ms
-        act_e = min(ge, gs + (active_indices[-1] + 1) * frame_ms, act_s + max_protected_ms)
-        if act_e - act_s < 160:
-            continue
+            frame_n = max(1, int(round(sr * frame_ms / 1000.0)))
+            chunk_frames = frame_n * 40  # ~1 s bounded chunks for O(1) audio RAM on 2h+ WAVs.
 
-        if len(peak_indices) >= 2 and peak_db >= -30.0 and (act_e - act_s) >= 240:
-            score = round(min(1.0, 0.45 + 0.12 * len(peak_indices) + 0.05 * mod_ratio), 3)
-            detected.append(ReactionAudioSpan(act_s, act_e, "laughter", score))
-        elif peak_db >= -22.0 and mod_ratio >= 2.2:
-            score = round(min(1.0, 0.40 + 0.08 * mod_ratio), 3)
-            detected.append(ReactionAudioSpan(act_s, act_e, "reaction_burst", score))
+            for gs, ge in candidates:
+                s0 = max(0, min(total_frames, int(round(gs * sr / 1000.0))))
+                s1 = max(s0, min(total_frames, int(round(ge * sr / 1000.0))))
+                expected_blocks = (s1 - s0) // frame_n
+                if expected_blocks < 8:
+                    continue
+
+                wf.setpos(s0)
+                remaining = expected_blocks * frame_n
+                rms_vals: list[float] = []
+                while remaining > 0:
+                    to_read = min(remaining, chunk_frames)
+                    raw_bytes = wf.readframes(to_read)
+                    if not raw_bytes:
+                        break
+                    chunk = _decode_pcm_mono_float32(
+                        raw_bytes, n_channels=n_channels, sampwidth=sampwidth
+                    )
+                    n_read = int(chunk.shape[0])
+                    c_frames = n_read // frame_n
+                    if c_frames > 0:
+                        blocks = chunk[: c_frames * frame_n].reshape(c_frames, frame_n)
+                        rms = (blocks * blocks).mean(axis=1) ** 0.5
+                        rms_vals.extend(float(v) for v in rms)
+                    remaining -= to_read
+                    if n_read < to_read:
+                        break
+
+                n_frames = len(rms_vals)
+                if n_frames < 8:
+                    continue
+                peak_rms = max(rms_vals)
+                if peak_rms <= _EPS:
+                    continue
+                peak_db = 20.0 * math.log10(peak_rms)
+                if peak_db < -34.0:
+                    continue
+
+                ordered_rms = sorted(rms_vals)
+                med_rms = max(_EPS, ordered_rms[len(ordered_rms) // 2])
+                mod_ratio = peak_rms / med_rms
+                # Reject steady room hum / flat HVAC noise with low envelope modulation.
+                if mod_ratio < 1.55:
+                    continue
+
+                # Count rhythmic burst peaks separated by >= 75 ms (3 frames @ 25 ms -> 3..13 Hz).
+                thresh = max(10.0 ** (-34.0 / 20.0), med_rms * 1.45)
+                peak_indices: list[int] = []
+                for idx in range(1, n_frames - 1):
+                    v = rms_vals[idx]
+                    if (
+                        v >= thresh
+                        and v >= rms_vals[idx - 1]
+                        and v >= rms_vals[idx + 1]
+                        and (not peak_indices or (idx - peak_indices[-1]) >= 3)
+                    ):
+                        peak_indices.append(idx)
+
+                active_indices = [i for i, v in enumerate(rms_vals) if v >= 10.0 ** (-36.0 / 20.0)]
+                if not active_indices:
+                    continue
+                act_s = gs + active_indices[0] * frame_ms
+                act_e = min(ge, gs + (active_indices[-1] + 1) * frame_ms, act_s + max_protected_ms)
+                if act_e - act_s < 160:
+                    continue
+
+                if len(peak_indices) >= 2 and peak_db >= -30.0 and (act_e - act_s) >= 240:
+                    score = round(min(1.0, 0.45 + 0.12 * len(peak_indices) + 0.05 * mod_ratio), 3)
+                    detected.append(ReactionAudioSpan(act_s, act_e, "laughter", score))
+                elif peak_db >= -22.0 and mod_ratio >= 2.2:
+                    score = round(min(1.0, 0.40 + 0.08 * mod_ratio), 3)
+                    detected.append(ReactionAudioSpan(act_s, act_e, "reaction_burst", score))
+    except wave.Error as exc:
+        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
 
     return tuple(detected)

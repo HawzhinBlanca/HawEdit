@@ -922,15 +922,21 @@ def _escape_filter_path(path: Path) -> str:
         len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":" and raw[2] == "\\"
     ):
         raw = raw.replace("\\", "/")
+    lead_n = len(raw) - len(raw.lstrip(" \t\v\f"))
+    trail_n = len(raw) - len(raw.rstrip(" \t\v\f")) if lead_n < len(raw) else 0
+    mid = raw[lead_n : len(raw) - trail_n]
     # Pass 2 (av_opt_set_from_string): escape \, :, =, '
-    escaped = raw.replace("\\", "\\\\")
+    escaped = mid.replace("\\", "\\\\")
     for character in (":", "=", "'"):
         escaped = escaped.replace(character, f"\\{character}")
     # Pass 1 (avfilter_graph_parse2): escape \, ', ,, ;, [, ]
     escaped = escaped.replace("\\", "\\\\")
     for character in ("'", ",", ";", "[", "]"):
         escaped = escaped.replace(character, f"\\{character}")
-    return escaped
+    # Edge whitespace needs 3 backslashes so Pass 1 -> \<ws> and Pass 2 preserves literal <ws>.
+    lead = "".join(f"\\\\\\{ch}" for ch in raw[:lead_n])
+    trail = "".join(f"\\\\\\{ch}" for ch in raw[len(raw) - trail_n :])
+    return lead + escaped + trail
 
 
 def subtitle_filter(ass_path: Path, fonts_dir: Path) -> str:

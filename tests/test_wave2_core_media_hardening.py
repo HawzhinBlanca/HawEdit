@@ -68,7 +68,18 @@ from hawedit.diarization import Segment
 from hawedit.ingest import IngestError, IngestResult, probe_duration_ms
 from hawedit.judge import KURDISH_EDITORIAL_JUDGE
 from hawedit.keyframes import KeyframeError, extract_judge_frames
-from hawedit.measure import MeasureError, probe_audio_dynamics, probe_container
+from hawedit.measure import (
+    _SILENCE_DB_FLOOR,
+    AudioMeasurement,
+    CaptionMeasurement,
+    ClipMeasurement,
+    FaceTrackMeasurement,
+    FileSummary,
+    MeasureError,
+    VideoMeasurement,
+    probe_audio_dynamics,
+    probe_container,
+)
 from hawedit.reframe import (
     MotionSpeakerTracker,
     OpenCvFaceTracker,
@@ -91,6 +102,7 @@ from hawedit.render import (
 from hawedit.sentences import Sentence
 from hawedit.silence import SilencePlan, silence_trim_filter
 from hawedit.transcripts import AsrProvenance, Word
+from hawedit.v8.compiler import V8CompileError, _build_spliced_director_proxy
 from hawedit.video_input import (
     VideoInputError,
     WindowFrames,
@@ -595,9 +607,69 @@ def test_measure_probe_audio_dynamics_missing_summary_and_neg_inf(
     audio_meas = probe_audio_dynamics(
         video, ffmpeg, {"codec_name": "aac", "sample_rate": "48000", "channels": "2"}, 4_000
     )
-    assert math.isinf(audio_meas.integrated_lufs) and audio_meas.integrated_lufs < 0
-    assert math.isinf(audio_meas.true_peak_db) and audio_meas.true_peak_db < 0
+    assert audio_meas.integrated_lufs == _SILENCE_DB_FLOOR == -120.0
+    assert audio_meas.true_peak_db == _SILENCE_DB_FLOOR == -120.0
     assert audio_meas.lra_lu == 0.0
+
+    def _reject_constant(token: str) -> Any:
+        raise ValueError(f"non-RFC-8259 JSON constant: {token}")
+
+    def _make_measurement(audio: AudioMeasurement) -> ClipMeasurement:
+        return ClipMeasurement(
+            schema=1,
+            file=FileSummary(path=str(video), sha256="a" * 64, size_bytes=3),
+            video=VideoMeasurement(
+                width=1080,
+                height=1920,
+                fps=25.0,
+                fps_ratio="25/1",
+                duration_ms=4_000,
+                frames_count=100,
+                bitrate_kbps=1500.0,
+                codec="h264",
+                pix_fmt="yuv420p",
+                color_space="bt709",
+                color_transfer="bt709",
+                color_primaries="bt709",
+            ),
+            audio=audio,
+            scenes={"cuts_ms": []},
+            faces=FaceTrackMeasurement(
+                sample_interval_ms=250,
+                samples_count=1,
+                face_detected_frames_count=1,
+                face_detected_share=1.0,
+                median_face_height_share=0.2,
+                median_y_center_share=0.38,
+            ),
+            captions=CaptionMeasurement(
+                events_count=0,
+                ink_energy_detected_share=0.0,
+                median_contrast_ratio=None,
+            ),
+            vmaf=None,
+            tool_metadata={"ffmpeg": "8.1.1"},
+        )
+
+    valid_json = _make_measurement(audio_meas).to_json()
+    parsed = json.loads(valid_json, parse_constant=_reject_constant)
+    assert parsed["audio"]["integrated_lufs"] == -120.0
+    assert parsed["audio"]["true_peak_db"] == -120.0
+
+    nonfinite_audio = AudioMeasurement(
+        codec="aac",
+        sample_rate=48000,
+        channels=2,
+        duration_ms=4_000,
+        integrated_lufs=float("-inf"),
+        true_peak_db=-1.0,
+        lra_lu=0.0,
+        silences=[],
+        total_silence_ms=0,
+        silence_share=0.0,
+    )
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _make_measurement(nonfinite_audio).to_json()
 
     with pytest.raises(MeasureError, match="invalid audio stream metadata"):
         probe_audio_dynamics(video, ffmpeg, {"sample_rate": "bad", "channels": "2"}, 4_000)
@@ -1365,3 +1437,386 @@ def test_render_linked_libraries_portability_branches(
         lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout=expected_out, stderr=""),
     )
     assert linked_libraries(ffmpeg) == expected_out
+
+
+# ---------------------------------------------------------------------------
+# 9. Wave 2 Round-2 Adversarial Review Fixes (#55/#58/#59)
+# ---------------------------------------------------------------------------
+
+
+def test_fonts_dir_provenance_rejects_disguised_files_and_accepts_repo_fonts(
+    tmp_path: Path,
+) -> None:
+    # Real repository assets/fonts/ (verified fonts + OFL/COPYRIGHT notices) passes cleanly
+    _assert_fonts_dir_provenance(FONTS_DIR)
+
+    disguised_cases: list[tuple[str, bytes, str]] = [
+        ("Vazirmatn.otc", b"OTTOfake", "lacks provenance sidecar"),
+        ("Vazirmatn.bin", b"binary-font", "unverified file refused"),
+        ("Vazirmatn_noext", b"no-extension-font", "unverified file refused"),
+        ("OFL.txt", b"License text\x00with binary", "binary data refused"),
+        ("NOTICE.txt", b"%!PS-AdobeFont-1.0: EvilFont\n", "disguised font payload"),
+        ("TYPE1.md", b"%!FontType1-1.0: EvilFont\n", "disguised font payload"),
+        ("BITMAP.txt", b"STARTFONT 2.1\n", "disguised font payload"),
+        (
+            "orphan.ttf.provenance.json",
+            json.dumps({"sha256": "a" * 64}).encode("utf-8"),
+            "orphan provenance sidecar",
+        ),
+    ]
+    for idx, (filename, payload, expected_msg) in enumerate(disguised_cases):
+        fdir = tmp_path / f"fdir_{idx}"
+        _write_verified_font_dir(fdir, "Good.ttf")
+        (fdir / filename).write_bytes(payload)
+        with pytest.raises(ProvenanceViolation, match=expected_msg):
+            _assert_fonts_dir_provenance(fdir)
+
+
+def test_render_clip_checks_fonts_dir_provenance_before_kurdish_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src.mp4"
+    source.write_bytes(b"mp4")
+    ass_path = _write_minimal_ass(tmp_path / "clip.ass", end_ms=5_000)
+    output = tmp_path / "out" / "clip.mp4"
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"bin")
+    bad_fonts = tmp_path / "bad_fonts"
+    bad_fonts.mkdir()
+    (bad_fonts / "disguised.bin").write_bytes(b"not-a-verified-font")
+
+    _stub_render_preflight(monkeypatch, duration_ms=5_000)
+    # Restore real provenance check and ensure Kurdish coverage is NOT called beforehand.
+    monkeypatch.setattr(render_mod, "_assert_fonts_dir_provenance", _assert_fonts_dir_provenance)
+    coverage_called: list[bool] = []
+
+    def _fail_if_called(*_a: Any, **_k: Any) -> None:
+        coverage_called.append(True)
+        raise AssertionError("assert_ass_fonts_cover_kurdish ran before provenance check")
+
+    monkeypatch.setattr(render_mod, "assert_ass_fonts_cover_kurdish", _fail_if_called)
+
+    with pytest.raises(ProvenanceViolation, match="unverified file refused"):
+        render_clip(
+            _make_clip(0, 5_000),
+            source,
+            ass_path,
+            bad_fonts,
+            output,
+            source_width=1920,
+            source_height=1080,
+            encoder=Encoder.X264,
+            ffmpeg=fake_ffmpeg,
+            for_review=True,
+        )
+    assert coverage_called == []
+
+
+def test_asset_provenance_verifies_fstat_identity_and_nofollow_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asset = _write_verified_font_dir(tmp_path / "fonts", "Secure.ttf")
+    real_open = os.open
+    real_fstat = os.fstat
+    seen_flags: list[int] = []
+    asset_fds: set[int] = set()
+
+    def _spy_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        fd = real_open(path, flags, *args, **kwargs)
+        if Path(path) == asset:
+            seen_flags.append(flags)
+            asset_fds.add(fd)
+        return fd
+
+    # 1. Clean path passes and uses O_NOFOLLOW when platform defines it
+    monkeypatch.setattr(os, "open", _spy_open)
+    assert_asset_provenance(asset)
+    assert len(seen_flags) == 1
+    expected_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    assert (seen_flags[0] & expected_nofollow) == expected_nofollow
+
+    # 2. fstat identity mismatch on asset open (TOCTOU swap) -> ProvenanceViolation
+    class _SwappedStat:
+        st_mode = stat.S_IFREG | 0o644
+        st_nlink = 1
+        st_dev = 999_999
+        st_ino = 888_888
+        st_size = 14
+        st_mtime_ns = 0
+        st_ctime_ns = 0
+
+    asset_fds.clear()
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: _SwappedStat() if fd in asset_fds else real_fstat(fd),
+    )
+    with pytest.raises(ProvenanceViolation, match="changed or is not a regular file while opening"):
+        assert_asset_provenance(asset)
+    monkeypatch.setattr(os, "fstat", real_fstat)
+
+    # 3. fstat ctime change mid-hash on asset descriptor -> ProvenanceViolation
+    asset_fds.clear()
+    asset_fstat_calls = 0
+
+    def _mutated_second_fstat(fd: int) -> Any:
+        nonlocal asset_fstat_calls
+        st = real_fstat(fd)
+        if fd not in asset_fds:
+            return st
+        asset_fstat_calls += 1
+        if asset_fstat_calls == 2:
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_nlink=st.st_nlink,
+                st_dev=st.st_dev,
+                st_ino=st.st_ino,
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime_ns=st.st_ctime_ns + 1,
+            )
+        return st
+
+    monkeypatch.setattr(os, "fstat", _mutated_second_fstat)
+    with pytest.raises(ProvenanceViolation, match="changed while being verified"):
+        assert_asset_provenance(asset)
+    assert asset_fstat_calls == 2
+
+
+def test_detect_laughter_streams_candidate_gaps_in_bounded_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wav_path = tmp_path / "episode_gap.wav"
+    sr = 16_000
+    total_s = 4.0
+    n_samples = int(sr * total_s)
+    signal = np.zeros(n_samples, dtype=np.float32)
+
+    # Place 4 rhythmic laugh syllables (5 Hz bursts) inside a 3.0 s inter-word gap [300..3300 ms]
+    for burst_ms in (1_000, 1_200, 1_400, 1_600):
+        s0 = int(burst_ms * sr / 1000)
+        s1 = int((burst_ms + 80) * sr / 1000)
+        t = np.arange(s1 - s0, dtype=np.float32) / sr
+        signal[s0:s1] = 0.55 * np.sin(2.0 * np.pi * 380.0 * t)
+
+    pcm = (np.clip(signal, -1.0, 1.0) * 32767.0).astype("<i2")
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    read_sizes: list[int] = []
+    real_wave_open = wave.open
+
+    class _SpyWaveRead:
+        def __init__(self, inner: wave.Wave_read) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _SpyWaveRead:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            self._inner.__exit__(*args)
+
+        def readframes(self, nframes: int) -> bytes:
+            read_sizes.append(nframes)
+            return self._inner.readframes(nframes)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    monkeypatch.setattr(
+        wave,
+        "open",
+        lambda path, mode="rb": _SpyWaveRead(real_wave_open(path, mode)),
+    )
+    words = (_word("سڵاو", 0, 300), _word("کوردستان", 3_300, 3_600))
+    spans = audio_signals_mod.detect_laughter_and_reaction_spans(wav_path, words)
+
+    assert len(spans) >= 1
+    assert any(span.kind == "laughter" for span in spans)
+    assert len(read_sizes) >= 3
+    assert max(read_sizes) <= sr  # bounded ~1 s chunks, never whole multi-second gap or WAV
+
+
+@pytest.mark.parametrize(
+    ("intervals", "clip_duration_ms"),
+    [
+        ([(-100, 5_000)], 5_000),
+        ([(-100, 5_000)], None),
+        ([(-500, -100)], 5_000),
+        ([(0, 0)], 5_000),
+        ([(0, 0)], None),
+        ([(0, -100)], 5_000),
+        ([(0, 1_000), (1_500, 1_500)], 5_000),
+        ([(0, 1_000), (-10, 500)], 5_000),
+    ],
+)
+def test_silence_trim_filter_rejects_invalid_single_and_multi_intervals(
+    intervals: list[tuple[int, int]], clip_duration_ms: int | None
+) -> None:
+    with pytest.raises(ValueError, match="invalid retained silence interval"):
+        silence_trim_filter(intervals, clip_duration_ms=clip_duration_ms)
+
+
+def test_measure_fps_fallback_from_zero_numerator_and_rejects_zero_ms_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "fps_zero.mp4"
+    video.write_bytes(b"01234567")
+    ffprobe = tmp_path / "ffprobe"
+    ffprobe.write_bytes(b"bin")
+
+    def _mock_probe(payload: dict[str, Any]) -> None:
+        monkeypatch.setattr(
+            subprocess,
+            "run",
+            lambda cmd, **_k: subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps(payload), stderr=""
+            ),
+        )
+
+    _mock_probe(
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1080,
+                    "height": 1920,
+                    "avg_frame_rate": "0/1",
+                    "r_frame_rate": "30/1",
+                    "duration": "6.0",
+                }
+            ],
+            "format": {"duration": "6.0"},
+        }
+    )
+    video_meas, _audio, _summary = probe_container(video, ffprobe)
+    assert video_meas.fps == pytest.approx(30.0)
+    assert video_meas.fps_ratio == "30/1"
+
+    _mock_probe(
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1080,
+                    "height": 1920,
+                    "avg_frame_rate": "25/1",
+                    "duration": "0.0001",
+                }
+            ],
+            "format": {"duration": "0.0001"},
+        }
+    )
+    with pytest.raises(MeasureError, match="non-positive duration"):
+        probe_container(video, ffprobe)
+
+
+def test_v8_spliced_director_proxy_trailing_trim_and_empty_filter_fail_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "src.mp4"
+    source.write_bytes(b"mp4")
+    ffmpeg = tmp_path / "ffmpeg"
+    ffmpeg.write_bytes(b"bin")
+    out_mp4 = tmp_path / "proxy.mp4"
+
+    # 1. Trailing-only single-interval trim emits valid trim/atrim (not empty leading ';')
+    captured: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"proxy-mp4")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    trailing_plan = SilencePlan(
+        clip_in_ms=10_000,
+        clip_out_ms=15_000,
+        threshold_ms=400,
+        target_gap_ms=120,
+        retained_intervals_ms=((0, 4_200),),
+        removed_intervals_ms=((4_200, 5_000),),
+        total_removed_ms=800,
+    )
+    produced = _build_spliced_director_proxy(
+        source,
+        clip_in_ms=10_000,
+        clip_out_ms=15_000,
+        silence_plan=trailing_plan,
+        assembly_spans=None,
+        out_mp4=out_mp4,
+        ffmpeg=ffmpeg,
+    )
+    assert produced == out_mp4
+    assert len(captured) == 1
+    fc = captured[0][captured[0].index("-filter_complex") + 1]
+    assert not fc.startswith(";")
+    assert "trim=start=0.000:end=4.200" in fc
+    assert "atrim=start=0.000:end=4.200" in fc
+
+    # 2. Empty trim filter when total_removed_ms > 0 raises V8CompileError
+    empty_plan = SilencePlan(
+        clip_in_ms=10_000,
+        clip_out_ms=15_000,
+        threshold_ms=400,
+        target_gap_ms=120,
+        retained_intervals_ms=((0, 5_000),),
+        removed_intervals_ms=((0, 500),),
+        total_removed_ms=500,
+    )
+    with pytest.raises(V8CompileError, match="empty trim filter"):
+        _build_spliced_director_proxy(
+            source,
+            clip_in_ms=10_000,
+            clip_out_ms=15_000,
+            silence_plan=empty_plan,
+            assembly_spans=None,
+            out_mp4=tmp_path / "proxy2.mp4",
+            ffmpeg=ffmpeg,
+        )
+
+
+def test_escape_filter_path_escapes_edge_whitespace_and_assembly_checks_buildconf_rc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lead_escaped = _escape_filter_path(cast(Path, PurePosixPath(" leading.ass")))
+    assert lead_escaped == r"\\\ leading.ass"
+
+    trail_escaped = _escape_filter_path(cast(Path, PurePosixPath("dir/trailing.ass ")))
+    assert trail_escaped == r"dir/trailing.ass\\\ "
+
+    both_escaped = _escape_filter_path(cast(Path, PurePosixPath("  mid name\t")))
+    assert both_escaped == "\\\\\\ \\\\\\ mid name\\\\\\\t"
+
+    # render_assembled_reel fails cleanly when ffmpeg -buildconf exits non-zero
+    source = tmp_path / "src.mp4"
+    source.write_bytes(b"mp4")
+    fake_ffmpeg = tmp_path / "ffmpeg"
+    fake_ffmpeg.write_bytes(b"bin")
+    reel = assemble_spans([[_sentence(("سڵاو", 0, 1_000))]])
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_k: subprocess.CompletedProcess(
+            cmd,
+            1,
+            stdout="--enable-libass --enable-libharfbuzz --enable-libfribidi\n",
+            stderr="buildconf error",
+        ),
+    )
+    with pytest.raises(RenderError, match="failed to read ffmpeg build configuration"):
+        render_assembled_reel(
+            reel=reel,
+            source_video_path=source,
+            output_path=tmp_path / "out.mp4",
+            work_dir=tmp_path / "work",
+            fonts_dir=FONTS_DIR,
+            ffmpeg=fake_ffmpeg,
+        )

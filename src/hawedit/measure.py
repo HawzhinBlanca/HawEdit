@@ -69,6 +69,8 @@ _EBUR128_LRA_RE: Final = re.compile(
     r"Loudness range:\s+LRA:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*LU",
     re.IGNORECASE,
 )
+# Finite floor for FFmpeg ebur128 `-inf` silence readings so serialized JSON stays RFC-8259 valid.
+_SILENCE_DB_FLOOR: Final = -120.0
 
 # D-335: a Haar box shorter than this share of the frame height is caption text, not a face.
 MIN_FACE_HEIGHT_SHARE: Final = 0.05
@@ -294,7 +296,7 @@ class ClipMeasurement:
         return payload
 
     def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClipMeasurement:
@@ -416,31 +418,42 @@ def _parse_probe_float(
     return parsed
 
 
+def _parse_fps_ratio_value(raw: str, video_path: Path) -> float | None:
+    try:
+        if "/" in raw:
+            num_s, den_s = raw.split("/", 1)
+            num, den = float(num_s), float(den_s)
+            if not (math.isfinite(num) and math.isfinite(den)):
+                raise MeasureError(f"invalid frame rate {raw!r} in {video_path}")
+            if num <= 0.0 or den <= 0.0:
+                return None
+            return num / den
+        fps = float(raw)
+    except ValueError as exc:
+        raise MeasureError(f"invalid frame rate {raw!r} in {video_path}") from exc
+    if not math.isfinite(fps):
+        raise MeasureError(f"invalid frame rate {raw!r} in {video_path}")
+    return None if fps <= 0.0 else fps
+
+
 def _parse_probe_fps(video_stream: dict[str, Any], video_path: Path) -> tuple[float, str]:
-    avg_raw = _probe_optional_str(video_stream.get("avg_frame_rate"))
-    r_raw = _probe_optional_str(video_stream.get("r_frame_rate"))
-    if avg_raw is not None and avg_raw != "0/0":
-        raw_ratio = avg_raw
-    elif r_raw is not None and r_raw != "0/0":
-        raw_ratio = r_raw
-    else:
+    fps: float | None = None
+    raw_ratio = ""
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        candidate = _probe_optional_str(video_stream.get(key))
+        if candidate is None:
+            continue
+        parsed = _parse_fps_ratio_value(candidate, video_path)
+        if parsed is not None:
+            fps, raw_ratio = parsed, candidate
+            break
+    if fps is None:
         raise MeasureError(
             f"missing or zero frame rate in {video_path} "
             f"(avg_frame_rate={video_stream.get('avg_frame_rate')!r}, "
             f"r_frame_rate={video_stream.get('r_frame_rate')!r})"
         )
-    try:
-        if "/" in raw_ratio:
-            num_s, den_s = raw_ratio.split("/", 1)
-            num, den = float(num_s), float(den_s)
-            if not (math.isfinite(num) and math.isfinite(den)) or den == 0.0:
-                raise MeasureError(f"invalid frame rate {raw_ratio!r} in {video_path}")
-            fps = num / den
-        else:
-            fps = float(raw_ratio)
-    except ValueError as exc:
-        raise MeasureError(f"invalid frame rate {raw_ratio!r} in {video_path}") from exc
-    if not math.isfinite(fps) or not (1.0 <= fps <= 240.0):
+    if not (1.0 <= fps <= 240.0):
         raise MeasureError(
             f"frame rate out of valid range [1.0, 240.0] for {video_path}: {raw_ratio!r} ({fps})"
         )
@@ -508,6 +521,10 @@ def probe_container(
     if duration_s is None:
         raise MeasureError(f"missing ffprobe duration for {video_path}")
     duration_ms = int(round(duration_s * 1000.0))
+    if duration_ms <= 0:
+        raise MeasureError(
+            f"ffprobe returned non-positive duration for {video_path}: {duration_s!r} s"
+        )
 
     nb_frames = video_stream.get("nb_frames")
     if nb_frames is not None and str(nb_frames).isdigit():
@@ -663,9 +680,9 @@ def probe_audio_dynamics(
         channels=channels,
         duration_ms=total_duration_ms,
         integrated_lufs=(
-            round(integrated_lufs, 2) if math.isfinite(integrated_lufs) else integrated_lufs
+            _SILENCE_DB_FLOOR if integrated_lufs == -math.inf else round(integrated_lufs, 2)
         ),
-        true_peak_db=round(true_peak_db, 2) if math.isfinite(true_peak_db) else true_peak_db,
+        true_peak_db=_SILENCE_DB_FLOOR if true_peak_db == -math.inf else round(true_peak_db, 2),
         lra_lu=round(lra_lu, 2),
         silences=silences,
         total_silence_ms=total_silence_ms,

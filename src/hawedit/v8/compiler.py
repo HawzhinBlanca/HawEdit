@@ -1700,8 +1700,18 @@ def _build_spliced_director_proxy(
             str(out_mp4),
         ]
     elif silence_plan is not None and silence_plan.total_removed_ms > 0:
-        stf = silence_trim_filter(silence_plan.retained_intervals_ms, video_in="[0:v]")
-        dur_s = (clip_out_ms - clip_in_ms) / 1000.0
+        clip_dur_ms = clip_out_ms - clip_in_ms
+        stf = silence_trim_filter(
+            silence_plan.retained_intervals_ms,
+            video_in="[0:v]",
+            clip_duration_ms=clip_dur_ms,
+        )
+        if not stf:
+            raise V8CompileError(
+                f"silence plan removed {silence_plan.total_removed_ms} ms "
+                "but produced an empty trim filter"
+            )
+        dur_s = clip_dur_ms / 1000.0
         fc = f"{stf};[v_tightened]fps=1,scale=-2:360[v_out];[a_tightened]aresample=16000[a_out]"
         cmd = [
             str(ffmpeg),
