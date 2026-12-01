@@ -21,9 +21,10 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO, Any, Final
+from typing import IO, Any, Final, Protocol, cast
 from urllib.parse import quote, unquote, urlparse
 
 from hawedit.atomic_fs import sha256_file, write_text_atomic
@@ -137,8 +138,29 @@ _ARTIFACT_HTML_CSP: Final[str] = (
 )
 
 
+class _ParserErrorPolicy(Protocol):
+    exit_on_error: bool
+
+
 class JobQueueFullError(RuntimeError):
     """Raised atomically when submitting a job would exceed the active queue limit."""
+
+
+class JobTokenConflictError(RuntimeError):
+    """Raised when a client_token is reused with a different source or options."""
+
+
+def _finite_number(value: object, *, default: float = 0.0, ndigits: int | None = None) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return default
+    num = float(value)
+    if not math.isfinite(num):
+        return default
+    return round(num, ndigits) if ndigits is not None else num
+
+
+def _options_fingerprint(options: Mapping[str, Any]) -> str:
+    return json.dumps(options, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 def _validate_bounded_opt_text(value: object, name: str, *, max_len: int) -> str | None:
@@ -593,7 +615,12 @@ def _read_measured_summary(path: Path) -> tuple[float, str]:
     )
     sha256 = file_info.get("sha256", "") if isinstance(file_info, dict) else data.get("sha256", "")
     duration_s = (
-        round(float(duration_ms) / 1000.0, 2) if isinstance(duration_ms, int | float) else 0.0
+        round(float(duration_ms) / 1000.0, 2)
+        if not isinstance(duration_ms, bool)
+        and isinstance(duration_ms, int | float)
+        and math.isfinite(float(duration_ms))
+        and float(duration_ms) > 0.0
+        else 0.0
     )
     return duration_s, str(sha256) if isinstance(sha256, str) else ""
 
@@ -607,6 +634,8 @@ class JobManager:
         self._exec_lock = threading.Lock()
         self._save_locks_guard = threading.Lock()
         self._save_locks: dict[str, threading.Lock] = {}
+        self._persist_seq: dict[str, int] = {}
+        self._persisted_seq: dict[str, int] = {}
         self._jobs: dict[str, JobInfo] = {}
         self._live_jobs: dict[str, None] = {}
         self._desktop_jobs: set[str] = set()
@@ -643,23 +672,73 @@ class JobManager:
                 self._save_locks[job_id] = lock
             return lock
 
-    def _snapshot_job_locked(self, job: JobInfo) -> tuple[str, str]:
+    def _snapshot_job_locked(self, job: JobInfo) -> tuple[str, str, int]:
         """Serialize ``job`` while ``self._lock`` is held so disk writes happen lock-free."""
         stages = self._stages.get(job.job_id)
         if stages:
             job.stages = [dict(row) for row in stages]
-        return job.job_id, json.dumps(job.to_dict(), indent=2)
+        seq = self._persist_seq.get(job.job_id, 0) + 1
+        self._persist_seq[job.job_id] = seq
+        return job.job_id, json.dumps(job.to_dict(), indent=2, allow_nan=False), seq
 
-    def _persist_job_snapshot(self, job_id: str, payload: str) -> None:
+    def _persist_job_snapshot(self, job_id: str, payload: str, seq: int | None = None) -> None:
         with self._job_save_lock(job_id):
+            if seq is not None:
+                with self._save_locks_guard:
+                    if seq <= self._persisted_seq.get(job_id, 0):
+                        return
             job_folder = self._jobs_dir / job_id
             job_folder.mkdir(parents=True, exist_ok=True)
             target_file = job_folder / "job.json"
             write_text_atomic(target_file, payload)
+            if seq is not None:
+                with self._save_locks_guard:
+                    self._persisted_seq[job_id] = seq
 
     def _save_job(self, job: JobInfo) -> None:
-        job_id, payload = self._snapshot_job_locked(job)
-        self._persist_job_snapshot(job_id, payload)
+        job_id, payload, seq = self._snapshot_job_locked(job)
+        self._persist_job_snapshot(job_id, payload, seq)
+
+    def _remove_job_locked(self, job_id: str) -> None:
+        self._jobs.pop(job_id, None)
+        self._live_jobs.pop(job_id, None)
+        self._desktop_jobs.discard(job_id)
+        self._source_integrity.pop(job_id, None)
+        self._events.pop(job_id, None)
+        self._event_seq.pop(job_id, None)
+        self._stages.pop(job_id, None)
+        self._persist_seq.pop(job_id, None)
+        with self._save_locks_guard:
+            self._save_locks.pop(job_id, None)
+            self._persisted_seq.pop(job_id, None)
+        self._cond.notify_all()
+
+    def _fail_job_safely(self, job_id: str, error_msg: str) -> None:
+        """Transition job + SSE to failed and persist best-effort without leaking active slots."""
+        err_snap: tuple[str, str, int] | None = None
+        with self._lock:
+            if job_id in self._jobs:
+                job = self._jobs[job_id]
+                job.status = "failed"
+                job.error = error_msg
+                job.updated_at = time.time()
+                self._append_event_locked(
+                    job_id,
+                    "failed",
+                    {
+                        "job_id": job_id,
+                        "status": "failed",
+                        "error": job.error,
+                    },
+                )
+                try:
+                    err_snap = self._snapshot_job_locked(job)
+                except ValueError:
+                    err_snap = None
+                self._prune_completed_locked()
+        if err_snap is not None:
+            with suppress(OSError, StudioStorageError, ValueError):
+                self._persist_job_snapshot(*err_snap)
 
     def _prune_completed_locked(self) -> None:
         completed_ids = [
@@ -670,15 +749,7 @@ class JobManager:
         completed_ids.sort(key=lambda jid: self._jobs[jid].updated_at)
         evict_count = len(completed_ids) - _MAX_IN_MEMORY_COMPLETED_JOBS
         for stale_id in completed_ids[:evict_count]:
-            self._jobs.pop(stale_id, None)
-            self._live_jobs.pop(stale_id, None)
-            self._desktop_jobs.discard(stale_id)
-            self._source_integrity.pop(stale_id, None)
-            self._events.pop(stale_id, None)
-            self._event_seq.pop(stale_id, None)
-            self._stages.pop(stale_id, None)
-            with self._save_locks_guard:
-                self._save_locks.pop(stale_id, None)
+            self._remove_job_locked(stale_id)
 
     def _append_event_locked(self, job_id: str, event_name: str, data: dict[str, Any]) -> None:
         bucket = self._events.setdefault(job_id, [])
@@ -702,6 +773,16 @@ class JobManager:
             data["historical"] = False
             data["stages"] = list(self._stages.get(job_id, []))
             data["publication_verified"] = False
+            is_v8_job = isinstance(job.options, Mapping) and job.options.get("engine") == "v8"
+            data["v8_verified"] = bool(
+                job.status == "completed"
+                and is_v8_job
+                and job.clips
+                and all(
+                    isinstance(clip, Mapping) and clip.get("preview_verified") is True
+                    for clip in job.clips
+                )
+            )
             review_url = next(
                 (
                     clip.get("review_sheet_url")
@@ -825,10 +906,19 @@ class JobManager:
         source_sha256: str | None = None,
         source_hash_verified: bool = False,
     ) -> dict[str, Any]:
+        normalized_options = dict(options) if options is not None else {}
+        options_fp = _options_fingerprint(normalized_options)
         with self._lock:
             if client_token:
                 for existing in self._jobs.values():
                     if existing.client_token == client_token:
+                        if (
+                            existing.source != source
+                            or _options_fingerprint(existing.options) != options_fp
+                        ):
+                            raise JobTokenConflictError(
+                                "client_token is already bound to a different source or options"
+                            )
                         return existing.to_dict()
             if max_active is not None:
                 active = sum(1 for j in self._jobs.values() if j.status in {"queued", "running"})
@@ -877,7 +967,7 @@ class JobManager:
                 headline=f"«شۆرت لە {source_p.name}»",
                 clips=clips,
                 client_token=client_token,
-                options=options or {},
+                options=normalized_options,
             )
             self._jobs[job_id] = job
             self._live_jobs[job_id] = None
@@ -898,9 +988,18 @@ class JobManager:
             )
             snap = self._snapshot_job_locked(job)
             result = job.to_dict()
-        self._persist_job_snapshot(*snap)
+        try:
+            self._persist_job_snapshot(*snap)
+        except BaseException:
+            with self._lock:
+                self._remove_job_locked(job_id)
+            raise
         if start_worker:
-            self._start_worker(job_id)
+            try:
+                self._start_worker(job_id)
+            except BaseException as exc:
+                self._fail_job_safely(job_id, f"Failed to start worker thread: {exc}")
+                raise
         return result
 
     def _run_job_stages(self, job_id: str) -> None:
@@ -908,56 +1007,43 @@ class JobManager:
             self._run_job_stages_unlocked(job_id)
 
     def _run_job_stages_unlocked(self, job_id: str) -> None:
-        with self._lock:
-            if job_id not in self._jobs:
-                return
-            source_file = Path(self._jobs[job_id].source)
+        try:
+            with self._lock:
+                if job_id not in self._jobs:
+                    return
+                source_file = Path(self._jobs[job_id].source)
 
-        probe_error: str | None = None
-        source_duration_s = 0.0
-        if not source_file.is_file() or source_file.stat().st_size == 0:
-            probe_error = f"Source media file is missing or empty: {source_file}"
-        else:
+            probe_error: str | None = None
+            source_duration_s = 0.0
             try:
-                import cv2
+                if not source_file.is_file() or source_file.stat().st_size == 0:
+                    probe_error = f"Source media file is missing or empty: {source_file}"
+                else:
+                    from hawedit.ingest import probe_duration_ms
 
-                cap = cv2.VideoCapture(str(source_file))
-                try:
-                    if not cap.isOpened():
-                        probe_error = f"Cannot open video stream in {source_file.name}"
+                    probed_ms = probe_duration_ms(source_file)
+                    if (
+                        isinstance(probed_ms, bool)
+                        or not isinstance(probed_ms, int | float)
+                        or not math.isfinite(float(probed_ms))
+                        or probed_ms <= 0
+                    ):
+                        probe_error = (
+                            f"Video file has non-positive probed duration: {source_file.name}"
+                        )
                     else:
-                        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-                        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-                        if frame_count == 0:
-                            probe_error = f"Video file contains no frames: {source_file.name}"
-                        else:
-                            source_duration_s = round(frame_count / fps, 2)
-                finally:
-                    cap.release()
+                        source_duration_s = round(float(probed_ms) / 1000.0, 2)
             except Exception as exc:
                 probe_error = f"Failed to probe video stream: {exc}"
 
-        failed_snap: tuple[str, str] | None = None
-        running_snap: tuple[str, str] | None = None
-        with self._lock:
-            if job_id not in self._jobs:
-                return
             if probe_error is not None:
-                self._jobs[job_id].status = "failed"
-                self._jobs[job_id].error = probe_error
-                self._jobs[job_id].updated_at = time.time()
-                self._append_event_locked(
-                    job_id,
-                    "failed",
-                    {
-                        "job_id": job_id,
-                        "status": "failed",
-                        "error": self._jobs[job_id].error,
-                    },
-                )
-                failed_snap = self._snapshot_job_locked(self._jobs[job_id])
-                self._prune_completed_locked()
-            else:
+                self._fail_job_safely(job_id, probe_error)
+                return
+
+            running_snap: tuple[str, str, int] | None = None
+            with self._lock:
+                if job_id not in self._jobs:
+                    return
                 self._jobs[job_id].status = "running"
                 self._jobs[job_id].updated_at = time.time()
                 for clip in self._jobs[job_id].clips:
@@ -974,87 +1060,83 @@ class JobManager:
                     },
                 )
                 running_snap = self._snapshot_job_locked(self._jobs[job_id])
-        if failed_snap is not None:
-            self._persist_job_snapshot(*failed_snap)
-            return
-        if running_snap is not None:
-            self._persist_job_snapshot(*running_snap)
+            if running_snap is not None:
+                self._persist_job_snapshot(*running_snap)
 
-        job_work_dir = self._jobs_dir / job_id
-        job_work_dir.mkdir(parents=True, exist_ok=True)
+            job_work_dir = self._jobs_dir / job_id
+            job_work_dir.mkdir(parents=True, exist_ok=True)
 
-        stage_pct = {
-            "ingest": 15,
-            "stage0_ingest": 15,
-            "transcript": 30,
-            "stage1_transcript": 30,
-            "sentences": 35,
-            "index": 45,
-            "stage2_index": 45,
-            "discovery": 60,
-            "stage3_discovery": 60,
-            "editorial": 75,
-            "stage4_editorial": 75,
-            "boundary": 90,
-            "stage5_boundary": 90,
-            "render": 95,
-            "stage6_render": 95,
-            "delivery": 100,
-        }
+            stage_pct = {
+                "ingest": 15,
+                "stage0_ingest": 15,
+                "transcript": 30,
+                "stage1_transcript": 30,
+                "sentences": 35,
+                "index": 45,
+                "stage2_index": 45,
+                "discovery": 60,
+                "stage3_discovery": 60,
+                "editorial": 75,
+                "stage4_editorial": 75,
+                "boundary": 90,
+                "stage5_boundary": 90,
+                "render": 95,
+                "stage6_render": 95,
+                "delivery": 100,
+            }
 
-        stage_names = [
-            "stage0_ingest",
-            "stage1_transcript",
-            "stage2_index",
-            "stage3_discovery",
-            "stage4_editorial",
-            "stage5_boundary",
-            "stage6_render",
-        ]
+            stage_names = [
+                "stage0_ingest",
+                "stage1_transcript",
+                "stage2_index",
+                "stage3_discovery",
+                "stage4_editorial",
+                "stage5_boundary",
+                "stage6_render",
+            ]
 
-        def on_event(event: Any) -> None:
-            snap: tuple[str, str] | None = None
-            with self._lock:
-                if job_id not in self._jobs:
-                    return
-                stage = getattr(event, "stage", None)
-                state_raw = getattr(event, "state", None)
-                state_val = str(getattr(state_raw, "value", state_raw) or "")
-                if stage:
-                    self._jobs[job_id].stage = stage
-                    if stage in stage_pct:
-                        self._jobs[job_id].progress_percent = stage_pct[stage]
-                    for i, sname in enumerate(stage_names):
-                        if stage in sname or sname in stage:
-                            self._jobs[job_id].stage_index = i
-                            break
-                    rows = self._stages.setdefault(job_id, [])
-                    updated_row = {"stage": stage, "state": state_val or "started"}
-                    existing_idx = next(
-                        (idx for idx, row in enumerate(rows) if row["stage"] == stage),
-                        None,
-                    )
-                    if existing_idx is not None:
-                        rows[existing_idx] = updated_row
-                    else:
-                        rows.append(updated_row)
-                    self._jobs[job_id].updated_at = time.time()
-                    self._append_event_locked(
-                        job_id,
-                        "stage",
-                        {
-                            "job_id": job_id,
-                            "stage": stage,
-                            "state": updated_row["state"],
-                            "progress_percent": self._jobs[job_id].progress_percent,
-                            "reason": getattr(event, "reason", None),
-                        },
-                    )
-                    snap = self._snapshot_job_locked(self._jobs[job_id])
-            if snap is not None:
-                self._persist_job_snapshot(*snap)
+            def on_event(event: Any) -> None:
+                snap: tuple[str, str, int] | None = None
+                with self._lock:
+                    if job_id not in self._jobs:
+                        return
+                    stage = getattr(event, "stage", None)
+                    state_raw = getattr(event, "state", None)
+                    state_val = str(getattr(state_raw, "value", state_raw) or "")
+                    if stage:
+                        self._jobs[job_id].stage = stage
+                        if stage in stage_pct:
+                            self._jobs[job_id].progress_percent = stage_pct[stage]
+                        for i, sname in enumerate(stage_names):
+                            if stage in sname or sname in stage:
+                                self._jobs[job_id].stage_index = i
+                                break
+                        rows = self._stages.setdefault(job_id, [])
+                        updated_row = {"stage": stage, "state": state_val or "started"}
+                        existing_idx = next(
+                            (idx for idx, row in enumerate(rows) if row["stage"] == stage),
+                            None,
+                        )
+                        if existing_idx is not None:
+                            rows[existing_idx] = updated_row
+                        else:
+                            rows.append(updated_row)
+                        self._jobs[job_id].updated_at = time.time()
+                        self._append_event_locked(
+                            job_id,
+                            "stage",
+                            {
+                                "job_id": job_id,
+                                "stage": stage,
+                                "state": updated_row["state"],
+                                "progress_percent": self._jobs[job_id].progress_percent,
+                                "reason": getattr(event, "reason", None),
+                            },
+                        )
+                        snap = self._snapshot_job_locked(self._jobs[job_id])
+                if snap is not None:
+                    self._persist_job_snapshot(*snap)
 
-        try:
             from hawedit.captions import CaptionStyle
             from hawedit.pipeline import Delivery, _build_and_run, build_parser, run_pipeline
             from hawedit.render import RenderResult
@@ -1078,7 +1160,9 @@ class JobManager:
                     "--reels",
                     *_option_argv(effective_opts),
                 ]
-                parsed_args = build_parser().parse_args(argv)
+                parser = build_parser()
+                cast(_ParserErrorPolicy, parser).exit_on_error = False
+                parsed_args = parser.parse_args(argv)
                 if getattr(parsed_args, "validate_asr", None) is None:
                     parsed_args.validate_asr = False
                 run = _build_and_run(parsed_args, on_event=on_event)
@@ -1118,7 +1202,7 @@ class JobManager:
 
             write_text_atomic(
                 job_work_dir / "report.json",
-                json.dumps(run.to_dict(), ensure_ascii=False, indent=2),
+                json.dumps(run.to_dict(), ensure_ascii=False, indent=2, allow_nan=False),
             )
 
             clips_data: list[dict[str, Any]] = []
@@ -1129,13 +1213,14 @@ class JobManager:
                         cid = clip_sum.clip_id
                         meas_path = job_work_dir / clip_sum.delivery_dir / f"{cid}.measured.json"
                         meas_dur, sha256 = _read_measured_summary(meas_path)
-                        dur = meas_dur or round(clip_sum.duration_ms / 1000.0, 2)
-                        h = clip_sum.title_ckb or f"«شۆرتی ژمارە {idx}»"
-                        score = (
-                            round(clip_sum.hook_score * 100.0, 1)
-                            if clip_sum.hook_score > 0
-                            else None
+                        fallback_dur = max(
+                            0.0,
+                            _finite_number(clip_sum.duration_ms / 1000.0, ndigits=2),
                         )
+                        dur = meas_dur or fallback_dur
+                        h = clip_sum.title_ckb or f"«شۆرتی ژمارە {idx}»"
+                        hook_score = _finite_number(clip_sum.hook_score, default=0.0)
+                        score = round(hook_score * 100.0, 1) if hook_score > 0 else None
                         clips_data.append(
                             {
                                 "clip_id": cid,
@@ -1165,22 +1250,27 @@ class JobManager:
                         from hawedit.ingest import probe_duration_ms
 
                         probed_ms = probe_duration_ms(Path(render_res.path))
-                        if probed_ms <= 0:
+                        if (
+                            isinstance(probed_ms, bool)
+                            or not isinstance(probed_ms, int | float)
+                            or not math.isfinite(float(probed_ms))
+                            or probed_ms <= 0
+                        ):
                             raise RuntimeError(
                                 f"Rendered clip has non-positive probed duration: {render_res.path}"
                             )
-                        duration_s = round(probed_ms / 1000.0, 2)
+                        duration_s = round(float(probed_ms) / 1000.0, 2)
                     clip_id = run.clip.clip_id if run.clip else f"{source_file.stem}-clip-01"
                     headline = (
                         run.clip.output.title_ckb
                         if run.clip and run.clip.output and run.clip.output.title_ckb
                         else f"«شۆرت لە {source_file.name}»"
                     )
-                    virality_score = (
-                        float(run.clip.editorial.hook_score * 100.0)
-                        if run.clip and run.clip.editorial and run.clip.editorial.hook_score
-                        else None
+                    raw_hook = (
+                        run.clip.editorial.hook_score if run.clip and run.clip.editorial else None
                     )
+                    finite_hook = _finite_number(raw_hook, default=0.0)
+                    virality_score = float(finite_hook * 100.0) if finite_hook > 0 else None
                     clips_data.append(
                         {
                             "clip_id": clip_id,
@@ -1196,7 +1286,7 @@ class JobManager:
                         }
                     )
 
-            done_snap: tuple[str, str] | None = None
+            done_snap: tuple[str, str, int] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -1236,26 +1326,8 @@ class JobManager:
                 self._prune_completed_locked()
             if done_snap is not None:
                 self._persist_job_snapshot(*done_snap)
-        except Exception as exc:
-            err_snap: tuple[str, str] | None = None
-            with self._lock:
-                if job_id in self._jobs:
-                    self._jobs[job_id].status = "failed"
-                    self._jobs[job_id].error = f"Pipeline execution error: {exc}"
-                    self._jobs[job_id].updated_at = time.time()
-                    self._append_event_locked(
-                        job_id,
-                        "failed",
-                        {
-                            "job_id": job_id,
-                            "status": "failed",
-                            "error": self._jobs[job_id].error,
-                        },
-                    )
-                    err_snap = self._snapshot_job_locked(self._jobs[job_id])
-                    self._prune_completed_locked()
-            if err_snap is not None:
-                self._persist_job_snapshot(*err_snap)
+        except (Exception, SystemExit) as exc:
+            self._fail_job_safely(job_id, f"Pipeline execution error: {exc}")
 
     def _v8_asr_cache_dir(self) -> Path:
         return self._jobs_dir.parent / "v8-asr-cache"
@@ -1329,7 +1401,10 @@ class JobManager:
                 pass
         cache_dir = self._v8_asr_cache_dir()
         cache_dir.mkdir(parents=True, exist_ok=True)
-        write_text_atomic(cache_dir / f"{source_sha256}.json", json.dumps(payload, indent=2) + "\n")
+        write_text_atomic(
+            cache_dir / f"{source_sha256}.json",
+            json.dumps(payload, indent=2, allow_nan=False) + "\n",
+        )
         self.prune_asr_cache()
 
     def prune_asr_cache(self, *, max_entries: int = _MAX_ASR_CACHE_ENTRIES) -> int:
@@ -1373,7 +1448,7 @@ class JobManager:
         """Execute a V8 Lean Director multi-reel episode compile job (D-392)."""
 
         def _record_stage(stage: str, state: str, progress: int, stage_index: int) -> None:
-            snap: tuple[str, str] | None = None
+            snap: tuple[str, str, int] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -1514,20 +1589,21 @@ class JobManager:
                     or getattr(pack, "hook_title_ckb", "")
                     or f"«شۆرتی ژمارە {idx}»"
                 )
-                duration_s = round(
-                    float(
-                        getattr(
-                            item,
-                            "duration_s",
-                            float(getattr(pack, "duration_ms", 0)) / 1000.0,
-                        )
-                    ),
-                    2,
-                )
-                face_share = round(
-                    float(getattr(item, "face_share", getattr(pack, "face_share", 0.0))),
-                    4,
-                )
+                raw_duration_s: object
+                if hasattr(item, "duration_s"):
+                    raw_duration_s = item.duration_s
+                else:
+                    raw_pack_ms = getattr(pack, "duration_ms", 0)
+                    raw_duration_s = (
+                        float(raw_pack_ms) / 1000.0
+                        if not isinstance(raw_pack_ms, bool)
+                        and isinstance(raw_pack_ms, int | float)
+                        and math.isfinite(float(raw_pack_ms))
+                        else 0.0
+                    )
+                duration_s = max(0.0, _finite_number(raw_duration_s, default=0.0, ndigits=2))
+                raw_face_share = getattr(item, "face_share", getattr(pack, "face_share", 0.0))
+                face_share = _finite_number(raw_face_share, default=0.0, ndigits=4)
                 grill_passed_raw = getattr(
                     item, "grill_passed", getattr(pack, "grill_passed", None)
                 )
@@ -1628,17 +1704,20 @@ class JobManager:
                     "clip_meta": v8_clip_meta,
                     "review_sheet": "/".join(review_rel) if review_rel is not None else None,
                     "all_grills_passed": bool(getattr(ep_result, "all_grills_passed", False)),
-                    "total_wall_s": float(getattr(ep_result, "total_wall_s", 0.0)),
+                    "total_wall_s": max(
+                        0.0,
+                        _finite_number(getattr(ep_result, "total_wall_s", 0.0), default=0.0),
+                    ),
                 },
             }
             write_text_atomic(
                 job_work_dir / "report.json",
-                json.dumps(report_doc, ensure_ascii=False, indent=2),
+                json.dumps(report_doc, ensure_ascii=False, indent=2, allow_nan=False),
             )
 
             _record_stage("v8_episode_compile", "completed", 95, 6)
 
-            v8_done_snap: tuple[str, str] | None = None
+            v8_done_snap: tuple[str, str, int] | None = None
             with self._lock:
                 if job_id not in self._jobs:
                     return
@@ -1670,26 +1749,8 @@ class JobManager:
                 self._prune_completed_locked()
             if v8_done_snap is not None:
                 self._persist_job_snapshot(*v8_done_snap)
-        except Exception as exc:
-            v8_err_snap: tuple[str, str] | None = None
-            with self._lock:
-                if job_id in self._jobs:
-                    self._jobs[job_id].status = "failed"
-                    self._jobs[job_id].error = f"V8 episode execution error: {exc}"
-                    self._jobs[job_id].updated_at = time.time()
-                    self._append_event_locked(
-                        job_id,
-                        "failed",
-                        {
-                            "job_id": job_id,
-                            "status": "failed",
-                            "error": self._jobs[job_id].error,
-                        },
-                    )
-                    v8_err_snap = self._snapshot_job_locked(self._jobs[job_id])
-                    self._prune_completed_locked()
-            if v8_err_snap is not None:
-                self._persist_job_snapshot(*v8_err_snap)
+        except (Exception, SystemExit) as exc:
+            self._fail_job_safely(job_id, f"V8 episode execution error: {exc}")
 
     def run_job_sync(self, job_id: str) -> None:
         """Run job stages synchronously for testing or direct CLI invocation."""
@@ -1712,13 +1773,16 @@ def _upload_store() -> UploadStore:
 class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
     """Custom HTTP handler serving the dashboard and pipeline media."""
 
+    _headers_sent: bool = False
+
     def setup(self) -> None:
         super().setup()
+        self._headers_sent = False
         if isinstance(self.connection, socket.socket):
             self.connection.settimeout(60)
 
     def _json_reply(self, status: int, payload: Any) -> None:
-        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -1899,6 +1963,9 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     except JobQueueFullError as exc:
                         self._json_reply(409, {"code": "studio_busy", "error": str(exc)})
                         return
+                    except JobTokenConflictError as exc:
+                        self._json_reply(409, {"code": "client_token_conflict", "error": str(exc)})
+                        return
                     self._json_reply(
                         202,
                         {
@@ -1941,6 +2008,9 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     )
                 except JobQueueFullError as exc:
                     self._json_reply(409, {"code": "studio_busy", "error": str(exc)})
+                    return
+                except JobTokenConflictError as exc:
+                    self._json_reply(409, {"code": "client_token_conflict", "error": str(exc)})
                     return
                 self._json_reply(
                     202,
@@ -2056,6 +2126,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         try:
             selected = byte_range(range_header, size)
         except UnsatisfiableRange:
+            self._headers_sent = True
             self.send_response(416)
             self.send_header("Content-Range", f"bytes */{size}")
             self.send_header("Content-Length", "0")
@@ -2068,6 +2139,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             return
         start, end = selected if selected is not None else (0, size - 1)
+        self._headers_sent = True
         self.send_response(206 if selected is not None else 200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(end - start + 1))
@@ -2103,7 +2175,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         as_preview: bool = False,
         download_name: str | None = None,
     ) -> None:
-        target = _resolve_safe_job_file(JOB_MANAGER._jobs_dir, job_id, rel_parts)
+        self._headers_sent = False
         flags = (
             os.O_RDONLY
             | getattr(os, "O_BINARY", 0)
@@ -2111,6 +2183,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             | getattr(os, "O_NONBLOCK", 0)
         )
         try:
+            target = _resolve_safe_job_file(JOB_MANAGER._jobs_dir, job_id, rel_parts)
             before = target.lstat()
             with os.fdopen(os.open(target, flags), "rb") as stream:
                 opened = os.fstat(stream.fileno())
@@ -2147,14 +2220,26 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     as_preview=as_preview,
                     download_name=download_name,
                 )
-        except (ConnectionResetError, BrokenPipeError, TimeoutError):
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
             return
         except ArtifactError as exc:
-            self._json_reply(exc.status, {"error": str(exc), "code": "preview_evidence_refused"})
+            if not self._headers_sent:
+                self._json_reply(
+                    exc.status, {"error": str(exc), "code": "preview_evidence_refused"}
+                )
+            else:
+                self.close_connection = True
         except FileNotFoundError:
-            self._json_reply(404, {"error": "Requested video artifact was not found"})
+            if not self._headers_sent:
+                self._json_reply(404, {"error": "Requested video artifact was not found"})
+            else:
+                self.close_connection = True
         except OSError:
-            self._json_reply(503, {"error": "Video artifact storage is unavailable"})
+            if not self._headers_sent:
+                self._json_reply(503, {"error": "Video artifact storage is unavailable"})
+            else:
+                self.close_connection = True
 
     def _serve_v8_bytes(
         self,
@@ -2175,7 +2260,10 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(data)
+            try:
+                self.wfile.write(data)
+            except (ConnectionError, TimeoutError):
+                self.close_connection = True
 
     def _serve_v8_review_sheet(self, raw_job_id: str) -> None:
         try:
@@ -2313,6 +2401,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         if self._v8_report_data(job_id) is not None:
             self._serve_v8_clip_artifact(job_id, clip_id, "mp4", as_preview=True)
             return
+        self._headers_sent = False
         try:
             with open_preview(JOB_MANAGER._jobs_dir, job_id, clip_id) as preview:
                 self._stream_opened_range(
@@ -2322,10 +2411,21 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     content_type="video/mp4",
                     as_preview=True,
                 )
-        except (ConnectionResetError, BrokenPipeError, TimeoutError):
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
             return
         except ArtifactError as exc:
-            self._json_reply(exc.status, {"error": str(exc), "code": "preview_evidence_refused"})
+            if not self._headers_sent:
+                self._json_reply(
+                    exc.status, {"error": str(exc), "code": "preview_evidence_refused"}
+                )
+            else:
+                self.close_connection = True
+        except OSError:
+            if not self._headers_sent:
+                self._json_reply(503, {"error": "Preview storage is unavailable"})
+            else:
+                self.close_connection = True
 
     def do_GET(self) -> None:
         if not self._local_write():
@@ -2561,20 +2661,25 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 if not is_live and hist is not None:
                     frame = (
                         f"id: 1\nevent: {hist['status']}\n"
-                        f"data: {json.dumps(hist, ensure_ascii=False)}\n\n"
+                        f"data: {json.dumps(hist, ensure_ascii=False, allow_nan=False)}\n\n"
                     ).encode()
                     self.wfile.write(frame)
                     self.wfile.flush()
                     return
 
-                cursor = 0
+                raw_last_id = (self.headers.get("Last-Event-ID") or "").strip()
+                cursor = (
+                    int(raw_last_id)
+                    if raw_last_id.isascii() and raw_last_id.isdecimal() and len(raw_last_id) <= 18
+                    else 0
+                )
                 last_write = time.monotonic()
                 while True:
                     events, terminal = JOB_MANAGER.read_events_since(job_id, cursor, timeout=1.0)
                     for item in events:
+                        event_json = json.dumps(item["data"], ensure_ascii=False, allow_nan=False)
                         frame = (
-                            f"id: {item['seq']}\nevent: {item['event']}\n"
-                            f"data: {json.dumps(item['data'], ensure_ascii=False)}\n\n"
+                            f"id: {item['seq']}\nevent: {item['event']}\ndata: {event_json}\n\n"
                         ).encode()
                         self.wfile.write(frame)
                         self.wfile.flush()
@@ -2586,7 +2691,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
                         last_write = time.monotonic()
-            except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            except (ConnectionError, TimeoutError, OSError):
                 return
         finally:
             _SSE_STREAM_SLOTS.release()
@@ -2594,7 +2699,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
 class ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, int(exclusive), 1)
+        super().server_bind()
 
 
 def run_web_server(

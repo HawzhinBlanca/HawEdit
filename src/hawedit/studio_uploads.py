@@ -15,6 +15,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -93,6 +94,8 @@ def _probe(media: Path) -> dict[str, int]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=60,
         )
@@ -126,6 +129,8 @@ def _probe(media: Path) -> dict[str, int]:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=60,
         )
@@ -320,8 +325,26 @@ class UploadStore:
                     pass
         return total
 
+    def _remove_orphan_staging(self, stem: str) -> None:
+        incoming_dir = self._containers["incoming"]
+        incoming_path = incoming_dir.path / stem
+        try:
+            info = incoming_path.lstat()
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(info.st_mode):
+            orphan = incoming_dir.child(stem, create=False)
+            for child in list(orphan.path.iterdir()):
+                child_identity = orphan.member_identity(child.name)
+                orphan.remove_owned(child.name, child_identity)
+            orphan.verify()
+            orphan.path.rmdir()
+        else:
+            file_identity = incoming_dir.member_identity(stem)
+            incoming_dir.remove_owned(stem, file_identity)
+
     def prune_expired_tickets(self, *, max_age_s: float = 7 * 24 * 3600) -> int:
-        """Delete expired non-ready reservation/failed tickets older than ``max_age_s``."""
+        """Delete expired non-ready tickets older than ``max_age_s`` and orphan staging data."""
         if max_age_s < 0 or not math.isfinite(max_age_s):
             raise ValueError("max_age_s must be finite and nonnegative")
         removed = 0
@@ -339,8 +362,9 @@ class UploadStore:
                     continue
                 state = record.get("state")
                 expires_at = float(record.get("expires_at", 0))
-                if state in {"reserved", "failed"} and now - expires_at >= max_age_s:
+                if state in {"reserved", "failed", "receiving"} and now - expires_at >= max_age_s:
                     try:
+                        self._remove_orphan_staging(stem)
                         identity = tickets_dir.member_identity(path.name)
                         tickets_dir.remove_owned(path.name, identity)
                         self._terminal_ticket_cache.pop(stem, None)
@@ -451,11 +475,8 @@ class UploadStore:
                 self._write(record)
             return self.describe(upload_id)
         except BaseException:
-            if not published:
-                with self._lock:
-                    record["state"] = "failed"
-                    self._write(record)
-            # A moved/published/lost namespace is not permission to clean a replacement.
+            # Reclaim staging bytes first so ENOSPC cannot strand multi-GB files or block
+            # marking the ticket failed; never clean a moved/published/lost namespace.
             if stage is not None and not published:
                 try:
                     self._verify()
@@ -464,6 +485,13 @@ class UploadStore:
                         stage.remove_owned(name, identity)
                     stage.verify()
                     stage.path.rmdir()
+                except (OSError, StudioStorageError):
+                    pass
+            if not published:
+                try:
+                    with self._lock:
+                        record["state"] = "failed"
+                        self._write(record)
                 except (OSError, StudioStorageError):
                     pass
             raise

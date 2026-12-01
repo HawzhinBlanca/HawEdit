@@ -1253,6 +1253,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           throw new Error('ناسنامەی سەرچاوە پشتڕاست نەکراوەتەوە.');
         if (!save('source', source))
           throw new Error('ناسنامەی سەرچاوە پاشەکەوت نەکرا.');
+        state.ticket = null;
+        save('upload', null);
         if (state.source?.source_id !== source.source_id) {
           $('sourceQuotes').hidden = true;
           $('optSpeakerName').value = '';
@@ -1737,6 +1739,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         source.addEventListener('stage', onStage);
         source.addEventListener('completed', onTerminal);
         source.addEventListener('failed', onTerminal);
+        source.addEventListener('interrupted', onTerminal);
+        source.addEventListener('cancelled', onTerminal);
+        source.addEventListener('unverified-historical', onTerminal);
+        source.onerror = () => {
+          if (source.readyState === EventSource.CLOSED) {
+            source.close();
+            if (state.eventSource === source) state.eventSource = null;
+          }
+        };
       }
       function clearJob() {
         closeJobEvents();
@@ -1856,7 +1867,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('jobIdentity').textContent =
             jobId + ' · ' + recordedDate(job.created_at);
           let label = statusLabels[job.status] || unknown;
-          if (job.historical && job.status === 'completed' && job.publication_verified !== true)
+          if (job.status === 'completed' && job.publication_verified !== true)
             label = job.v8_verified === true
               ? 'تەواوبوو — پێشبینینی پشتڕاستکراو'
               : statusLabels['unverified-historical'];
@@ -2461,7 +2472,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         if (state.busy || state.requestUncertain) return;
         $('optEngine').value = 'v8';
         state.stylePreset = 'viral_gold';
-        $('optSubEngine').value = state.hyperframesReady ? 'hyperframes' : 'skia';
+        const warnings = [];
+        if (state.hyperframesReady) {
+          $('optSubEngine').value = 'hyperframes';
+        } else {
+          $('optSubEngine').value = 'skia';
+          warnings.push('HyperFrames ئامادە نییە (Skia هەڵبژێردرا)');
+        }
         $('optMusicMood').value = 'curious';
         $('optCondense').checked = true;
         $('optColdOpen').checked = true;
@@ -2475,13 +2492,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               $('optLocalModality').value = 'text';
             }
           }
+        } else {
+          warnings.push('Local Omni ئامادە نییە');
         }
         syncEngineVisibility();
         renderPresets();
         save('options', options());
+        const hintEl = $('proPresetHint');
+        hintEl.className = warnings.length ? 'warning' : 'muted';
         message(
           'proPresetHint',
-          'شێوازی پڕۆ V13 چالاک کرا؛ پلانی فرە-بڕگە، HyperFrames و مۆسیقای پۆدکاست ئامادەن.',
+          warnings.length
+            ? 'شێوازی پڕۆ بەشێکی چالاک کرا؛ ئاگاداری: ' + warnings.join(' · ') + '.'
+            : 'شێوازی پڕۆ V13 چالاک کرا؛ پلانی فرە-بڕگە، HyperFrames، ' +
+              'Local Omni و مۆسیقای پۆدکاست ئامادەن.',
         );
         controls();
       });

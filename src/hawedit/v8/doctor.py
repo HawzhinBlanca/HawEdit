@@ -136,6 +136,25 @@ class DoctorReport:
                 return extra
         return None
 
+    def displayed_checks(self) -> tuple[DoctorCheck, ...]:
+        """Return every check rendered in the CLI checklist, without duplicates."""
+        seen = {c.name for c in self.checks}
+        extras = tuple(
+            extra
+            for extra in (self.vram_headroom, self.wsl_asr_receipt)
+            if extra is not None and extra.name not in seen
+        )
+        return self.checks + extras
+
+    def summary_counts(self) -> dict[str, int]:
+        """Return ok/warn/fail totals across every check rendered in the CLI checklist."""
+        displayed = self.displayed_checks()
+        return {
+            "ok": sum(1 for c in displayed if c.status == "ok"),
+            "warn": sum(1 for c in displayed if c.status == "warn"),
+            "fail": sum(1 for c in displayed if c.status == "fail"),
+        }
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize the full doctor report to structured JSON."""
         checks_list = [c.to_dict() for c in self.checks]
@@ -143,11 +162,14 @@ class DoctorReport:
             "ready_for_production": self.ready_for_production,
             "elapsed_ms": round(self.elapsed_ms, 1),
             "gpu_note": self.gpu_note,
+            # Core 7-check counts match `checks` for V9 JSON contract compatibility.
             "counts": {
                 "ok": sum(1 for c in self.checks if c.status == "ok"),
                 "warn": sum(1 for c in self.checks if c.status == "warn"),
                 "fail": sum(1 for c in self.checks if c.status == "fail"),
             },
+            # Totals including vram_headroom and wsl_asr_receipt shown in the checklist.
+            "summary_counts": self.summary_counts(),
             "checks": checks_list,
             "checks_by_name": {c.name: c.to_dict() for c in self.checks},
             "hyperframes": self.hyperframes.to_dict() if self.hyperframes is not None else None,
@@ -224,6 +246,8 @@ def _query_nvidia_smi(
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_s,
         )
@@ -271,6 +295,8 @@ def _run_ffmpeg_buildconf(
             [str(binary), "-hide_banner", "-buildconf"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_s,
         )
@@ -1140,17 +1166,12 @@ def format_doctor_report(report: DoctorReport) -> str:
         f"GPU/Encoder: {report.gpu_note}",
         "-" * 76,
     ]
-    for check in report.checks:
+    for check in report.displayed_checks():
         lines.append(
             f"{tags[check.status]} {check.name:<20} {check.summary} ({check.elapsed_ms:.0f} ms)"
         )
-    for extra in (report.vram_headroom, report.wsl_asr_receipt):
-        if extra is not None:
-            lines.append(
-                f"{tags[extra.status]} {extra.name:<20} {extra.summary} ({extra.elapsed_ms:.0f} ms)"
-            )
     lines.append("-" * 76)
-    counts = report.to_dict()["counts"]
+    counts = report.summary_counts()
     lines.append(
         f"Summary: {counts['ok']} ok, {counts['warn']} warn, {counts['fail']} fail | "
         f"ready_for_production={report.ready_for_production}"

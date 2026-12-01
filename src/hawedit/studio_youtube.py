@@ -32,11 +32,14 @@ class YouTubeImports:
                 return {"state": "importing", "video_id": video_id}
             if receipt.is_file():
                 try:
-                    source_id = json.loads(receipt.read_text(encoding="utf-8"))["source_id"]
+                    payload = json.loads(receipt.read_text(encoding="utf-8"))
+                    if not isinstance(payload, dict):
+                        raise ValueError("Invalid receipt payload")
+                    source_id = payload["source_id"]
                     if not isinstance(source_id, str):
                         raise ValueError("Invalid receipt source_id")
                     return {"state": "ready", "source": store.describe(source_id)}
-                except (OSError, KeyError, ValueError, UploadError):
+                except (OSError, KeyError, TypeError, ValueError, UploadError):
                     receipt.unlink(missing_ok=True)
             if not start:
                 if key in self.failures:

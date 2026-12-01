@@ -137,11 +137,24 @@ def _diagnostic(job_id: str | None, code: str, message: str) -> dict[str, Any]:
     return {"job_id": job_id, "code": code, "message": message}
 
 
+def _finite_float(value: object) -> float | None:
+    if type(value) not in {int, float}:
+        return None
+    try:
+        number = float(cast(int | float, value))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _candidates(
-    root: Path, job_id: str
+    root: Path, job_id: str, *, include_clips: bool = True
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, bool]:
     try:
         report = read_studio_record(root, job_id, "report").document
+        is_v8_report = report.get("engine") == "v8"
+        if not include_clips and not is_v8_report:
+            return [], [], None, False
         manifest = report.get("episode_manifest")
         if not isinstance(manifest, dict):
             raise HistoryError("A scoped private candidate manifest is required")
@@ -149,21 +162,24 @@ def _candidates(
         if not isinstance(rows, list) or len(rows) > 1000:
             raise HistoryError("Private candidate manifest entries are invalid")
         encoded_job_id = quote(job_id, safe="")
-        is_v8_report = report.get("engine") == "v8"
         v8_ep = report.get("v8_episode") if is_v8_report else None
         v8_clips_map = v8_ep.get("clips") if isinstance(v8_ep, dict) else None
         v8_meta_map = v8_ep.get("clip_meta") if isinstance(v8_ep, dict) else None
         review_sheet_url: str | None = None
         if isinstance(v8_ep, dict) and isinstance(v8_ep.get("review_sheet"), str):
             raw_review = _text(v8_ep["review_sheet"], limit=512)
-            review_parts = [p for p in raw_review.split("/") if p]
-            if review_parts and all(p not in {".", ".."} for p in review_parts):
-                review_sheet_url = (
-                    f"/api/jobs/{encoded_job_id}/artifacts/"
-                    f"{'/'.join(quote(p, safe='') for p in review_parts)}"
-                )
+            if include_clips:
+                review_parts = [p for p in raw_review.split("/") if p]
+                if review_parts and all(p not in {".", ".."} for p in review_parts):
+                    review_sheet_url = (
+                        f"/api/jobs/{encoded_job_id}/artifacts/"
+                        f"{'/'.join(quote(p, safe='') for p in review_parts)}"
+                    )
+        if not include_clips and (not rows or not isinstance(v8_meta_map, dict)):
+            return [], [], None, False
         ids: set[str] = set()
-        clips = []
+        clips: list[dict[str, Any]] = []
+        all_verified = bool(is_v8_report and rows)
         for row in rows:
             if not isinstance(row, dict) or not isinstance(row.get("clip_id"), str):
                 raise HistoryError("Private candidate ID is invalid")
@@ -178,6 +194,31 @@ def _candidates(
             title = row.get("title_ckb")
             if title is not None:
                 _text(title)
+            meta = v8_meta_map.get(clip_id) if isinstance(v8_meta_map, dict) else None
+            editorial_reason: str | None = None
+            hook_title_ckb: str | None = None
+            grill_summary: str | None = None
+            duration_s: float | None = None
+            sha256: str | None = None
+            if isinstance(meta, dict):
+                if isinstance(meta.get("editorial_reason"), str):
+                    editorial_reason = _text(meta["editorial_reason"])
+                if isinstance(meta.get("hook_title_ckb"), str):
+                    hook_title_ckb = _text(meta["hook_title_ckb"])
+                if isinstance(meta.get("grill_summary"), str):
+                    grill_summary = _text(meta["grill_summary"])
+                raw_duration = _finite_float(meta.get("duration_s"))
+                if raw_duration is not None:
+                    duration_s = round(raw_duration, 2)
+                if isinstance(meta.get("sha256"), str) and meta["sha256"]:
+                    sha256 = _text(meta["sha256"], limit=128)
+            preview_verified = bool(sha256 and duration_s is not None and duration_s > 0)
+            if not preview_verified:
+                all_verified = False
+            if not include_clips:
+                if not all_verified:
+                    return [], [], None, False
+                continue
             encoded_cid = quote(clip_id, safe="")
             clip_entry: dict[str, Any] = {
                 "clip_id": clip_id,
@@ -213,10 +254,9 @@ def _candidates(
                     )
                 if review_sheet_url is not None:
                     clip_entry["review_sheet_url"] = review_sheet_url
-            if isinstance(v8_meta_map, dict) and isinstance(v8_meta_map.get(clip_id), dict):
-                meta = v8_meta_map[clip_id]
-                if isinstance(meta.get("editorial_reason"), str):
-                    clip_entry["editorial_reason"] = _text(meta["editorial_reason"])
+            if isinstance(meta, dict):
+                if editorial_reason is not None:
+                    clip_entry["editorial_reason"] = editorial_reason
                 quotes = meta.get("source_quotes")
                 if isinstance(quotes, list):
                     clip_entry["source_quotes"] = [
@@ -234,38 +274,32 @@ def _candidates(
                             for w in q.get("words", [])
                         )
                     ]
-                if isinstance(meta.get("hook_title_ckb"), str):
-                    clip_entry["hook_title_ckb"] = _text(meta["hook_title_ckb"])
-                if type(meta.get("duration_s")) in {int, float} and math.isfinite(
-                    float(meta["duration_s"])
-                ):
-                    clip_entry["duration_s"] = round(float(meta["duration_s"]), 2)
-                if type(meta.get("face_share")) in {int, float} and math.isfinite(
-                    float(meta["face_share"])
-                ):
-                    clip_entry["face_share"] = round(float(meta["face_share"]), 4)
+                if hook_title_ckb is not None:
+                    clip_entry["hook_title_ckb"] = hook_title_ckb
+                if duration_s is not None:
+                    clip_entry["duration_s"] = duration_s
+                face_share = _finite_float(meta.get("face_share"))
+                if face_share is not None:
+                    clip_entry["face_share"] = round(face_share, 4)
                 if type(meta.get("grill_passed")) is bool:
                     clip_entry["grill_passed"] = meta["grill_passed"]
-                if isinstance(meta.get("grill_summary"), str):
-                    clip_entry["grill_summary"] = _text(meta["grill_summary"])
-                if type(meta.get("loudness_lufs")) in {int, float} and math.isfinite(
-                    float(meta["loudness_lufs"])
-                ):
-                    clip_entry["loudness_lufs"] = round(float(meta["loudness_lufs"]), 2)
-                if type(meta.get("true_peak_dbtp")) in {int, float} and math.isfinite(
-                    float(meta["true_peak_dbtp"])
-                ):
-                    clip_entry["true_peak_dbtp"] = round(float(meta["true_peak_dbtp"]), 2)
-                if isinstance(meta.get("sha256"), str) and meta["sha256"]:
-                    clip_entry["sha256"] = _text(meta["sha256"], limit=128)
-                    if clip_entry["duration_s"] and clip_entry["duration_s"] > 0:
+                if grill_summary is not None:
+                    clip_entry["grill_summary"] = grill_summary
+                loudness_lufs = _finite_float(meta.get("loudness_lufs"))
+                if loudness_lufs is not None:
+                    clip_entry["loudness_lufs"] = round(loudness_lufs, 2)
+                true_peak_dbtp = _finite_float(meta.get("true_peak_dbtp"))
+                if true_peak_dbtp is not None:
+                    clip_entry["true_peak_dbtp"] = round(true_peak_dbtp, 2)
+                if sha256 is not None:
+                    clip_entry["sha256"] = sha256
+                    if preview_verified:
                         clip_entry["preview_verified"] = True
             clips.append(clip_entry)
-        v8_verified = bool(
-            is_v8_report and clips and all(c.get("preview_verified") is True for c in clips)
-        )
-        return clips, [], review_sheet_url, v8_verified
-    except (ArtifactError, HistoryError, ValueError) as exc:
+        return clips, [], review_sheet_url, all_verified
+    except (ArtifactError, HistoryError, ValueError, OverflowError) as exc:
+        if not include_clips:
+            return [], [], None, False
         code = (
             "candidate_manifest_missing"
             if isinstance(exc, ArtifactError) and exc.status == 404
@@ -303,9 +337,13 @@ def read_historical_job(
     recorded_status = data["status"]
     recovery = recorded_status in {"queued", "running", "interrupted"}
     terminal = recorded_status in {"failed", "cancelled", "interrupted"}
-    clips, diagnostics, review_sheet_url, v8_verified = (
-        _candidates(jobs_root, job_id) if include_candidates else ([], [], None, False)
-    )
+    if include_candidates:
+        clips, diagnostics, review_sheet_url, v8_verified = _candidates(jobs_root, job_id)
+    elif recorded_status == "completed":
+        _, _, _, v8_verified = _candidates(jobs_root, job_id, include_clips=False)
+        clips, diagnostics, review_sheet_url = [], [], None
+    else:
+        clips, diagnostics, review_sheet_url, v8_verified = [], [], None, False
     if recovery:
         status = "interrupted"
     elif terminal:
@@ -405,6 +443,12 @@ def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
                     except OSError:
                         read_bytes += 2 * 1024**2
                     job = read_historical_job(jobs_root, job_id, include_candidates=False)
+                    if job["recorded_status"] == "completed":
+                        try:
+                            report_size = (jobs_root / job_id / "report.json").lstat().st_size
+                            read_bytes += min(max(0, report_size), 2 * 1024**2)
+                        except OSError:
+                            pass
                     jobs.append(job)
                 except (HistoryError, ValueError, OSError) as exc:
                     code = exc.code if isinstance(exc, HistoryError) else "history_record_refused"

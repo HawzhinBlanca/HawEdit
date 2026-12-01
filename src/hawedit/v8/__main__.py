@@ -9,12 +9,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from hawedit.cli import machine_readable_stdout, use_utf8_streams
 from hawedit.delivery import DeliveryError
 from hawedit.render import RenderError
 from hawedit.sentences import segment_sentences
+from hawedit.v8.asd import ActiveSpeakerError
+from hawedit.v8.broll import BRollError
 from hawedit.v8.compiler import (
     CachedDirectorScriptBrain,
     DirectorBackend,
+    ReelQualityError,
     SubtitleEngine,
     V8ActiveSpeakerTrackerProtocol,
     V8ClipRendererProtocol,
@@ -34,13 +38,18 @@ from hawedit.v8.delivery_pack import (
     write_client_delivery_pack,
     write_client_review_html,
 )
-from hawedit.v8.director import LocalDirectorModality
+from hawedit.v8.director import DirectorUnavailable, LocalDirectorModality
 from hawedit.v8.doctor import format_doctor_report, run_v8_doctor
+from hawedit.v8.editorial_polish import EditorialPolishError
 from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, compile_v8_episode
 from hawedit.v8.localization import translate_sidecar
+from hawedit.v8.omni_http_asr import OmniHttpAsrError
+from hawedit.v8.retention_loop import RetentionLoopError
 from hawedit.v8.schema import DirectorScriptError
 from hawedit.v8.story_editor import StoryEditorError
 from hawedit.v8.styles import CLIENT_STYLE_PRESETS
+from hawedit.v8.tiktok_subs import TikTokSubtitleError
+from hawedit.v8.visual_aware import VisualAwareError
 from hawedit.v8.youtube import resolve_youtube_source
 
 __all__ = [
@@ -53,6 +62,37 @@ __all__ = [
 ]
 
 _STYLE_CHOICES = tuple(CLIENT_STYLE_PRESETS.keys())
+
+_V8_CLI_ERRORS: tuple[type[Exception], ...] = (
+    OSError,
+    ValueError,
+    ActiveSpeakerError,
+    BRollError,
+    DeliveryError,
+    DeliveryPackError,
+    DirectorScriptError,
+    DirectorUnavailable,
+    EditorialPolishError,
+    OmniHttpAsrError,
+    ReelQualityError,
+    RenderError,
+    RetentionLoopError,
+    StoryEditorError,
+    TikTokSubtitleError,
+    V8CompileError,
+    V8EpisodeError,
+    VisualAwareError,
+)
+
+
+def _has_explicit_flag(argv: Sequence[str], flag: str) -> bool:
+    prefix = f"{flag}="
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == flag or tok.startswith(prefix):
+            return True
+    return False
 
 
 def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
@@ -381,27 +421,21 @@ def build_remux_subs_parser() -> argparse.ArgumentParser:
 
 def _run_remux_subs_cli(argv: Sequence[str]) -> int:
     args = build_remux_subs_parser().parse_args(list(argv))
-    try:
-        repairs = parse_word_fix_specs(args.fix, corrections_json=args.corrections)
-        res = remux_v8_clip_subtitles(
-            args.target,
-            repairs,
-            measure_vmaf=bool(args.measure_vmaf),
-            encoder=args.encoder,
-            keep_overlay=bool(args.keep_overlay),
-            enable_grill=not args.no_grill,
-        )
-    except (
-        OSError,
-        ValueError,
-        DirectorScriptError,
-        V8CompileError,
-        DeliveryPackError,
-        RenderError,
-    ) as exc:
-        print(f"hawedit.v8 remux-subs error: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(res.to_dict(), ensure_ascii=False))
+    with machine_readable_stdout() as report_stream:
+        try:
+            repairs = parse_word_fix_specs(args.fix, corrections_json=args.corrections)
+            res = remux_v8_clip_subtitles(
+                args.target,
+                repairs,
+                measure_vmaf=bool(args.measure_vmaf),
+                encoder=args.encoder,
+                keep_overlay=bool(args.keep_overlay),
+                enable_grill=not args.no_grill,
+            )
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 remux-subs error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(res.to_dict(), ensure_ascii=False), file=report_stream)
     return 0
 
 
@@ -450,7 +484,6 @@ def build_calibrate_parser() -> argparse.ArgumentParser:
 
 def _run_calibrate_cli(argv: Sequence[str]) -> int:
     from hawedit.v8.retention_loop import (
-        RetentionLoopError,
         extract_manifest_features,
         fit_bounded_calibration_profile,
         ingest_blind_ballots,
@@ -458,41 +491,52 @@ def _run_calibrate_cli(argv: Sequence[str]) -> int:
     )
 
     args = build_calibrate_parser().parse_args(list(argv))
-    try:
-        feats = extract_manifest_features(args.manifest) if args.manifest else {}
-        ballot_recs = (
-            ingest_blind_ballots(args.ballot, ledger_path=args.ledger, feature_map=feats)
-            if args.ballot
-            else ()
-        )
-        metric_recs = (
-            ingest_platform_metrics(args.metrics, ledger_path=args.ledger, feature_map=feats)
-            if args.metrics
-            else ()
-        )
-        out_payload: dict[str, Any] = {
-            "ledger": str(args.ledger),
-            "ballots_ingested": len(ballot_recs),
-            "metrics_ingested": len(metric_recs),
-        }
-        if args.out is not None:
-            profile = fit_bounded_calibration_profile(args.ledger, min_samples=args.min_samples)
-            profile.save(args.out)
-            out_payload["calibration_profile"] = profile.to_dict()
-            out_payload["output_path"] = str(args.out)
-    except (OSError, ValueError, RetentionLoopError) as exc:
-        print(f"hawedit.v8 calibrate error: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(out_payload, ensure_ascii=False))
+    with machine_readable_stdout() as report_stream:
+        try:
+            feats = extract_manifest_features(args.manifest) if args.manifest else {}
+            ballot_recs = (
+                ingest_blind_ballots(args.ballot, ledger_path=args.ledger, feature_map=feats)
+                if args.ballot
+                else ()
+            )
+            metric_recs = (
+                ingest_platform_metrics(args.metrics, ledger_path=args.ledger, feature_map=feats)
+                if args.metrics
+                else ()
+            )
+            out_payload: dict[str, Any] = {
+                "ledger": str(args.ledger),
+                "ballots_ingested": len(ballot_recs),
+                "metrics_ingested": len(metric_recs),
+            }
+            if args.out is not None:
+                profile = fit_bounded_calibration_profile(args.ledger, min_samples=args.min_samples)
+                profile.save(args.out)
+                out_payload["calibration_profile"] = profile.to_dict()
+                out_payload["output_path"] = str(args.out)
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 calibrate error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(out_payload, ensure_ascii=False), file=report_stream)
     return 0
 
 
 def _run_doctor_cli(argv: Sequence[str]) -> int:
     args = build_doctor_parser().parse_args(list(argv))
-    report = run_v8_doctor(work_dir=args.work_dir, omni_url=args.omni_url)
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        with machine_readable_stdout() as report_stream:
+            try:
+                report = run_v8_doctor(work_dir=args.work_dir, omni_url=args.omni_url)
+            except (OSError, ValueError) as exc:
+                print(f"hawedit.v8 doctor error: {exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), file=report_stream)
     else:
+        try:
+            report = run_v8_doctor(work_dir=args.work_dir, omni_url=args.omni_url)
+        except (OSError, ValueError) as exc:
+            print(f"hawedit.v8 doctor error: {exc}", file=sys.stderr)
+            return 2
         print(format_doctor_report(report))
     return 0 if report.ready_for_production else 2
 
@@ -500,112 +544,113 @@ def _run_doctor_cli(argv: Sequence[str]) -> int:
 def _run_episode_cli(argv: Sequence[str]) -> int:
     args = build_episode_parser().parse_args(list(argv))
     director_backend: DirectorBackend = args.director
-    sub_engine: SubtitleEngine = "hyperframes" if args.pro else args.sub_engine
+    explicit_sub_engine = _has_explicit_flag(argv, "--sub-engine")
+    sub_engine: SubtitleEngine = (
+        "hyperframes" if (args.pro and not explicit_sub_engine) else args.sub_engine
+    )
     local_modality: LocalDirectorModality | None = args.local_modality
     cold_open = True if args.pro else args.cold_open
     condense = True if args.pro else args.condense
-    music_mood: Any = "curious" if (args.pro and args.music_mood == "none") else args.music_mood
+    explicit_music_mood = _has_explicit_flag(argv, "--music-mood")
+    music_mood: Any = (
+        "curious"
+        if (args.pro and not explicit_music_mood and args.music_mood == "none")
+        else args.music_mood
+    )
     story_mode: Any = (
         "semantic-multicut" if (args.pro and args.story_mode == "auto") else args.story_mode
     )
     # In --pro mode, cap default max_duration_ms at 58s (true <60s Shorts/Reels) unless overridden.
-    explicit_max_dur = any(
-        tok == "--max-duration-ms" or tok.startswith("--max-duration-ms=") for tok in argv
-    )
+    explicit_max_dur = _has_explicit_flag(argv, "--max-duration-ms")
     max_duration_ms = (
         min(args.max_duration_ms, 58_000)
         if (args.pro and not explicit_max_dur)
         else args.max_duration_ms
     )
 
-    try:
-        source = (
-            resolve_youtube_source(args.source, args.source_library or args.out_dir / ".sources")
-            if "://" in args.source
-            else Path(args.source)
-        )
-        sentence_ranges: tuple[tuple[int, ...], ...] | None = None
-        if args.sentences:
-            sentence_ranges = tuple(parse_sentence_indices(spec) for spec in args.sentences)
-        cfg = V8EpisodeConfig(
-            director=director_backend,
-            sub_engine=sub_engine,
-            max_clips=args.max_clips,
-            min_duration_ms=args.min_duration_ms,
-            max_duration_ms=max_duration_ms,
-            min_separation_ms=args.min_separation_ms,
-            condense=condense,
-            cold_open=cold_open,
-            fps=args.fps,
-            encoder=args.encoder,
-            cinema_grade=not args.no_cinema_grade,
-            enable_critique=not args.no_critique,
-            enable_asd=not args.no_asd,
-            silence_threshold_ms=args.silence_threshold_ms,
-            silence_target_gap_ms=args.silence_target_gap_ms,
-            excise_fillers=not args.no_excise_fillers,
-            progress_bar=bool(args.progress_bar and not args.no_progress_bar),
-            show_hook_banner=bool(args.show_hook_banner),
-            show_cards=bool(args.show_cards),
-            keep_overlay=args.keep_overlay,
-            keep_clean_base=(
-                args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
-            ),
-            enable_audio_proofread=bool(args.audio_proofread),
-            style_preset=args.style_preset,
-            brand_accent_hex=args.brand_accent_hex,
-            speaker_name_ckb=args.speaker_name,
-            speaker_role_ckb=args.speaker_role,
-            end_card_title_ckb=args.end_card_title,
-            end_card_subtitle_ckb=args.end_card_subtitle,
-            end_card_handle=args.end_card_handle,
-            director_model=args.director_model,
-            omni_url=args.omni_url,
-            local_modality=local_modality,
-            asd_onnx_path=args.asd_onnx,
-            story_mode=story_mode,
-            subtitle_languages=tuple(args.subtitles),
-            dub_languages=tuple(args.dub),
-            translation_model=args.translation_model,
-            allow_web_stock=args.allow_web_stock,
-            enable_broll=(
-                False
-                if args.no_broll
-                else (bool(args.broll_dir or args.allow_web_stock) if args.pro else True)
-            ),
-            broll_dir=args.broll_dir,
-            enable_banter_split=not args.no_banter_split,
-            music_mood=music_mood,
-            music_stem_path=args.music_stem,
-            overgenerate_candidates=not args.no_overgenerate,
-            enable_local_vlm=not args.no_local_vlm,
-            measure_vmaf=bool(args.measure_vmaf),
-            asr_urls=tuple(args.asr_url),
-            align_urls=tuple(args.align_url),
-            calibration_profile=args.calibration_profile,
-        )
-        result = compile_v8_episode(
-            source=source,
-            out_dir=args.out_dir,
-            transcript_path=args.transcript,
-            use_omni_asr=args.use_omni_asr,
-            config=cfg,
-            sentence_ranges=sentence_ranges,
-            audio_wav_path=args.audio_wav,
-        )
-    except (
-        OSError,
-        ValueError,
-        DirectorScriptError,
-        V8EpisodeError,
-        V8CompileError,
-        DeliveryPackError,
-        RenderError,
-    ) as exc:
-        print(f"hawedit.v8 episode error: {exc}", file=sys.stderr)
-        return 2
+    with machine_readable_stdout() as report_stream:
+        try:
+            source = (
+                resolve_youtube_source(
+                    args.source, args.source_library or args.out_dir / ".sources"
+                )
+                if "://" in args.source
+                else Path(args.source)
+            )
+            sentence_ranges: tuple[tuple[int, ...], ...] | None = None
+            if args.sentences:
+                sentence_ranges = tuple(parse_sentence_indices(spec) for spec in args.sentences)
+            cfg = V8EpisodeConfig(
+                director=director_backend,
+                sub_engine=sub_engine,
+                max_clips=args.max_clips,
+                min_duration_ms=args.min_duration_ms,
+                max_duration_ms=max_duration_ms,
+                min_separation_ms=args.min_separation_ms,
+                condense=condense,
+                cold_open=cold_open,
+                fps=args.fps,
+                encoder=args.encoder,
+                cinema_grade=not args.no_cinema_grade,
+                enable_critique=not args.no_critique,
+                enable_asd=not args.no_asd,
+                silence_threshold_ms=args.silence_threshold_ms,
+                silence_target_gap_ms=args.silence_target_gap_ms,
+                excise_fillers=not args.no_excise_fillers,
+                progress_bar=bool(args.progress_bar and not args.no_progress_bar),
+                show_hook_banner=bool(args.show_hook_banner),
+                show_cards=bool(args.show_cards),
+                keep_overlay=args.keep_overlay,
+                keep_clean_base=(
+                    args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
+                ),
+                enable_audio_proofread=bool(args.audio_proofread),
+                style_preset=args.style_preset,
+                brand_accent_hex=args.brand_accent_hex,
+                speaker_name_ckb=args.speaker_name,
+                speaker_role_ckb=args.speaker_role,
+                end_card_title_ckb=args.end_card_title,
+                end_card_subtitle_ckb=args.end_card_subtitle,
+                end_card_handle=args.end_card_handle,
+                director_model=args.director_model,
+                omni_url=args.omni_url,
+                local_modality=local_modality,
+                asd_onnx_path=args.asd_onnx,
+                story_mode=story_mode,
+                subtitle_languages=tuple(args.subtitles),
+                dub_languages=tuple(args.dub),
+                translation_model=args.translation_model,
+                allow_web_stock=args.allow_web_stock,
+                enable_broll=(
+                    False
+                    if args.no_broll
+                    else (bool(args.broll_dir or args.allow_web_stock) if args.pro else True)
+                ),
+                broll_dir=args.broll_dir,
+                enable_banter_split=not args.no_banter_split,
+                music_mood=music_mood,
+                music_stem_path=args.music_stem,
+                overgenerate_candidates=not args.no_overgenerate,
+                enable_local_vlm=not args.no_local_vlm,
+                measure_vmaf=bool(args.measure_vmaf),
+                asr_urls=tuple(args.asr_url),
+                align_urls=tuple(args.align_url),
+                calibration_profile=args.calibration_profile,
+            )
+            result = compile_v8_episode(
+                source=source,
+                out_dir=args.out_dir,
+                transcript_path=args.transcript,
+                use_omni_asr=args.use_omni_asr,
+                config=cfg,
+                sentence_ranges=sentence_ranges,
+                audio_wav_path=args.audio_wav,
+            )
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 episode error: {exc}", file=sys.stderr)
+            return 2
 
-    print(json.dumps(result.to_dict(), ensure_ascii=False))
+        print(json.dumps(result.to_dict(), ensure_ascii=False), file=report_stream)
     return 0
 
 
@@ -618,6 +663,7 @@ def main(
     clip_renderer: V8ClipRendererProtocol | None = None,
 ) -> int:
     """Run the V8/V9 CLI and return a POSIX exit status (0 = ok, 2 = strict fail-stop)."""
+    use_utf8_streams()
     argv_list = list(argv) if argv is not None else sys.argv[1:]
     if argv_list and argv_list[0] == "publish-instagram":
         from hawedit.v8.instagram import instagram_cli
@@ -655,129 +701,138 @@ def main(
 
     args = build_parser().parse_args(argv_list)
     director_backend: DirectorBackend = args.director
-    sub_engine: SubtitleEngine = "hyperframes" if args.pro else args.sub_engine
+    explicit_sub_engine = _has_explicit_flag(argv_list, "--sub-engine")
+    sub_engine: SubtitleEngine = (
+        "hyperframes" if (args.pro and not explicit_sub_engine) else args.sub_engine
+    )
     local_modality: LocalDirectorModality | None = args.local_modality
     cold_open = True if args.pro else args.cold_open
     condense = True if args.pro else args.condense
-    music_mood: Any = "curious" if (args.pro and args.music_mood == "none") else args.music_mood
+    explicit_music_mood = _has_explicit_flag(argv_list, "--music-mood")
+    music_mood: Any = (
+        "curious"
+        if (args.pro and not explicit_music_mood and args.music_mood == "none")
+        else args.music_mood
+    )
 
-    try:
-        words = load_transcript_words(args.transcript)
-        sentence_indices = parse_sentence_indices(args.sentences)
-        clip_in_ms, clip_out_ms, clip_words = select_clip_span_from_sentences(
-            words, sentence_indices
-        )
-        all_sentences = segment_sentences(words)
-        selected_sentences = tuple(all_sentences[idx] for idx in sorted(sentence_indices))
-        clip_id = (
-            args.clip_id or f"{args.source.stem}-s{sentence_indices[0]}-{sentence_indices[-1]}"
-        )
-        effective_director = (
-            director
-            if director is not None
-            else (
-                CachedDirectorScriptBrain(args.director_script)
-                if args.director_script is not None
-                else None
+    with machine_readable_stdout() as report_stream:
+        try:
+            words = load_transcript_words(args.transcript)
+            sentence_indices = parse_sentence_indices(args.sentences)
+            clip_in_ms, clip_out_ms, clip_words = select_clip_span_from_sentences(
+                words, sentence_indices
             )
-        )
-        result = compile_v8_clip(
-            source_mp4=args.source,
-            clip_id=clip_id,
-            clip_in_ms=clip_in_ms,
-            clip_out_ms=clip_out_ms,
-            words=clip_words,
-            out_dir=args.out_dir,
-            config=V8CompileConfig(
-                director_backend=director_backend,
-                sub_engine=sub_engine,
-                fps=args.fps,
-                cinema_grade=not args.no_cinema_grade,
-                enable_critique=not args.no_critique,
-                enable_asd=not args.no_asd,
-                encoder=args.encoder,
-                condense=condense,
-                cold_open=cold_open,
-                silence_threshold_ms=args.silence_threshold_ms,
-                silence_target_gap_ms=args.silence_target_gap_ms,
-                excise_fillers=not args.no_excise_fillers,
-                progress_bar=bool(args.progress_bar and not args.no_progress_bar),
-                show_hook_banner=bool(args.show_hook_banner),
-                show_cards=bool(args.show_cards),
-                asd_onnx_path=args.asd_onnx,
-                director_model=args.director_model,
-                omni_url=args.omni_url,
-                local_modality=local_modality,
-                style_preset=args.style_preset,
-                brand_accent_hex=args.brand_accent_hex,
-                speaker_name_ckb=args.speaker_name,
-                speaker_role_ckb=args.speaker_role,
-                end_card_title_ckb=args.end_card_title,
-                end_card_subtitle_ckb=args.end_card_subtitle,
-                end_card_handle=args.end_card_handle,
-                music_mood=music_mood,
-                music_stem_path=args.music_stem,
-                measure_vmaf=bool(args.measure_vmaf),
-                keep_clean_base=(
-                    args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
-                ),
-                enable_audio_proofread=bool(args.audio_proofread),
-                # If --client-pack will build the pack, let it reclaim & log overlay bytes.
-                keep_overlay=True if args.client_pack else args.keep_overlay,
-            ),
-            director=effective_director,
-            subtitle_renderer=subtitle_renderer,
-            speaker_tracker=speaker_tracker,
-            clip_renderer=clip_renderer,
-            source_sentences=selected_sentences,
-        )
-        pack_dict: dict[str, Any] | None = None
-        review_html: Path | None = None
-        if args.client_pack:
-            pack = write_client_delivery_pack(
-                result,
+            all_sentences = segment_sentences(words)
+            selected_sentences = tuple(all_sentences[idx] for idx in sorted(sentence_indices))
+            clip_id = (
+                args.clip_id or f"{args.source.stem}-s{sentence_indices[0]}-{sentence_indices[-1]}"
+            )
+            effective_director = (
+                director
+                if director is not None
+                else (
+                    CachedDirectorScriptBrain(args.director_script)
+                    if args.director_script is not None
+                    else None
+                )
+            )
+            result = compile_v8_clip(
                 source_mp4=args.source,
+                clip_id=clip_id,
                 clip_in_ms=clip_in_ms,
                 clip_out_ms=clip_out_ms,
-                fps=args.fps,
-                media_id=args.source.stem,
-                hook_title_ckb=result.script.hook_title_ckb,
-                post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
-                retained_intervals_ms=result.retained_intervals_ms,
-                keep_overlay=args.keep_overlay,
+                words=clip_words,
+                out_dir=args.out_dir,
+                config=V8CompileConfig(
+                    director_backend=director_backend,
+                    sub_engine=sub_engine,
+                    fps=args.fps,
+                    cinema_grade=not args.no_cinema_grade,
+                    enable_critique=not args.no_critique,
+                    enable_asd=not args.no_asd,
+                    encoder=args.encoder,
+                    condense=condense,
+                    cold_open=cold_open,
+                    silence_threshold_ms=args.silence_threshold_ms,
+                    silence_target_gap_ms=args.silence_target_gap_ms,
+                    excise_fillers=not args.no_excise_fillers,
+                    progress_bar=bool(args.progress_bar and not args.no_progress_bar),
+                    show_hook_banner=bool(args.show_hook_banner),
+                    show_cards=bool(args.show_cards),
+                    asd_onnx_path=args.asd_onnx,
+                    director_model=args.director_model,
+                    omni_url=args.omni_url,
+                    local_modality=local_modality,
+                    style_preset=args.style_preset,
+                    brand_accent_hex=args.brand_accent_hex,
+                    speaker_name_ckb=args.speaker_name,
+                    speaker_role_ckb=args.speaker_role,
+                    end_card_title_ckb=args.end_card_title,
+                    end_card_subtitle_ckb=args.end_card_subtitle,
+                    end_card_handle=args.end_card_handle,
+                    music_mood=music_mood,
+                    music_stem_path=args.music_stem,
+                    measure_vmaf=bool(args.measure_vmaf),
+                    keep_clean_base=(
+                        args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
+                    ),
+                    enable_audio_proofread=bool(args.audio_proofread),
+                    # If --client-pack will build the pack, let it reclaim & log overlay bytes.
+                    keep_overlay=True if args.client_pack else args.keep_overlay,
+                ),
+                director=effective_director,
+                subtitle_renderer=subtitle_renderer,
+                speaker_tracker=speaker_tracker,
+                clip_renderer=clip_renderer,
+                source_sentences=selected_sentences,
             )
-            review_html = write_client_review_html(
-                [pack],
-                args.out_dir / "client-review.html",
-                episode_title=f"HawEdit V9 — {clip_id}",
-                source_name=args.source.name,
-                director_backend=result.director_backend,
-                style_preset=args.style_preset,
-            )
-            pack_dict = pack.to_dict()
-    except (DirectorScriptError, V8CompileError, DeliveryPackError, RenderError) as exc:
-        print(f"hawedit.v8 error: {exc}", file=sys.stderr)
-        return 2
+            pack_dict: dict[str, Any] | None = None
+            review_html: Path | None = None
+            if args.client_pack:
+                pack = write_client_delivery_pack(
+                    result,
+                    source_mp4=args.source,
+                    clip_in_ms=clip_in_ms,
+                    clip_out_ms=clip_out_ms,
+                    fps=args.fps,
+                    media_id=args.source.stem,
+                    hook_title_ckb=result.script.hook_title_ckb,
+                    post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
+                    retained_intervals_ms=result.retained_intervals_ms,
+                    keep_overlay=args.keep_overlay,
+                )
+                review_html = write_client_review_html(
+                    [pack],
+                    args.out_dir / "client-review.html",
+                    episode_title=f"HawEdit V9 — {clip_id}",
+                    source_name=args.source.name,
+                    director_backend=result.director_backend,
+                    style_preset=args.style_preset,
+                )
+                pack_dict = pack.to_dict()
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 error: {exc}", file=sys.stderr)
+            return 2
 
-    payload: dict[str, Any] = {
-        "clip_id": result.clip_id,
-        "output_mp4": str(result.output_mp4),
-        "script_path": str(result.script_path),
-        "director_backend": result.director_backend,
-        "sub_engine": result.sub_engine,
-        "style_preset": args.style_preset,
-        "camera_moves": len(result.script.camera_moves),
-        "word_repairs": len(result.script.word_repairs),
-        "subtitle_chunks": result.subtitles.chunk_count,
-        "locked_crops": len(result.locked_crops),
-        "critique_revisions": result.critique_revisions,
-        "critique_approved": result.critique.approved if result.critique else None,
-        "grill_passed": result.grill_report.passed if result.grill_report else None,
-    }
-    if pack_dict is not None:
-        payload["delivery_pack"] = pack_dict
-        payload["review_html"] = str(review_html)
-    print(json.dumps(payload, ensure_ascii=False))
+        payload: dict[str, Any] = {
+            "clip_id": result.clip_id,
+            "output_mp4": str(result.output_mp4),
+            "script_path": str(result.script_path),
+            "director_backend": result.director_backend,
+            "sub_engine": result.sub_engine,
+            "style_preset": args.style_preset,
+            "camera_moves": len(result.script.camera_moves),
+            "word_repairs": len(result.script.word_repairs),
+            "subtitle_chunks": result.subtitles.chunk_count,
+            "locked_crops": len(result.locked_crops),
+            "critique_revisions": result.critique_revisions,
+            "critique_approved": result.critique.approved if result.critique else None,
+            "grill_passed": result.grill_report.passed if result.grill_report else None,
+        }
+        if pack_dict is not None:
+            payload["delivery_pack"] = pack_dict
+            payload["review_html"] = str(review_html)
+        print(json.dumps(payload, ensure_ascii=False), file=report_stream)
     return 0
 
 

@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import sys
+import time
 import uuid
 from contextlib import suppress
 from pathlib import Path
@@ -195,15 +196,22 @@ def write_text_atomic(path: Path, text: str) -> None:
             stream.write(text.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
-        if directory.member_identity(temporary) != owned:
-            raise StudioStorageError("Studio private metadata staging identity changed")
-        try:
-            current = directory.member_identity(name)
-        except FileNotFoundError:
-            current = None
-        if current != before:
-            raise StudioStorageError("Studio private metadata destination identity changed")
-        (directory.path / temporary).replace(directory.path / name)
+        for attempt in range(8):
+            if directory.member_identity(temporary) != owned:
+                raise StudioStorageError("Studio private metadata staging identity changed")
+            try:
+                current = directory.member_identity(name)
+            except FileNotFoundError:
+                current = None
+            if current != before:
+                raise StudioStorageError("Studio private metadata destination identity changed")
+            try:
+                (directory.path / temporary).replace(directory.path / name)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
         owned = None
         directory.check_file(name)
         directory.sync()
