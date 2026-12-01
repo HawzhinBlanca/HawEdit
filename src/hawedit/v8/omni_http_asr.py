@@ -252,6 +252,11 @@ def _parse_aligned_words(
         raise OmniHttpAsrError(
             f"CTC aligner token count mismatch: expected {len(expected_tokens)}, got {got}"
         )
+    if seg_end_ms - seg_start_ms < len(expected_tokens):
+        raise OmniHttpAsrError(
+            f"ASR segment [{seg_start_ms}, {seg_end_ms}] too short for "
+            f"{len(expected_tokens)} aligned tokens"
+        )
     seg_dur_s = (seg_end_ms - seg_start_ms) / 1000.0
     out: list[Word] = []
     prev_end = seg_start_ms
@@ -281,10 +286,13 @@ def _parse_aligned_words(
             conf = max(0.0, min(1.0, float(raw_conf)))
         except (TypeError, ValueError):
             conf = 0.92
+        remaining = len(expected_tokens) - 1 - idx
+        max_s = seg_end_ms - 1 - remaining
+        max_e = seg_end_ms - remaining
         raw_s_ms = seg_start_ms + int(round(rel_s * 1000.0))
         raw_e_ms = seg_start_ms + int(round(rel_e * 1000.0))
-        s_ms = max(seg_start_ms, min(seg_end_ms - 1, max(prev_end, raw_s_ms)))
-        e_ms = max(s_ms + 1, min(seg_end_ms, max(s_ms + 20, raw_e_ms)))
+        s_ms = max(prev_end, min(max_s, max(seg_start_ms, raw_s_ms)))
+        e_ms = max(s_ms + 1, min(max_e, max(s_ms + 20, raw_e_ms)))
         # Preserve canonical ASR spelling verbatim; CTC aligner supplies timing only.
         out.append(Word(w=exp_tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
         prev_end = e_ms

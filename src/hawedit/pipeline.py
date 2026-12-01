@@ -3549,15 +3549,9 @@ def _render_selected_clip(
         BundleError,
         OSError,
         ValueError,
-    ) as exc:
-        try:
-            bundle.discard()
-        except BundleError as cleanup_error:
-            raise DeliveryError(
-                "private bundle cleanup also failed: "
-                f"{_safe_exception_text(str(cleanup_error), budget=512)}; original failure: "
-                f"{_safe_exception_text(str(exc), budget=512)}"
-            ) from exc
+    ):
+        # Keep delivery builder/publication refusal tuple explicit for AST contract while
+        # leaving single-call bundle.discard() ownership with each caller.
         raise
     return effective_clip, rendered
 
@@ -6073,24 +6067,8 @@ def _run_pipeline_impl(
             on_rendered=_on_rendered,
             before_publish=_before_publish,
         )
-    except CaptionVerificationError as exc:
-        with suppress(BundleError):
-            bundle.discard()
-        log.finished("render", f"caption integrity verification failed: {exc}")
-        return replace(
-            run,
-            render=StageSkipped(
-                stage="render",
-                reason=f"caption integrity verification failed: {exc}",
-                blocked_by=("§4 caption integrity",),
-            ),
-            delivery=StageSkipped(
-                stage="delivery",
-                reason=f"caption integrity verification failed: {exc}",
-                blocked_by=("§4 caption integrity",),
-            ),
-        )
     except (
+        CaptionVerificationError,
         IngestError,
         DeliveryError,
         UndeliverableOrder,
@@ -6101,6 +6079,23 @@ def _run_pipeline_impl(
         BrandKitError,
     ) as exc:
         if phase == "render":
+            if isinstance(exc, CaptionVerificationError):
+                with suppress(BundleError):
+                    bundle.discard()
+                log.finished("render", f"caption integrity verification failed: {exc}")
+                return replace(
+                    run,
+                    render=StageSkipped(
+                        stage="render",
+                        reason=f"caption integrity verification failed: {exc}",
+                        blocked_by=("§4 caption integrity",),
+                    ),
+                    delivery=StageSkipped(
+                        stage="delivery",
+                        reason=f"caption integrity verification failed: {exc}",
+                        blocked_by=("§4 caption integrity",),
+                    ),
+                )
             if not isinstance(
                 exc, IngestError | RenderError | BundleError | OSError | ValueError | BrandKitError
             ):

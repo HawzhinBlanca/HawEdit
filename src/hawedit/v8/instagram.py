@@ -135,6 +135,8 @@ def publish_approved(
             closing(sqlite3.connect(store.db, timeout=10)) as db,
             zipfile.ZipFile(snapshot) as archive,
         ):
+            now = time.time()
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS instagram(
                 bundle TEXT, account TEXT, container TEXT, phase TEXT, receipt TEXT,
                 phase_updated_at REAL DEFAULT 0.0,
@@ -142,20 +144,20 @@ def publish_approved(
             cols = {r[1] for r in db.execute("PRAGMA table_info(instagram)").fetchall()}
             if "phase_updated_at" not in cols:
                 db.execute("ALTER TABLE instagram ADD COLUMN phase_updated_at REAL DEFAULT 0.0")
-            now = time.time()
-            db.execute("BEGIN IMMEDIATE")
             row = db.execute(
                 "SELECT container,phase,receipt,COALESCE(phase_updated_at, 0.0) "
                 "FROM instagram WHERE bundle=? AND account=?",
                 (bundle, account),
             ).fetchone()
             need_create = False
+            create_lease_ts = 0.0
             container = ""
             if row is None:
+                create_lease_ts = now
                 db.execute(
                     "INSERT INTO instagram(bundle,account,container,phase,receipt,phase_updated_at)"
                     " VALUES(?,?,?,?,?,?)",
-                    (bundle, account, "", "creating", "", now),
+                    (bundle, account, "", "creating", "", create_lease_ts),
                 )
                 db.commit()
                 need_create = True
@@ -168,10 +170,11 @@ def publish_approved(
                     if (now - float(updated_at)) < stale_lease_s:
                         db.commit()
                         raise ValueError("Instagram container creation already in progress")
+                    create_lease_ts = max(now, float(updated_at) + 1e-6)
                     db.execute(
                         "UPDATE instagram SET container='', phase='creating', phase_updated_at=? "
                         "WHERE bundle=? AND account=? AND phase='creating'",
-                        (now, bundle, account),
+                        (create_lease_ts, bundle, account),
                     )
                     db.commit()
                     need_create = True
@@ -194,42 +197,58 @@ def publish_approved(
                         raise ValueError("Invalid Instagram container response")
                 except Exception:
                     db.execute(
-                        "DELETE FROM instagram WHERE bundle=? AND account=? AND phase='creating'",
-                        (bundle, account),
+                        "DELETE FROM instagram WHERE bundle=? AND account=? "
+                        "AND phase='creating' AND phase_updated_at=?",
+                        (bundle, account, create_lease_ts),
                     )
                     db.commit()
                     raise
-                db.execute(
+                promoted = db.execute(
                     "UPDATE instagram SET container=?, phase='new', phase_updated_at=? "
-                    "WHERE bundle=? AND account=? AND phase='creating'",
-                    (container, time.time(), bundle, account),
-                )
+                    "WHERE bundle=? AND account=? AND phase='creating' AND phase_updated_at=?",
+                    (container, time.time(), bundle, account, create_lease_ts),
+                ).rowcount
                 db.commit()
+                if not promoted:
+                    raise InstagramError("Instagram lease was superseded")
             # Serialize upload attempts without holding a SQLite write lock across network I/O.
             now = time.time()
             db.execute("BEGIN IMMEDIATE")
-            phase, updated_at = db.execute(
-                "SELECT phase, COALESCE(phase_updated_at, 0.0) FROM instagram "
-                "WHERE bundle=? AND account=?",
+            row = db.execute(
+                "SELECT container, phase, receipt, COALESCE(phase_updated_at, 0.0) "
+                "FROM instagram WHERE bundle=? AND account=?",
                 (bundle, account),
             ).fetchone()
+            if row is None:
+                db.commit()
+                raise InstagramError("Instagram publish state was reset concurrently; retry")
+            container, phase, receipt, updated_at = row
+            if phase == "published":
+                db.commit()
+                return str(receipt)
+            if phase == "creating":
+                db.commit()
+                raise ValueError("Instagram container creation already in progress")
             stale_uploading = phase == "uploading" and (now - float(updated_at)) >= stale_lease_s
             if phase == "uploading" and not stale_uploading:
                 db.commit()
                 raise ValueError("Instagram upload already in progress for this container")
             should_upload = phase == "new"
+            upload_lease_ts = 0.0
             if should_upload or stale_uploading:
+                upload_lease_ts = max(now, float(updated_at) + 1e-6)
                 db.execute(
                     "UPDATE instagram SET phase='uploading', phase_updated_at=? "
-                    "WHERE bundle=? AND account=?",
-                    (now, bundle, account),
+                    "WHERE bundle=? AND account=? AND phase=?",
+                    (upload_lease_ts, bundle, account, phase),
                 )
             db.commit()
             if stale_uploading:
                 if not container:
                     db.execute(
-                        "DELETE FROM instagram WHERE bundle=? AND account=? AND phase='uploading'",
-                        (bundle, account),
+                        "DELETE FROM instagram WHERE bundle=? AND account=? "
+                        "AND phase='uploading' AND phase_updated_at=?",
+                        (bundle, account, upload_lease_ts),
                     )
                     db.commit()
                     raise ValueError("Stale Instagram upload missing container ID")
@@ -240,23 +259,28 @@ def publish_approved(
                 except Exception:
                     db.execute(
                         "UPDATE instagram SET phase_updated_at=? "
-                        "WHERE bundle=? AND account=? AND phase='uploading'",
-                        (float(updated_at), bundle, account),
+                        "WHERE bundle=? AND account=? "
+                        "AND phase='uploading' AND phase_updated_at=?",
+                        (float(updated_at), bundle, account, upload_lease_ts),
                     )
                     db.commit()
                     raise
                 if recovered_status in {"PUBLISHED", "FINISHED", "IN_PROGRESS"}:
-                    db.execute(
+                    promoted = db.execute(
                         "UPDATE instagram SET phase='uploaded', phase_updated_at=? "
-                        "WHERE bundle=? AND account=? AND phase='uploading'",
-                        (time.time(), bundle, account),
-                    )
+                        "WHERE bundle=? AND account=? "
+                        "AND phase='uploading' AND phase_updated_at=?",
+                        (time.time(), bundle, account, upload_lease_ts),
+                    ).rowcount
                     db.commit()
+                    if not promoted:
+                        raise InstagramError("Instagram lease was superseded")
                     should_upload = False
                 elif recovered_status in {"EXPIRED", "ERROR"}:
                     db.execute(
-                        "DELETE FROM instagram WHERE bundle=? AND account=? AND phase='uploading'",
-                        (bundle, account),
+                        "DELETE FROM instagram WHERE bundle=? AND account=? "
+                        "AND phase='uploading' AND phase_updated_at=?",
+                        (bundle, account, upload_lease_ts),
                     )
                     db.commit()
                     raise InstagramError(
@@ -272,17 +296,20 @@ def publish_approved(
                 except Exception:
                     db.execute(
                         "UPDATE instagram SET phase='new', phase_updated_at=? "
-                        "WHERE bundle=? AND account=? AND phase='uploading'",
-                        (time.time(), bundle, account),
+                        "WHERE bundle=? AND account=? "
+                        "AND phase='uploading' AND phase_updated_at=?",
+                        (time.time(), bundle, account, upload_lease_ts),
                     )
                     db.commit()
                     raise
-                db.execute(
+                promoted = db.execute(
                     "UPDATE instagram SET phase='uploaded', phase_updated_at=? "
-                    "WHERE bundle=? AND account=? AND phase='uploading'",
-                    (time.time(), bundle, account),
-                )
+                    "WHERE bundle=? AND account=? AND phase='uploading' AND phase_updated_at=?",
+                    (time.time(), bundle, account, upload_lease_ts),
+                ).rowcount
                 db.commit()
+                if not promoted:
+                    raise InstagramError("Instagram lease was superseded")
             for attempt in range(6):
                 status = api.graph(container + "?fields=status_code").get("status_code")
                 if status == "PUBLISHED":

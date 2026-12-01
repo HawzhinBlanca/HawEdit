@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
 import sqlite3
 import struct
@@ -24,10 +25,28 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from hawedit import asr, atomic_fs, captions, credentials, gate, ingest, web
-from hawedit.ingest import SpeechSegment
+from hawedit import asr, atomic_fs, captions, credentials, gate, ingest, pipeline, web
+from hawedit.artifact_bundle import ArtifactBundle, BundleError
+from hawedit.captions import CaptionStyle, CaptionVerificationError
+from hawedit.clip import DiscoveryPath, Qc
+from hawedit.content_type import resolve_effective_configuration
+from hawedit.delivery import DeliveryError
+from hawedit.discovery import MergedCandidate
+from hawedit.events import RunEvent, RunState
+from hawedit.ingest import IngestResult, SpeechSegment
+from hawedit.judge import KURDISH_EDITORIAL_JUDGE, JudgeVerdict
 from hawedit.measure import measure_clip
-from hawedit.transcripts import Word, validate_media_id
+from hawedit.normalize import normalize_sorani
+from hawedit.pipeline import StageSkipped, _render_episode_single_clip, run_pipeline
+from hawedit.render import Encoder, Reframe, RenderResult
+from hawedit.sentences import segment_sentences
+from hawedit.transcripts import (
+    AsrProvenance,
+    NormalizedTranscript,
+    RawTranscript,
+    Word,
+    validate_media_id,
+)
 from hawedit.v8 import broll, compiler, episode, instagram, omni_http_asr, story_editor
 from hawedit.v8.compiler import (
     SubtitleArtifact,
@@ -51,6 +70,7 @@ from hawedit.v8.story_editor import (
     WordSpan,
     _load_pcm16_mono,
     _load_pcm16_mono_slice,
+    compile_story_to_assembly_spans,
 )
 from hawedit.v8.team_review import ReviewStore, load_release_candidates, team_cli
 
@@ -1142,3 +1162,526 @@ def test_write_credential_refuses_symlink_before_reading_file(
         credentials.write_credential(
             "GEMINI_API_KEY", "AIzaSyValidValue", env_file=env_file, check_ignored=False
         )
+
+
+# --- Round-2 adversarial review regressions (#133/#136/#137) -------------------------------
+
+
+def test_instagram_lease_fencing_concurrent_deletion_and_transactional_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_connect = sqlite3.connect
+
+    # 1. Legacy 5-column DB executes ALTER TABLE strictly inside BEGIN IMMEDIATE.
+    store_mig = ReviewStore(tmp_path / "mig")
+    pkg_mig = tmp_path / "mig.zip"
+    _make_approved_package(store_mig, pkg_mig, "Legacy tx migration")
+    with real_connect(store_mig.db) as db:
+        db.execute(
+            "CREATE TABLE instagram("
+            "bundle TEXT, account TEXT, container TEXT, phase TEXT, receipt TEXT, "
+            "PRIMARY KEY(bundle, account))"
+        )
+        db.commit()
+
+    alter_in_tx: list[bool] = []
+    seen_sql: list[str] = []
+
+    class _TracingConn(sqlite3.Connection):
+        def execute(self, sql: str, *args: Any, **kwargs: Any) -> sqlite3.Cursor:
+            seen_sql.append(sql.strip())
+            if "ALTER TABLE instagram ADD COLUMN phase_updated_at" in sql:
+                alter_in_tx.append(self.in_transaction)
+            return super().execute(sql, *args, **kwargs)
+
+    class _SimpleMeta(InstagramClient):
+        def __init__(self) -> None:
+            super().__init__("tok")
+
+        def graph(self, route: str, fields: dict[str, str] | None = None) -> dict[str, Any]:
+            if route.endswith("/media"):
+                return {"id": "777100"}
+            if route.endswith("/media_publish"):
+                return {"id": "999100"}
+            return {"status_code": "FINISHED"}
+
+        def upload(self, container: str, movie: IO[bytes], size: int) -> None:
+            del container, size
+            movie.read()
+
+    monkeypatch.setattr(
+        "hawedit.v8.instagram.sqlite3.connect",
+        lambda *a, **kw: real_connect(*a, factory=_TracingConn, **kw),
+    )
+    assert publish_approved(store_mig, pkg_mig, "12345", _SimpleMeta()) == "999100"
+    assert alter_in_tx == [True]
+    begin_idx = next(i for i, s in enumerate(seen_sql) if s.startswith("BEGIN IMMEDIATE"))
+    alter_idx = next(i for i, s in enumerate(seen_sql) if "ALTER TABLE instagram" in s)
+    assert begin_idx < alter_idx
+
+    # 2. Concurrent row deletion before second BEGIN IMMEDIATE raises InstagramError.
+    store_del = ReviewStore(tmp_path / "del")
+    pkg_del = tmp_path / "del.zip"
+    bundle_del = _make_approved_package(store_del, pkg_del, "Deleted concurrently")
+    with real_connect(store_del.db) as db:
+        db.execute(
+            "CREATE TABLE instagram("
+            "bundle TEXT, account TEXT, container TEXT, phase TEXT, receipt TEXT, "
+            "phase_updated_at REAL DEFAULT 0.0, PRIMARY KEY(bundle, account))"
+        )
+        db.execute(
+            "INSERT INTO instagram VALUES(?,?,?,?,?,?)",
+            (bundle_del, "12345", "777101", "new", "", time.time()),
+        )
+        db.commit()
+
+    class _DeleteAfterFirstCommitConn(sqlite3.Connection):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._commits = 0
+
+        def commit(self) -> None:
+            super().commit()
+            self._commits += 1
+            if self._commits == 1:
+                with real_connect(store_del.db) as peer:
+                    peer.execute("DELETE FROM instagram WHERE bundle=?", (bundle_del,))
+                    peer.commit()
+
+    monkeypatch.setattr(
+        "hawedit.v8.instagram.sqlite3.connect",
+        lambda *a, **kw: real_connect(*a, factory=_DeleteAfterFirstCommitConn, **kw),
+    )
+    with pytest.raises(InstagramError, match="reset concurrently"):
+        publish_approved(store_del, pkg_del, "12345", _SimpleMeta())
+    monkeypatch.setattr("hawedit.v8.instagram.sqlite3.connect", real_connect)
+
+    # 3. Superseded 'creating' lease: success raises InstagramError; late error preserves peer row.
+    for fail_during_create in (False, True):
+        store_c = ReviewStore(tmp_path / f"create_{fail_during_create}")
+        pkg_c = tmp_path / f"create_{fail_during_create}.zip"
+        bundle_c = _make_approved_package(store_c, pkg_c, "Superseded create")
+        peer_ts = time.time() + 500.0
+
+        class _SupersededCreateMeta(_SimpleMeta):
+            def __init__(self, db_path: Path, b_hash: str, p_ts: float, should_fail: bool) -> None:
+                super().__init__()
+                self._db = db_path
+                self._bundle = b_hash
+                self._peer_ts = p_ts
+                self._fail = should_fail
+
+            def graph(self, route: str, fields: dict[str, str] | None = None) -> dict[str, Any]:
+                if route.endswith("/media"):
+                    with real_connect(self._db) as peer:
+                        peer.execute(
+                            "UPDATE instagram SET phase='creating', phase_updated_at=? "
+                            "WHERE bundle=?",
+                            (self._peer_ts, self._bundle),
+                        )
+                        peer.commit()
+                    if self._fail:
+                        raise RuntimeError("late worker create timeout")
+                return super().graph(route, fields)
+
+        api_c = _SupersededCreateMeta(store_c.db, bundle_c, peer_ts, fail_during_create)
+        if fail_during_create:
+            with pytest.raises(RuntimeError, match="late worker create timeout"):
+                publish_approved(store_c, pkg_c, "12345", api_c)
+        else:
+            with pytest.raises(InstagramError, match="lease was superseded"):
+                publish_approved(store_c, pkg_c, "12345", api_c)
+        with real_connect(store_c.db) as check_db:
+            row = check_db.execute(
+                "SELECT phase, phase_updated_at FROM instagram WHERE bundle=?", (bundle_c,)
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "creating"
+            assert float(row[1]) == pytest.approx(peer_ts)
+
+    # 4. Superseded 'uploading' lease: success raises InstagramError; late error keeps peer row.
+    for fail_during_upload in (False, True):
+        store_u = ReviewStore(tmp_path / f"upload_{fail_during_upload}")
+        pkg_u = tmp_path / f"upload_{fail_during_upload}.zip"
+        bundle_u = _make_approved_package(store_u, pkg_u, "Superseded upload")
+        with real_connect(store_u.db) as db:
+            db.execute(
+                "CREATE TABLE instagram("
+                "bundle TEXT, account TEXT, container TEXT, phase TEXT, receipt TEXT, "
+                "phase_updated_at REAL DEFAULT 0.0, PRIMARY KEY(bundle, account))"
+            )
+            db.execute(
+                "INSERT INTO instagram VALUES(?,?,?,?,?,?)",
+                (bundle_u, "12345", "777102", "new", "", time.time() - 5.0),
+            )
+            db.commit()
+        peer_ts = time.time() + 500.0
+
+        class _SupersededUploadMeta(_SimpleMeta):
+            def __init__(self, db_path: Path, b_hash: str, p_ts: float, should_fail: bool) -> None:
+                super().__init__()
+                self._db = db_path
+                self._bundle = b_hash
+                self._peer_ts = p_ts
+                self._fail = should_fail
+
+            def upload(self, container: str, movie: IO[bytes], size: int) -> None:
+                super().upload(container, movie, size)
+                with real_connect(self._db) as peer:
+                    peer.execute(
+                        "UPDATE instagram SET phase='uploading', phase_updated_at=? WHERE bundle=?",
+                        (self._peer_ts, self._bundle),
+                    )
+                    peer.commit()
+                if self._fail:
+                    raise RuntimeError("late worker upload timeout")
+
+        api_u = _SupersededUploadMeta(store_u.db, bundle_u, peer_ts, fail_during_upload)
+        if fail_during_upload:
+            with pytest.raises(RuntimeError, match="late worker upload timeout"):
+                publish_approved(store_u, pkg_u, "12345", api_u)
+        else:
+            with pytest.raises(InstagramError, match="lease was superseded"):
+                publish_approved(store_u, pkg_u, "12345", api_u)
+        with real_connect(store_u.db) as check_db:
+            row = check_db.execute(
+                "SELECT phase, phase_updated_at FROM instagram WHERE bundle=?", (bundle_u,)
+            ).fetchone()
+            assert row is not None
+            assert row[0] == "uploading"
+            assert float(row[1]) == pytest.approx(peer_ts)
+
+
+def test_omni_http_asr_rejects_too_short_segment_and_keeps_tail_words_monotonic() -> None:
+    # 1. Segment shorter than len(expected_tokens) ms fails-stop.
+    with pytest.raises(OmniHttpAsrError, match="too short"):
+        _parse_aligned_words(
+            {
+                "words": [
+                    {"start": 0.0, "end": 0.001, "confidence": 0.9},
+                    {"start": 0.001, "end": 0.002, "confidence": 0.9},
+                    {"start": 0.001, "end": 0.002, "confidence": 0.9},
+                ]
+            },
+            ["یەک", "دوو", "سێ"],
+            seg_start_ms=1000,
+            seg_end_ms=1002,
+        )
+
+    # 2. Five words bunched in final 20 ms stay strictly monotonic and within segment bounds.
+    tokens = ["یەک", "دوو", "سێ", "چوار", "پێنج"]
+    tail_words = _parse_aligned_words(
+        {"words": [{"start": 1.995, "end": 2.0, "confidence": 0.9} for _ in tokens]},
+        tokens,
+        seg_start_ms=1000,
+        seg_end_ms=3000,
+    )
+    assert len(tail_words) == 5
+    prev_end = 1000
+    for word in tail_words:
+        assert word.start_ms >= prev_end
+        assert word.end_ms > word.start_ms
+        assert word.end_ms <= 3000
+        prev_end = word.end_ms
+
+    # 3. Exact 1 ms/token window packs cleanly without overlap.
+    tight = _parse_aligned_words(
+        {"words": [{"start": 0.0, "end": 0.003, "confidence": 0.95} for _ in range(3)]},
+        ["ئەم", "کورتە", "ڕستەیە"],
+        seg_start_ms=1000,
+        seg_end_ms=1003,
+    )
+    assert [(w.start_ms, w.end_ms) for w in tight] == [(1000, 1001), (1001, 1002), (1002, 1003)]
+
+
+def test_pipeline_delivery_cleanup_single_discard_and_delivery_caption_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = ROOT / "tests" / "fixtures" / "kurdish-speech-3cuts.mp4"
+    fixture_sha = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    words = (
+        Word(w="ڕۆژنامەوانی", start_ms=100, end_ms=800, conf=0.95),
+        Word(w="کوردی.", start_ms=800, end_ms=1_700, conf=0.94),
+    )
+    transcript = RawTranscript(
+        media_id="pipe-r2",
+        text_ckb="ڕۆژنامەوانی کوردی.",
+        words=words,
+        asr=AsrProvenance(canonical="omniASR_LLM_7B_v2", aligner="ctc_viterbi"),
+        media_sha256=fixture_sha,
+    )
+    verdict = JudgeVerdict(
+        candidate_id="pipe-r2-0",
+        hook_score=0.85,
+        self_contained=True,
+        payoff_at_ms=900,
+        meaning_fidelity=0.92,
+        misleading_edit_risk=0.04,
+        cultural_landing=0.85,
+        narrative_role="payoff",
+        title_ckb="ڕۆژنامەوانی کوردی",
+        description_ckb="وەسفی کورت",
+        hashtags_ckb=("#کوردی",),
+        judge=KURDISH_EDITORIAL_JUDGE,
+        clip_in_ms=100,
+        clip_out_ms=1_700,
+    )
+    qc = Qc(
+        auto_pass=True,
+        flags=(),
+        human_reviewed=True,
+        reviewed_by="Hawa",
+        reviewed_at="2026-09-02T19:00:00Z",
+        reviewed_sha256="a" * 64,
+    )
+
+    def _fake_render_clip(
+        clip: Any,
+        _source: Path,
+        _ass: Path,
+        _fonts: Path,
+        out_mp4: Path,
+        **_kw: Any,
+    ) -> RenderResult:
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"stub-mp4")
+        return RenderResult(
+            clip_id=clip.clip_id,
+            path=str(out_mp4),
+            width=1080,
+            height=1920,
+            requested_duration_ms=clip.out_ms - clip.in_ms,
+            measured_duration_ms=clip.out_ms - clip.in_ms,
+            reframe=Reframe.STATIC_CENTRE,
+            encoder=Encoder.X264,
+            captions_burned_in=True,
+            ffmpeg_version="stub-ffmpeg",
+        )
+
+    monkeypatch.setattr(pipeline, "render_clip", _fake_render_clip)
+    monkeypatch.setattr(pipeline, "resolve_encoder", lambda *_a, **_kw: Encoder.X264)
+
+    # 1. _run_pipeline_impl calls bundle.discard() once and wraps DeliveryError once.
+    discard_calls = 0
+
+    def _failing_discard(self: ArtifactBundle) -> None:
+        nonlocal discard_calls
+        del self
+        discard_calls += 1
+        raise BundleError("cleanup boom")
+
+    monkeypatch.setattr(ArtifactBundle, "discard", _failing_discard)
+    monkeypatch.setattr(
+        pipeline,
+        "build_edl",
+        lambda *_a, **_kw: (_ for _ in ()).throw(DeliveryError("edl boom")),
+    )
+    run_deliv = run_pipeline(
+        fixture,
+        tmp_path / "work_deliv",
+        media_id="pipe-r2",
+        transcript=transcript,
+        select_sentences=(0,),
+        qc=qc,
+        verdict=verdict,
+    )
+    assert discard_calls == 1
+    assert isinstance(run_deliv.delivery, StageSkipped)
+    assert run_deliv.delivery.reason.count("private bundle cleanup also failed:") == 1
+    assert "edl boom" in run_deliv.delivery.reason
+
+    # 2. CaptionVerificationError during phase == "delivery" logs delivery failure, not 2x render.
+    discard_calls = 0
+    events: list[RunEvent] = []
+    monkeypatch.setattr(ArtifactBundle, "discard", lambda _self: None)
+    monkeypatch.setattr(
+        pipeline,
+        "build_edl",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            CaptionVerificationError("late delivery caption error")
+        ),
+    )
+    run_cap = run_pipeline(
+        fixture,
+        tmp_path / "work_cap",
+        media_id="pipe-r2",
+        transcript=transcript,
+        select_sentences=(0,),
+        qc=qc,
+        verdict=verdict,
+        on_event=events.append,
+    )
+    render_done = [
+        e
+        for e in events
+        if e.stage == "render" and e.state in (RunState.COMPLETED, RunState.SKIPPED)
+    ]
+    delivery_done = [
+        e
+        for e in events
+        if e.stage == "delivery" and e.state in (RunState.COMPLETED, RunState.SKIPPED)
+    ]
+    assert len(render_done) == 1 and render_done[0].state is RunState.COMPLETED
+    assert len(delivery_done) == 1 and delivery_done[0].state is RunState.SKIPPED
+    assert "late delivery caption error" in delivery_done[0].reason
+    assert isinstance(run_cap.delivery, StageSkipped)
+    assert run_cap.delivery.blocked_by == ("§2 delivery set",)
+
+    # 3. _render_episode_single_clip calls bundle.discard() once without masking primary error.
+    ep_discard_calls = 0
+
+    def _ep_failing_discard(self: ArtifactBundle) -> None:
+        nonlocal ep_discard_calls
+        del self
+        ep_discard_calls += 1
+        raise BundleError("ep cleanup boom")
+
+    monkeypatch.setattr(ArtifactBundle, "discard", _ep_failing_discard)
+    monkeypatch.setattr(
+        pipeline,
+        "build_edl",
+        lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("primary edl failure")),
+    )
+    sentences = segment_sentences(words)
+    assert isinstance(run_deliv.ingest, IngestResult)
+    normalized = NormalizedTranscript(
+        media_id="pipe-r2",
+        text_ckb=normalize_sorani(transcript.text_ckb),
+        source_sha256=fixture_sha,
+        words=words,
+    )
+    candidate = MergedCandidate(
+        candidate_id="pipe-r2-cand0",
+        media_id="pipe-r2",
+        in_ms=100,
+        out_ms=1_700,
+        discovery_path=DiscoveryPath.VERBAL,
+        sources=("v0",),
+    )
+    work_ep = tmp_path / "work_ep"
+    work_ep.mkdir()
+    with pytest.raises(ValueError, match="primary edl failure") as exc_info:
+        _render_episode_single_clip(
+            candidate=candidate,
+            winning_run=(0,),
+            verdict=verdict,
+            source=fixture,
+            work_dir=work_ep,
+            identifier="pipe-r2",
+            ingested=run_deliv.ingest,
+            normalized=normalized,
+            transcript=transcript,
+            sentences=sentences,
+            subject_tracker=None,
+            speaker_tracker=None,
+            temporal_grounder=None,
+            first_frame_gate=False,
+            min_face_share=None,
+            eased_push=False,
+            two_person_split="never",
+            brand_kit=None,
+            resolved_caption_style=CaptionStyle.BROADCAST_STUDIO,
+            keyword_emphasis=False,
+            silence_threshold_ms=0,
+            silence_target_gap_ms=150,
+            excise_fillers=False,
+            filler_tokens=None,
+            music_bed_path=None,
+            music_ducking_volume=0.25,
+            assemble=False,
+            profile="default",
+            is_review_render=True,
+            visual_windows=(),
+            ffmpeg=None,
+            fps=25.0,
+            config=resolve_effective_configuration(min_clip_ms=500),
+            encoder=Encoder.X264,
+        )
+    assert type(exc_info.value) is ValueError
+    assert ep_discard_calls == 1
+
+
+def test_story_editor_compile_spans_with_nonzero_pcm_offset_and_polish_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. compile_story_to_assembly_spans with non-zero offset_ms (>= 2000) matches offset_ms=0.
+    sr = 16_000
+    total_s = 6
+    samples: list[int] = []
+    for i in range(sr * total_s):
+        ms = (i * 1000) / sr
+        active = (2250.0 <= ms <= 3750.0) or (4450.0 <= ms <= 5450.0)
+        amp = 12_000.0 if active else 30.0
+        samples.append(int(amp * math.sin(2.0 * math.pi * 240.0 * (i / sr))))
+    wav_path = _write_16k_mono_pcm16_wav(tmp_path / "offset_story.wav", samples)
+
+    words = (
+        Word("ئەمە", 2300, 2700, 0.96),
+        Word("چیرۆکی", 2720, 3200, 0.95),
+        Word("گرنگە.", 3220, 3700, 0.97),
+        Word("بەڵام", 4500, 4900, 0.94),
+        Word("تەواوە.", 4920, 5400, 0.96),
+    )
+    recipe = MultiCutStoryRecipe(
+        story_id="offset-parity",
+        hook_title_ckb="چیرۆکی گرنگ",
+        keep_spans=(WordSpan(0, 4, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        viral_score=0.92,
+        rationale_ckb="test",
+    )
+
+    slice_check = _load_pcm16_mono_slice(wav_path, 2200, 5600)
+    assert slice_check is not None and slice_check[2] >= 2000
+
+    res_sliced = compile_story_to_assembly_spans(
+        words,
+        recipe,
+        audio_wav=wav_path,
+        source_duration_ms=total_s * 1000,
+        auto_prune_fillers=False,
+        max_internal_pause_ms=500,
+    )
+    full_pcm = _load_pcm16_mono(wav_path)
+    assert full_pcm is not None
+    monkeypatch.setattr(
+        story_editor,
+        "_load_pcm16_mono_slice",
+        lambda _p, _s, _e: (full_pcm[0], full_pcm[1], 0),
+    )
+    res_full = compile_story_to_assembly_spans(
+        words,
+        recipe,
+        audio_wav=wav_path,
+        source_duration_ms=total_s * 1000,
+        auto_prune_fillers=False,
+        max_internal_pause_ms=500,
+    )
+    assert res_sliced.assembly_spans == res_full.assembly_spans
+    assert res_sliced.remapped_words == res_full.remapped_words
+
+    # 2. _safe_clip_media_id strips Unicode whitespace together with adjacent dots.
+    for raw, expected in (
+        (".\u00a0foo\u2009.", "foo"),
+        ("foo\u00a0.", "foo"),
+        (".\u2009bar\u00a0.", "bar"),
+    ):
+        mid = _safe_clip_media_id(raw)
+        assert mid == expected
+        assert validate_media_id(mid) == mid
+    long_nbsp = _safe_clip_media_id(".\u00a0" + ("کوردستان_" * 14) + "\u2009.")
+    assert validate_media_id(long_nbsp) == long_nbsp
+    assert not long_nbsp[0].isspace() and not long_nbsp[-1].isspace()
+
+    # 3. atomic_fs.exclusive_file_lock(..., error_cls=OSError) does not double-wrap identity errors.
+    backing = tmp_path / "backing.lock"
+    backing.write_bytes(b"\0")
+    hardlink = tmp_path / "hardlinked.lock"
+    os.link(backing, hardlink)
+    with (
+        pytest.raises(OSError, match="must be one regular link") as lock_exc,
+        atomic_fs.exclusive_file_lock(hardlink, label="test lock", error_cls=OSError),
+    ):
+        pass
+    assert "cannot initialize" not in str(lock_exc.value)

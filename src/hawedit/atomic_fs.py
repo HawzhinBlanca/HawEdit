@@ -253,7 +253,7 @@ def _open_exclusive_lock_file(
         elif stream is not None:
             with suppress(OSError):
                 stream.close()
-        if isinstance(exc, OSError):
+        if isinstance(exc, OSError) and not isinstance(exc, error_cls):
             raise error_cls(f"cannot initialize {label} {path}: {exc}") from exc
         raise
 

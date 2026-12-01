@@ -1388,8 +1388,9 @@ _MAX_SOCIAL_VARIANT_TOTAL_BYTES: Final[int] = 512 * 1024 * 1024
 
 def _safe_clip_media_id(stem: str) -> str:
     """Sanitize and UTF-8-byte-cap ``source_mp4.stem`` into a valid ``validate_media_id``."""
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem).strip()
-    cleaned = re.sub(r"\.{2,}", ".", cleaned).strip(". ")
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r"^[\s.]+|[\s.]+$", "", cleaned)
     if not cleaned:
         cleaned = "clip"
     if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
@@ -1397,9 +1398,13 @@ def _safe_clip_media_id(stem: str) -> str:
     raw = cleaned.encode("utf-8")
     if len(raw) > 180:
         digest = hashlib.sha256(stem.encode("utf-8", errors="replace")).hexdigest()[:12]
-        prefix = raw[: 180 - 1 - len(digest) - 5].decode("utf-8", errors="ignore").rstrip(". ")
+        prefix = re.sub(
+            r"[\s.]+$",
+            "",
+            raw[: 180 - 1 - len(digest) - 5].decode("utf-8", errors="ignore"),
+        )
         cleaned = f"{prefix}-{digest}" if prefix else f"clip-{digest}"
-        cleaned = re.sub(r"\.{2,}", ".", cleaned).lstrip(". ")
+        cleaned = re.sub(r"^[\s.]+", "", re.sub(r"\.{2,}", ".", cleaned))
         if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
             cleaned = f"clip_{cleaned}"
     return validate_media_id(cleaned)
