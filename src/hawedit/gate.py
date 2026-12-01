@@ -182,12 +182,14 @@ class CoverageTracer:
     ) -> None:
         self.target_names: tuple[str, ...] = target_names
         self._target_basenames: frozenset[str] = frozenset(
-            os.path.normcase(name) for name in target_names
+            os.path.normcase(os.path.basename(name)) for name in target_names
         )
+        self._explicit_src_dir: Path | None = None if src_dir is None else Path(src_dir).resolve()
         resolved_src_dir = (
-            Path(__file__).resolve().parent if src_dir is None else Path(src_dir).resolve()
+            Path(__file__).resolve().parent
+            if self._explicit_src_dir is None
+            else self._explicit_src_dir
         )
-        self._src_dir: Path = resolved_src_dir
         self._target_paths: dict[str, str] = {
             os.path.normcase(os.path.realpath(resolved_src_dir / name)): name
             for name in target_names
@@ -211,7 +213,8 @@ class CoverageTracer:
             return None
         normalized = os.path.normcase(os.path.realpath(fn))
         target = self._target_paths.get(normalized)
-        self._filename_cache[fn] = target
+        if os.path.isabs(fn):
+            self._filename_cache[fn] = target
         return target
 
     def _build_line_tracer(self, lines: set[int]) -> Any:
@@ -310,6 +313,7 @@ class CoverageTracer:
                 mon.register_callback(tool_id, events.PY_RESUME, None)
                 mon.register_callback(tool_id, events.LINE, None)
                 mon.free_tool_id(tool_id)
+                mon.restart_events()
         else:
             sys.settrace(self._previous_trace)
             self._previous_trace = None
@@ -319,7 +323,11 @@ class CoverageTracer:
         total_executable = 0
         by_module: dict[str, tuple[int, int]] = {}
 
-        src_dir = project_root / "src" / "hawedit"
+        src_dir = (
+            self._explicit_src_dir
+            if self._explicit_src_dir is not None
+            else project_root / "src" / "hawedit"
+        )
         for name in sorted(self.target_names):
             module_path = src_dir / name
             if not module_path.is_file():

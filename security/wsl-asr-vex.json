@@ -5,7 +5,7 @@
   "expires": "2026-12-25",
   "applicability": {
     "python": "3.12",
-    "source_sha256": "5d87648257b6379dd2ccf175779110adb9573999060db0055299031156c0cbde",
+    "source_sha256": "b82f345a97ce21d07c4eb53939480edfde29a1cc8996ed5bd6d936c7910c1b59",
     "packages": {
       "accelerate": "1.12.0",
       "omnilingual-asr": "0.2.0",
