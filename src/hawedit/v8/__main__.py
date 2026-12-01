@@ -226,6 +226,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--omni-url", type=str, default=None)
     p.add_argument("--no-critique", action="store_true")
     p.add_argument("--no-asd", action="store_true")
+    p.add_argument(
+        "--no-local-vlm",
+        action="store_true",
+        help="Disable local §7 VideoChat3-4B / TimeLens2-4B visual grounding.",
+    )
     p.add_argument("--no-cinema-grade", action="store_true")
     p.add_argument(
         "--music-mood",
@@ -750,6 +755,7 @@ def main(
                     cinema_grade=not args.no_cinema_grade,
                     enable_critique=not args.no_critique,
                     enable_asd=not args.no_asd,
+                    enable_local_vlm=not args.no_local_vlm,
                     encoder=args.encoder,
                     condense=condense,
                     cold_open=cold_open,
@@ -794,9 +800,10 @@ def main(
                     source_mp4=args.source,
                     clip_in_ms=clip_in_ms,
                     clip_out_ms=clip_out_ms,
-                    fps=args.fps,
+                    fps=result.effective_fps,
                     media_id=args.source.stem,
                     hook_title_ckb=result.script.hook_title_ckb,
+                    cold_open_end_ms=result.cold_open_end_ms,
                     post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
                     retained_intervals_ms=result.retained_intervals_ms,
                     keep_overlay=args.keep_overlay,

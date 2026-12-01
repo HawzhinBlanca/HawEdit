@@ -87,8 +87,7 @@ def test_hyperframes_render_strict_fail_stop_and_mocked_cli_invocation(
 ) -> None:
     words = _make_words(["کۆمەڵگەی", "کوردی", "گرنگە"])
     chunks = pace_viral_captions(words, duration_ms=3_000)
-    font = tmp_path / "Vazirmatn.ttf"
-    font.write_bytes(b"fake-ttf")
+    font = Path(__file__).resolve().parents[1] / "assets" / "fonts" / "Vazirmatn.ttf"
     out_mov = tmp_path / "clip.v8.overlay.mov"
 
     # Strict fail-stop when CLI is missing.
@@ -739,8 +738,7 @@ def test_hyperframes_retries_once_on_transient_windows_crash(
 
     fake_cli = tmp_path / "hyperframes.cmd"
     fake_cli.write_text("@echo off\n", encoding="utf-8")
-    fake_font = tmp_path / "Vazirmatn.ttf"
-    fake_font.write_bytes(b"font")
+    fake_font = Path(__file__).resolve().parents[1] / "assets" / "fonts" / "Vazirmatn.ttf"
     fake_gsap = tmp_path / "gsap.min.js"
     fake_gsap.write_text("window.gsap={};", encoding="utf-8")
     monkeypatch.setattr(hyperframes_subs, "_find_vendored_gsap", lambda _cli: fake_gsap)
@@ -751,10 +749,11 @@ def test_hyperframes_retries_once_on_transient_windows_crash(
 
     def fake_run_recover(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         calls.append(len(calls) + 1)
+        out_target = Path(cmd[cmd.index("-o") + 1])
         if len(calls) == 1:
-            out_ok.write_bytes(b"partial")
+            out_target.write_bytes(b"partial")
             return subprocess.CompletedProcess(cmd, 3221226505, "", "")
-        out_ok.write_bytes(b"valid-prores")
+        out_target.write_bytes(b"valid-prores")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", fake_run_recover)

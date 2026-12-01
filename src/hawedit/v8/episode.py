@@ -1436,9 +1436,14 @@ def compile_v8_episode(
                     source_mp4=source,
                     clip_in_ms=clip_in_ms,
                     clip_out_ms=clip_out_ms,
-                    fps=cfg.fps,
+                    fps=compile_res.effective_fps,
                     media_id=media_id,
                     hook_title_ckb=compile_res.script.hook_title_ckb,
+                    cold_open_end_ms=(
+                        compile_res.cold_open_end_ms
+                        if compile_res.cold_open_end_ms is not None
+                        else compiled.cold_open_end_ms
+                    ),
                     subtitle_languages=cfg.subtitle_languages,
                     dub_languages=cfg.dub_languages,
                     translation_model=cfg.translation_model,
@@ -1612,6 +1617,11 @@ def compile_v8_episode(
     # 3. Compile every selected arc & publish its verified ClientDeliveryPack.
     compile_cfg = _build_compile_config(cfg)
     compiler_fn = clip_compiler if clip_compiler is not None else compile_v8_clip
+    legacy_source_ms: int | None = None
+    if clip_compiler is None:
+        ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
+        if ffmpeg_bin is not None:
+            legacy_source_ms = probe_duration_ms(source, ffmpeg_bin)
     items: list[V8EpisodeClipItem] = []
 
     rejected: list[dict[str, Any]] = []
@@ -1627,7 +1637,16 @@ def compile_v8_episode(
         selected_sentences = tuple(discovery_sentences[idx] for idx in sent_indices)
         span_words = tuple(w for s in selected_sentences for w in s.words)
         clip_in_ms = max(0, span_words[0].start_ms - 120)
-        clip_out_ms = span_words[-1].end_ms + 180
+        raw_clip_out_ms = span_words[-1].end_ms + 180
+        if legacy_source_ms is not None:
+            clip_out_ms = min(legacy_source_ms, raw_clip_out_ms)
+            if clip_out_ms <= clip_in_ms:
+                raise V8EpisodeError(
+                    f"Selected span [{clip_in_ms}, {raw_clip_out_ms}] exceeds source duration "
+                    f"{legacy_source_ms} ms"
+                )
+        else:
+            clip_out_ms = raw_clip_out_ms
         clip_words = tuple(
             Word(
                 w=w.w,
@@ -1653,6 +1672,16 @@ def compile_v8_episode(
         except ReelQualityError as exc:
             if not use_reserves:
                 raise
+            for suffix in (
+                ".v8.mp4",
+                ".v8.overlay.mov",
+                ".v8.clean.mp4",
+                ".director.json",
+                ".grill.json",
+                ".v8.ass",
+                ".words.json",
+            ):
+                (out_dir / f"{clip_id}{suffix}").unlink(missing_ok=True)
             rejected.append(
                 {
                     "candidate_index": candidate_index,
@@ -1669,9 +1698,10 @@ def compile_v8_episode(
                 source_mp4=source,
                 clip_in_ms=clip_in_ms,
                 clip_out_ms=clip_out_ms,
-                fps=cfg.fps,
+                fps=compile_res.effective_fps,
                 media_id=media_id,
                 hook_title_ckb=compile_res.script.hook_title_ckb,
+                cold_open_end_ms=compile_res.cold_open_end_ms,
                 post_cta=(cfg.end_card_title_ckb, cfg.end_card_subtitle_ckb, cfg.end_card_handle),
                 subtitle_languages=cfg.subtitle_languages,
                 dub_languages=cfg.dub_languages,

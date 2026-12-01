@@ -190,27 +190,25 @@ def build_v8_otio_timeline(
         "target_url": str(source_mp4),
     }
 
-    markers: list[dict[str, Any]] = []
+    raw_markers: list[tuple[int, int, str, str, dict[str, Any]]] = []
     hook_ms = min(3_000, max(1, duration_ms))
-    markers.append(
-        _marker(
-            name="Hook (0-3s)",
-            color="RED",
-            start_frame=0,
-            duration_frames=max(1, _ms_to_frames(hook_ms, fps)),
-            rate=fps,
-            metadata={"type": "hook", "hook_title_ckb": hook_title_ckb, "duration_ms": hook_ms},
+    raw_markers.append(
+        (
+            0,
+            hook_ms,
+            "Hook (0-3s)",
+            "RED",
+            {"type": "hook", "hook_title_ckb": hook_title_ckb, "duration_ms": hook_ms},
         )
     )
     for move in result.script.camera_moves:
-        markers.append(
-            _marker(
-                name=f"Camera: {move.kind} ({move.scale_start:.2f}x->{move.scale_end:.2f}x)",
-                color="YELLOW",
-                start_frame=_ms_to_frames(move.start_ms, fps),
-                duration_frames=max(1, _ms_to_frames(move.end_ms - move.start_ms, fps)),
-                rate=fps,
-                metadata={
+        raw_markers.append(
+            (
+                move.start_ms,
+                move.end_ms,
+                f"Camera: {move.kind} ({move.scale_start:.2f}x->{move.scale_end:.2f}x)",
+                "YELLOW",
+                {
                     "type": "camera_move",
                     "kind": move.kind,
                     "scale_start": move.scale_start,
@@ -220,33 +218,60 @@ def build_v8_otio_timeline(
             )
         )
     for vi in result.script.visual_interrupts:
-        markers.append(
-            _marker(
-                name=f"Callout ({vi.position}): {vi.text_ckb}",
-                color="BLUE",
-                start_frame=_ms_to_frames(vi.start_ms, fps),
-                duration_frames=max(1, _ms_to_frames(vi.end_ms - vi.start_ms, fps)),
-                rate=fps,
-                metadata={"type": "visual_interrupt", "position": vi.position, "text": vi.text_ckb},
+        raw_markers.append(
+            (
+                vi.start_ms,
+                vi.end_ms,
+                f"Callout ({vi.position}): {vi.text_ckb}",
+                "BLUE",
+                {"type": "visual_interrupt", "position": vi.position, "text": vi.text_ckb},
             )
         )
     for sp_start, sp_end, sp_label in _build_speaker_spans(result.locked_crops):
-        markers.append(
+        raw_markers.append(
+            (
+                sp_start,
+                sp_end,
+                f"Speaker: {sp_label}",
+                "CYAN",
+                {"type": "speaker_turn", "speaker": sp_label},
+            )
+        )
+
+    span_windows: list[tuple[int, int, int]] = []
+    out_cursor_ms = 0
+    for seg_in, seg_out in intervals:
+        if seg_in < 0 or seg_out <= seg_in:
+            raise DeliveryPackError(f"Invalid OTIO segment [{seg_in}, {seg_out})")
+        seg_dur = seg_out - seg_in
+        span_windows.append((out_cursor_ms, out_cursor_ms + seg_dur, seg_dur))
+        out_cursor_ms += seg_dur
+
+    per_item_markers: list[list[dict[str, Any]]] = [[] for _ in intervals]
+    for m_start_ms, m_end_ms, name, color, meta in raw_markers:
+        clamped_end = max(m_start_ms + 1, m_end_ms)
+        target_idx = len(span_windows) - 1
+        for span_idx, (_out_s, out_e, _seg_dur) in enumerate(span_windows):
+            if m_start_ms < out_e:
+                target_idx = span_idx
+                break
+        out_s, _out_e, seg_dur = span_windows[target_idx]
+        rel_start_ms = max(0, min(seg_dur - 1, m_start_ms - out_s))
+        rel_dur_ms = max(1, min(seg_dur - rel_start_ms, clamped_end - max(out_s, m_start_ms)))
+        per_item_markers[target_idx].append(
             _marker(
-                name=f"Speaker: {sp_label}",
-                color="CYAN",
-                start_frame=_ms_to_frames(sp_start, fps),
-                duration_frames=max(1, _ms_to_frames(sp_end - sp_start, fps)),
+                name=name,
+                color=color,
+                start_frame=_ms_to_frames(rel_start_ms, fps),
+                duration_frames=max(1, _ms_to_frames(rel_dur_ms, fps)),
                 rate=fps,
-                metadata={"type": "speaker_turn", "speaker": sp_label},
+                metadata=meta,
             )
         )
 
     video_items: list[dict[str, Any]] = []
     audio_items: list[dict[str, Any]] = []
     for idx, (seg_in, seg_out) in enumerate(intervals, start=1):
-        if seg_in < 0 or seg_out <= seg_in:
-            raise DeliveryPackError(f"Invalid OTIO segment [{seg_in}, {seg_out})")
         in_frame = _ms_to_frames(seg_in, fps)
         dur_frames = max(1, _ms_to_frames(seg_out - seg_in, fps))
         video_items.append(
@@ -255,7 +280,7 @@ def build_v8_otio_timeline(
                 "name": f"{result.clip_id}_v{idx}",
                 "source_range": _time_range(in_frame, dur_frames, fps),
                 "media_reference": media_ref,
-                "markers": markers if idx == 1 else [],
+                "markers": per_item_markers[idx - 1],
             }
         )
         audio_items.append(
@@ -358,6 +383,8 @@ def extract_v8_cover_png(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=30.0,
     )
@@ -371,6 +398,8 @@ def _sentences_for_v8_srt(
     result: V8CompileResult,
     explicit_sentences: Sequence[Sentence] | None,
     duration_ms: int,
+    *,
+    cold_open_end_ms: int | None = None,
 ) -> tuple[Sentence, ...]:
     if explicit_sentences is not None:
         return tuple(explicit_sentences)
@@ -381,8 +410,14 @@ def _sentences_for_v8_srt(
         for beat in result.script.caption_beats
         if beat.power_word_index is not None
     )
+    hard_breaks = (
+        (cold_open_end_ms,) if (cold_open_end_ms is not None and cold_open_end_ms > 0) else ()
+    )
     chunks = pace_viral_captions(
-        result.repaired_words, duration_ms=duration_ms, power_word_indices=power_indices
+        result.repaired_words,
+        duration_ms=duration_ms,
+        power_word_indices=power_indices,
+        hard_breaks_ms=hard_breaks,
     )
     return tuple(
         Sentence(
@@ -433,9 +468,10 @@ def write_client_delivery_pack(
     source_mp4: Path,
     clip_in_ms: int,
     clip_out_ms: int,
-    fps: float = 25.0,
+    fps: float | None = None,
     media_id: str | None = None,
     hook_title_ckb: str | None = None,
+    cold_open_end_ms: int | None = None,
     post_cta: Sequence[str | None] = (),
     subtitle_languages: Sequence[str] = (),
     dub_languages: Sequence[str] = (),
@@ -456,14 +492,15 @@ def write_client_delivery_pack(
     temporary ``.v8.overlay.mov`` after verifying ``.v8.mp4`` exists and passed grill
     (unless ``keep_overlay=True``), and returns a ``ClientDeliveryPack``.
     """
+    resolved_fps = result.effective_fps if fps is None else fps
     if not result.output_mp4.is_file() or result.output_mp4.stat().st_size == 0:
         raise DeliveryPackError(f"Rendered MP4 missing or empty: {result.output_mp4}")
     if not result.script_path.is_file() or result.script_path.stat().st_size == 0:
         raise DeliveryPackError(f"Director JSON missing or empty: {result.script_path}")
     if clip_in_ms < 0 or clip_out_ms <= clip_in_ms:
         raise DeliveryPackError(f"Invalid clip span [{clip_in_ms}, {clip_out_ms})")
-    if not math.isfinite(fps) or fps <= 0.0:
-        raise DeliveryPackError(f"fps must be positive finite, got {fps!r}")
+    if not math.isfinite(resolved_fps) or resolved_fps <= 0.0:
+        raise DeliveryPackError(f"fps must be positive finite, got {resolved_fps!r}")
 
     out_dir = result.output_mp4.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -481,7 +518,15 @@ def write_client_delivery_pack(
         duration_ms = clip_out_ms - clip_in_ms
 
     # a) .v8.srt — post-repair, post-trim Kurdish SRT via hawedit.delivery.build_srt
-    srt_sentences = _sentences_for_v8_srt(result, sentences, duration_ms)
+    resolved_cold_open_end_ms = (
+        cold_open_end_ms if cold_open_end_ms is not None else result.cold_open_end_ms
+    )
+    srt_sentences = _sentences_for_v8_srt(
+        result,
+        sentences,
+        duration_ms,
+        cold_open_end_ms=resolved_cold_open_end_ms,
+    )
     try:
         srt_text = build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
     except (DeliveryError, UndeliverableOrder) as exc:
@@ -497,7 +542,7 @@ def write_client_delivery_pack(
         edl_text = build_edl(
             clip_in_ms=clip_in_ms,
             clip_out_ms=clip_out_ms,
-            fps=fps,
+            fps=resolved_fps,
             title=f"HawEdit {result.clip_id}",
             retained_intervals=effective_intervals,
         )
@@ -511,7 +556,7 @@ def write_client_delivery_pack(
         source_mp4=source_mp4,
         clip_in_ms=clip_in_ms,
         clip_out_ms=clip_out_ms,
-        fps=fps,
+        fps=resolved_fps,
         media_id=resolved_media_id,
         hook_title_ckb=resolved_hook,
         duration_ms=duration_ms,
@@ -596,8 +641,10 @@ def write_client_delivery_pack(
                 measured_tp = round(stats.input_tp, 2)
             if measured_lra is None and math.isfinite(stats.input_lra):
                 measured_lra = round(stats.input_lra, 2)
-        except (RenderError, OSError):
-            pass
+        except (RenderError, OSError) as exc:
+            raise DeliveryPackError(
+                f"Loudness/true-peak verification failed for {result.clip_id}: {exc}"
+            ) from exc
 
     pack = ClientDeliveryPack(
         clip_id=result.clip_id,
@@ -757,7 +804,10 @@ def verify_client_pack_complete(pack: ClientDeliveryPack) -> None:
 
 
 def _rel_href(base_dir: Path, target: Path) -> str:
-    rel = os.path.relpath(str(target), str(base_dir)).replace("\\", "/")
+    try:
+        rel = os.path.relpath(str(target), str(base_dir)).replace("\\", "/")
+    except ValueError:
+        return target.resolve().as_uri()
     return quote(rel, safe="/:@-._~")
 
 

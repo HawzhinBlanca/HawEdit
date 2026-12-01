@@ -451,6 +451,8 @@ class V8CompileResult:
     sub_engine: SubtitleEngine
     grill_report: VideoGrillReport | None = None
     retained_intervals_ms: tuple[tuple[int, int], ...] | None = None
+    effective_fps: float = 25.0
+    cold_open_end_ms: int | None = None
 
 
 class V8DirectorProtocol(Protocol):
@@ -554,6 +556,8 @@ def _extract_clip_wav(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=max(60.0, dur_s * 3.0),
     )
@@ -584,6 +588,8 @@ def _extract_wav_from_media(media_path: Path, dest_wav: Path, *, ffmpeg: Path) -
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=120.0,
     )
@@ -633,6 +639,8 @@ def _extract_clip_proxy(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=max(60.0, dur_s * 4.0),
     )
@@ -658,6 +666,8 @@ def _detect_clip_shot_cuts_ms(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=60.0,
     )
@@ -699,26 +709,25 @@ def _remap_words_with_silence_plan(words: Sequence[Word], plan: SilencePlan) -> 
     return tuple(remapped)
 
 
-def _remap_crops_to_assembly_spans(
+def _project_crops_to_intervals(
     crops: Sequence[LockedCropWindow],
-    spans: Sequence[AssemblySpan],
-    *,
-    clip_in_ms: int,
+    intervals_rel: Sequence[tuple[int, int]],
 ) -> tuple[LockedCropWindow, ...]:
-    if not crops or not spans:
+    if not crops or not intervals_rel:
         return ()
     remapped: list[LockedCropWindow] = []
     offset_ms = 0
-    for sp in spans:
-        rel_in = sp.source_in_ms - clip_in_ms
-        rel_out = sp.source_out_ms - clip_in_ms
+    for rel_in, rel_out in intervals_rel:
+        seg_dur = rel_out - rel_in
+        if seg_dur <= 0:
+            continue
         covered = [c for c in crops if c.end_ms > rel_in and c.start_ms < rel_out]
         if not covered:
             nearest = min(crops, key=lambda c: abs(((c.start_ms + c.end_ms) // 2) - rel_in))
             remapped.append(
                 LockedCropWindow(
                     start_ms=offset_ms,
-                    end_ms=offset_ms + sp.duration_ms,
+                    end_ms=offset_ms + seg_dur,
                     focus_x_px=nearest.focus_x_px,
                     face_center_y_px=nearest.face_center_y_px,
                     face_height_px=nearest.face_height_px,
@@ -741,8 +750,47 @@ def _remap_crops_to_assembly_spans(
                         active_track_id=c.active_track_id,
                     )
                 )
-        offset_ms += sp.duration_ms
+        offset_ms += seg_dur
     return tuple(remapped)
+
+
+def _remap_crops_to_assembly_spans(
+    crops: Sequence[LockedCropWindow],
+    spans: Sequence[AssemblySpan],
+    *,
+    clip_in_ms: int,
+) -> tuple[LockedCropWindow, ...]:
+    if not crops or not spans:
+        return ()
+    return _project_crops_to_intervals(
+        crops,
+        [(sp.source_in_ms - clip_in_ms, sp.source_out_ms - clip_in_ms) for sp in spans],
+    )
+
+
+def _project_detections_and_scores_to_intervals(
+    detections: Sequence[FaceDetectionFrame],
+    scores: Sequence[ActiveSpeakerScore],
+    intervals_rel: Sequence[tuple[int, int]],
+) -> tuple[tuple[FaceDetectionFrame, ...], tuple[ActiveSpeakerScore, ...]]:
+    """Project raw clip-relative detections & ASD scores onto a spliced/trimmed 0-based clock."""
+    if not intervals_rel:
+        return tuple(detections), tuple(scores)
+    out_dets: list[FaceDetectionFrame] = []
+    out_scores: list[ActiveSpeakerScore] = []
+    offset_ms = 0
+    for rel_in, rel_out in intervals_rel:
+        seg_dur = rel_out - rel_in
+        if seg_dur <= 0:
+            continue
+        for d in detections:
+            if rel_in <= d.at_ms < rel_out:
+                out_dets.append(replace(d, at_ms=offset_ms + (d.at_ms - rel_in)))
+        for s in scores:
+            if rel_in <= s.at_ms < rel_out:
+                out_scores.append(replace(s, at_ms=offset_ms + (s.at_ms - rel_in)))
+        offset_ms += seg_dur
+    return tuple(out_dets), tuple(out_scores)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1141,6 +1189,7 @@ class DefaultV8ActiveSpeakerTracker:
         precomputed_proxy: Path | None = None,
         precomputed_wav: Path | None = None,
         source_dims: tuple[int, int] | None = None,
+        use_gpu: bool | None = None,
     ) -> None:
         self._onnx_model_path = _resolve_default_asd_onnx(onnx_model_path)
         self._yunet_model_path = _resolve_default_yunet(yunet_model_path)
@@ -1151,6 +1200,7 @@ class DefaultV8ActiveSpeakerTracker:
         self._precomputed_proxy = precomputed_proxy
         self._precomputed_wav = precomputed_wav
         self._source_dims = source_dims
+        self._use_gpu = bool(use_gpu) if use_gpu is not None else False
         self.last_detections: tuple[FaceDetectionFrame, ...] = ()
         self.last_scores: tuple[ActiveSpeakerScore, ...] = ()
         self.last_proxy_dims: tuple[int, int] | None = None
@@ -1331,15 +1381,10 @@ class DefaultV8ActiveSpeakerTracker:
                 cap.release()
 
             if not detections:
-                return (
-                    LockedCropWindow(
-                        start_ms=0,
-                        end_ms=duration_ms,
-                        focus_x_px=src_w // 2,
-                        face_center_y_px=src_h // 2,
-                        face_height_px=0,
-                        active_track_id=None,
-                    ),
+                raise ActiveSpeakerError(
+                    f"Active speaker detection found zero faces in {source_mp4.name} "
+                    f"[{clip_in_ms}, {clip_out_ms}] ms (strict fail-stop: pass --no-asd / "
+                    "enable_asd=False for static-centre framing)"
                 )
 
             try:
@@ -1348,6 +1393,7 @@ class DefaultV8ActiveSpeakerTracker:
                     clip_wav,
                     detections,
                     onnx_model_path=self._onnx_model_path,
+                    use_gpu=self._use_gpu,
                 )
                 proxy_crops = compute_locked_shot_crops(
                     detections,
@@ -1507,6 +1553,13 @@ class DefaultV8ClipRenderer:
             shot_crops, clip_in_ms=clip_in_ms
         )
 
+        if config.enable_asd and (
+            not focus_points or not any(crop.face_height_px > 0 for crop in locked_crops)
+        ):
+            raise V8CompileError(
+                "Active speaker face tracking requested (enable_asd=True) but zero tracked "
+                "face crops were supplied (strict fail-stop: refusing STATIC_CENTRE fallback)"
+            )
         reframe_mode = Reframe.FACE_TRACKED if focus_points else Reframe.STATIC_CENTRE
         resolved_style = get_client_style_preset(
             config.style_preset, accent_hex_override=config.brand_accent_hex
@@ -1750,7 +1803,15 @@ def _build_spliced_director_proxy(
     else:
         return source_mp4
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180.0)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=180.0,
+    )
     if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
         raise V8CompileError(f"Failed to build spliced director proxy: {proc.stderr.strip()[:400]}")
     return out_mp4
@@ -1911,6 +1972,8 @@ def _extract_assembled_proxy_and_wav(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=max(90.0, dur_s * 5.0),
     )
@@ -2189,11 +2252,11 @@ def _prepare_real_timeline(
                 if re_ - rs >= _MAJOR_JUMP_CUT_MIN_REMOVED_MS:
                     eff_jumps.append(remap_timestamp(rs, plan))
 
-    # Build a compact spliced proxy if the Director needs native video+audio on a modified timeline.
+    # Build a compact spliced proxy whenever the timeline was modified by assembly or silence
+    # trimming so Director, VLM grounding, visual profiling, and energy scoring all sample the
+    # exact post-cut timeline (even for offline director runs).
     director_proxy: Path | None = None
-    if config.director_backend != "offline" and (
-        assembly_spans is not None or silence_plan is not None
-    ):
+    if assembly_spans is not None or silence_plan is not None:
         director_proxy = _build_spliced_director_proxy(
             source_mp4,
             clip_in_ms=clip_in_ms,
@@ -2516,6 +2579,8 @@ def grill_rendered_v8_video(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=max(60.0, duration_s * 2.0),
     )
@@ -2681,6 +2746,38 @@ def apply_critique_patch(script: DirectorScript, patch: Mapping[str, Any]) -> Di
     return DirectorScript.from_dict(merged)
 
 
+def _normalize_critique_word_repairs(
+    script: DirectorScript,
+    *,
+    effective_words: Sequence[Word],
+    prior_repaired_words: Sequence[Word],
+) -> DirectorScript:
+    """Re-anchor critique WordRepair.original onto effective_words after a pass-1 repair."""
+    if not script.word_repairs:
+        return script
+    normalized: list[WordRepair] = []
+    changed = False
+    for r in script.word_repairs:
+        if (
+            0 <= r.word_index < len(effective_words)
+            and r.word_index < len(prior_repaired_words)
+            and r.original != effective_words[r.word_index].w
+            and r.original == prior_repaired_words[r.word_index].w
+        ):
+            normalized.append(
+                WordRepair(
+                    word_index=r.word_index,
+                    original=effective_words[r.word_index].w,
+                    repaired=r.repaired,
+                    reason=r.reason,
+                )
+            )
+            changed = True
+        else:
+            normalized.append(r)
+    return replace(script, word_repairs=tuple(normalized)) if changed else script
+
+
 def rebase_words_to_clip(
     words: Sequence[Word], *, clip_in_ms: int, clip_out_ms: int
 ) -> tuple[Word, ...]:
@@ -2756,10 +2853,13 @@ def select_clip_span_from_sentences(
     *,
     pad_before_ms: int = 120,
     pad_after_ms: int = 150,
+    max_duration_ms: int | None = None,
 ) -> tuple[int, int, tuple[Word, ...]]:
     """Resolve ``sentence_indices`` via ``segment_sentences`` into ``(in_ms, out_ms, words)``."""
     if not sentence_indices or pad_before_ms < 0 or pad_after_ms < 0:
         raise V8CompileError("sentence_indices must be non-empty and padding non-negative")
+    if max_duration_ms is not None and max_duration_ms <= 0:
+        raise V8CompileError(f"max_duration_ms must be positive, got {max_duration_ms}")
     sentences = segment_sentences(words)
     for idx in sentence_indices:
         if not (0 <= idx < len(sentences)):
@@ -2767,6 +2867,13 @@ def select_clip_span_from_sentences(
     ordered = sorted(sentence_indices)
     clip_in = max(0, sentences[ordered[0]].start_ms - pad_before_ms)
     clip_out = sentences[ordered[-1]].end_ms + pad_after_ms
+    if max_duration_ms is not None:
+        clip_out = min(max_duration_ms, clip_out)
+        if clip_out <= clip_in:
+            raise V8CompileError(
+                f"Selected clip span [{clip_in}, {clip_out}] is empty after clamping to "
+                f"max_duration_ms={max_duration_ms}"
+            )
     return clip_in, clip_out, rebase_words_to_clip(words, clip_in_ms=clip_in, clip_out_ms=clip_out)
 
 
@@ -3007,17 +3114,53 @@ def compile_v8_clip(
             else None
         )
 
+        # Lazy effective-timeline WAV & proxy resolvers (C2): whenever non-semantic condense,
+        # cold-open, or silence trimming modified the timeline, sample the spliced proxy/WAV
+        # rather than the raw unspliced source audio/video.
+        effective_wav_cache: Path | None = None
+
+        def _get_effective_wav(*, wav_name: str = "effective_16k.wav") -> Path | None:
+            nonlocal effective_wav_cache
+            if prepared is None:
+                return None
+            if effective_wav_cache is not None:
+                return effective_wav_cache
+            if not semantic_assembly_spans and prepared.director_proxy_mp4 is not None:
+                effective_wav_cache = _extract_wav_from_media(
+                    prepared.director_proxy_mp4,
+                    work_dir / wav_name,
+                    ffmpeg=_resolve_ffmpeg(active_cfg.ffmpeg),
+                )
+            else:
+                effective_wav_cache = prepared.clip_wav_path
+            return effective_wav_cache
+
+        effective_proxy_mp4: Path | None = (
+            prepared.director_proxy_mp4
+            if (
+                prepared is not None
+                and not semantic_assembly_spans
+                and prepared.director_proxy_mp4 is not None
+            )
+            else (prepared.proxy_mp4_path if prepared is not None else None)
+        )
+
         # Wire real default collaborators when caller didn't inject test doubles.
         if director is not None:
             active_dir: V8DirectorProtocol = director
         else:
             try:
+                director_audio_wav = (
+                    _get_effective_wav()
+                    if (prepared is not None and active_cfg.director_backend == "offline")
+                    else (prepared.clip_wav_path if prepared is not None else None)
+                )
                 active_dir = create_director_brain(
                     active_cfg.director_backend,
                     model_id=active_cfg.director_model,
                     base_url=active_cfg.omni_url,
                     modality=active_cfg.local_modality,
-                    audio_wav=prepared.clip_wav_path if prepared is not None else None,
+                    audio_wav=director_audio_wav,
                     ffmpeg=active_cfg.ffmpeg,
                 )
             except (DirectorUnavailable, ValueError) as exc:
@@ -3041,8 +3184,11 @@ def compile_v8_clip(
             )
         )
         co_end_ms: int | None = None
-        if semantic_assembly_spans:
-            co_end = sum(sp.duration_ms for sp in semantic_assembly_spans if sp.role == "cold_open")
+        active_assembly_spans = semantic_assembly_spans or (
+            prepared.assembly_spans if prepared is not None else None
+        )
+        if active_assembly_spans:
+            co_end = sum(sp.duration_ms for sp in active_assembly_spans if sp.role == "cold_open")
             if co_end > 0:
                 co_end_ms = co_end
                 if isinstance(active_sub, DefaultV8SubtitleRenderer):
@@ -3141,16 +3287,37 @@ def compile_v8_clip(
         else:
             locked_crops = raw_crops
 
+        # Keep pre-trim locked_crops ONLY for render_clip when framed_before_silence=True;
+        # project effective_locked_crops onto the post-trim 0..effective_duration_ms clock for
+        # visual profiling, subtitle face avoidance, zoom guards, grill, and delivery packs.
+        render_locked_crops = locked_crops
+        if (
+            prepared is not None
+            and prepared.assembly_spans is None
+            and prepared.silence_plan is not None
+            and prepared.silence_plan.retained_intervals_ms
+        ):
+            effective_locked_crops = _project_crops_to_intervals(
+                locked_crops, prepared.silence_plan.retained_intervals_ms
+            )
+        else:
+            effective_locked_crops = locked_crops
+
         # V10.2/V10.3 Visual-Aware Scene Profiling, §7 VideoChat3/TimeLens2 Grounding & B-Roll.
         shot_profiles: tuple[ShotVisualProfile, ...] = ()
         visual_groundings = (
             run_local_video_awareness(
-                prepared.proxy_mp4_path,
+                effective_proxy_mp4,
                 effective_duration_ms,
                 device="auto",
-                strict=False,
+                strict=True,
             )
-            if (use_real_media and prepared is not None and active_cfg.enable_local_vlm)
+            if (
+                use_real_media
+                and prepared is not None
+                and effective_proxy_mp4 is not None
+                and active_cfg.enable_local_vlm
+            )
             else None
         )
         # Merge CPU acoustic laughter/reaction spans (already mapped to effective timeline) into
@@ -3183,22 +3350,43 @@ def compile_v8_clip(
         if (
             prepared is not None
             and isinstance(active_tracker, DefaultV8ActiveSpeakerTracker)
-            and locked_crops
+            and effective_locked_crops
         ):
             p_w, p_h = active_tracker.last_proxy_dims or (
                 prepared.source_width,
                 prepared.source_height,
             )
+            eff_detections = active_tracker.last_detections
+            eff_scores = active_tracker.last_scores
+            if not semantic_assembly_spans:
+                if prepared.assembly_spans is not None:
+                    eff_detections, eff_scores = _project_detections_and_scores_to_intervals(
+                        eff_detections,
+                        eff_scores,
+                        [
+                            (sp.source_in_ms - clip_in_ms, sp.source_out_ms - clip_in_ms)
+                            for sp in prepared.assembly_spans
+                        ],
+                    )
+                elif (
+                    prepared.silence_plan is not None
+                    and prepared.silence_plan.retained_intervals_ms
+                ):
+                    eff_detections, eff_scores = _project_detections_and_scores_to_intervals(
+                        eff_detections,
+                        eff_scores,
+                        prepared.silence_plan.retained_intervals_ms,
+                    )
             shot_profiles = apply_visual_groundings_to_profiles(
                 analyze_shot_visual_profiles(
-                    active_tracker.last_detections,
-                    active_tracker.last_scores,
-                    locked_crops,
+                    eff_detections,
+                    eff_scores,
+                    effective_locked_crops,
                     source_width=prepared.source_width,
                     source_height=prepared.source_height,
                     proxy_width=p_w,
                     proxy_height=p_h,
-                    proxy_mp4=prepared.proxy_mp4_path,
+                    proxy_mp4=effective_proxy_mp4,
                 ),
                 visual_groundings,
             )
@@ -3217,16 +3405,11 @@ def compile_v8_clip(
             polish_backend: Literal["local-omni", "gemini"] = (
                 "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
             )
-            proofread_wav: Path | None = None
-            if active_cfg.enable_audio_proofread and prepared is not None:
-                if not semantic_assembly_spans and prepared.director_proxy_mp4 is not None:
-                    proofread_wav = _extract_wav_from_media(
-                        prepared.director_proxy_mp4,
-                        work_dir / "proofread_effective_16k.wav",
-                        ffmpeg=_resolve_ffmpeg(active_cfg.ffmpeg),
-                    )
-                else:
-                    proofread_wav = prepared.clip_wav_path
+            proofread_wav: Path | None = (
+                _get_effective_wav(wav_name="proofread_effective_16k.wav")
+                if (active_cfg.enable_audio_proofread and prepared is not None)
+                else None
+            )
             try:
                 editorial_polish_res = polish_clip_editorial_ckb(
                     effective_words,
@@ -3367,20 +3550,23 @@ def compile_v8_clip(
         if isinstance(active_sub, DefaultV8SubtitleRenderer) and prepared is not None:
             split_timings = [(s, e) for s, e, _, _ in split_windows]
             active_sub.protect_outro_faces(
-                locked_crops,
+                effective_locked_crops,
                 prepared.source_width,
                 prepared.source_height,
                 effective_duration_ms,
                 split_timings,
             )
-            active_sub.set_face_boxes(locked_crops, prepared.source_width, prepared.source_height)
+            active_sub.set_face_boxes(
+                effective_locked_crops, prepared.source_width, prepared.source_height
+            )
             active_sub.set_split_screen_windows(split_timings)
             if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
                 active_sub.set_hook_y_top_px(76.0)
             elif (
-                locked_crops
-                and locked_crops[0].face_height_px > 0
-                and (locked_crops[0].face_height_px / float(prepared.source_height)) >= 0.22
+                effective_locked_crops
+                and effective_locked_crops[0].face_height_px > 0
+                and (effective_locked_crops[0].face_height_px / float(prepared.source_height))
+                >= 0.22
             ):
                 active_sub.set_hook_y_top_px(1030.0)
             else:
@@ -3669,7 +3855,7 @@ def compile_v8_clip(
                 forbidden_zoom_list.append((prof.start_ms, prof.end_ms))
         if prepared is not None and prepared.source_height > 0:
             src_h_f = float(prepared.source_height)
-            for lc in locked_crops:
+            for lc in effective_locked_crops:
                 if (
                     lc.end_ms > lc.start_ms
                     and lc.face_height_px > 0
@@ -3679,7 +3865,7 @@ def compile_v8_clip(
         forbidden_zoom_windows = tuple(forbidden_zoom_list)
 
         eff_anchor_y = active_cfg.anchor_y
-        if prepared is not None and locked_crops and prepared.source_height > 0:
+        if prepared is not None and effective_locked_crops and prepared.source_height > 0:
             cw_a, ch_a = vertical_crop_size(
                 prepared.source_width,
                 prepared.source_height,
@@ -3687,7 +3873,7 @@ def compile_v8_clip(
                 active_cfg.height,
             )
             eye_ys: list[float] = []
-            for lc in locked_crops:
+            for lc in effective_locked_crops:
                 if lc.face_height_px <= 0:
                     continue
                 _, vh_a, top_a = vertical_framing(
@@ -3714,7 +3900,7 @@ def compile_v8_clip(
         ):
             energy_z = _compute_word_energy_zscores(
                 effective_words,
-                prepared.clip_wav_path if prepared is not None else None,
+                _get_effective_wav(),
             )
             jump_pairs = (
                 tuple(semantic_cut_times_ms)
@@ -3733,12 +3919,27 @@ def compile_v8_clip(
             if earned_moves:
                 script = replace(script, camera_moves=earned_moves)
 
+        tracked_overlays: set[Path] = set()
+
         def _run(
             cur: DirectorScript,
             *,
             reuse_subs: SubtitleArtifact | None = None,
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
             validate_director_script(cur, duration_ms=effective_duration_ms, words=effective_words)
+            if use_real_media:
+                if cur.cuts:
+                    raise V8CompileError(
+                        f"DirectorScript.cuts ({len(cur.cuts)} region(s)) are not executed by "
+                        "real-media video/audio assembly (strict fail-stop: use silence "
+                        "tightening or semantic assembly spans instead)"
+                    )
+                if cur.cold_open_span_ms is not None:
+                    raise V8CompileError(
+                        f"DirectorScript.cold_open_span_ms {cur.cold_open_span_ms!r} is not "
+                        "executed by real-media video/audio assembly (strict fail-stop: use "
+                        "--cold-open or semantic assembly spans instead)"
+                    )
             effective_script = cur
             auto_cinema_guards = use_real_media and director is None
             active_forbidden = forbidden_zoom_windows if auto_cinema_guards else ()
@@ -3765,7 +3966,11 @@ def compile_v8_clip(
                     visual_interrupts=cur.visual_interrupts,
                     cold_open_span_ms=cur.cold_open_span_ms,
                 )
-            if prepared is not None and locked_crops and effective_script.visual_interrupts:
+            if (
+                prepared is not None
+                and effective_locked_crops
+                and effective_script.visual_interrupts
+            ):
                 src_h_f = float(prepared.source_height)
                 placed_vis = []
                 changed_vis = False
@@ -3773,8 +3978,12 @@ def compile_v8_clip(
                     new_pos = vi.position
                     if new_pos == "top":
                         cov = next(
-                            (c for c in locked_crops if c.start_ms <= vi.start_ms < c.end_ms),
-                            locked_crops[0],
+                            (
+                                c
+                                for c in effective_locked_crops
+                                if c.start_ms <= vi.start_ms < c.end_ms
+                            ),
+                            effective_locked_crops[0],
                         )
                         if cov.face_height_px > 0 and (cov.face_height_px / src_h_f) >= 0.22:
                             new_pos = "chest"
@@ -3903,6 +4112,8 @@ def compile_v8_clip(
                     engine=active_cfg.sub_engine,
                 )
             )
+            if use_real_media and sub_art.overlay_path is not None:
+                tracked_overlays.add(sub_art.overlay_path)
             rendered = active_rnd.render_clip_media(
                 source_mp4=source_mp4,
                 clip_in_ms=clip_in_ms,
@@ -3912,7 +4123,7 @@ def compile_v8_clip(
                 camera_filter=cam_flt,
                 camera_jump_cuts_ms=cam_jumps,
                 subtitles=sub_art,
-                locked_crops=locked_crops,
+                locked_crops=render_locked_crops,
                 output_mp4=output_mp4,
                 config=active_cfg,
             )
@@ -3966,7 +4177,7 @@ def compile_v8_clip(
                     max_silence_s=max_sil,
                     ffmpeg=active_cfg.ffmpeg,
                     cut_times_ms=seam_cuts_ms,
-                    locked_crops=locked_crops,
+                    locked_crops=effective_locked_crops,
                     source_height=prepared.source_height if prepared is not None else 1080,
                     subtitle_chunks=sub_chunks,
                 )
@@ -4039,137 +4250,146 @@ def compile_v8_clip(
                     )
             return cur_script, cur_repaired, cur_cam_flt, cur_cam_jumps, cur_subs, cur_mp4, report
 
-        script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4 = _run(script)
-        (
-            script,
-            repaired_words,
-            camera_filter,
-            camera_jumps,
-            subtitles,
-            rendered_mp4,
-            grill_report,
-        ) = _enforce_grill(
-            script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4
-        )
+        compile_succeeded = False
+        try:
+            script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4 = _run(
+                script
+            )
+            (
+                script,
+                repaired_words,
+                camera_filter,
+                camera_jumps,
+                subtitles,
+                rendered_mp4,
+                grill_report,
+            ) = _enforce_grill(
+                script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4
+            )
 
-        verdict: CritiqueVerdict | None = None
-        revisions = 0
-        if active_cfg.enable_critique:
+            verdict: CritiqueVerdict | None = None
+            revisions = 0
+            if active_cfg.enable_critique:
 
-            def _critique(
-                cur_mp4: Path, cur_script: DirectorScript, cur_words: Sequence[Word]
-            ) -> CritiqueVerdict:
-                try:
-                    if director is None and use_real_media:
-                        return critique_rendered_clip(
-                            active_dir,  # type: ignore[arg-type]
-                            rendered_mp4=cur_mp4,
-                            script=cur_script,
-                            words=cur_words,
-                            ffmpeg=active_cfg.ffmpeg,
+                def _critique(
+                    cur_mp4: Path, cur_script: DirectorScript, cur_words: Sequence[Word]
+                ) -> CritiqueVerdict:
+                    try:
+                        if director is None and use_real_media:
+                            return critique_rendered_clip(
+                                active_dir,  # type: ignore[arg-type]
+                                rendered_mp4=cur_mp4,
+                                script=cur_script,
+                                words=cur_words,
+                                ffmpeg=active_cfg.ffmpeg,
+                            )
+                        return active_dir.critique_clip(
+                            rendered_mp4=cur_mp4, script=cur_script, words=cur_words
                         )
-                    return active_dir.critique_clip(
-                        rendered_mp4=cur_mp4, script=cur_script, words=cur_words
-                    )
-                except DirectorUnavailable as exc:
-                    raise V8CompileError(f"Watch-Before-Ship critique failed: {exc}") from exc
+                    except DirectorUnavailable as exc:
+                        raise V8CompileError(f"Watch-Before-Ship critique failed: {exc}") from exc
 
-            verdict = _critique(rendered_mp4, script, repaired_words)
-            if not verdict.approved:
-                if revisions < active_cfg.max_critique_revisions and verdict.patch is not None:
-                    script = apply_critique_patch(script, verdict.patch)
-                    if use_real_media and rendered_mp4.is_file():
-                        rendered_mp4.unlink()
-                    (
-                        script,
-                        repaired_words,
-                        camera_filter,
-                        camera_jumps,
-                        subtitles,
-                        rendered_mp4,
-                    ) = _run(script)
-                    (
-                        script,
-                        repaired_words,
-                        camera_filter,
-                        camera_jumps,
-                        subtitles,
-                        rendered_mp4,
-                        grill_report,
-                    ) = _enforce_grill(
-                        script,
-                        repaired_words,
-                        camera_filter,
-                        camera_jumps,
-                        subtitles,
-                        rendered_mp4,
-                    )
-                    revisions += 1
-                    verdict = _critique(rendered_mp4, script, repaired_words)
+                verdict = _critique(rendered_mp4, script, repaired_words)
                 if not verdict.approved:
-                    issues = "; ".join(verdict.issues) if verdict.issues else "unspecified"
-                    raise V8CompileError(
-                        f"Watch-Before-Ship critique rejected {clip_id} after {revisions} "
-                        f"revision(s) (score={verdict.score:.2f}): {issues}"
-                    )
+                    if revisions < active_cfg.max_critique_revisions and verdict.patch is not None:
+                        script = _normalize_critique_word_repairs(
+                            apply_critique_patch(script, verdict.patch),
+                            effective_words=effective_words,
+                            prior_repaired_words=repaired_words,
+                        )
+                        if use_real_media and rendered_mp4.is_file():
+                            rendered_mp4.unlink()
+                        (
+                            script,
+                            repaired_words,
+                            camera_filter,
+                            camera_jumps,
+                            subtitles,
+                            rendered_mp4,
+                        ) = _run(script)
+                        (
+                            script,
+                            repaired_words,
+                            camera_filter,
+                            camera_jumps,
+                            subtitles,
+                            rendered_mp4,
+                            grill_report,
+                        ) = _enforce_grill(
+                            script,
+                            repaired_words,
+                            camera_filter,
+                            camera_jumps,
+                            subtitles,
+                            rendered_mp4,
+                        )
+                        revisions += 1
+                        verdict = _critique(rendered_mp4, script, repaired_words)
+                    if not verdict.approved:
+                        issues = "; ".join(verdict.issues) if verdict.issues else "unspecified"
+                        raise V8CompileError(
+                            f"Watch-Before-Ship critique rejected {clip_id} after {revisions} "
+                            f"revision(s) (score={verdict.score:.2f}): {issues}"
+                        )
 
-        if (
-            active_cfg.measure_vmaf
-            and rendered_mp4.is_file()
-            and (grill_report is None or grill_report.passed)
-        ):
-            ref_cfg = replace(active_cfg, encoder="libx264", crf_override=4)
-            with tempfile.TemporaryDirectory(prefix="hawedit_vmaf_ref_") as vmaf_tmp:
-                ref_mp4 = active_rnd.render_clip_media(
-                    source_mp4=source_mp4,
-                    clip_in_ms=clip_in_ms,
-                    clip_out_ms=clip_out_ms,
-                    script=script,
-                    words=repaired_words,
-                    camera_filter=camera_filter,
-                    camera_jump_cuts_ms=camera_jumps,
-                    subtitles=subtitles,
-                    locked_crops=locked_crops,
-                    output_mp4=Path(vmaf_tmp) / f"{clip_id}.ref.mp4",
-                    config=ref_cfg,
-                )
-                measured_vmaf = measure_clip_vmaf(rendered_mp4, ref_mp4, ffmpeg=active_cfg.ffmpeg)
-            if measured_vmaf is None:
-                raise ReelQualityError(
-                    f"Per-clip VMAF probe failed for {clip_id} (strict fail-stop)"
-                )
-            if grill_report is not None:
-                vmaf_defects = list(grill_report.defects)
+            if (
+                active_cfg.measure_vmaf
+                and rendered_mp4.is_file()
+                and (grill_report is None or grill_report.passed)
+            ):
+                ref_cfg = replace(active_cfg, encoder="libx264", crf_override=4)
+                with tempfile.TemporaryDirectory(prefix="hawedit_vmaf_ref_") as vmaf_tmp:
+                    ref_mp4 = active_rnd.render_clip_media(
+                        source_mp4=source_mp4,
+                        clip_in_ms=clip_in_ms,
+                        clip_out_ms=clip_out_ms,
+                        script=script,
+                        words=repaired_words,
+                        camera_filter=camera_filter,
+                        camera_jump_cuts_ms=camera_jumps,
+                        subtitles=subtitles,
+                        locked_crops=render_locked_crops,
+                        output_mp4=Path(vmaf_tmp) / f"{clip_id}.ref.mp4",
+                        config=ref_cfg,
+                    )
+                    measured_vmaf = measure_clip_vmaf(
+                        rendered_mp4, ref_mp4, ffmpeg=active_cfg.ffmpeg
+                    )
+                if measured_vmaf is None:
+                    raise ReelQualityError(
+                        f"Per-clip VMAF probe failed for {clip_id} (strict fail-stop)"
+                    )
+                if grill_report is not None:
+                    vmaf_defects = list(grill_report.defects)
+                    if measured_vmaf < VMAF_MIN_SCORE:
+                        vmaf_defects.append(
+                            f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                        )
+                    grill_report = replace(
+                        grill_report,
+                        vmaf_score=measured_vmaf,
+                        passed=not vmaf_defects,
+                        defects=tuple(vmaf_defects),
+                    )
+                    write_text_atomic(
+                        grill_path,
+                        json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+                    )
                 if measured_vmaf < VMAF_MIN_SCORE:
-                    vmaf_defects.append(
-                        f"vmaf_below_floor: {measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
+                    raise ReelQualityError(
+                        f"Per-clip VMAF failed for {clip_id}: "
+                        f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
                     )
-                grill_report = replace(
-                    grill_report,
-                    vmaf_score=measured_vmaf,
-                    passed=not vmaf_defects,
-                    defects=tuple(vmaf_defects),
-                )
-                write_text_atomic(
-                    grill_path,
-                    json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
-                )
-            if measured_vmaf < VMAF_MIN_SCORE:
-                raise ReelQualityError(
-                    f"Per-clip VMAF failed for {clip_id}: "
-                    f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
-                )
 
-        if (
-            use_real_media
-            and not active_cfg.keep_overlay
-            and subtitles.overlay_path is not None
-            and subtitles.overlay_path.is_file()
-            and rendered_mp4.is_file()
-            and rendered_mp4.stat().st_size > 0
-            and (grill_report is None or grill_report.passed)
-        ):
-            subtitles.overlay_path.unlink()
+            compile_succeeded = True
+        finally:
+            if use_real_media:
+                default_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
+                if default_overlay.is_file():
+                    tracked_overlays.add(default_overlay)
+                if (not compile_succeeded) or (not active_cfg.keep_overlay):
+                    for ov_path in tracked_overlays:
+                        ov_path.unlink(missing_ok=True)
 
         if prepared is not None and prepared.assembly_spans is not None:
             retained_intervals_ms: tuple[tuple[int, int], ...] = tuple(
@@ -4235,7 +4455,7 @@ def compile_v8_clip(
                     "face_height_px": c.face_height_px,
                     "active_track_id": c.active_track_id,
                 }
-                for c in locked_crops
+                for c in effective_locked_crops
             ],
             "words": [
                 {
@@ -4262,13 +4482,15 @@ def compile_v8_clip(
             camera_filter=camera_filter,
             camera_jump_cuts_ms=camera_jumps,
             subtitles=subtitles,
-            locked_crops=locked_crops,
+            locked_crops=effective_locked_crops,
             critique=verdict,
             critique_revisions=revisions,
             director_backend=active_cfg.director_backend,
             sub_engine=active_cfg.sub_engine,
             grill_report=grill_report,
             retained_intervals_ms=retained_intervals_ms,
+            effective_fps=effective_fps,
+            cold_open_end_ms=co_end_ms,
         )
 
 
@@ -4364,7 +4586,15 @@ def composite_subtitle_overlay_onto_clean_base(
         str(staged),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180.0)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=180.0,
+        )
         if proc.returncode != 0 or not staged.is_file() or staged.stat().st_size == 0:
             err = (proc.stderr or proc.stdout).strip()[:400]
             raise V8CompileError(

@@ -511,7 +511,12 @@ def _score_with_mouth_av_corr(
     return tuple(item for item in out if item is not None)
 
 
-def _load_onnx_session(model_path: Path, gpu_device_id: int) -> Any:
+def _load_onnx_session(
+    model_path: Path,
+    gpu_device_id: int | None,
+    *,
+    use_gpu: bool | None = None,
+) -> Any:
     if not model_path.is_file():
         raise FileNotFoundError(f"Light-ASD ONNX model not found: {model_path}")
     try:
@@ -521,19 +526,40 @@ def _load_onnx_session(model_path: Path, gpu_device_id: int) -> Any:
             "onnxruntime is required when onnx_model_path is specified"
         ) from exc
     avail = set(ort.get_available_providers())
-    providers: list[str | tuple[str, dict[str, int]]] = []
-    if "CUDAExecutionProvider" in avail:
-        providers.append(("CUDAExecutionProvider", {"device_id": gpu_device_id}))
-    if "CPUExecutionProvider" in avail:
-        providers.append("CPUExecutionProvider")
-    if not providers:
-        raise ActiveSpeakerError(f"No usable ONNXRuntime providers available: {sorted(avail)}")
+    want_gpu = use_gpu if use_gpu is not None else (gpu_device_id is not None)
+    providers: list[str | tuple[str, dict[str, int]]]
+    if want_gpu:
+        if gpu_device_id is None:
+            raise ValueError("gpu_device_id must be set when use_gpu=True")
+        if "CUDAExecutionProvider" not in avail:
+            raise ActiveSpeakerError(
+                f"Failed to load Light-ASD ONNX model {model_path}: "
+                f"CUDAExecutionProvider unavailable (available={sorted(avail)}); "
+                "pass use_gpu=False for explicit CPU mode"
+            )
+        providers = [("CUDAExecutionProvider", {"device_id": gpu_device_id})]
+    else:
+        if "CPUExecutionProvider" not in avail:
+            raise ActiveSpeakerError(
+                f"Failed to load Light-ASD ONNX model {model_path}: "
+                f"CPUExecutionProvider unavailable (available={sorted(avail)})"
+            )
+        providers = ["CPUExecutionProvider"]
     try:
-        return ort.InferenceSession(str(model_path), providers=providers)
+        sess = ort.InferenceSession(str(model_path), providers=providers)
     except Exception as exc:
         raise ActiveSpeakerError(
             f"Failed to load Light-ASD ONNX model {model_path}: {exc}"
         ) from exc
+    if want_gpu:
+        get_providers = getattr(sess, "get_providers", None)
+        active = list(get_providers()) if callable(get_providers) else []
+        if "CUDAExecutionProvider" not in active:
+            raise ActiveSpeakerError(
+                f"Light-ASD ONNX session did not activate CUDAExecutionProvider on "
+                f"cuda:{gpu_device_id} (active={active}; zero silent CPU fallback)"
+            )
+    return sess
 
 
 def _score_with_light_asd_onnx(
@@ -607,7 +633,7 @@ def _score_with_light_asd_onnx(
             raise ActiveSpeakerError("Light-ASD ONNX model returned no outputs")
         arr = np.asarray(raw_out[0], dtype=np.float32)
         is_two_class = (arr.ndim >= 3 and arr.shape[-1] == 2) or (
-            arr.ndim == 2 and arr.shape[-1] == 2 and arr.shape[0] == t_len and t_len > 1
+            arr.ndim == 2 and arr.shape[-1] == 2 and arr.shape[0] == t_len
         )
         flat = (arr[..., 1] - arr[..., 0]).reshape(-1) if is_two_class else arr.reshape(-1)
         if flat.size < t_len:
@@ -631,20 +657,26 @@ def score_active_speakers(
     detections: Sequence[FaceDetectionFrame],
     *,
     onnx_model_path: Path | str | None = None,
-    gpu_device_id: int = 1,
+    gpu_device_id: int | None = 1,
+    use_gpu: bool | None = None,
     window_ms: int = DEFAULT_WINDOW_MS,
     max_lag_ms: int = DEFAULT_MAX_LAG_MS,
     speaking_threshold: float | None = None,
     min_speech_rms: float = DEFAULT_MIN_SPEECH_RMS,
 ) -> tuple[ActiveSpeakerScore, ...]:
     """Score per-face active speaking via ONNX Light-ASD or local mouth-ROI AV correlation."""
-    _req_int(gpu_device_id, "gpu_device_id")
+    if use_gpu is not None and type(use_gpu) is not bool:
+        raise TypeError(f"use_gpu must be bool or None, got {type(use_gpu).__name__}")
+    if gpu_device_id is not None:
+        _req_int(gpu_device_id, "gpu_device_id")
+    elif use_gpu is True:
+        raise ValueError("gpu_device_id must be set when use_gpu=True")
     _req_int(window_ms, "window_ms", min_val=1)
     _req_int(max_lag_ms, "max_lag_ms")
     min_rms = _req_float(min_speech_rms, "min_speech_rms", min_val=0.0)
 
     session = (
-        _load_onnx_session(Path(onnx_model_path), gpu_device_id)
+        _load_onnx_session(Path(onnx_model_path), gpu_device_id, use_gpu=use_gpu)
         if onnx_model_path is not None
         else None
     )
@@ -875,7 +907,15 @@ def detect_exact_shot_cuts_ms(
             "-",
         ]
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout_s)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=timeout_s,
+    )
     if proc.returncode != 0:
         raise ActiveSpeakerError(
             f"Native-FPS shot-cut detection failed on {src}: {proc.stderr.strip()[:400]}"
@@ -895,9 +935,9 @@ def detect_exact_assembled_cuts_ms(
 ) -> tuple[int, ...]:
     """Detect exact ``[v_cfr]`` shot/splice cuts on an assembled multi-span clip (D-387).
 
-    Replicates ``render.py``'s ``trim=start:end,setpts=PTS-STARTPTS`` + ``concat`` + ``fps``
-    framing semantics using ``-copyts`` pre-seeked inputs so every splice and internal shot cut
-    lands on the exact ``[v_cfr]`` frame (eliminating CFR span-rounding double-cuts).
+    Replicates ``render.py``'s single-input ``assembly_seek_args`` + ``trim=start:end`` +
+    ``setpts=PTS-STARTPTS`` + ``concat`` + ``fps`` framing semantics so every splice and internal
+    shot cut lands on the exact ``[v_cfr]`` frame without opening N simultaneous 4K demuxers.
     """
     src = Path(video_path)
     if not src.is_file():
@@ -909,30 +949,56 @@ def detect_exact_assembled_cuts_ms(
     gap_ms = _req_int(min_shot_gap_ms, "min_shot_gap_ms")
     binary = _resolve_ffmpeg_binary(ffmpeg)
 
-    cmd: list[str] = [str(binary), "-hide_banner", "-copyts"]
-    parts: list[str] = []
-    concat_inputs: list[str] = []
-    total_dur_s = 0.0
-    for idx, (raw_in, raw_out) in enumerate(assembly_spans_ms):
+    validated: list[tuple[int, int]] = []
+    for raw_in, raw_out in assembly_spans_ms:
         s_in = _req_int(raw_in, "assembly_spans_ms start")
         s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
-        in_s = s_in / 1000.0
-        out_s = s_out / 1000.0
-        total_dur_s += out_s - in_s
-        pre_s = max(0.0, in_s - 2.0)
-        cmd.extend(["-ss", f"{pre_s:.3f}", "-to", f"{out_s + 0.5:.3f}", "-i", str(src)])
-        parts.append(
-            f"[{idx}:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS,scale=320:-2[v{idx}]"
-        )
+        validated.append((s_in, s_out))
+
+    min_in = min(s_in for s_in, _ in validated)
+    max_out = max(s_out for _, s_out in validated)
+    if min_in >= 2_000:
+        seek_offset_ms = min_in - 1_000
+        seek_dur_ms = (max_out + 1_000) - seek_offset_ms
+        seek_args = [
+            "-ss",
+            f"{seek_offset_ms / 1000.0:.3f}",
+            "-t",
+            f"{seek_dur_ms / 1000.0:.3f}",
+        ]
+    else:
+        seek_offset_ms = 0
+        seek_args = []
+
+    cmd: list[str] = [str(binary), "-hide_banner", *seek_args, "-i", str(src)]
+    parts: list[str] = []
+    concat_inputs: list[str] = []
+    n = len(validated)
+    # Downscale once before splitting so multi-span buffering holds tiny 320p frames, not 4K.
+    if n == 1:
+        parts.append("[0:v]scale=320:-2[vs0]")
+    else:
+        split_labels = "".join(f"[vs{i}]" for i in range(n))
+        parts.append(f"[0:v]scale=320:-2,split={n}{split_labels}")
+    if include_audio and n > 1:
+        asplit_labels = "".join(f"[as{i}]" for i in range(n))
+        parts.append(f"[0:a]asplit={n}{asplit_labels}")
+
+    total_dur_s = 0.0
+    for idx, (s_in, s_out) in enumerate(validated):
+        in_s = (s_in - seek_offset_ms) / 1000.0
+        out_s = (s_out - seek_offset_ms) / 1000.0
+        total_dur_s += (s_out - s_in) / 1000.0
+        parts.append(f"[vs{idx}]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{idx}]")
         if include_audio:
+            a_src = "[0:a]" if n == 1 else f"[as{idx}]"
             parts.append(
-                f"[{idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+                f"{a_src}atrim=start={in_s:.3f}:end={out_s:.3f},asetpts=PTS-STARTPTS[a{idx}]"
             )
             concat_inputs.append(f"[v{idx}][a{idx}]")
         else:
             concat_inputs.append(f"[v{idx}]")
 
-    n = len(assembly_spans_ms)
     if include_audio:
         concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac]"
         map_args = ["-map", "[vo]", "-map", "[ac]"]
@@ -944,12 +1010,15 @@ def detect_exact_assembled_cuts_ms(
         f"[vc]fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo[vo]"
     )
     cmd.extend(["-filter_complex", fc, *map_args, "-f", "null", "-"])
+    span_window_s = (max_out - seek_offset_ms) / 1000.0
     proc = subprocess.run(
         cmd,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
-        timeout=max(60.0, total_dur_s * 4.0),
+        timeout=max(60.0, total_dur_s * 4.0, span_window_s * 1.5),
     )
     if proc.returncode != 0:
         raise ActiveSpeakerError(

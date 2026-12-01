@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from hawedit.captions import assert_font_covers_kurdish
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -640,7 +641,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         height: {height}px;
         overflow: hidden;
         background: transparent !important;
-        font-family: "HawEditKurdish", "Noto Naskh Arabic", sans-serif;
+        font-family: "HawEditKurdish";
         -webkit-font-smoothing: antialiased;
         text-rendering: geometricPrecision;
       }}
@@ -1930,6 +1931,7 @@ def render_hyperframes_overlay_video(
     """Render transparent alpha motion-graphics overlay via pinned Apache-2.0 HyperFrames CLI."""
     if not font_path.is_file():
         raise TikTokSubtitleError(f"Missing Sorani font for HyperFrames overlay: {font_path}")
+    assert_font_covers_kurdish(font_path)
     resolved_cli = cli_path if cli_path is not None else find_hyperframes_cli()
     if resolved_cli is None or not resolved_cli.is_file():
         raise TikTokSubtitleError(
@@ -1974,74 +1976,87 @@ def render_hyperframes_overlay_video(
         progress_bar=progress_bar,
     )
 
-    with tempfile.TemporaryDirectory(prefix="hawedit-hf-overlay-") as tmp_dir:
-        proj_dir = Path(tmp_dir)
-        shutil.copy2(font_path, proj_dir / font_path.name)
-        shutil.copy2(gsap_src, proj_dir / gsap_src.name)
-        (proj_dir / "index.html").write_text(html_text, encoding="utf-8")
+    tmp_output = output_mov_or_webm.with_name(
+        f"{output_mov_or_webm.stem}.tmp{output_mov_or_webm.suffix}"
+    )
+    tmp_output.unlink(missing_ok=True)
+    committed = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="hawedit-hf-overlay-") as tmp_dir:
+            proj_dir = Path(tmp_dir)
+            shutil.copy2(font_path, proj_dir / font_path.name)
+            shutil.copy2(gsap_src, proj_dir / gsap_src.name)
+            (proj_dir / "index.html").write_text(html_text, encoding="utf-8")
 
-        fps_str = str(int(fps)) if float(fps).is_integer() else f"{fps:g}"
-        if resolved_cli.suffix.lower() in (".mjs", ".js"):
-            node_bin = shutil.which("node")
-            if not node_bin:
-                raise TikTokSubtitleError("Node.js binary not found on PATH for HyperFrames render")
-            cmd = [node_bin, str(resolved_cli)]
-        else:
-            cmd = [str(resolved_cli)]
+            fps_str = str(int(fps)) if float(fps).is_integer() else f"{fps:g}"
+            if resolved_cli.suffix.lower() in (".mjs", ".js"):
+                node_bin = shutil.which("node")
+                if not node_bin:
+                    raise TikTokSubtitleError(
+                        "Node.js binary not found on PATH for HyperFrames render"
+                    )
+                cmd = [node_bin, str(resolved_cli)]
+            else:
+                cmd = [str(resolved_cli)]
 
-        cmd.extend(
-            [
-                "render",
-                str(proj_dir),
-                "--format",
-                fmt,
-                "--fps",
-                fps_str,
-                "--workers",
-                str(_optimal_hyperframes_workers()),
-                "--quiet",
-                "--no-best-effort",
-                "-o",
-                str(output_mov_or_webm),
-            ]
-        )
-        if fmt == "mov":
-            cmd.extend(["--prores-profile", "4444"])
-
-        env = os.environ.copy()
-        env.setdefault("HYPERFRAMES_TELEMETRY", "0")
-        env.setdefault("DO_NOT_TRACK", "1")
-        for attempt in range(2):
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_s,
-                    env=env,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise TikTokSubtitleError(
-                    f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
-                ) from exc
-            except OSError as exc:
-                raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
-
-            if proc.returncode == 0:
-                break
-            if attempt == 0 and proc.returncode in _TRANSIENT_CRASH_CODES:
-                output_mov_or_webm.unlink(missing_ok=True)
-                continue
-            detail = (proc.stderr or proc.stdout or "").strip()[-600:]
-            raise TikTokSubtitleError(
-                f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
+            cmd.extend(
+                [
+                    "render",
+                    str(proj_dir),
+                    "--format",
+                    fmt,
+                    "--fps",
+                    fps_str,
+                    "--workers",
+                    str(_optimal_hyperframes_workers()),
+                    "--quiet",
+                    "--no-best-effort",
+                    "-o",
+                    str(tmp_output),
+                ]
             )
+            if fmt == "mov":
+                cmd.extend(["--prores-profile", "4444"])
 
-    if not output_mov_or_webm.is_file() or output_mov_or_webm.stat().st_size == 0:
-        raise TikTokSubtitleError(
-            f"HyperFrames render exited 0 but produced no output file: {output_mov_or_webm}"
-        )
+            env = os.environ.copy()
+            env.setdefault("HYPERFRAMES_TELEMETRY", "0")
+            env.setdefault("DO_NOT_TRACK", "1")
+            for attempt in range(2):
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_s,
+                        env=env,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise TikTokSubtitleError(
+                        f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
+                    ) from exc
+                except OSError as exc:
+                    raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
+
+                if proc.returncode == 0:
+                    break
+                if attempt == 0 and proc.returncode in _TRANSIENT_CRASH_CODES:
+                    tmp_output.unlink(missing_ok=True)
+                    continue
+                detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+                raise TikTokSubtitleError(
+                    f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
+                )
+
+        if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+            raise TikTokSubtitleError(
+                f"HyperFrames render exited 0 but produced no output file: {output_mov_or_webm}"
+            )
+        tmp_output.replace(output_mov_or_webm)
+        committed = True
+    finally:
+        if not committed:
+            tmp_output.unlink(missing_ok=True)
     return output_mov_or_webm

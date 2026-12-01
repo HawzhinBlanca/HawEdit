@@ -1390,17 +1390,10 @@ def format_episode_transcript_dom(
         block_sents = tuple(
             Sentence(words=tuple(words[s : e + 1]), complete=True) for s, e in raw_spans
         )
-        try:
-            a_metrics = analyze_sentence_audio(audio_wav, block_sents)
-        except (OSError, ValueError):
-            a_metrics = ()
-        try:
-            laugh_spans = tuple(
-                (sp.start_ms, sp.end_ms)
-                for sp in detect_laughter_and_reaction_spans(audio_wav, words)
-            )
-        except (OSError, ValueError):
-            laugh_spans = ()
+        a_metrics = analyze_sentence_audio(audio_wav, block_sents)
+        laugh_spans = tuple(
+            (sp.start_ms, sp.end_ms) for sp in detect_laughter_and_reaction_spans(audio_wav, words)
+        )
         if len(a_metrics) == len(raw_spans):
             rms_vals = [m.rms_db for m in a_metrics]
             finite_rms = sorted(v for v in rms_vals if v > -115.0)
@@ -1575,23 +1568,20 @@ def _cure_local_story_boundaries_word_level(
         f"{max_duration_ms / 1000.0:.0f}s.\n"
         f"WORD-INDEXED STORY WINDOW ({view_lo}..{view_hi}):\n{indexed_txt}\n"
     )
-    try:
-        payload, _ = _call_structured_llm(
-            backend="local-omni",
-            system_prompt=_WORD_BOUNDARY_SURGEON_PROMPT,
-            user_prompt=user_prompt,
-            schema={},
-            schema_name="hawedit_word_boundary_surgeon",
-            model_id=model_id,
-            default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
-            api_key=None,
-            base_url=base_url,
-            transport=transport,
-            local_reasoning_effort="none",
-            local_max_tokens=1024,
-        )
-    except StoryEditorError:
-        return recipe
+    payload, _ = _call_structured_llm(
+        backend="local-omni",
+        system_prompt=_WORD_BOUNDARY_SURGEON_PROMPT,
+        user_prompt=user_prompt,
+        schema={},
+        schema_name="hawedit_word_boundary_surgeon",
+        model_id=model_id,
+        default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
+        api_key=None,
+        base_url=base_url,
+        transport=transport,
+        local_reasoning_effort="none",
+        local_max_tokens=1024,
+    )
 
     new_s = payload.get("start_word_idx")
     new_e = payload.get("end_word_idx")
@@ -1749,23 +1739,20 @@ def _rerank_multicut_finalists(
             "clip": clip_txt,
             "after": " ".join(w.w for w in words[e_w + 1 : min(len(words), e_w + 13)]),
         }
-    try:
-        resp, _ = _call_structured_llm(
-            backend="local-omni",
-            system_prompt=_FINALIST_TOURNAMENT_SYSTEM_PROMPT,
-            user_prompt=json.dumps(rows, ensure_ascii=False),
-            schema={},
-            schema_name="hawedit_v19_finalist_tournament",
-            model_id=model_id,
-            default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
-            api_key=None,
-            base_url=base_url,
-            transport=transport,
-            local_reasoning_effort="none",
-            local_max_tokens=1024,
-        )
-    except StoryEditorError:
-        return tuple(candidates)
+    resp, _ = _call_structured_llm(
+        backend="local-omni",
+        system_prompt=_FINALIST_TOURNAMENT_SYSTEM_PROMPT,
+        user_prompt=json.dumps(rows, ensure_ascii=False),
+        schema={},
+        schema_name="hawedit_v19_finalist_tournament",
+        model_id=model_id,
+        default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
+        api_key=None,
+        base_url=base_url,
+        transport=transport,
+        local_reasoning_effort="none",
+        local_max_tokens=1024,
+    )
 
     reranked: list[MultiCutStoryRecipe] = []
     for idx, rec in enumerate(cand_list, start=1):
@@ -4330,14 +4317,11 @@ def compile_story_to_assembly_spans(
     all_protected: list[tuple[int, int]] = [
         (int(ps), int(pe)) for ps, pe in protected_intervals_ms if pe > ps
     ]
-    if audio_wav is not None and audio_wav.is_file():
+    if audio_wav is not None:
         from hawedit.audio_signals import detect_laughter_and_reaction_spans
 
-        try:
-            for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words):
-                all_protected.append((r_sp.start_ms, r_sp.end_ms))
-        except (OSError, ValueError):
-            pass
+        for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words):
+            all_protected.append((r_sp.start_ms, r_sp.end_ms))
 
     dropped_word_count = 0
     for sp in effective_keep_spans:
@@ -4497,13 +4481,18 @@ def compile_story_to_assembly_spans(
         last_w = eff_src_words[last_idx]
 
         # Compute safe non-overlapping audio bounds around the run without clipping syllables.
+        prev_end = eff_src_words[first_idx - 1].end_ms if first_idx > 0 else 0
+        gap_before = max(0, first_w.start_ms - prev_end)
         if run_pos == 0:
-            raw_in = max(0, first_w.start_ms - clip_pad_before_ms)
-            min_in = max(0, first_w.start_ms - clip_pad_before_ms)
+            if first_idx > 0:
+                lead = min(clip_pad_before_ms, gap_before)
+                raw_in = max(0, first_w.start_ms - lead)
+                min_in = min(first_w.start_ms, max(prev_end, raw_in))
+            else:
+                raw_in = max(0, first_w.start_ms - clip_pad_before_ms)
+                min_in = raw_in
             max_in = first_w.start_ms
         else:
-            prev_end = eff_src_words[first_idx - 1].end_ms if first_idx > 0 else 0
-            gap_before = max(0, first_w.start_ms - prev_end)
             if first_idx - 1 in dropped:
                 # Keep >=30ms clear of excised fillers while giving leading consonants room.
                 safe_lead = max(0, gap_before - 30)
@@ -4692,6 +4681,18 @@ def compile_story_to_assembly_spans(
         out_cursor_ms -= dropped_tail.duration_ms
         remapped_words = [w for w in remapped_words if w.end_ms <= out_cursor_ms]
         semantic_cuts = [sc for sc in semantic_cuts if sc[0] < out_cursor_ms]
+    kept_word_count = len(remapped_words)
+    orig_to_out_idx = {
+        src_i: out_idx
+        for src_i, out_idx in orig_to_out_idx.items()
+        if 0 <= out_idx < kept_word_count
+        and 0 <= orig_to_out_ms.get(src_i, out_cursor_ms + 1) <= out_cursor_ms
+    }
+    orig_to_out_ms = {
+        src_i: out_ms
+        for src_i, out_ms in orig_to_out_ms.items()
+        if src_i in orig_to_out_idx and 0 <= out_ms <= out_cursor_ms
+    }
 
     if not assembly_spans or not remapped_words:
         raise StoryEditorError(f"Story {recipe.story_id!r} compiled to zero assembly spans")

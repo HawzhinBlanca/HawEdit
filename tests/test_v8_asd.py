@@ -381,7 +381,9 @@ def test_onnx_corrupt_model_fails_loudly_no_fallback(tmp_path: Path) -> None:
     corrupt_model = tmp_path / "corrupt_light_asd.onnx"
     corrupt_model.write_bytes(b"not a valid onnx protobuf payload")
     with pytest.raises(ActiveSpeakerError, match="Failed to load Light-ASD ONNX model"):
-        score_active_speakers(video_path, wav_path, detections, onnx_model_path=corrupt_model)
+        score_active_speakers(
+            video_path, wav_path, detections, onnx_model_path=corrupt_model, use_gpu=False
+        )
 
 
 def test_missing_media_files_fail_loudly(tmp_path: Path) -> None:
@@ -432,6 +434,9 @@ def test_onnx_light_asd_session_contract_and_gpu_provider_preference(
             captured["path"] = path
             captured["providers"] = providers
 
+        def get_providers(self) -> list[str]:
+            return ["CUDAExecutionProvider"]
+
         def get_inputs(self) -> list[_FakeInput]:
             return [
                 _FakeInput("video", [1, "T", 112, 112]),
@@ -472,7 +477,6 @@ def test_onnx_light_asd_session_contract_and_gpu_provider_preference(
     assert all(sc.backend == "light_asd_onnx" for sc in scores)
     assert captured["providers"] == [
         ("CUDAExecutionProvider", {"device_id": 1}),
-        "CPUExecutionProvider",
     ]
     assert len(captured["calls"]) == 2  # Two tracks
     for vis_shape, aud_shape, vis_dtype, aud_dtype in captured["calls"]:
@@ -733,7 +737,9 @@ def test_onnx_inference_runtime_error_fails_loudly(
     monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
 
     with pytest.raises(ActiveSpeakerError, match="Light-ASD ONNX inference failed"):
-        score_active_speakers(video_path, wav_path, detections, onnx_model_path=dummy_model)
+        score_active_speakers(
+            video_path, wav_path, detections, onnx_model_path=dummy_model, use_gpu=False
+        )
 
 
 def test_locked_shot_crops_silent_shot_holds_best_visible_face() -> None:

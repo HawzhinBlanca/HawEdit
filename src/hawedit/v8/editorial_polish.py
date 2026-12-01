@@ -55,6 +55,7 @@ __all__ = [
 MAX_POLISH_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
 _KURDISH_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 _STRIP_EDGE: Final[str] = ".,،!؟?؛;:\"'«»()[] "
+_UNSUPPORTED_DECORATIVE_CHARS: Final[str] = "\u2713\u2714"
 _UNCLOSED_EZAFE_SUFFIXES: Final[tuple[str, ...]] = ("ییەکی", "یەکی", "ێکی", "ەکی")
 _BAD_HOOK_ENDINGS: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS | frozenset(
     {"بۆ", "لە", "بە", "کە", "و", "یا", "یان", "ئەو", "ئەم", "ئەوەی", "یەکەم"}
@@ -162,6 +163,7 @@ _POLISH_CLEAN_SYSTEM_PROMPT: Final[str] = (
     "   - Mangled English tech/brand loanwords (1:1 per token): `ئۆپنەی` (before `ئای`)->`ئۆپن`, "
     "`نیورە` (before `لینک`)->`نیورا`, `کڵ` (before `ئەنترۆپیک`)->`کڵۆد`, `ڕیستیک`->`ڕیستریکت`, "
     "`مۆدەڵە`->`مۆدێلە`.\n"
+    "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
     "Respond with strict JSON ONLY."
 )
 
@@ -196,6 +198,7 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "4. `visual_cues`: 2 to 3 ORIGINAL, specific English visual B-roll descriptions (3-5 words) "
     "depicting concrete scenes or objects directly mentioned in THIS transcript, with "
     "`layout` = 'broll_pip' or 'broll_fullscreen' and `duration_ms` = 2400..3000.\n"
+    "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
     "Respond with strict JSON ONLY."
 )
 
@@ -264,6 +267,15 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
 )
 
 
+def _clean_single_line(value: object, *, strip_edge: str = "") -> str:
+    """Collapse newlines/whitespace and strip uncovered decorative checkmarks."""
+    raw = str(value or "")
+    for ch in _UNSUPPORTED_DECORATIVE_CHARS:
+        raw = raw.replace(ch, "")
+    collapsed = " ".join(raw.split())
+    return collapsed.strip(strip_edge) if strip_edge else collapsed
+
+
 def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[str]) -> str:
     """Guarantee a clean, authentic Sorani badge kicker (never a garbled ASR word)."""
     defaults = {
@@ -271,7 +283,7 @@ def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[s
         "vs": "بەراورد",
         "stat": "ئاماری گرنگ",
     }
-    clean = kicker.strip().strip('"«» ')
+    clean = _clean_single_line(kicker, strip_edge='"«» ')
     if (
         clean
         and _KURDISH_SCRIPT_RE.search(clean) is not None
@@ -392,10 +404,9 @@ def _call_polish_llm(
             detail = raw.decode("utf-8", errors="replace")[:300]
             raise EditorialPolishError(f"Gemini polish failed (HTTP {status}): {detail}")
         try:
-            envelope = json.loads(raw.decode("utf-8"))
-            text = extract_response_text(envelope)
+            text = extract_response_text(raw.decode("utf-8"))
             parsed = json.loads(_strip_json_wrappers(text))
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             raise EditorialPolishError(f"Malformed Gemini polish JSON: {exc}") from exc
         if not isinstance(parsed, dict):
             raise EditorialPolishError("Gemini polish returned non-object JSON")
@@ -416,10 +427,14 @@ def _call_polish_llm(
             raise EditorialPolishError(
                 f"Local LLM unavailable at {resolved_url}/models (HTTP {m_status})"
             )
-        m_doc = json.loads(m_raw.decode("utf-8", errors="replace"))
-        resolved_model = select_local_chat_model(
-            m_doc.get("data"), endpoint=f"{resolved_url}/models"
-        )
+        try:
+            m_doc = json.loads(m_raw.decode("utf-8", errors="replace"))
+            raw_models = m_doc.get("data") if isinstance(m_doc, Mapping) else None
+            resolved_model = select_local_chat_model(raw_models, endpoint=f"{resolved_url}/models")
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            raise EditorialPolishError(
+                f"Failed to select local chat model from {resolved_url}/models: {exc}"
+            ) from exc
     strict_schema = _openai_strict_schema(schema)
     user_content: str | list[dict[str, Any]] = (
         [
@@ -458,7 +473,7 @@ def _call_polish_llm(
         doc = json.loads(raw.decode("utf-8"))
         content = doc["choices"][0]["message"]["content"]
         parsed = json.loads(_strip_json_wrappers(str(content)))
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise EditorialPolishError(f"Malformed local editorial polish JSON: {exc}") from exc
     if not isinstance(parsed, dict):
         raise EditorialPolishError("Local editorial polish returned non-object JSON")
@@ -589,9 +604,9 @@ def polish_clip_editorial_ckb(
             if type(widx) is not int or not (0 <= widx < len(words)) or widx in seen_indices:
                 continue
             orig_expected = words[widx].w
-            orig_claimed = str(item.get("original") or "").strip()
-            rep = str(item.get("repaired") or "").strip()
-            reason = str(item.get("reason") or "asr_polish").strip()[:120]
+            orig_claimed = _clean_single_line(item.get("original"))
+            rep = _clean_single_line(item.get("repaired"))
+            reason = _clean_single_line(item.get("reason") or "asr_polish")[:120]
             if orig_claimed and orig_claimed.strip(_STRIP_EDGE) != orig_expected.strip(_STRIP_EDGE):
                 continue
             if not _is_safe_single_word_repair(orig_expected, rep):
@@ -608,7 +623,7 @@ def polish_clip_editorial_ckb(
     garbled_originals = {r.original.strip(_STRIP_EDGE) for r in repairs}
 
     # 2. Validate hook_title_ckb (grammatically complete, 3..7 words, topically grounded)
-    raw_hook = str(payload.get("hook_title_ckb") or "").strip().strip('"«»')
+    raw_hook = _clean_single_line(payload.get("hook_title_ckb"), strip_edge='"«»')
     hook_tokens = raw_hook.split()
     hook_clean_toks = [t.strip(_STRIP_EDGE) for t in hook_tokens if t.strip(_STRIP_EDGE)]
     # Reject 2-sentence stitches, clipped AI starts ("ئایەکە"), garbled loanwords, or weak modals.
@@ -645,7 +660,7 @@ def polish_clip_editorial_ckb(
         clean_hook = raw_hook
         hook_synthesized = True
     else:
-        clean_hook = current_hook_ckb.strip()
+        clean_hook = _clean_single_line(current_hook_ckb)
     hook_token_set = {t.strip(_STRIP_EDGE) for t in clean_hook.split() if t.strip(_STRIP_EDGE)}
 
     # 3. Validate grammatically complete Sorani insight / stat / checklist / VS motion cards
@@ -659,15 +674,15 @@ def polish_clip_editorial_ckb(
             aidx = card.get("anchor_word_idx")
             if type(aidx) is not int or not (0 <= aidx < len(words)):
                 continue
-            card_type = str(card.get("card_type") or "insight").strip().lower()
-            raw_kicker = str(card.get("kicker_ckb") or "").strip()[:24]
-            headline = str(card.get("headline_ckb") or "").strip().strip('"«»')
-            stat_hero = str(card.get("stat_hero") or "").strip()[:16]
+            card_type = _clean_single_line(card.get("card_type") or "insight").lower()
+            raw_kicker = _clean_single_line(card.get("kicker_ckb"))[:24]
+            headline = _clean_single_line(card.get("headline_ckb"), strip_edge='"«»')
+            stat_hero = _clean_single_line(card.get("stat_hero"))[:16]
             raw_bullets = card.get("bullets_ckb")
             clean_bullets: list[str] = []
             if isinstance(raw_bullets, list):
                 for b in raw_bullets:
-                    bt = str(b or "").strip().strip('"«»•-✓ ')
+                    bt = _clean_single_line(b, strip_edge='"«»•- ')
                     if bt and _is_clean_card_bullet(bt, garbled_originals):
                         clean_bullets.append(bt)
 
@@ -761,8 +776,8 @@ def polish_clip_editorial_ckb(
             if len(cues) >= 3 or not isinstance(vc, Mapping):
                 continue
             aidx = vc.get("anchor_word_idx")
-            q_en = str(vc.get("query_en") or "").strip()
-            layout_raw = str(vc.get("layout") or "broll_pip").strip()
+            q_en = _clean_single_line(vc.get("query_en"))
+            layout_raw = _clean_single_line(vc.get("layout") or "broll_pip")
             dur_raw = vc.get("duration_ms", 2600)
             if type(aidx) is not int or not (0 <= aidx < len(words)):
                 continue

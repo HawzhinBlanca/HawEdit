@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 import wave
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -275,6 +275,8 @@ def _parse_aligned_words(
 def _parse_segment_words(
     payload: Mapping[str, Any], seg_start_ms: int, seg_end_ms: int
 ) -> list[Word]:
+    if seg_start_ms < 0 or seg_end_ms <= seg_start_ms:
+        raise OmniHttpAsrError(f"Invalid ASR segment bounds: [{seg_start_ms}, {seg_end_ms}]")
     raw_words: list[Any] = []
     top_words = payload.get("words")
     if isinstance(top_words, list) and top_words:
@@ -295,18 +297,41 @@ def _parse_segment_words(
             tok = raw_tok.strip() if isinstance(raw_tok, str) else ""
             if not tok:
                 continue
+            raw_s = item.get("start", 0.0)
+            raw_e = item.get("end")
             try:
-                rel_s = float(item.get("start", 0.0))
-                rel_e = float(item.get("end", rel_s + 0.08))
+                rel_s = float(raw_s)
             except (TypeError, ValueError):
                 continue
+            if not math.isfinite(rel_s):
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word {tok!r} returned non-finite start: {rel_s!r}"
+                )
+            if raw_e is None:
+                rel_e = rel_s + 0.08
+            else:
+                try:
+                    rel_e = float(raw_e)
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(rel_e):
+                    raise OmniHttpAsrError(
+                        f"HTTP OmniASR word {tok!r} returned non-finite end: {rel_e!r}"
+                    )
             raw_conf = item.get("confidence", item.get("probability", 0.90))
             try:
-                conf = max(0.0, min(1.0, float(raw_conf)))
+                conf_val = float(raw_conf)
             except (TypeError, ValueError):
-                conf = 0.90
-            s_ms = max(seg_start_ms, seg_start_ms + int(round(rel_s * 1000.0)))
-            e_ms = min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0))))
+                conf_val = 0.90
+            conf = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.90
+            s_ms = max(
+                seg_start_ms,
+                min(seg_end_ms - 1, seg_start_ms + int(round(rel_s * 1000.0))),
+            )
+            e_ms = max(
+                s_ms + 1,
+                min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0)))),
+            )
             out.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
         if out:
             return out
@@ -348,6 +373,8 @@ def _cut_wav_slice(
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
         timeout=60.0,
     )
@@ -422,93 +449,115 @@ def transcribe_episode_via_omni_http(
     tx = transport or _default_transport(timeout_s=120.0)
     pair_locks = [threading.Lock() for _ in pairs]
     results_by_idx: dict[int, list[Word]] = {}
+    abort = threading.Event()
 
     def _run_one(seg_idx: int, win: tuple[int, int], tmp_dir: Path) -> tuple[int, list[Word]]:
+        if abort.is_set():
+            return seg_idx, []
         s_ms, e_ms = win
         fname = f"seg_{seg_idx:04d}.wav"
-        wav_bytes = _cut_wav_slice(ffmpeg_bin, audio_wav, s_ms, e_ms, tmp_dir / fname)
-        body, headers = _encode_multipart(wav_bytes, fname, model)
-        primary_idx = seg_idx % len(pairs)
-        ordered_indices = (primary_idx, *(i for i in range(len(pairs)) if i != primary_idx))
-        last_err: str = ""
-        for p_idx in ordered_indices:
-            pair = pairs[p_idx]
-            url = f"{pair.asr_url}/v1/audio/transcriptions"
-            # Hold one lock per GPU pair across BOTH decode and CTC alignment so they never
-            # execute concurrently on the same 24 GB GPU (D-401 / dengnoos_gateway invariant).
-            with pair_locks[p_idx]:
-                try:
-                    status, raw = tx(url, body, headers)
-                except OmniHttpAsrError as exc:
-                    last_err = str(exc)
-                    continue
-                if status != 200:
-                    last_err = (
-                        f"HTTP {status} from {url}: {raw.decode('utf-8', errors='replace')[:200]}"
-                    )
-                    continue
-                try:
-                    doc = json.loads(raw.decode("utf-8"))
-                except (ValueError, UnicodeError) as exc:
-                    last_err = f"Malformed JSON from {url}: {exc}"
-                    continue
-                if not isinstance(doc, Mapping):
-                    last_err = f"Non-object JSON from {url}"
-                    continue
-
-                if pair.align_url is None:
-                    return seg_idx, _parse_segment_words(doc, s_ms, e_ms)
-
-                raw_text = doc.get("text")
-                text = raw_text.strip() if isinstance(raw_text, str) else ""
-                if not text and isinstance(doc.get("words"), list):
-                    word_toks: list[str] = []
-                    for w in doc["words"]:
-                        if not isinstance(w, Mapping):
-                            continue
-                        raw_w = w.get("word") if isinstance(w.get("word"), str) else w.get("text")
-                        if isinstance(raw_w, str):
-                            cleaned_w = raw_w.strip()
-                            if cleaned_w:
-                                word_toks.append(cleaned_w)
-                    text = " ".join(word_toks)
-                if not text:
+        try:
+            wav_bytes = _cut_wav_slice(ffmpeg_bin, audio_wav, s_ms, e_ms, tmp_dir / fname)
+            body, headers = _encode_multipart(wav_bytes, fname, model)
+            primary_idx = seg_idx % len(pairs)
+            ordered_indices = (primary_idx, *(i for i in range(len(pairs)) if i != primary_idx))
+            last_err: str = ""
+            for p_idx in ordered_indices:
+                if abort.is_set():
                     return seg_idx, []
-                expected_tokens = text.split()
-                align_body, align_headers = _encode_align_multipart(wav_bytes, fname, text)
-                align_endpoint = f"{pair.align_url}/align"
-                try:
-                    a_status, a_raw = tx(align_endpoint, align_body, align_headers)
-                except OmniHttpAsrError as exc:
-                    last_err = str(exc)
-                    continue
-                if a_status != 200:
-                    last_err = (
-                        f"HTTP {a_status} from {align_endpoint}: "
-                        f"{a_raw.decode('utf-8', errors='replace')[:200]}"
-                    )
-                    continue
-                try:
-                    align_doc = json.loads(a_raw.decode("utf-8"))
-                except (ValueError, UnicodeError) as exc:
-                    last_err = f"Malformed JSON from {align_endpoint}: {exc}"
-                    continue
-                if not isinstance(align_doc, Mapping):
-                    last_err = f"Non-object JSON from {align_endpoint}"
-                    continue
-                return seg_idx, _parse_aligned_words(align_doc, expected_tokens, s_ms, e_ms)
-        raise OmniHttpAsrError(
-            f"HTTP OmniASR failed for segment {seg_idx} [{s_ms}..{e_ms}ms]: {last_err}"
-        )
+                pair = pairs[p_idx]
+                url = f"{pair.asr_url}/v1/audio/transcriptions"
+                # Hold one lock per GPU pair across BOTH decode and CTC alignment so they never
+                # execute concurrently on the same 24 GB GPU (D-401 / dengnoos_gateway invariant).
+                with pair_locks[p_idx]:
+                    if abort.is_set():
+                        return seg_idx, []
+                    try:
+                        status, raw = tx(url, body, headers)
+                    except OmniHttpAsrError as exc:
+                        last_err = str(exc)
+                        continue
+                    if status != 200:
+                        last_err = (
+                            f"HTTP {status} from {url}: "
+                            f"{raw.decode('utf-8', errors='replace')[:200]}"
+                        )
+                        continue
+                    try:
+                        doc = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeError) as exc:
+                        last_err = f"Malformed JSON from {url}: {exc}"
+                        continue
+                    if not isinstance(doc, Mapping):
+                        last_err = f"Non-object JSON from {url}"
+                        continue
+
+                    if pair.align_url is None:
+                        return seg_idx, _parse_segment_words(doc, s_ms, e_ms)
+
+                    raw_text = doc.get("text")
+                    text = raw_text.strip() if isinstance(raw_text, str) else ""
+                    if not text and isinstance(doc.get("words"), list):
+                        word_toks: list[str] = []
+                        for w in doc["words"]:
+                            if not isinstance(w, Mapping):
+                                continue
+                            raw_w = (
+                                w.get("word") if isinstance(w.get("word"), str) else w.get("text")
+                            )
+                            if isinstance(raw_w, str):
+                                cleaned_w = raw_w.strip()
+                                if cleaned_w:
+                                    word_toks.append(cleaned_w)
+                        text = " ".join(word_toks)
+                    if not text:
+                        return seg_idx, []
+                    if abort.is_set():
+                        return seg_idx, []
+                    expected_tokens = text.split()
+                    align_body, align_headers = _encode_align_multipart(wav_bytes, fname, text)
+                    align_endpoint = f"{pair.align_url}/align"
+                    try:
+                        a_status, a_raw = tx(align_endpoint, align_body, align_headers)
+                    except OmniHttpAsrError as exc:
+                        last_err = str(exc)
+                        continue
+                    if a_status != 200:
+                        last_err = (
+                            f"HTTP {a_status} from {align_endpoint}: "
+                            f"{a_raw.decode('utf-8', errors='replace')[:200]}"
+                        )
+                        continue
+                    try:
+                        align_doc = json.loads(a_raw.decode("utf-8"))
+                    except (ValueError, UnicodeError) as exc:
+                        last_err = f"Malformed JSON from {align_endpoint}: {exc}"
+                        continue
+                    if not isinstance(align_doc, Mapping):
+                        last_err = f"Non-object JSON from {align_endpoint}"
+                        continue
+                    return seg_idx, _parse_aligned_words(align_doc, expected_tokens, s_ms, e_ms)
+            raise OmniHttpAsrError(
+                f"HTTP OmniASR failed for segment {seg_idx} [{s_ms}..{e_ms}ms]: {last_err}"
+            )
+        except BaseException:
+            abort.set()
+            raise
 
     max_workers = min(len(pairs), len(windows), 4)
     with tempfile.TemporaryDirectory(prefix="hawedit-http-asr-") as tmp:
         tmp_dir = Path(tmp)
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=max_workers)
+        try:
             futs = [pool.submit(_run_one, idx, win, tmp_dir) for idx, win in enumerate(windows)]
-            for fut in futs:
+            for fut in as_completed(futs):
                 seg_idx, seg_words = fut.result()
                 results_by_idx[seg_idx] = seg_words
+        except BaseException:
+            abort.set()
+            raise
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     merged: list[Word] = []
     prev_end = 0

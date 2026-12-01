@@ -545,6 +545,7 @@ def query_cuda_free_vram_mib(*, timeout_s: float = 5.0) -> dict[int, int]:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=timeout_s,
         )
@@ -621,7 +622,7 @@ def select_local_vlm_device(
 
 
 _LOCAL_GPU_GROUNDING_WORKER: Final[str] = r"""
-import gc, json, sys
+import gc, json, math, sys
 from pathlib import Path
 import cv2
 import torch
@@ -681,8 +682,17 @@ if len(frames) < 4:
 
 if not torch.cuda.is_available():
     raise RuntimeError("CUDA is unavailable in GPU visual grounding worker")
-if device == "cuda:1" and torch.cuda.device_count() < 2:
-    device = "cuda:0"
+if not isinstance(device, str) or not device.startswith("cuda:"):
+    raise RuntimeError(f"Unsupported CUDA device in GPU visual grounding worker: {device!r}")
+try:
+    dev_idx = int(device.split(":", 1)[1])
+except ValueError as exc:
+    raise RuntimeError(f"Invalid CUDA device in GPU visual grounding worker: {device!r}") from exc
+if dev_idx < 0 or dev_idx >= torch.cuda.device_count():
+    raise RuntimeError(
+        f"Requested CUDA device {device!r} unavailable "
+        f"(device_count={torch.cuda.device_count()}; zero silent fallback)"
+    )
 
 eff_fps = len(frames) / duration_s
 vmeta = [{
@@ -720,18 +730,30 @@ if tl_dir:
             gen = model.generate(**placed, max_new_tokens=160, do_sample=False)
         ans = proc.tokenizer.decode(gen[0][batch["input_ids"].shape[1]:], skip_special_tokens=True)
         start_at = ans.find("[")
-        if start_at >= 0:
-            try:
-                spans, _ = json.JSONDecoder().raw_decode(ans[start_at:])
-                if isinstance(spans, list):
-                    for pair in spans:
-                        if isinstance(pair, list) and len(pair) == 2:
-                            s_ms = max(0, int(round(float(pair[0]) * 1000.0)))
-                            e_ms = min(dur_cap, int(round(float(pair[1]) * 1000.0)))
-                            if e_ms > s_ms + 250:
-                                out[out_key].append([s_ms, e_ms, q_text])
-            except Exception:
-                pass
+        if start_at < 0:
+            raise ValueError(
+                f"TimeLens2 output missing JSON array for {out_key}: {ans[:200]!r}"
+            )
+        spans, _ = json.JSONDecoder().raw_decode(ans[start_at:])
+        if not isinstance(spans, list):
+            raise ValueError(
+                f"TimeLens2 output for {out_key} is not a JSON list: {type(spans).__name__}"
+            )
+        for pair in spans:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError(
+                    f"TimeLens2 span for {out_key} must be a [start, end] pair, got {pair!r}"
+                )
+            s_val = float(pair[0])
+            e_val = float(pair[1])
+            if not (math.isfinite(s_val) and math.isfinite(e_val)):
+                raise ValueError(
+                    f"TimeLens2 span for {out_key} contains non-finite timestamps: {pair!r}"
+                )
+            s_ms = max(0, int(round(s_val * 1000.0)))
+            e_ms = min(dur_cap, int(round(e_val * 1000.0)))
+            if e_ms > s_ms + 250:
+                out[out_key].append([s_ms, e_ms, q_text])
         del batch, placed, gen
     out["models_used"].append("MCG-NJU/TimeLens2-4B")
     del model, proc
@@ -852,6 +874,8 @@ def run_local_video_awareness(
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
             check=False,
             timeout=timeout_s,
         )

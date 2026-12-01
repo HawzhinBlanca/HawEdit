@@ -23,9 +23,11 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +38,7 @@ from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
 from hawedit.http_transport import open_without_redirects
+from hawedit.ingest import IngestError, probe_duration_ms
 from hawedit.render import BRollItem
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_INSIGHT_ANCHORS, CKB_WEAK_EDGE_WORDS
@@ -198,6 +201,27 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
     return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
 
 
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    """Write binary cache asset atomically via sibling temp file + ``os.replace``."""
+    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with staging.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        for attempt in range(8):
+            try:
+                os.replace(staging, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 7:
+                    raise
+                time.sleep(0.005 * (attempt + 1))
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) -> bytes:
     suffix = asset_path.suffix.lower()
     if suffix in (".jpg", ".jpeg", ".png", ".webp"):
@@ -205,6 +229,13 @@ def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) 
     binary = ffmpeg or find_ffmpeg()
     if binary is None:
         raise BRollError("No ffmpeg binary available to extract B-roll verification frame")
+    try:
+        dur_ms = probe_duration_ms(asset_path, ffmpeg=binary)
+    except (IngestError, OSError) as exc:
+        raise BRollError(
+            f"Failed to probe duration for B-roll verification frame from {asset_path.name}: {exc}"
+        ) from exc
+    seek_s = min(1.0, max(0.0, (dur_ms / 1000.0) / 2.0))
     with tempfile.TemporaryDirectory(prefix="hawedit-broll-frame-") as tmp_dir:
         out_jpg = Path(tmp_dir) / "mid.jpg"
         proc = subprocess.run(
@@ -214,7 +245,7 @@ def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) 
                 "-loglevel",
                 "error",
                 "-ss",
-                "1.0",
+                f"{seek_s:.3f}",
                 "-i",
                 str(asset_path),
                 "-vframes",
@@ -226,10 +257,12 @@ def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) 
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=30.0,
         )
-        if proc.returncode != 0 or not out_jpg.is_file():
+        if proc.returncode != 0 or not out_jpg.is_file() or out_jpg.stat().st_size == 0:
             raise BRollError(f"Failed to extract verification frame from {asset_path.name}")
         return out_jpg.read_bytes()
 
@@ -908,7 +941,7 @@ def _search_wikimedia_candidates(
         if img_status != 200 or len(img_bytes) < 4096:
             continue
         slot_path = cached_jpg if not found else cache_dir / f"wm_{key}_{len(found)}.jpg"
-        slot_path.write_bytes(img_bytes)
+        _write_bytes_atomic(slot_path, img_bytes)
         write_asset_provenance(
             slot_path,
             provider="wikimedia_commons",
@@ -1002,7 +1035,7 @@ def search_pexels_broll(
         v_status, v_bytes = tx(link, None, {})
         if v_status != 200 or len(v_bytes) < 16_384:
             continue
-        cached_mp4.write_bytes(v_bytes)
+        _write_bytes_atomic(cached_mp4, v_bytes)
         write_asset_provenance(
             cached_mp4,
             provider="pexels",
@@ -1075,7 +1108,7 @@ def generate_bespoke_broll_image(
             inline = part.get("inlineData") if isinstance(part, Mapping) else None
             if isinstance(inline, Mapping) and inline.get("data"):
                 img_bytes = base64.b64decode(str(inline["data"]))
-                cached_png.write_bytes(img_bytes)
+                _write_bytes_atomic(cached_png, img_bytes)
                 write_asset_provenance(
                     cached_png,
                     provider=model_id,
@@ -1147,9 +1180,7 @@ def resolve_visual_cues_to_broll(
                     else None
                 )
             except BRollError:
-                return (
-                    cand if cand.provider in ("local_broll_dir", DEFAULT_IMAGE_GEN_MODEL) else None
-                )
+                return None
         if verify_with_local_vision:
             try:
                 passed, score = verify_broll_relevance_local(
@@ -1174,7 +1205,7 @@ def resolve_visual_cues_to_broll(
                     else None
                 )
             except BRollError:
-                return cand if cand.provider == "local_broll_dir" else None
+                return None
         return cand
 
     for cue in cues:

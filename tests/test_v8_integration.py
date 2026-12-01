@@ -89,6 +89,8 @@ def test_v8_end_to_end_skia_and_libass_default_wiring(tmp_path: Path) -> None:
             deliverable=False,
             progress_bar=True,
             keep_overlay=True,
+            enable_asd=False,
+            enable_local_vlm=False,
         ),
     )
     assert res_skia.output_mp4.is_file() and res_skia.output_mp4.stat().st_size > 1_000
@@ -138,6 +140,8 @@ def test_v8_end_to_end_skia_and_libass_default_wiring(tmp_path: Path) -> None:
             "libx264",
             "--silence-threshold-ms",
             "0",
+            "--no-asd",
+            "--no-local-vlm",
         ]
     )
     assert rc == 0
@@ -238,6 +242,8 @@ def test_v9_style_camera_restraint_and_overlay_cleanup_and_cli(
             silence_threshold_ms=0,
             deliverable=False,
             style_preset="broadcast_news",
+            enable_asd=False,
+            enable_local_vlm=False,
         ),
         director=CachedDirectorScriptBrain(script_json),
     )
@@ -266,6 +272,8 @@ def test_v9_style_camera_restraint_and_overlay_cleanup_and_cli(
             speaker_role_ckb="پێشکەشکار",
             end_card_title_ckb="فۆڵۆومان بکەن",
             end_card_handle="@hawedit",
+            enable_asd=False,
+            enable_local_vlm=False,
         ),
         director=CachedDirectorScriptBrain(script_json),
     )
@@ -314,6 +322,8 @@ def test_v9_style_camera_restraint_and_overlay_cleanup_and_cli(
             "libx264",
             "--silence-threshold-ms",
             "0",
+            "--no-asd",
+            "--no-local-vlm",
             "--client-pack",
         ]
     )

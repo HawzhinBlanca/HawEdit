@@ -124,6 +124,21 @@ _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ASS_BRACE_RE: Final = re.compile(r"[{}]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
 _LTR_BIDI: Final[frozenset[str]] = frozenset({"L", "EN", "AN"})
+# Strictly decorative/editorial punctuation & bidi control marks that may lack glyphs in a
+# chosen Kurdish font (e.g. '✓' in Vazirmatn; '…', '—', '–', '•', '-' in NotoNaskhArabic).
+# Kurdish/Arabic letters, Latin letters, and digits are NEVER mapped here and always fail-stop.
+_DECORATIVE_GLYPH_FALLBACKS: Final[dict[str, tuple[str, ...]]] = {
+    "\u2713": ("•", "—", "-", ""),
+    "\u2714": ("•", "—", "-", ""),
+    "\u2022": ("·", "-", ""),
+    "\u00b7": ("•", "-", ""),
+    "\u2026": ("...", "."),
+    "\u2014": ("-", " "),
+    "\u2013": ("-", " "),
+    "-": (" ", ""),
+    "\u200e": ("",),
+    "\u200f": ("",),
+}
 
 
 class TikTokSubtitleError(RuntimeError):
@@ -636,6 +651,60 @@ class _HookTitleLayout:
 
 
 @dataclass(frozen=True, slots=True)
+class _ParsedInterruptCard:
+    kind: str  # "checklist" | "vs" | "stat" | "plain"
+    hero: str | None
+    body_lines: tuple[str, ...]
+
+
+def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
+    """Parse ``LIST:``, ``VS:``, ``HERO | LABEL``, or plain interrupt text cleanly."""
+    stripped = text_ckb.strip()
+    if stripped.startswith("LIST:"):
+        rest = stripped[5:]
+        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
+        title = head.strip() or "خاڵە گرنگەکان"
+        items = [it.strip() for it in body.split(";;") if it.strip()][:3]
+        if items:
+            return _ParsedInterruptCard(
+                kind="checklist",
+                hero=title,
+                body_lines=tuple(f"• {it}" for it in items),
+            )
+        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(title,))
+    if stripped.startswith("VS:"):
+        rest = stripped[3:]
+        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
+        title = head.strip() or "بەراورد"
+        items = [it.strip() for it in body.split(";;") if it.strip()][:2]
+        if items:
+            return _ParsedInterruptCard(
+                kind="vs",
+                hero=title,
+                body_lines=tuple(items),
+            )
+        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(title,))
+    if " | " in stripped:
+        hero_raw, label_raw = (part.strip() for part in stripped.split(" | ", 1))
+        if hero_raw and label_raw:
+            if ";;" in label_raw:
+                parts = [p.strip() for p in label_raw.split(";;") if p.strip()][:3]
+                body_lines = tuple(f"• {p}" for p in parts)
+            else:
+                body_lines = tuple(_balance_hook_lines(label_raw.split(), max_single_line_chars=24))
+            return _ParsedInterruptCard(kind="stat", hero=hero_raw, body_lines=body_lines)
+    if ";;" in stripped:
+        parts = [p.strip() for p in stripped.split(";;") if p.strip()][:3]
+        if parts:
+            return _ParsedInterruptCard(kind="plain", hero=None, body_lines=tuple(parts))
+    return _ParsedInterruptCard(
+        kind="plain",
+        hero=None,
+        body_lines=tuple(_balance_hook_lines(stripped.split(), max_single_line_chars=26)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class _VisualInterruptLayout:
     start_ms: int
     end_ms: int
@@ -651,6 +720,7 @@ class _VisualInterruptLayout:
     dirty_band: tuple[int, int]
     stat_hero: tuple[_ShapedWord, float, float] | None = None
     divider_rect: tuple[float, float, float, float] | None = None
+    secondary_divider_rect: tuple[float, float, float, float] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -721,6 +791,41 @@ class _SkiaHarfBuzzShaper:
         self._hb_font: Any = hb_font
         self._typeface: Any = tf
         self._sk_fonts: dict[int, Any] = {}
+        self._covered_codepoints: frozenset[int] = frozenset(hb_face.unicodes)
+        self._decorative_map: dict[str, str] = self._build_decorative_fallback_map()
+
+    def _char_shapes_cleanly(self, ch: str) -> bool:
+        if ord(ch) not in self._covered_codepoints:
+            return False
+        buf = self._hb.Buffer()
+        buf.add_str(ch)
+        is_ltr = unicodedata.bidirectional(ch) in _LTR_BIDI
+        buf.direction, buf.script, buf.language = (
+            ("ltr", "Latn", "en") if is_ltr else ("rtl", "Arab", "ckb")
+        )
+        self._hb.shape(self._hb_font, buf)
+        return all(int(info.codepoint) != 0 for info in buf.glyph_infos)
+
+    def _build_decorative_fallback_map(self) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        for ch, candidates in _DECORATIVE_GLYPH_FALLBACKS.items():
+            if self._char_shapes_cleanly(ch):
+                continue
+            for cand in candidates:
+                if cand == "" or all(self._char_shapes_cleanly(c) for c in cand):
+                    mapping[ch] = cand
+                    break
+        return mapping
+
+    def sanitize_decorative_text(self, text: str) -> str:
+        """Map/strip decorative punctuation uncovered by this font; never drop letters."""
+        if not self._decorative_map or not any(ch in text for ch in self._decorative_map):
+            return text
+        out = text
+        for src, dst in self._decorative_map.items():
+            if src in out:
+                out = out.replace(src, dst)
+        return " ".join(out.split())
 
     def _sk_font(self, size_px: float) -> Any:
         key = round(size_px * 10)
@@ -733,7 +838,10 @@ class _SkiaHarfBuzzShaper:
 
     def shape_token(self, text: str, size_px: float, *, base_rtl: bool = True) -> _ShapedWord:
         skia, hb, scale = self.skia, self._hb, size_px / self._upem
-        runs = _split_directional_runs(text, base_rtl=base_rtl)
+        clean_text = self.sanitize_decorative_text(text)
+        if not clean_text:
+            raise TikTokSubtitleError(f"HarfBuzz emitted .notdef for {text!r}")
+        runs = _split_directional_runs(clean_text, base_rtl=base_rtl)
         glyphs: list[int] = []
         positions: list[Any] = []
         pen_x = 0.0
@@ -882,73 +990,84 @@ class _SkiaHarfBuzzShaper:
             else preset.interrupt_chest_border_hex
         )
         border_rgb = _hex_to_rgb(border_hex)
+        card = _parse_visual_interrupt_card(text_ckb)
 
-        # Animated Stat Card mode when formatted as "<HERO_STAT> | <KURDISH_LABEL>"
-        if " | " in text_ckb:
-            hero_raw, label_raw = (part.strip() for part in text_ckb.split(" | ", 1))
-            if hero_raw and label_raw:
-                max_w, pad_x, pad_y = float(width - 180), 42.0, 22.0
-                hero_sz, label_sz = 82.0, 40.0
-                hero_s = self.shape_token(hero_raw, hero_sz, base_rtl=_has_rtl(hero_raw))
-                if hero_s.advance_px + 2.0 * pad_x > max_w and hero_s.advance_px > 0.0:
-                    hero_sz = max(48.0, hero_sz * ((max_w - 2.0 * pad_x) / hero_s.advance_px))
-                    hero_s = self.shape_token(hero_raw, hero_sz, base_rtl=_has_rtl(hero_raw))
-                label_lines = _balance_hook_lines(label_raw.split(), max_single_line_chars=24)
+        # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), or VS ('VS:...')
+        if card.hero is not None and card.body_lines:
+            max_w, pad_x, pad_y = float(width - 180), 42.0, 22.0
+            is_structured = card.kind in ("checklist", "vs")
+            hero_sz = 50.0 if is_structured else 82.0
+            label_sz = 38.0 if is_structured else 40.0
+            hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
+            if hero_s.advance_px + 2.0 * pad_x > max_w and hero_s.advance_px > 0.0:
+                min_hero = 32.0 if is_structured else 48.0
+                hero_sz = max(min_hero, hero_sz * ((max_w - 2.0 * pad_x) / hero_s.advance_px))
+                hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
+            shaped_labels = [
+                self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
+            ]
+            widest_lbl = max(s.advance_px for s in shaped_labels)
+            if widest_lbl + 2.0 * pad_x > max_w and widest_lbl > 0.0:
+                label_sz = max(26.0, label_sz * ((max_w - 2.0 * pad_x) / widest_lbl))
                 shaped_labels = [
-                    self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in label_lines
+                    self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
                 ]
                 widest_lbl = max(s.advance_px for s in shaped_labels)
-                if widest_lbl + 2.0 * pad_x > max_w and widest_lbl > 0.0:
-                    label_sz = max(28.0, label_sz * ((max_w - 2.0 * pad_x) / widest_lbl))
-                    shaped_labels = [
-                        self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in label_lines
-                    ]
-                    widest_lbl = max(s.advance_px for s in shaped_labels)
-                widest = max(hero_s.advance_px, widest_lbl, 220.0)
-                hero_h = hero_s.ink_bottom - hero_s.ink_top
-                div_gap_top, div_h, div_gap_bot = 14.0, 4.0, 16.0
-                lbl_step = label_sz * 1.28
-                lbl_top = min(s.ink_top for s in shaped_labels)
-                lbl_bot = max(s.ink_bottom for s in shaped_labels)
-                lbl_h = (len(shaped_labels) - 1) * lbl_step + (lbl_bot - lbl_top)
-                box_h = pad_y + hero_h + div_gap_top + div_h + div_gap_bot + lbl_h + pad_y
-                target_y = (
-                    float(VISUAL_INTERRUPT_TOP_Y_PX + 28)
-                    if position == "top"
-                    else float(VISUAL_INTERRUPT_CHEST_Y_PX)
-                )
-                if position == "chest" and y_center_px > 400:
-                    target_y = min(target_y, float(y_center_px - 110) - box_h * 0.5)
-                box_top = max(72.0, min(float(height) - box_h - 72.0, target_y - box_h * 0.5))
-                box_bottom = box_top + box_h
-                hero_base = box_top + pad_y - hero_s.ink_top
-                div_y = box_top + pad_y + hero_h + div_gap_top
-                div_w = min(widest * 0.65, 220.0)
-                div_rect = ((width - div_w) * 0.5, div_y, (width + div_w) * 0.5, div_y + div_h)
-                first_lbl_base = div_y + div_h + div_gap_bot - lbl_top
-                placed_lbl = tuple(
-                    (s, (width - s.advance_px) * 0.5, first_lbl_base + idx * lbl_step)
-                    for idx, s in enumerate(shaped_labels)
-                )
-                dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
-                return _VisualInterruptLayout(
-                    start_ms=start_ms,
-                    end_ms=end_ms,
-                    position=position,
-                    border_rgb=border_rgb,
-                    lines=placed_lbl,
-                    box_left=(width - widest) * 0.5 - pad_x,
-                    box_top=box_top,
-                    box_right=(width + widest) * 0.5 + pad_x,
-                    box_bottom=box_bottom,
-                    center_x=width * 0.5,
-                    center_y=(box_top + box_bottom) * 0.5,
-                    dirty_band=dirty,
-                    stat_hero=(hero_s, (width - hero_s.advance_px) * 0.5, hero_base),
-                    divider_rect=div_rect,
-                )
+            widest = max(hero_s.advance_px, widest_lbl, 220.0)
+            hero_h = hero_s.ink_bottom - hero_s.ink_top
+            div_gap_top, div_h, div_gap_bot = 14.0, 4.0, 16.0
+            is_two_side_vs = card.kind == "vs" and len(shaped_labels) == 2
+            lbl_step = label_sz * (1.55 if is_two_side_vs else 1.32 if is_structured else 1.28)
+            lbl_top = min(s.ink_top for s in shaped_labels)
+            lbl_bot = max(s.ink_bottom for s in shaped_labels)
+            lbl_h = (len(shaped_labels) - 1) * lbl_step + (lbl_bot - lbl_top)
+            box_h = pad_y + hero_h + div_gap_top + div_h + div_gap_bot + lbl_h + pad_y
+            target_y = (
+                float(VISUAL_INTERRUPT_TOP_Y_PX + 28)
+                if position == "top"
+                else float(VISUAL_INTERRUPT_CHEST_Y_PX)
+            )
+            if position == "chest" and y_center_px > 400:
+                target_y = min(target_y, float(y_center_px - 110) - box_h * 0.5)
+            box_top = max(72.0, min(float(height) - box_h - 72.0, target_y - box_h * 0.5))
+            box_bottom = box_top + box_h
+            hero_base = box_top + pad_y - hero_s.ink_top
+            div_y = box_top + pad_y + hero_h + div_gap_top
+            div_w = min(widest * 0.65, 220.0)
+            div_rect = ((width - div_w) * 0.5, div_y, (width + div_w) * 0.5, div_y + div_h)
+            first_lbl_base = div_y + div_h + div_gap_bot - lbl_top
+            placed_lbl = tuple(
+                (s, (width - s.advance_px) * 0.5, first_lbl_base + idx * lbl_step)
+                for idx, s in enumerate(shaped_labels)
+            )
+            sec_div: tuple[float, float, float, float] | None = None
+            if is_two_side_vs:
+                mid_y = (
+                    (placed_lbl[0][2] + shaped_labels[0].ink_bottom)
+                    + (placed_lbl[1][2] + shaped_labels[1].ink_top)
+                ) * 0.5
+                sec_w = min(widest * 0.45, 160.0)
+                sec_div = ((width - sec_w) * 0.5, mid_y - 1.0, (width + sec_w) * 0.5, mid_y + 1.0)
+            dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
+            return _VisualInterruptLayout(
+                start_ms=start_ms,
+                end_ms=end_ms,
+                position=position,
+                border_rgb=border_rgb,
+                lines=placed_lbl,
+                box_left=(width - widest) * 0.5 - pad_x,
+                box_top=box_top,
+                box_right=(width + widest) * 0.5 + pad_x,
+                box_bottom=box_bottom,
+                center_x=width * 0.5,
+                center_y=(box_top + box_bottom) * 0.5,
+                dirty_band=dirty,
+                stat_hero=(hero_s, (width - hero_s.advance_px) * 0.5, hero_base),
+                divider_rect=div_rect,
+                secondary_divider_rect=sec_div,
+            )
 
-        lines_text = _balance_hook_lines(tokens, max_single_line_chars=26)
+        lines_text = list(card.body_lines)
         max_w, pad_x, pad_y, size = float(width - 160), 34.0, 20.0, 48.0
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
@@ -1622,6 +1741,15 @@ def _draw_visual_interrupt(
                 Color=skia.ColorSetARGB(round(215 * alpha), *item.border_rgb),
             ),
         )
+    if item.secondary_divider_rect is not None:
+        sl, st_, sr_, sb = item.secondary_divider_rect
+        canvas.drawRRect(
+            skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(sl, st_, sr_, sb), 1.0, 1.0),
+            skia.Paint(
+                AntiAlias=True,
+                Color=skia.ColorSetARGB(round(135 * alpha), 255, 255, 255),
+            ),
+        )
     t_fg = skia.Paint(
         AntiAlias=True, Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), 255, 255, 255)
     )
@@ -2249,6 +2377,10 @@ def render_tiktok_overlay_video(
     )
     band_infos: dict[int, Any] = {}
     output_mov_or_mkv.parent.mkdir(parents=True, exist_ok=True)
+    tmp_output = output_mov_or_mkv.with_name(
+        f"{output_mov_or_mkv.stem}.tmp{output_mov_or_mkv.suffix}"
+    )
+    tmp_output.unlink(missing_ok=True)
     cmd = [
         str(ffmpeg_bin),
         "-y",
@@ -2266,107 +2398,118 @@ def render_tiktok_overlay_video(
         "-i",
         "pipe:0",
         *codec_args,
-        str(output_mov_or_mkv),
+        str(tmp_output),
     ]
     last_key: tuple[object, ...] | None = None
     last_payload: bytes | bytearray = blank
     dirty: list[tuple[int, int]] = []
-    with tempfile.TemporaryFile(mode="w+b") as stderr_file:
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file
-        )
-        assert proc.stdin is not None
-        try:
-            for f_idx in range(total_frames):
-                t_ms = (f_idx * 1000.0) / fps
-                key = _frame_state_key(
-                    layouts, hook, interrupt_layouts, bio_layout, end_card_layout, t_ms, preset
-                )
-                if key != last_key:
-                    if key == (None, None, None, None, None):
-                        last_payload = blank
-                    else:
-                        for y0, y1 in dirty:
-                            frame_buf[y0 * row_bytes : y1 * row_bytes] = blank[
-                                : (y1 - y0) * row_bytes
-                            ]
-                        canvas.clear(0)
-                        bands: list[tuple[int, int]] = []
-                        if hook is not None and 0.0 <= t_ms < HOOK_DURATION_MS:
-                            _draw_hook_title(skia, canvas, hook, t_ms, preset)
-                            if hook_band is not None and hook_band[1] > hook_band[0]:
-                                bands.append(hook_band)
-                        for i_idx in _active_interrupt_indices(interrupt_layouts, t_ms):
-                            it_lay = interrupt_layouts[i_idx]
-                            _draw_visual_interrupt(skia, canvas, it_lay, t_ms, preset)
-                            if it_lay.dirty_band[1] > it_lay.dirty_band[0]:
-                                bands.append(it_lay.dirty_band)
-                        if (
-                            bio_layout is not None
-                            and bio_layout.start_ms <= t_ms < bio_layout.end_ms
-                        ):
-                            _draw_speaker_bio(skia, canvas, bio_layout, t_ms, preset)
-                            if bio_layout.dirty_band[1] > bio_layout.dirty_band[0]:
-                                bands.append(bio_layout.dirty_band)
-                        if (
-                            end_card_layout is not None
-                            and end_card_layout.start_ms <= t_ms < end_card_layout.end_ms
-                        ):
-                            _draw_end_card(skia, canvas, end_card_layout, t_ms, preset)
-                            if end_card_layout.dirty_band[1] > end_card_layout.dirty_band[0]:
-                                bands.append(end_card_layout.dirty_band)
-                        if (c_idx := _active_chunk_idx(layouts, t_ms)) is not None:
-                            _draw_caption_chunk(skia, canvas, layouts[c_idx], t_ms, preset)
-                            if cap_band is not None and cap_band[1] > cap_band[0]:
-                                bands.append(cap_band)
-                        merged: list[tuple[int, int]] = []
-                        for y0, y1 in sorted(bands):
-                            if merged and y0 <= merged[-1][1]:
-                                merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
-                            else:
-                                merged.append((y0, y1))
-                        for y0, y1 in merged:
-                            h = y1 - y0
-                            info = band_infos.setdefault(
-                                h,
-                                skia.ImageInfo.Make(
-                                    width,
-                                    h,
-                                    skia.ColorType.kRGBA_8888_ColorType,
-                                    skia.AlphaType.kUnpremul_AlphaType,
-                                ),
-                            )
-                            if not surface.readPixels(
-                                info, frame_view[y0 * row_bytes : y1 * row_bytes], row_bytes, 0, y0
+    committed = False
+    try:
+        with tempfile.TemporaryFile(mode="w+b") as stderr_file:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=stderr_file
+            )
+            assert proc.stdin is not None
+            try:
+                for f_idx in range(total_frames):
+                    t_ms = (f_idx * 1000.0) / fps
+                    key = _frame_state_key(
+                        layouts, hook, interrupt_layouts, bio_layout, end_card_layout, t_ms, preset
+                    )
+                    if key != last_key:
+                        if key == (None, None, None, None, None):
+                            last_payload = blank
+                        else:
+                            for y0, y1 in dirty:
+                                frame_buf[y0 * row_bytes : y1 * row_bytes] = blank[
+                                    : (y1 - y0) * row_bytes
+                                ]
+                            canvas.clear(0)
+                            bands: list[tuple[int, int]] = []
+                            if hook is not None and 0.0 <= t_ms < HOOK_DURATION_MS:
+                                _draw_hook_title(skia, canvas, hook, t_ms, preset)
+                                if hook_band is not None and hook_band[1] > hook_band[0]:
+                                    bands.append(hook_band)
+                            for i_idx in _active_interrupt_indices(interrupt_layouts, t_ms):
+                                it_lay = interrupt_layouts[i_idx]
+                                _draw_visual_interrupt(skia, canvas, it_lay, t_ms, preset)
+                                if it_lay.dirty_band[1] > it_lay.dirty_band[0]:
+                                    bands.append(it_lay.dirty_band)
+                            if (
+                                bio_layout is not None
+                                and bio_layout.start_ms <= t_ms < bio_layout.end_ms
                             ):
-                                raise TikTokSubtitleError(
-                                    f"Skia readPixels failed at frame {f_idx}"
+                                _draw_speaker_bio(skia, canvas, bio_layout, t_ms, preset)
+                                if bio_layout.dirty_band[1] > bio_layout.dirty_band[0]:
+                                    bands.append(bio_layout.dirty_band)
+                            if (
+                                end_card_layout is not None
+                                and end_card_layout.start_ms <= t_ms < end_card_layout.end_ms
+                            ):
+                                _draw_end_card(skia, canvas, end_card_layout, t_ms, preset)
+                                if end_card_layout.dirty_band[1] > end_card_layout.dirty_band[0]:
+                                    bands.append(end_card_layout.dirty_band)
+                            if (c_idx := _active_chunk_idx(layouts, t_ms)) is not None:
+                                _draw_caption_chunk(skia, canvas, layouts[c_idx], t_ms, preset)
+                                if cap_band is not None and cap_band[1] > cap_band[0]:
+                                    bands.append(cap_band)
+                            merged: list[tuple[int, int]] = []
+                            for y0, y1 in sorted(bands):
+                                if merged and y0 <= merged[-1][1]:
+                                    merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
+                                else:
+                                    merged.append((y0, y1))
+                            for y0, y1 in merged:
+                                h = y1 - y0
+                                info = band_infos.setdefault(
+                                    h,
+                                    skia.ImageInfo.Make(
+                                        width,
+                                        h,
+                                        skia.ColorType.kRGBA_8888_ColorType,
+                                        skia.AlphaType.kUnpremul_AlphaType,
+                                    ),
                                 )
-                        dirty, last_payload = merged, frame_buf
-                    last_key = key
-                try:
-                    proc.stdin.write(last_payload)
-                except BrokenPipeError as exc:
+                                if not surface.readPixels(
+                                    info,
+                                    frame_view[y0 * row_bytes : y1 * row_bytes],
+                                    row_bytes,
+                                    0,
+                                    y0,
+                                ):
+                                    raise TikTokSubtitleError(
+                                        f"Skia readPixels failed at frame {f_idx}"
+                                    )
+                            dirty, last_payload = merged, frame_buf
+                        last_key = key
+                    try:
+                        proc.stdin.write(last_payload)
+                    except BrokenPipeError as exc:
+                        proc.wait(timeout=10.0)
+                        stderr_file.seek(0)
+                        err_text = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
+                        raise TikTokSubtitleError(
+                            f"FFmpeg overlay pipe closed early: {err_text or exc}"
+                        ) from exc
+                proc.stdin.close()
+                encode_timeout_s = max(120.0, (duration_ms / 1000.0) * 4.0)
+                rc = proc.wait(timeout=encode_timeout_s)
+                stderr_file.seek(0)
+                stderr = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
+                if rc != 0:
+                    raise TikTokSubtitleError(f"FFmpeg overlay encode failed: {stderr}")
+            except BaseException:
+                if proc.poll() is None:
+                    proc.kill()
                     proc.wait(timeout=10.0)
-                    stderr_file.seek(0)
-                    err_text = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
-                    raise TikTokSubtitleError(
-                        f"FFmpeg overlay pipe closed early: {err_text or exc}"
-                    ) from exc
-            proc.stdin.close()
-            encode_timeout_s = max(120.0, (duration_ms / 1000.0) * 4.0)
-            rc = proc.wait(timeout=encode_timeout_s)
-            stderr_file.seek(0)
-            stderr = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
-            if rc != 0:
-                raise TikTokSubtitleError(f"FFmpeg overlay encode failed: {stderr}")
-        except BaseException:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10.0)
-            raise
-    if not output_mov_or_mkv.is_file() or output_mov_or_mkv.stat().st_size == 0:
-        raise TikTokSubtitleError(f"FFmpeg produced empty overlay: {output_mov_or_mkv}")
+                raise
+        if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
+            raise TikTokSubtitleError(f"FFmpeg produced empty overlay: {output_mov_or_mkv}")
+        tmp_output.replace(output_mov_or_mkv)
+        committed = True
+    finally:
+        if not committed:
+            tmp_output.unlink(missing_ok=True)
     return output_mov_or_mkv
 
 
@@ -2520,10 +2663,16 @@ def build_viral_tiktok_ass(
         if e_ms <= s_ms:
             continue
         style_name = "InterruptTop" if i_pos == "top" else "InterruptChest"
-        i_body = r"\N".join(
-            f"{RTL_MARK}{_esc_ass(t)}"
-            for t in _balance_hook_lines(i_text.split(), max_single_line_chars=26)
-        )
+        int_accent = int_top_bgr if i_pos == "top" else int_chest_bgr
+        card = _parse_visual_interrupt_card(i_text)
+        if card.hero is not None:
+            ass_parts = [rf"{{\c{int_accent}&}}{RTL_MARK}{_esc_ass(card.hero)}"]
+            ass_parts.extend(
+                rf"{{\c{white}&}}{RTL_MARK}{_esc_ass(line)}" for line in card.body_lines
+            )
+            i_body = r"\N".join(ass_parts)
+        else:
+            i_body = r"\N".join(f"{RTL_MARK}{_esc_ass(line)}" for line in card.body_lines)
         lines.append(
             f"Dialogue: 2,{_ass_ts(s_ms)},{_ass_ts(e_ms)},{style_name},,0,0,0,,{int_anim}{i_body}"
         )

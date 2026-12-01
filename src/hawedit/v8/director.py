@@ -436,6 +436,8 @@ def _run_ffmpeg(cmd: Sequence[str], *, label: str) -> None:
             list(cmd),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
             timeout=_FFMPEG_PROXY_TIMEOUT_S,
         )
@@ -2287,7 +2289,7 @@ class OfflineRestrainedDirector:
                 patch["hook_title_ckb"] = " ".join(fallback_tokens)
 
         approved = len(issues) == 0
-        score = max(0.0, round(1.0 - 0.18 * len(issues), 3))
+        score = max(0.0, round(100.0 - 18.0 * len(issues), 1))
         return CritiqueVerdict(
             approved=approved,
             score=score,
