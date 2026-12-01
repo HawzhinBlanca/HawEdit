@@ -47,6 +47,7 @@ from hawedit import (
     studio_artifacts,
     studio_history,
     studio_uploads,
+    transcripts,
     web,
     windows_security,
     workflow_control,
@@ -1097,6 +1098,90 @@ def test_transcript_store_atomic_provenance_rollback_on_raw_collision(
     assert reused is not None and reused.media_id == "atomic-tx-01"
 
 
+def test_transcript_store_reusable_raw_preserves_untouched_dir_and_locks_when_lock_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store_root = tmp_path / "orphan_store"
+    store = TranscriptStore(store_root)
+    (store_root / "orphan-01.transcript.raw.sha256").write_text("0" * 64, encoding="ascii")
+    before_names = sorted(p.name for p in store_root.iterdir())
+
+    acquired: list[Path] = []
+    real_lock = transcripts._exclusive_file_lock
+
+    def _spy_lock(lock_path: Path) -> Any:
+        acquired.append(lock_path)
+        return real_lock(lock_path)
+
+    monkeypatch.setattr(transcripts, "_exclusive_file_lock", _spy_lock)
+
+    # 1. Refusing an orphaned .sha256 without a lock file must NOT create any .lock file.
+    with pytest.raises(RawTranscriptImmutable, match="admission"):
+        store.reusable_raw(
+            "orphan-01",
+            "a" * 64,
+            "omni-v2",
+            "b" * 64,
+            admission_policy="policy-v1",
+        )
+    assert sorted(p.name for p in store_root.iterdir()) == before_names
+    assert acquired == []
+
+    # 2. Checking an absent media_id also leaves the directory completely untouched.
+    assert store.reusable_raw("absent-01", "a" * 64, "omni-v2", "b" * 64) is None
+    assert sorted(p.name for p in store_root.iterdir()) == before_names
+    assert acquired == []
+
+    # 3. If a concurrent writer creates the lock + publishes mid-read, reusable_raw retries locked.
+    raw = RawTranscript(
+        media_id="raced-01",
+        text_ckb="سڵاو",
+        media_sha256="b" * 64,
+        asr=AsrProvenance(canonical="omniASR_LLM_7B_v2", aligner="ctc_viterbi"),
+        words=(Word("سڵاو", 0, 500, 0.99),),
+    )
+    real_locked_read = store._reusable_raw_locked
+    raced_once = False
+
+    def _simulate_concurrent_write(*args: Any, **kwargs: Any) -> RawTranscript | None:
+        nonlocal raced_once
+        if not raced_once:
+            raced_once = True
+            store.write_raw(
+                raw,
+                audio_sha256="c" * 64,
+                producer="omni-v2",
+                admission_policy="policy-v1",
+            )
+            raise RawTranscriptImmutable("simulated mid-publish orphan observation")
+        return real_locked_read(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_reusable_raw_locked", _simulate_concurrent_write)
+    recovered = store.reusable_raw(
+        "raced-01",
+        "c" * 64,
+        "omni-v2",
+        "b" * 64,
+        admission_policy="policy-v1",
+    )
+    assert recovered is not None and recovered.media_id == "raced-01"
+    expected_lock = store_root / ".raced-01.transcript.raw.lock"
+    assert acquired.count(expected_lock) == 2  # once by write_raw, once by reusable_raw retry
+
+    # 4. Subsequent reusable_raw once lock exists acquires the lock directly.
+    acquired.clear()
+    monkeypatch.setattr(store, "_reusable_raw_locked", real_locked_read)
+    cached = store.reusable_raw(
+        "raced-01",
+        "c" * 64,
+        "omni-v2",
+        "b" * 64,
+        admission_policy="policy-v1",
+    )
+    assert cached is not None and cached.media_id == "raced-01"
+    assert acquired == [expected_lock]
+
+
 def test_copy_file_atomic_concurrent_threads_leave_clean_destination(tmp_path: Path) -> None:
     dst = tmp_path / "shared_delivery.mp4"
     sources: list[tuple[Path, bytes]] = []
@@ -1565,6 +1650,120 @@ def test_delivery_measure_and_render_invariants(
             for_review=True,
             ffmpeg=tmp_path / "ffmpeg",
         )
+
+
+def test_private_cache_replay_uses_container_duration_when_audio_exceeds_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = ROOT / "tests" / "fixtures" / "kurdish-speech-3cuts.mp4"
+    fixture_sha = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    words = (
+        Word("ڕۆژنامەوانی", 100, 800, 0.95),
+        Word("کوردی", 850, 1_650, 0.94),
+        Word("گرنگە.", 1_650, 2_300, 0.93),
+    )
+    transcript = RawTranscript(
+        media_id="cache-dur",
+        text_ckb="ڕۆژنامەوانی کوردی گرنگە.",
+        media_sha256=fixture_sha,
+        asr=AsrProvenance(canonical="omniASR_LLM_7B_v2", aligner="ctc_viterbi"),
+        words=words,
+    )
+    verdict = JudgeVerdict(
+        candidate_id="cand-1",
+        hook_score=0.88,
+        self_contained=True,
+        payoff_at_ms=2_100,
+        meaning_fidelity=0.95,
+        misleading_edit_risk=0.02,
+        cultural_landing=0.85,
+        narrative_role="payoff",
+        title_ckb="ڕۆژنامەوانی کوردی",
+        description_ckb="بابەتێکی گرنگ دەربارەی ڕۆژنامەوانی کوردی.",
+        hashtags_ckb=("#کوردی",),
+        judge=KURDISH_EDITORIAL_JUDGE,
+        clip_in_ms=100,
+        clip_out_ms=2_300,
+    )
+
+    for case_idx, (video_ms, audio_ms, expected_ms) in enumerate(
+        [(3_840, 3_867, 3_867), (4_020, 3_950, 4_020)]
+    ):
+        work_dir = tmp_path / f"work_{case_idx}"
+        cand_dir = work_dir / "review" / "cache-dur-s0-0"
+        cand_dir.mkdir(parents=True)
+
+        def _fake_inspect(
+            _candidate_dir: Path,
+            *,
+            clip: Clip,
+            ffmpeg: Path | None = None,
+            _v_ms: int = video_ms,
+            _a_ms: int = audio_ms,
+        ) -> Any:
+            del ffmpeg
+            measurement = measure.ClipMeasurement(
+                schema=1,
+                file=measure.FileSummary(path="clip.mp4", sha256="a" * 64, size_bytes=1024),
+                video=measure.VideoMeasurement(
+                    width=1080,
+                    height=1920,
+                    fps=25.0,
+                    fps_ratio="25/1",
+                    duration_ms=_v_ms,
+                    frames_count=96,
+                    bitrate_kbps=1200.0,
+                    codec="h264",
+                    pix_fmt="yuv420p",
+                    color_space="bt709",
+                    color_transfer="bt709",
+                    color_primaries="bt709",
+                ),
+                audio=measure.AudioMeasurement(
+                    codec="aac",
+                    sample_rate=48_000,
+                    channels=2,
+                    duration_ms=_a_ms,
+                    integrated_lufs=-14.0,
+                    true_peak_db=-1.0,
+                    lra_lu=4.0,
+                    silences=[],
+                    total_silence_ms=0,
+                    silence_share=0.0,
+                ),
+                scenes={"cuts_ms": []},
+                faces=measure.FaceTrackMeasurement(
+                    sample_interval_ms=200,
+                    samples_count=1,
+                    face_detected_frames_count=1,
+                    face_detected_share=1.0,
+                    median_face_height_share=0.25,
+                    median_y_center_share=0.35,
+                ),
+                captions=measure.CaptionMeasurement(
+                    events_count=1,
+                    ink_energy_detected_share=1.0,
+                    median_contrast_ratio=10.0,
+                ),
+                vmaf=None,
+                tool_metadata={"ffmpeg_version": "ffmpeg test"},
+            )
+            edit_plan = types.SimpleNamespace(
+                time_mapping=types.SimpleNamespace(output_duration_ms=3_840)
+            )
+            return types.SimpleNamespace(clip=clip, edit_plan=edit_plan, measurement=measurement)
+
+        monkeypatch.setattr(pipeline, "inspect_existing_review_candidate", _fake_inspect)
+        run = pipeline.run_pipeline(
+            fixture,
+            work_dir,
+            media_id="cache-dur",
+            transcript=transcript,
+            select_sentences=(0,),
+            verdict=verdict,
+        )
+        assert isinstance(run.render, render.RenderResult), run.render
+        assert run.render.measured_duration_ms == expected_ms
 
 
 # --- #15: studio_artifacts semaphore release, UploadStore fallback/wedge, doctor TTL -------

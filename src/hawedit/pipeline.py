@@ -5965,7 +5965,10 @@ def _run_pipeline_impl(
                 width=retained_candidate.measurement.video.width,
                 height=retained_candidate.measurement.video.height,
                 requested_duration_ms=retained_candidate.edit_plan.time_mapping.output_duration_ms,
-                measured_duration_ms=retained_candidate.measurement.video.duration_ms,
+                measured_duration_ms=max(
+                    retained_candidate.measurement.video.duration_ms,
+                    retained_candidate.measurement.audio.duration_ms,
+                ),
                 reframe=reframe_mode or Reframe.STATIC_CENTRE,
                 encoder=Encoder.X264,
                 captions_burned_in=True,

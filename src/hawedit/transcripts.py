@@ -1097,39 +1097,46 @@ class TranscriptStore:
         )
         self._assert_root_identity()
         lock = self.root / f".{safe_id}.transcript.raw.lock"
+
+        def _read_once() -> RawTranscript | None:
+            self._assert_root_identity()
+            return self._reusable_raw_locked(
+                media_id,
+                audio_sha256,
+                producer,
+                media_sha256,
+                path=path,
+                provenance=provenance,
+                admission_policy=admission_policy,
+                admission_error=admission_error,
+            )
+
+        def _read_with_lock() -> RawTranscript | None:
+            try:
+                with _exclusive_file_lock(lock):
+                    return _read_once()
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, PermissionError) or (
+                    isinstance(cause, OSError)
+                    and cause.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+                ):
+                    # Read-only store root cannot open a lock file (and cannot admit concurrent
+                    # writers); fall back to a verified direct read.
+                    return _read_once()
+                raise
+
+        if os.path.lexists(lock):
+            return _read_with_lock()
         try:
-            with _exclusive_file_lock(lock):
-                self._assert_root_identity()
-                return self._reusable_raw_locked(
-                    media_id,
-                    audio_sha256,
-                    producer,
-                    media_sha256,
-                    path=path,
-                    provenance=provenance,
-                    admission_policy=admission_policy,
-                    admission_error=admission_error,
-                )
-        except RuntimeError as exc:
-            cause = exc.__cause__
-            if isinstance(cause, PermissionError) or (
-                isinstance(cause, OSError)
-                and cause.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
-            ):
-                # Read-only store root cannot open a lock file (and cannot admit concurrent
-                # writers); fall back to a verified direct read.
-                self._assert_root_identity()
-                return self._reusable_raw_locked(
-                    media_id,
-                    audio_sha256,
-                    producer,
-                    media_sha256,
-                    path=path,
-                    provenance=provenance,
-                    admission_policy=admission_policy,
-                    admission_error=admission_error,
-                )
+            result = _read_once()
+        except RawTranscriptImmutable:
+            if os.path.lexists(lock):
+                return _read_with_lock()
             raise
+        if result is None and os.path.lexists(lock):
+            return _read_with_lock()
+        return result
 
     def _reusable_raw_locked(
         self,
