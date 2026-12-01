@@ -115,6 +115,7 @@ def _run_bounded(
     timeout_seconds: int,
     stdout_limit: int,
     stderr_limit: int,
+    allow_when_uncertain: bool = False,
 ) -> ProcessOutput:
     """Bound both streams and EOF/root completion without daemon reader threads."""
     try:
@@ -123,6 +124,7 @@ def _run_bounded(
             timeout_seconds=timeout_seconds,
             stdout_limit=stdout_limit,
             stderr_limit=stderr_limit,
+            allow_when_uncertain=allow_when_uncertain,
         )
     except AuditCaptureError as exc:
         raise LiveVexGateError(str(exc)) from exc
@@ -314,6 +316,7 @@ def _run_hash_locked_audit(
                 timeout_seconds=min(timeout_seconds, 60),
                 stdout_limit=_SMALL_OUTPUT_LIMIT,
                 stderr_limit=_STDERR_LIMIT,
+                allow_when_uncertain=True,
             )
             if cleanup.returncode != 0 or cleanup.stdout:
                 detail = cleanup.stderr.decode("utf-8", "replace")[-1_200:]

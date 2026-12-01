@@ -3060,7 +3060,9 @@ def test_assembled_reel_and_pipeline_emit_phone_readable_popup_captions(
         work_dir=tmp_path / "work",
         fonts_dir=FONTS_DIR,
     )
-    ass_text = (tmp_path / "work" / "assembled.ass").read_text(encoding="utf-8")
+    ass_files = list((tmp_path / "work").glob(f"{out_mp4.stem}.*.ass"))
+    assert len(ass_files) == 1
+    ass_text = ass_files[0].read_text(encoding="utf-8")
     assert f",{VIRAL_FONT_SIZE}," in ass_text
     assert f",{VIRAL_THEME.margin_v},-1" in ass_text
     assert ",64," not in ass_text

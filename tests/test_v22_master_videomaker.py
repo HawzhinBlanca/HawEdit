@@ -492,10 +492,12 @@ def test_resolve_visual_cues_enforces_max_broll_items_and_strict_vision_floor(
             }
         ).encode()
 
+    broll_cache = tmp_path / "broll_cache"
     b_items, _ = resolve_visual_cues_to_broll(
         cues,
         word_map,
         duration_ms=35_000,
+        cache_dir=broll_cache,
         broll_dir=bdir,
         enable_web_stock=False,
         enable_ai_images=False,
@@ -507,9 +509,13 @@ def test_resolve_visual_cues_enforces_max_broll_items_and_strict_vision_floor(
         max_broll_items=1,
         transport=fake_tx,
     )
-    # Only kitchen_bread clears 0.80, and server_rack is stopped by max_broll_items=1.
+    # Only kitchen_bread clears 0.80, server_rack is stopped by max_broll_items=1,
+    # and local-broll provenance is staged under cache_dir without mutating --broll-dir.
     assert len(b_items) == 1
-    assert b_items[0].path == img2
+    assert b_items[0].path.parent == broll_cache / "local"
+    assert b_items[0].path.name.startswith("kitchen_bread_")
+    assert b_items[0].path.read_bytes() == img2.read_bytes()
+    assert not (bdir / "kitchen_bread.png.provenance.json").exists()
 
 
 def test_pro_cli_broll_off_by_default_and_keep_clean_base_on() -> None:
@@ -1036,10 +1042,13 @@ def test_remux_subs_atomic_staging_cleans_up_on_grill_failure_and_rejects_corrup
             subtitle_renderer=_FakeSub(),
         )
 
-    assert composite_targets == [f"{clip_id}.remux_stage.mp4"]
-    assert grill_targets == [f"{clip_id}.remux_stage.mp4"]
+    assert len(composite_targets) == 1
+    assert composite_targets[0].startswith(f"{clip_id}.remux_stage.")
+    assert composite_targets[0].endswith(".mp4")
+    assert grill_targets == composite_targets
     assert mp4.read_bytes() == b"original-published-mp4"
-    assert not (tmp_path / f"{clip_id}.remux_stage.mp4").exists()
+    assert not (tmp_path / composite_targets[0]).exists()
+    assert not list(tmp_path.glob(f"{clip_id}.remux_stage*.mp4"))
     assert not (tmp_path / f"{clip_id}.v8.overlay.mov").exists()
     assert not (tmp_path / f"{clip_id}.grill.json").exists()
     assert json.loads(words_json.read_text(encoding="utf-8"))["words"][1]["w"] == "مانگە"

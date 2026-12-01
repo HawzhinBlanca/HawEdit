@@ -34,6 +34,7 @@ from hawedit.v8.compiler import (
     V8CompileConfig,
     V8CompileError,
     V8CompileResult,
+    _safe_clip_media_id,
     compile_v8_clip,
     load_transcript_words,
     rebase_words_to_clip,
@@ -784,8 +785,7 @@ def discover_viral_arcs_offline(
 
 
 def _safe_media_id(stem: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", stem).strip("-")
-    return cleaned or "episode"
+    return _safe_clip_media_id(stem, default="episode")
 
 
 _OPENING_FILLER_CKB: Final[frozenset[str]] = frozenset(
@@ -1467,7 +1467,7 @@ def compile_v8_episode(
                     ) from exc
                 q_dir = out_dir / "quarantine"
                 q_dir.mkdir(parents=True, exist_ok=True)
-                candidate_key = f"cand-{cand_idx:02d}-{_safe_media_id(raw_recipe.story_id)[:64]}"
+                candidate_key = f"cand-{cand_idx:02d}-{_safe_media_id(raw_recipe.story_id[:64])}"
                 evidence = []
                 for suffix in (
                     ".v8.mp4",

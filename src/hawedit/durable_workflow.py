@@ -80,14 +80,21 @@ be a pure no-op and importing this module is not one.
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS, DBOSPortableJSONSerializer, SetWorkflowID
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import is_reparse_point, write_text_atomic
 from hawedit.events import JsonlEventSink, read_events
 from hawedit.pipeline import build_and_run, build_parser
+from hawedit.windows_security import (
+    WindowsSecurityError,
+    assert_private_windows_path,
+    create_private_directory,
+)
 
 _build_and_run = build_and_run
 
@@ -102,6 +109,41 @@ __all__ = [
 ]
 
 _DEFAULT_SYSTEM_DB = Path(".dbos") / "hawedit.sqlite"
+
+
+def _sqlite_path_from_url(url: str) -> Path | None:
+    if not url.startswith("sqlite:///"):
+        return None
+    raw = url[len("sqlite:///") :].split("?", 1)[0]
+    if not raw or raw == ":memory:":
+        return None
+    return Path(raw)
+
+
+def _ensure_private_db_dir(db_dir: Path, *, tighten_existing_posix: bool = False) -> None:
+    try:
+        info = os.lstat(db_dir)
+    except FileNotFoundError:
+        info = None
+    if info is not None and (
+        db_dir.is_symlink() or stat.S_ISLNK(info.st_mode) or is_reparse_point(info)
+    ):
+        raise OSError(f"refusing symlinked DBOS directory: {db_dir}")
+    if info is None:
+        if db_dir.parent != db_dir:
+            db_dir.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            try:
+                create_private_directory(db_dir)
+            except WindowsSecurityError:
+                if not db_dir.is_dir():
+                    raise
+                assert_private_windows_path(db_dir, require_protected=True)
+        else:
+            db_dir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(db_dir, 0o700)
+    elif tighten_existing_posix and os.name != "nt":
+        os.chmod(db_dir, 0o700)
 
 
 def configure_dbos(system_database_url: str | None = None) -> None:
@@ -122,9 +164,16 @@ def configure_dbos(system_database_url: str | None = None) -> None:
             fixture never touches this default file.
     """
     url = system_database_url or f"sqlite:///{_DEFAULT_SYSTEM_DB}"
-    if url.startswith("sqlite:///") and not url.startswith("sqlite:////"):
-        Path(url[len("sqlite:///") :]).parent.mkdir(parents=True, exist_ok=True)
-    DBOS(config={"name": "hawedit", "system_database_url": url})
+    db_path = _sqlite_path_from_url(url)
+    if db_path is not None:
+        _ensure_private_db_dir(db_path.parent, tighten_existing_posix=(system_database_url is None))
+    DBOS(
+        config={
+            "name": "hawedit",
+            "system_database_url": url,
+            "serializer": DBOSPortableJSONSerializer(),
+        }
+    )
     DBOS.launch()
 
 

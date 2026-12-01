@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from hawedit.clip import Clip, ClipTranscript, Output
+from hawedit.normalize import normalize_sorani
 from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
 
@@ -310,6 +311,20 @@ def _subtract_intervals(
     return _merge_intervals(result)
 
 
+def _word_excised_by_intervals(
+    word: Word,
+    clip_in_ms: int,
+    clip_dur: int,
+    removed_intervals_ms: Sequence[tuple[int, int]],
+) -> bool:
+    """Return True when ``word``'s clip-relative span falls inside a removed interval."""
+    rel_start = max(0, word.start_ms - clip_in_ms)
+    rel_end = min(clip_dur, word.end_ms - clip_in_ms)
+    if rel_end <= rel_start:
+        return False
+    return any(r_s <= rel_start and rel_end <= r_e for r_s, r_e in removed_intervals_ms)
+
+
 def plan_silence_tightening(
     words: Sequence[Word],
     clip_in_ms: int,
@@ -566,7 +581,7 @@ def plan_silence_tightening(
             retained_intervals_ms=((0, clip_dur),),
             removed_intervals_ms=(),
             total_removed_ms=0,
-            excised_word_count=excised_count,
+            excised_word_count=0,
             protected_intervals_ms=tuple(_merge_intervals(preserved_source_spans)),
             review_required=review_needed or (review_uncertain and bool(uncertain_preserve)),
             review_reasons=tuple(review_reasons),
@@ -582,6 +597,11 @@ def plan_silence_tightening(
         retained.append((curr_pos, clip_dur))
 
     total_removed = sum(r_end - r_start for r_start, r_end in merged_removed)
+    actual_excised_count = sum(
+        1
+        for i, w in enumerate(clip_words)
+        if is_filler[i] and _word_excised_by_intervals(w, clip_in_ms, clip_dur, merged_removed)
+    )
     actual_edges = {clip_in_ms + r_start for r_start, _ in merged_removed} | {
         clip_in_ms + r_end for _, r_end in merged_removed
     }
@@ -594,7 +614,7 @@ def plan_silence_tightening(
         retained_intervals_ms=tuple(retained),
         removed_intervals_ms=tuple(merged_removed),
         total_removed_ms=total_removed,
-        excised_word_count=excised_count,
+        excised_word_count=actual_excised_count,
         protected_intervals_ms=tuple(_merge_intervals(preserved_source_spans)),
         review_required=review_needed or (review_uncertain and bool(uncertain_preserve)),
         review_reasons=tuple(review_reasons),
@@ -702,6 +722,102 @@ def silence_trim_filter(
     return ";".join(parts)
 
 
+def _tighten_words_with_survivors(
+    words: Sequence[Word],
+    *,
+    threshold_ms: int = DEFAULT_SILENCE_THRESHOLD_MS,
+    target_gap_ms: int = DEFAULT_TARGET_GAP_MS,
+    filler_tokens: Collection[str] | None = None,
+    detect_restarts: bool = False,
+    preserve_emphatic_repeats: bool = False,
+    speech_intervals: Sequence[tuple[int, int]] = (),
+    protected_intervals: Sequence[tuple[int, int] | Any] = (),
+    uncertain_intervals: Sequence[tuple[int, int]] = (),
+    min_word_conf: float = 0.0,
+    review_uncertain: bool = False,
+    policy: SilencePolicy | None = None,
+) -> tuple[tuple[Word, ...], tuple[int, ...], int]:
+    """Tighten pauses/fillers; return (tightened_words, surviving_indices, total_removed_ms)."""
+    if policy is not None:
+        if min_word_conf == 0.0 and policy.min_word_conf > 0.0:
+            min_word_conf = policy.min_word_conf
+        if not review_uncertain and policy.review_uncertain:
+            review_uncertain = policy.review_uncertain
+        if threshold_ms == DEFAULT_SILENCE_THRESHOLD_MS:
+            threshold_ms = policy.threshold_ms
+        if target_gap_ms == DEFAULT_TARGET_GAP_MS:
+            target_gap_ms = policy.target_gap_ms
+
+    if threshold_ms <= 0:
+        raise ValueError(f"threshold_ms must be positive, got {threshold_ms}")
+    if target_gap_ms < 0:
+        raise ValueError(f"target_gap_ms cannot be negative, got {target_gap_ms}")
+    if target_gap_ms >= threshold_ms:
+        raise ValueError(
+            f"target_gap_ms ({target_gap_ms}) must be strictly less than "
+            f"threshold_ms ({threshold_ms})"
+        )
+
+    if not words:
+        return (), (), 0
+
+    is_filler, excised_count = _identify_filler_words(
+        words,
+        filler_tokens,
+        detect_restarts=detect_restarts,
+        preserve_emphatic_repeats=preserve_emphatic_repeats,
+    )
+    if len(words) <= 1 and excised_count == 0:
+        return tuple(words), tuple(range(len(words))), 0
+
+    clip_in_ms = min(w.start_ms for w in words)
+    clip_out_ms = max(w.end_ms for w in words)
+    if clip_out_ms <= clip_in_ms:
+        return tuple(words), tuple(range(len(words))), 0
+
+    plan = plan_silence_tightening(
+        words,
+        clip_in_ms=clip_in_ms,
+        clip_out_ms=clip_out_ms,
+        threshold_ms=threshold_ms,
+        target_gap_ms=target_gap_ms,
+        filler_tokens=filler_tokens,
+        detect_restarts=detect_restarts,
+        preserve_emphatic_repeats=preserve_emphatic_repeats,
+        speech_intervals=speech_intervals,
+        protected_intervals=protected_intervals,
+        uncertain_intervals=uncertain_intervals,
+        min_word_conf=min_word_conf,
+        review_uncertain=review_uncertain,
+        policy=policy,
+    )
+
+    if plan.total_removed_ms == 0:
+        return tuple(words), tuple(range(len(words))), 0
+
+    clip_dur = clip_out_ms - clip_in_ms
+    tightened: list[Word] = []
+    surviving_indices: list[int] = []
+    for i, w in enumerate(words):
+        if is_filler[i] and _word_excised_by_intervals(
+            w, clip_in_ms, clip_dur, plan.removed_intervals_ms
+        ):
+            continue
+        new_start = remap_timestamp(w.start_ms, plan) + clip_in_ms
+        dur = w.end_ms - w.start_ms
+        tightened.append(
+            Word(
+                w=w.w,
+                start_ms=new_start,
+                end_ms=new_start + dur,
+                conf=w.conf,
+            )
+        )
+        surviving_indices.append(i)
+
+    return tuple(tightened), tuple(surviving_indices), plan.total_removed_ms
+
+
 def tighten_silence(
     words: Sequence[Word],
     *,
@@ -726,41 +842,8 @@ def tighten_silence(
     Raises:
         ValueError: if threshold_ms <= 0, target_gap_ms < 0, or target_gap_ms >= threshold_ms.
     """
-    if policy is not None:
-        if threshold_ms == DEFAULT_SILENCE_THRESHOLD_MS:
-            threshold_ms = policy.threshold_ms
-        if target_gap_ms == DEFAULT_TARGET_GAP_MS:
-            target_gap_ms = policy.target_gap_ms
-
-    if threshold_ms <= 0:
-        raise ValueError(f"threshold_ms must be positive, got {threshold_ms}")
-    if target_gap_ms < 0:
-        raise ValueError(f"target_gap_ms cannot be negative, got {target_gap_ms}")
-    if target_gap_ms >= threshold_ms:
-        raise ValueError(
-            f"target_gap_ms ({target_gap_ms}) must be strictly less than "
-            f"threshold_ms ({threshold_ms})"
-        )
-
-    if not words:
-        return (), 0
-
-    is_filler, excised_count = _identify_filler_words(
+    tightened, _surviving_indices, total_removed = _tighten_words_with_survivors(
         words,
-        filler_tokens,
-        detect_restarts=detect_restarts,
-        preserve_emphatic_repeats=preserve_emphatic_repeats,
-    )
-    surviving_words = [w for i, w in enumerate(words) if not is_filler[i]]
-    if len(surviving_words) <= 1 and excised_count == 0:
-        return tuple(words), 0
-
-    clip_in_ms = min(w.start_ms for w in words)
-    clip_out_ms = max(w.end_ms for w in words)
-    plan = plan_silence_tightening(
-        words,
-        clip_in_ms=clip_in_ms,
-        clip_out_ms=clip_out_ms,
         threshold_ms=threshold_ms,
         target_gap_ms=target_gap_ms,
         filler_tokens=filler_tokens,
@@ -773,24 +856,7 @@ def tighten_silence(
         review_uncertain=review_uncertain,
         policy=policy,
     )
-
-    if plan.total_removed_ms == 0:
-        return tuple(surviving_words), 0
-
-    tightened: list[Word] = []
-    for w in surviving_words:
-        new_start = remap_timestamp(w.start_ms, plan) + clip_in_ms
-        dur = w.end_ms - w.start_ms
-        tightened.append(
-            Word(
-                w=w.w,
-                start_ms=new_start,
-                end_ms=new_start + dur,
-                conf=w.conf,
-            )
-        )
-
-    return tuple(tightened), plan.total_removed_ms
+    return tightened, total_removed
 
 
 def tighten_sentences(
@@ -822,7 +888,7 @@ def tighten_sentences(
             all_words.append(w)
             sentence_word_tags.append(s_idx)
 
-    tightened_words, total_removed = tighten_silence(
+    tightened_words, surviving_indices, total_removed = _tighten_words_with_survivors(
         all_words,
         threshold_ms=threshold_ms,
         target_gap_ms=target_gap_ms,
@@ -837,7 +903,7 @@ def tighten_sentences(
         policy=policy,
     )
 
-    if filler_tokens is None and not detect_restarts:
+    if len(surviving_indices) == len(all_words):
         reconstructed: list[Sentence] = []
         word_offset = 0
         for s in sentences:
@@ -847,17 +913,9 @@ def tighten_sentences(
             word_offset += count
         return tuple(reconstructed), total_removed
 
-    is_filler, _ = _identify_filler_words(
-        all_words,
-        filler_tokens,
-        detect_restarts=detect_restarts,
-        preserve_emphatic_repeats=preserve_emphatic_repeats,
-    )
-
-    surviving_tags = [sentence_word_tags[i] for i, f in enumerate(is_filler) if not f]
     by_sentence: dict[int, list[Word]] = {i: [] for i in range(len(sentences))}
-    for word, s_idx in zip(tightened_words, surviving_tags, strict=True):
-        by_sentence[s_idx].append(word)
+    for word, orig_idx in zip(tightened_words, surviving_indices, strict=True):
+        by_sentence[sentence_word_tags[orig_idx]].append(word)
 
     reconstructed_s: list[Sentence] = []
     for s_idx, s in enumerate(sentences):
@@ -908,7 +966,7 @@ def tighten_clip(
     new_text = " ".join(w.w for w in tightened_words)
     updated_transcript = ClipTranscript(
         raw_ckb=new_text,
-        norm_ckb=new_text,
+        norm_ckb=normalize_sorani(new_text),
         en_aux=clip.transcript.en_aux,
         words=tightened_words,
         asr=clip.transcript.asr,
@@ -916,13 +974,8 @@ def tighten_clip(
 
     updated_output: Output | None = None
     if clip.output is not None:
-        updated_output = Output(
-            title_ckb=clip.output.title_ckb,
-            description_ckb=clip.output.description_ckb,
-            crop_target=clip.output.crop_target,
-            caption_style=clip.output.caption_style,
-            durations=clip.output.durations,
-            hashtags_ckb=clip.output.hashtags_ckb,
+        updated_output = replace(
+            clip.output,
             silence_removed_ms=clip.output.silence_removed_ms + total_removed,
         )
 

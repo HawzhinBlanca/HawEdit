@@ -1629,26 +1629,25 @@ def chunk_caption_events(
         addition = len(word.w) + (1 if current else 0)
         closes = False
         if current:
-            if max_width_px is not None:
-                candidate_text = " ".join(w.w for w in [*current, word])
-                cand_w = measure_rendered_caption_width(
-                    candidate_text,
-                    font_name=font_name,
-                    font_size=font_size,
-                    fonts_dir=fonts_dir,
-                    canvas_width=canvas_width,
-                    canvas_height=canvas_height,
-                )
-                exceeds_width = cand_w > max_width_px
-            else:
-                exceeds_width = width + addition > max_chars
-
             closes = (
                 len(current) >= max_words
-                or exceeds_width
                 or word.end_ms - current[0].start_ms > max_ms
                 or word.start_ms - current[-1].end_ms > max_gap_ms
             )
+            if not closes:
+                if max_width_px is not None:
+                    candidate_text = " ".join(w.w for w in [*current, word])
+                    cand_w = measure_rendered_caption_width(
+                        candidate_text,
+                        font_name=font_name,
+                        font_size=font_size,
+                        fonts_dir=fonts_dir,
+                        canvas_width=canvas_width,
+                        canvas_height=canvas_height,
+                    )
+                    closes = cand_w > max_width_px
+                else:
+                    closes = width + addition > max_chars
 
         if closes:
             chunks.append(tuple(current))
@@ -3030,6 +3029,10 @@ def build_ass(
         for turn_start, turn_end, speaker_id in speaker_turns:
             if speaker_id not in speaker_metadata:
                 continue
+            if turn_end <= clip_in_ms or (
+                clip_duration_ms is not None and turn_start >= clip_in_ms + clip_duration_ms
+            ):
+                continue
             if speaker_id != last_speaker or (turn_start - last_tag_end_ms > 8_000):
                 bio = speaker_metadata[speaker_id]
                 ev_start = max(0, turn_start - clip_in_ms)
@@ -3762,12 +3765,15 @@ def verify_caption_geometry(
                 style_name = parts[3].strip()
                 style = styles.get(style_name, {})
                 font_size = style.get("font_size", 48)
+                margin_v_field = parts[7].strip()
                 margin_v = (
-                    int(parts[8].strip())
-                    if parts[8].strip().isdigit() and int(parts[8].strip()) > 0
+                    int(margin_v_field)
+                    if margin_v_field.isdigit() and int(margin_v_field) > 0
                     else style.get("margin_v", 150)
                 )
                 text = parts[9].strip()
+                an_match = re.search(r"\\an([1-9])", text)
+                alignment = int(an_match.group(1)) if an_match else style.get("alignment", 2)
 
                 pos_match = re.search(r"\\pos\(\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*\)", text)
                 if pos_match:
@@ -3778,7 +3784,7 @@ def verify_caption_geometry(
                             f"{play_res_x}x{play_res_y}"
                         )
 
-                if margin_v < 40 or margin_v > play_res_y - 80:
+                if alignment not in (4, 5, 6) and (margin_v < 40 or margin_v > play_res_y - 80):
                     raise CaptionVerificationError(
                         f"unsafe placement: vertical margin {margin_v} is outside "
                         f"safe margin [40, {play_res_y - 80}]"

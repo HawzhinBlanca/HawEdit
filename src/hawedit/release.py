@@ -83,6 +83,8 @@ _GATE_BRANCH: Final = "main"
 _GITHUB_API: Final = f"https://api.github.com/repos/{_GITHUB_REPOSITORY}"
 _MAX_GITHUB_RESPONSE_BYTES: Final = 2_000_000
 _REQUIRED_GATE_STEPS: Final = (
+    "the shell scripts must lint",
+    "the CODYSTEM guard must hold its boundary",
     "install",
     "fetch the pinned ffmpeg (libass + HarfBuzz + FriBidi)",
     "gate",
@@ -91,6 +93,7 @@ _REQUIRED_GATE_STEPS: Final = (
     "the pipeline must run over real media and refuse to claim completeness",
     "the gate must have left fresh test evidence",
     "the test-count floor must not have been ratcheted by this run",
+    "the coverage floor must not have been ratcheted by this run",
 )
 
 

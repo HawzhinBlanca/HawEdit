@@ -115,7 +115,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import sha256_file, write_text_atomic
 from hawedit.boundary import Boundary, BoundaryInvariantViolated, assert_boundary_invariant
 from hawedit.captions import (
     CaptionsOutsideClip,
@@ -457,15 +457,6 @@ def commit_boundary_revision(
         )
         raise RevisionRejected(f"{approved_by!r} declined the proposed revision")
 
-    record_decision_delta(
-        work_dir,
-        proposal.media_id,
-        "boundary",
-        DecisionOutcome.APPROVED,
-        proposal.to_dict(),
-        reason_code=reason_code,
-        approved_by=approved_by,
-    )
     record = {
         **proposal.to_dict(),
         "kind": "boundary",
@@ -480,6 +471,15 @@ def commit_boundary_revision(
         _publish_revision_text(path, json.dumps(record, ensure_ascii=False, indent=2))
     except FileExistsError as exc:
         raise RevisionRejected(f"Immutable revision {revision_id!r} already exists") from exc
+    record_decision_delta(
+        work_dir,
+        proposal.media_id,
+        "boundary",
+        DecisionOutcome.APPROVED,
+        proposal.to_dict(),
+        reason_code=reason_code,
+        approved_by=approved_by,
+    )
     return path
 
 
@@ -626,7 +626,7 @@ def render_boundary_revision(
         raise
 
     try:
-        rendered_sha = hashlib.sha256(render_path.read_bytes()).hexdigest().lower()
+        rendered_sha = sha256_file(render_path).lower()
         revision["rendered_sha256"] = rendered_sha
     except OSError:
         pass
@@ -841,15 +841,6 @@ def commit_caption_revision(
         )
         raise RevisionRejected(f"{approved_by!r} declined the proposed caption revision")
 
-    record_decision_delta(
-        work_dir,
-        proposal.media_id,
-        "caption",
-        DecisionOutcome.APPROVED,
-        proposal.to_dict(),
-        reason_code=reason_code,
-        approved_by=approved_by,
-    )
     record = {
         **proposal.to_dict(),
         "kind": "caption",
@@ -864,6 +855,15 @@ def commit_caption_revision(
         _publish_revision_text(path, json.dumps(record, ensure_ascii=False, indent=2))
     except FileExistsError as exc:
         raise RevisionRejected(f"Immutable revision {revision_id!r} already exists") from exc
+    record_decision_delta(
+        work_dir,
+        proposal.media_id,
+        "caption",
+        DecisionOutcome.APPROVED,
+        proposal.to_dict(),
+        reason_code=reason_code,
+        approved_by=approved_by,
+    )
     return path
 
 
@@ -976,7 +976,7 @@ def render_caption_revision(
         raise
 
     try:
-        rendered_sha = hashlib.sha256(render_path.read_bytes()).hexdigest().lower()
+        rendered_sha = sha256_file(render_path).lower()
         revision["rendered_sha256"] = rendered_sha
     except OSError:
         pass

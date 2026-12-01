@@ -415,7 +415,7 @@ def measure_audio_loudness(
             atrim_graph = (
                 f"{';'.join(atrim_parts)};"
                 f"{''.join(concat_in)}concat=n={n}:v=0:a=1[a_tightened];"
-                f"[a_tightened]{af_chain}"
+                f"[a_tightened]aresample={DELIVERY_AUDIO_RATE},{af_chain}"
             )
         audio_stream_args = ["-filter_complex", atrim_graph]
     else:
@@ -2319,10 +2319,20 @@ def render_clip(
         raise RenderError(f"cannot read subtitle file {ass_path}: {exc}") from exc
 
     duration_ms = clip.out_ms - clip.in_ms
+    has_assembly = assembly_spans is not None and len(assembly_spans) > 0
+    effective_duration_ms = (
+        sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
+        if (has_assembly and assembly_spans is not None)
+        else (
+            (duration_ms - silence_plan.total_removed_ms)
+            if (silence_plan is not None and silence_plan.total_removed_ms > 0)
+            else duration_ms
+        )
+    )
     # Subtitles are burned into a stream ffmpeg has already cut, so t=0 is the start of the
     # clip. A file carrying source-absolute stamps draws nothing and ships a caption-free MP4;
     # checked here on whatever file arrives, not only where `build_ass` writes one.
-    assert_captions_within_clip(ass_text, duration_ms)
+    assert_captions_within_clip(ass_text, effective_duration_ms)
     _assert_fonts_dir_provenance(fonts_dir)
     try:
         assert_ass_fonts_cover_kurdish(ass_text, fonts_dir)
@@ -2332,7 +2342,6 @@ def render_clip(
     # exit 0 and write 4180 ms. Nothing in the numbers is wrong — the clip is internally
     # consistent — so the only place to catch it is against the media itself, before encoding.
     source_ms = probe_duration_ms(source, binary)
-    has_assembly = assembly_spans is not None and len(assembly_spans) > 0
     if has_assembly:
         assert assembly_spans is not None
         for span in assembly_spans:
@@ -2408,16 +2417,6 @@ def render_clip(
                 f"(expected {_MIN_FRAME_RATE_FPS:g}..{_MAX_FRAME_RATE_FPS:g})"
             )
         video_args = deliverable_video_args(encoder, crf, fps=clip_fps, deliverable=deliverable)
-
-        effective_duration_ms = (
-            sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
-            if (has_assembly and assembly_spans is not None)
-            else (
-                (duration_ms - silence_plan.total_removed_ms)
-                if (silence_plan is not None and silence_plan.total_removed_ms > 0)
-                else duration_ms
-            )
-        )
 
         loudness_p1: LoudnessStats | None = None
         loudness_p2: LoudnessStats | None = None
@@ -2557,9 +2556,14 @@ def render_clip(
                     crossfade_ms=effective_crossfade_ms,
                     input_offset_ms=assembly_offset_ms,
                 )
-                trim_prefix = f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
+                # Resample concatenated audio to DELIVERY_AUDIO_RATE before loudnorm so
+                # FFmpeg's loudnorm does not truncate non-48kHz spliced streams.
+                trim_prefix = (
+                    f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
+                    f"[a_concat]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                )
                 v_in = "[v_cfr]"
-                a_in = "[a_concat]"
+                a_in = "[a_cfr]"
             elif has_silence and silence_plan is not None:
                 # Frame on the native pre-trim PTS timeline BEFORE silence_trim_filter resets
                 # per-segment PTS via setpts=PTS-STARTPTS. Otherwise fractional -ss offsets and
@@ -2577,9 +2581,10 @@ def render_clip(
                     )
                 trim_prefix = (
                     f"[0:v]{video_filter}[v_framed];{stf};[v_tightened]fps={clip_fps}[v_cfr];"
+                    f"[a_tightened]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
                 )
                 v_in = "[v_cfr]"
-                a_in = "[a_tightened]"
+                a_in = "[a_cfr]"
                 framed_before_silence = True
             else:
                 trim_prefix = ""

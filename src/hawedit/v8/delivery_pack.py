@@ -405,6 +405,12 @@ def _sentences_for_v8_srt(
         return tuple(explicit_sentences)
     if not result.repaired_words:
         raise DeliveryPackError(f"Clip {result.clip_id} has zero repaired words for SRT")
+    past_end_word = next((w for w in result.repaired_words if w.start_ms >= duration_ms), None)
+    if past_end_word is not None:
+        raise DeliveryPackError(
+            f"Failed to build SRT for {result.clip_id}: word starting at "
+            f"{past_end_word.start_ms} ms runs past the end of the clip ({duration_ms} ms)."
+        )
     power_indices = frozenset(
         beat.power_word_index
         for beat in result.script.caption_beats

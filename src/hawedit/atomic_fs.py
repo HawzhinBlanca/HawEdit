@@ -30,6 +30,7 @@ __all__ = [
     "read_bound_file",
     "reject_duplicate_json_keys",
     "rename_directory_noreplace",
+    "sha256_bound_file",
     "sha256_file",
     "strict_json_object",
     "write_bytes_atomic",
@@ -94,14 +95,15 @@ def file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
 
 
-def read_bound_file(
+def _stream_bound_file(
     path: Path,
     label: str,
+    consume: Callable[[bytes], None],
     *,
     max_bytes: int | None,
     error_cls: type[Exception] = OSError,
-) -> bytes:
-    """Read one regular, single-link, non-symlink file verifying identity before & after read."""
+    chunk_size: int = 1024 * 1024,
+) -> None:
     try:
         before_path = os.lstat(path)
     except OSError as exc:
@@ -122,13 +124,12 @@ def read_bound_file(
         before_fd = os.fstat(descriptor)
         if file_identity(before_fd) != file_identity(before_path):
             raise error_cls(f"{label} changed while opening: {path}")
-        chunks: list[bytes] = []
         total = 0
-        while chunk := os.read(descriptor, 1024 * 1024):
+        while chunk := os.read(descriptor, chunk_size):
             total += len(chunk)
             if max_bytes is not None and total > max_bytes:
                 raise error_cls(f"{label} exceeds its {max_bytes}-byte limit: {path}")
-            chunks.append(chunk)
+            consume(chunk)
         after_fd = os.fstat(descriptor)
         if (
             file_identity(after_fd) != file_identity(before_fd)
@@ -146,7 +147,39 @@ def read_bound_file(
         or after_path.st_ctime_ns != before_path.st_ctime_ns
     ):
         raise error_cls(f"{label} path changed while being read: {path}")
+
+
+def read_bound_file(
+    path: Path,
+    label: str,
+    *,
+    max_bytes: int | None,
+    error_cls: type[Exception] = OSError,
+) -> bytes:
+    """Read one regular, single-link, non-symlink file verifying identity before & after read."""
+    chunks: list[bytes] = []
+    _stream_bound_file(path, label, chunks.append, max_bytes=max_bytes, error_cls=error_cls)
     return b"".join(chunks)
+
+
+def sha256_bound_file(
+    path: Path,
+    label: str,
+    *,
+    error_cls: type[Exception] = OSError,
+    chunk_size: int = 1024 * 1024,
+) -> str:
+    """Stream-hash one regular, single-link, non-symlink file verifying identity before & after."""
+    digest = hashlib.sha256()
+    _stream_bound_file(
+        path,
+        label,
+        digest.update,
+        max_bytes=None,
+        error_cls=error_cls,
+        chunk_size=chunk_size,
+    )
+    return digest.hexdigest()
 
 
 def write_bytes_atomic(path: Path, data: bytes) -> None:

@@ -21,10 +21,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol
 
-from hawedit.atomic_fs import rename_directory_noreplace, sha256_file
+from hawedit.atomic_fs import is_reparse_point, rename_directory_noreplace, sha256_file
 from hawedit.captions import ffprobe_for, find_ffmpeg
 from hawedit.studio_private import PrivateDirectory, StudioStorageError, write_text_atomic
 
@@ -189,14 +190,33 @@ class UploadStore:
         self.reservation_seconds = reservation_seconds
         self._lock = threading.Lock()
         self._active: set[str] = set()
-        self._last_prune_monotonic: float = 0.0
-        self._terminal_ticket_cache: OrderedDict[str, tuple[int, int, int, int, int]] = (
+        self._last_prune_monotonic: float = -3600.0
+        self._terminal_ticket_cache: OrderedDict[str, tuple[int, int, int, int, int, int]] = (
             OrderedDict()
         )
         self._containers = {
             name: self._storage.child(name, create=True)
             for name in ("tickets", "incoming", "sources")
         }
+        self._sweep_abandoned_receiving()
+
+    def _sweep_abandoned_receiving(self) -> None:
+        """Reclaim orphan staging bytes for crashed receiving uploads on startup."""
+        for path in list((self.root / "tickets").glob("*.json")):
+            stem = path.stem
+            if (
+                not _ID.fullmatch(stem)
+                or stem in self._active
+                or (self.root / "sources" / stem).exists()
+            ):
+                continue
+            try:
+                record = self._record(stem)
+            except (UploadError, OSError, StudioStorageError):
+                continue
+            if record.get("state") == "receiving":
+                with suppress(OSError, StudioStorageError):
+                    self._remove_orphan_staging(stem)
 
     def _verify(self) -> None:
         self._storage.verify()
@@ -281,7 +301,6 @@ class UploadStore:
         self._verify()
         now = time.time()
         total = 0
-        tickets_dir = self._containers["tickets"]
         for path in (self.root / "tickets").glob("*.json"):
             stem = path.stem
             cached = self._terminal_ticket_cache.get(stem)
@@ -293,29 +312,40 @@ class UploadStore:
                         info.st_ino,
                         info.st_size,
                         info.st_mtime_ns,
+                        info.st_ctime_ns,
                         info.st_nlink,
                     )
-                    if identity == cached and info.st_nlink == 1:
-                        tickets_dir.member_identity(path.name)
+                    if (
+                        identity == cached
+                        and stat.S_ISREG(info.st_mode)
+                        and not is_reparse_point(info)
+                        and info.st_nlink == 1
+                    ):
                         self._terminal_ticket_cache.move_to_end(stem)
                         continue
-                except (OSError, StudioStorageError):
-                    self._terminal_ticket_cache.pop(stem, None)
+                except OSError:
+                    pass
+                self._terminal_ticket_cache.pop(stem, None)
             record = self._record(stem)
+            state = record.get("state")
             if (
-                record.get("state") in {"reserved", "receiving"}
-                and record.get("expires_at", 0) > now
-            ):
+                state == "reserved" or (state == "receiving" and stem in self._active)
+            ) and record.get("expires_at", 0) > now:
                 total += record["size"]
             else:
                 try:
                     info = path.lstat()
-                    if info.st_nlink == 1:
+                    if (
+                        stat.S_ISREG(info.st_mode)
+                        and not is_reparse_point(info)
+                        and info.st_nlink == 1
+                    ):
                         self._terminal_ticket_cache[stem] = (
                             info.st_dev,
                             info.st_ino,
                             info.st_size,
                             info.st_mtime_ns,
+                            info.st_ctime_ns,
                             info.st_nlink,
                         )
                         self._terminal_ticket_cache.move_to_end(stem)
@@ -344,7 +374,7 @@ class UploadStore:
             incoming_dir.remove_owned(stem, file_identity)
 
     def prune_expired_tickets(self, *, max_age_s: float = 7 * 24 * 3600) -> int:
-        """Delete expired non-ready tickets older than ``max_age_s`` and orphan staging data."""
+        """Delete expired tickets older than ``max_age_s`` and orphan staging data."""
         if max_age_s < 0 or not math.isfinite(max_age_s):
             raise ValueError("max_age_s must be finite and nonnegative")
         removed = 0
@@ -354,23 +384,76 @@ class UploadStore:
             tickets_dir = self._containers["tickets"]
             for path in list((self.root / "tickets").glob("*.json")):
                 stem = path.stem
-                if stem in self._active or (self.root / "sources" / stem).exists():
+                if stem in self._active:
                     continue
+                has_source = bool(_ID.fullmatch(stem)) and (self.root / "sources" / stem).exists()
                 try:
                     record = self._record(stem)
                 except UploadError:
+                    try:
+                        info = tickets_dir.check_file(path.name)
+                        if max_age_s == 0 or now - info.st_mtime >= max_age_s:
+                            if not has_source and _ID.fullmatch(stem):
+                                self._remove_orphan_staging(stem)
+                            identity = tickets_dir.member_identity(path.name)
+                            tickets_dir.remove_owned(path.name, identity)
+                            self._terminal_ticket_cache.pop(stem, None)
+                            removed += 1
+                    except (OSError, StudioStorageError):
+                        pass
                     continue
                 state = record.get("state")
                 expires_at = float(record.get("expires_at", 0))
-                if state in {"reserved", "failed", "receiving"} and now - expires_at >= max_age_s:
+                if state == "ready":
+                    if now - expires_at >= max_age_s:
+                        try:
+                            identity = tickets_dir.member_identity(path.name)
+                            tickets_dir.remove_owned(path.name, identity)
+                            self._terminal_ticket_cache.pop(stem, None)
+                            removed += 1
+                        except (OSError, StudioStorageError):
+                            continue
+                elif state == "receiving":
+                    if has_source:
+                        if now - expires_at >= max_age_s:
+                            try:
+                                identity = tickets_dir.member_identity(path.name)
+                                tickets_dir.remove_owned(path.name, identity)
+                                self._terminal_ticket_cache.pop(stem, None)
+                                removed += 1
+                            except (OSError, StudioStorageError):
+                                continue
+                        continue
                     try:
                         self._remove_orphan_staging(stem)
-                        identity = tickets_dir.member_identity(path.name)
-                        tickets_dir.remove_owned(path.name, identity)
-                        self._terminal_ticket_cache.pop(stem, None)
-                        removed += 1
+                        raw_created = record.get("created_at")
+                        if (
+                            isinstance(raw_created, int | float)
+                            and not isinstance(raw_created, bool)
+                            and math.isfinite(raw_created)
+                        ):
+                            age_anchor = min(expires_at, float(raw_created))
+                        else:
+                            age_anchor = expires_at
+                        if max_age_s == 0 or now - age_anchor >= max_age_s:
+                            identity = tickets_dir.member_identity(path.name)
+                            tickets_dir.remove_owned(path.name, identity)
+                            self._terminal_ticket_cache.pop(stem, None)
+                            removed += 1
                     except (OSError, StudioStorageError):
                         continue
+                elif state in {"reserved", "failed"}:
+                    if has_source:
+                        continue
+                    if now - expires_at >= max_age_s:
+                        try:
+                            self._remove_orphan_staging(stem)
+                            identity = tickets_dir.member_identity(path.name)
+                            tickets_dir.remove_owned(path.name, identity)
+                            self._terminal_ticket_cache.pop(stem, None)
+                            removed += 1
+                        except (OSError, StudioStorageError):
+                            continue
         return removed
 
     def begin(self, filename: str, size: int) -> dict[str, Any]:
@@ -547,10 +630,21 @@ class UploadStore:
                 }
             return {**result, "state": "reserved"}
 
-    def describe(self, source_id: str) -> dict[str, Any]:
-        record = self._record(source_id)
+    def _ready_record(self, source_id: str) -> dict[str, Any]:
+        # After an old ready ticket is pruned, fall back to the committed manifest in sources/.
+        ticket_path = self._ticket_path(source_id)
+        try:
+            ticket_path.lstat()
+        except FileNotFoundError:
+            record = self._record(source_id, committed=True)
+        else:
+            record = self._record(source_id)
         if record.get("state") != "ready":
             raise UploadError("Source is not finalized; upload it again")
+        return record
+
+    def describe(self, source_id: str) -> dict[str, Any]:
+        record = self._ready_record(source_id)
         return {
             key: record[key]
             for key in (
@@ -565,9 +659,7 @@ class UploadStore:
         }
 
     def source(self, source_id: str) -> Path:
-        record = self._record(source_id)
-        if record["state"] != "ready":
-            raise UploadError("Source is not finalized; upload it again")
+        record = self._ready_record(source_id)
         path, _verified = self._validated_source(record, allow_fast_large_check=False)
         return path
 
@@ -579,9 +671,7 @@ class UploadStore:
         head+tail edge SHA-256 inline so HTTP 202 returns in milliseconds while the background
         worker performs the single full-file SHA-256 verification before ASR.
         """
-        record = self._record(source_id)
-        if record["state"] != "ready":
-            raise UploadError("Source is not finalized; upload it again")
+        record = self._ready_record(source_id)
         path, full_verified = self._validated_source(record, allow_fast_large_check=True)
         return path, str(record["sha256"]), full_verified
 

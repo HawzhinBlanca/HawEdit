@@ -40,6 +40,9 @@ from hawedit.atomic_fs import (
 )
 from hawedit.atomic_fs import rename_directory_noreplace
 from hawedit.atomic_fs import (
+    sha256_bound_file as _shared_sha256_bound_file,
+)
+from hawedit.atomic_fs import (
     strict_json_object as _shared_strict_object,
 )
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
@@ -210,7 +213,7 @@ def _read_bound_file(path: Path, label: str, *, maximum: int | None) -> bytes:
 
 
 def _stable_digest(path: Path, label: str) -> str:
-    return hashlib.sha256(_read_bound_file(path, label, maximum=None)).hexdigest()
+    return _shared_sha256_bound_file(path, label, error_cls=EditorialAcceptanceError)
 
 
 def _verified_video_identity(path: Path, label: str, expected_duration_ms: int) -> str:

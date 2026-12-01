@@ -268,6 +268,7 @@ def open_preview(jobs_root: Path, job_id: str, clip_id: str) -> Iterator[Preview
     """Copy/hash one declared private MP4 before serving any bytes; no filename search."""
     if not _SNAPSHOTS.acquire(timeout=5):
         raise ArtifactError("Preview preparation is busy; retry shortly", status=503)
+    sem_held = True
     prepared = False
     try:
         validate_media_id(job_id)
@@ -308,20 +309,27 @@ def open_preview(jobs_root: Path, job_id: str, clip_id: str) -> Iterator[Preview
                 if _metadata(current) != _metadata(original):
                     raise ArtifactError("Candidate evidence changed during preview preparation")
             snapshot.seek(0)
+            _SNAPSHOTS.release()
+            sem_held = False
             prepared = True
             yield PreviewSnapshot(snapshot, size, digest, duration)
     except ArtifactError:
         raise
     except FileNotFoundError as exc:
+        if prepared:
+            raise
         raise ArtifactError("Requested preview evidence is missing", status=404) from exc
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError, AttributeError) as exc:
+        if prepared:
+            raise
         raise ArtifactError("Candidate artifact evidence is invalid") from exc
     except OSError as exc:
         if prepared:
             raise
         raise ArtifactError("Preview evidence storage is unavailable", status=503) from exc
     finally:
-        _SNAPSHOTS.release()
+        if sem_held:
+            _SNAPSHOTS.release()
 
 
 def font_bytes(root: Path) -> bytes:

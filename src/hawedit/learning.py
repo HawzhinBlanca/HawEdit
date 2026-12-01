@@ -38,6 +38,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
+from hawedit.atomic_fs import exclusive_file_lock
+
 __all__ = [
     "DecisionDelta",
     "DecisionOutcome",
@@ -222,19 +224,26 @@ def record_decision_delta(
     `commit_*_revision` call is its own independent invocation.
     """
     path = work_dir / "decisions.jsonl"
-    existing = read_decision_deltas(path) if path.is_file() else ()
-    delta = DecisionDelta(
-        media_id=media_id,
-        kind=kind,
-        outcome=outcome,
-        proposal=proposal,
-        sequence=len(existing) + 1,
-        reason_code=reason_code,
-        approved_by=approved_by,
-    )
-    sink = JsonlDecisionSink(path)
-    try:
-        sink(delta)
-    finally:
-        sink.close()
+    lock_path = work_dir / ".decisions.jsonl.lock"
+    with exclusive_file_lock(
+        lock_path,
+        label="decision ledger lock",
+        create_parent=True,
+        retry_s=0.01,
+    ):
+        existing = read_decision_deltas(path) if path.is_file() else ()
+        delta = DecisionDelta(
+            media_id=media_id,
+            kind=kind,
+            outcome=outcome,
+            proposal=proposal,
+            sequence=len(existing) + 1,
+            reason_code=reason_code,
+            approved_by=approved_by,
+        )
+        sink = JsonlDecisionSink(path)
+        try:
+            sink(delta)
+        finally:
+            sink.close()
     return delta

@@ -46,6 +46,7 @@ import os
 import shutil
 import sys
 import time
+import uuid
 import wave
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
@@ -2080,12 +2081,12 @@ def _resolve_caption_avoidance_intervals(
         remapped = []
         for reg in protected:
             s_ms = (
-                remap_timestamp(reg.start_ms - clip.in_ms, silence_plan) + clip.in_ms
+                remap_timestamp(reg.start_ms, silence_plan) + clip.in_ms
                 if reg.start_ms is not None
                 else None
             )
             e_ms = (
-                remap_timestamp(reg.end_ms - clip.in_ms, silence_plan) + clip.in_ms
+                remap_timestamp(reg.end_ms, silence_plan) + clip.in_ms
                 if reg.end_ms is not None
                 else None
             )
@@ -2894,6 +2895,53 @@ def _ensure_clip_cover_image(
     return cover_path
 
 
+def _clip_speaker_turns(
+    diarization: Sequence[Segment],
+    *,
+    clip_in_ms: int,
+    clip_out_ms: int,
+    ass_clip_in_ms: int,
+    silence_plan: SilencePlan | None = None,
+    assembly_spans: Sequence[AssemblySpan] | None = None,
+) -> list[tuple[int, int, str]]:
+    """Clip-scope and remap episode diarization turns onto the rendered clip timeline."""
+    ordered = sorted(diarization, key=lambda turn: (turn.start_ms, turn.end_ms))
+    remapped: list[tuple[int, int, str]] = []
+    if assembly_spans:
+        offset_ms = 0
+        for sp in assembly_spans:
+            for turn in ordered:
+                ov_s = max(turn.start_ms, sp.source_in_ms)
+                ov_e = min(turn.end_ms, sp.source_out_ms)
+                if ov_e > ov_s:
+                    remapped.append(
+                        (
+                            ass_clip_in_ms + offset_ms + (ov_s - sp.source_in_ms),
+                            ass_clip_in_ms + offset_ms + (ov_e - sp.source_in_ms),
+                            turn.speaker,
+                        )
+                    )
+            offset_ms += sp.source_out_ms - sp.source_in_ms
+        return remapped
+
+    has_trim = silence_plan is not None and silence_plan.total_removed_ms > 0
+    scope_in = silence_plan.clip_in_ms if (has_trim and silence_plan is not None) else clip_in_ms
+    scope_out = silence_plan.clip_out_ms if (has_trim and silence_plan is not None) else clip_out_ms
+    for turn in ordered:
+        ov_s = max(turn.start_ms, scope_in)
+        ov_e = min(turn.end_ms, scope_out)
+        if ov_e <= ov_s:
+            continue
+        if has_trim and silence_plan is not None:
+            s_ms = remap_timestamp(ov_s, silence_plan) + ass_clip_in_ms
+            e_ms = remap_timestamp(ov_e, silence_plan) + ass_clip_in_ms
+        else:
+            s_ms, e_ms = ov_s, ov_e
+        if e_ms > s_ms:
+            remapped.append((s_ms, e_ms, turn.speaker))
+    return remapped
+
+
 def _render_selected_clip(
     *,
     clip: Clip,
@@ -3124,7 +3172,14 @@ def _render_selected_clip(
                 )
 
     speaker_turns = (
-        [(turn.start_ms, turn.end_ms, turn.speaker) for turn in ingested.diarization]
+        _clip_speaker_turns(
+            ingested.diarization,
+            clip_in_ms=clip.in_ms,
+            clip_out_ms=clip.out_ms,
+            ass_clip_in_ms=ass_clip_in_ms,
+            silence_plan=None if story_assembly is not None else silence_plan,
+            assembly_spans=effective_assembly_spans,
+        )
         if (ingested.diarization is not None and brand_kit is not None)
         else None
     )
@@ -4390,15 +4445,23 @@ def _unresolved_transcript_failure(transcript: RawTranscript) -> StageSkipped | 
 def _copy_file_atomic(source: Path, destination: Path) -> None:
     """Copy a delivered artifact cleanly via a sibling temp file + fsync + replace."""
     destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = destination.with_name(f".{destination.name}.{os.getpid()}.tmp")
+    staging = destination.with_name(f".{destination.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with source.open("rb") as src_stream, staging.open("wb") as dst_stream:
             shutil.copyfileobj(src_stream, dst_stream, 1024 * 1024)
             dst_stream.flush()
             os.fsync(dst_stream.fileno())
-        staging.replace(destination)
-    except OSError:
-        staging.unlink(missing_ok=True)
+        for attempt in range(5):
+            try:
+                staging.replace(destination)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    except BaseException:
+        with suppress(OSError):
+            staging.unlink(missing_ok=True)
         raise
 
 

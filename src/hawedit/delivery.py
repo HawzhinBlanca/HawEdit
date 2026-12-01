@@ -32,7 +32,6 @@ alignment (D-151).
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
 import re
@@ -386,21 +385,13 @@ def build_effective_source_cuts(
     silence_cuts: Sequence[int] = (),
     ass_path: Path | None = None,
 ) -> tuple[int, ...]:
-    """Combine source shot cuts with planned edit plan cuts, silence trim boundaries,
-    and dialogue cue transitions.
-    """
+    """Combine source shot cuts with planned edit plan cuts and silence trim boundaries."""
+    del ass_path  # Kept for call-site compatibility; ASS cue boundaries are not shot cuts.
     effective: list[int] = list(source_shot_cuts_ms)
     for pc in edit_plan_cuts:
         effective.append(clip_in_ms + int(pc))
     for sc in silence_cuts:
         effective.append(clip_in_ms + int(sc))
-    if ass_path is not None and ass_path.is_file():
-        with contextlib.suppress(Exception):
-            from hawedit.measure import _parse_ass_dialogue_cues
-
-            for cue_start, cue_end in _parse_ass_dialogue_cues(ass_path):
-                effective.append(clip_in_ms + cue_start)
-                effective.append(clip_in_ms + cue_end)
     return tuple(sorted(set(effective)))
 
 

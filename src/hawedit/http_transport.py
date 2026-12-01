@@ -8,6 +8,7 @@ this boundary so a provider/proxy redirect becomes an HTTP 3xx refusal at the or
 from __future__ import annotations
 
 from typing import Any, Final
+from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 __all__ = ["open_without_redirects", "read_bounded_response"]
@@ -23,6 +24,9 @@ _NO_REDIRECT_OPENER: Final = build_opener(_RejectRedirects())
 
 def open_without_redirects(request: Request, *, timeout: float) -> Any:
     """Open `request` without ever contacting a redirect target."""
+    scheme = urlsplit(request.full_url).scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported URL scheme {scheme!r}; only http and https are allowed")
     return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
 
 

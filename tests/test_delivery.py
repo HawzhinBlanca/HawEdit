@@ -1334,7 +1334,7 @@ def test_build_effective_source_cuts(tmp_path: Path) -> None:
         silence_cuts=[150],
         ass_path=ass_file,
     )
-    expected = (500, 1150, 1300, 1800, 2000, 3500, 4000, 5000)
+    expected = (500, 1150, 1300, 1800, 2000)
     assert cuts == expected
 
 

@@ -48,7 +48,7 @@ from enum import Enum
 from typing import Any, Final, Protocol, runtime_checkable
 
 from hawedit.boundary import json_object_fields, strict_bool
-from hawedit.clip import Editorial, Output, Sv6d, sv6d_from_json
+from hawedit.clip import APPROVED_VERDICTS, Editorial, Output, Sv6d, sv6d_from_json
 from hawedit.discovery import MergedCandidate
 from hawedit.normalize import normalize_sorani
 from hawedit.registry import ModelEntry, resolve_role
@@ -1244,7 +1244,13 @@ def assert_model_agreement_cannot_bypass_human_qc(
             "Model agreement cannot equate to human accuracy or authorize delivery without "
             "an explicit human review record (AC-15, AC-01-AC-04)."
         )
-    if getattr(qc_record, "verdict", None) not in ("approve", "approved"):
-        raise ValueError(
-            f"QC review record has non-approved verdict: {getattr(qc_record, 'verdict', None)!r}."
+    is_approved = getattr(qc_record, "is_approved", None)
+    verdict = getattr(qc_record, "verdict", None)
+    if isinstance(is_approved, bool):
+        approved = is_approved
+    else:
+        approved = isinstance(verdict, str) and verdict.strip().lower() in (
+            APPROVED_VERDICTS | {"approve"}
         )
+    if not approved:
+        raise ValueError(f"QC review record has non-approved verdict: {verdict!r}.")

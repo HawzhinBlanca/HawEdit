@@ -34,11 +34,15 @@ import re
 import stat
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
+from hawedit.atomic_fs import exclusive_file_lock, is_reparse_point
 from hawedit.cli import program_name, use_utf8_streams
 from hawedit.http_transport import open_without_redirects
 from hawedit.judge import KURDISH_EDITORIAL_JUDGE
@@ -187,13 +191,42 @@ def read_credential(name: str = GEMINI_API_KEY, env_file: Path = ENV_FILE) -> st
 def assert_ignored_by_git(path: Path) -> None:
     """Refuse to treat a git-tracked path as somewhere secrets may go.
 
+    Paths outside any Git working tree cannot be committed and are allowed; paths inside a Git
+    working tree must be explicitly ignored by `git check-ignore`.
+
     Raises:
         CredentialError: git does not ignore `path`, or git cannot say.
     """
+    target = path.absolute()
+    probe_dir = target.parent
+    while not probe_dir.exists() and probe_dir != probe_dir.parent:
+        probe_dir = probe_dir.parent
+    cwd = probe_dir if probe_dir.exists() else REPO_ROOT
+    git_env = {**os.environ, "LC_ALL": "C"}
+    try:
+        in_repo = subprocess.run(
+            ["git", "rev-parse", "--is-inside-work-tree"],
+            cwd=cwd,
+            env=git_env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15.0,
+        )
+    except OSError as exc:  # pragma: no cover - git missing is not a normal state here
+        raise CredentialError(f"cannot ask git whether {path} is ignored: {exc}") from exc
+    if in_repo.returncode == 128 and "not a git repository" in in_repo.stderr.lower():
+        return
+    if in_repo.returncode != 0 or in_repo.stdout.strip() != "true":
+        raise CredentialError(
+            f"{path} is not ignored by git. Storing a credential there risks committing it, "
+            f"and a key in a commit outlives its revocation. Add it to .gitignore first."
+        )
     try:
         result = subprocess.run(
-            ["git", "check-ignore", "-q", str(path)],
-            cwd=path.parent if path.parent.exists() else REPO_ROOT,
+            ["git", "check-ignore", "-q", str(target)],
+            cwd=cwd,
+            env=git_env,
             capture_output=True,
             check=False,
             timeout=15.0,
@@ -215,12 +248,13 @@ def write_credential(
 ) -> Path:
     """Store one credential in `.env`, leaving any others in place.
 
-    The file is narrowed to its owner on every write, because an existing `.env` may predate
-    this function — `chmod 0600` on POSIX, an `icacls` ACL rewrite on Windows, where the mode
-    argument carries nothing but the read-only bit. See `restrict_to_owner`.
+    Serializes writes with an exclusive lock file, verifies symlink/reparse-point/inode/hardlink
+    identity before reading any existing keys, creates a sibling nonce temp file at mode 0600,
+    narrows its permissions via `restrict_to_owner` while empty, writes + fsyncs, and atomically
+    replaces `env_file` (never in-place `os.ftruncate(0)`).
 
     Raises:
-        CredentialError: the value is empty, or the file is not git-ignored.
+        CredentialError: the value is empty, the file is not git-ignored, or safety checks fail.
     """
     if not isinstance(name, str) or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
         raise CredentialError(f"invalid credential name {name!r}: must match ^[A-Z][A-Z0-9_]*$")
@@ -241,102 +275,182 @@ def write_credential(
 
     env_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Two defects the independent review found here, fixed by one syscall.
-    #
-    # O_NOFOLLOW: `git check-ignore` answers about the *pathname*, never the symlink target, so
-    # `.env -> README.md` passed the ignore check and `Path.write_text` followed the link and
-    # put the plaintext key into a tracked file — one `git add -A` from being committed
-    # forever. `TranscriptStore.write_raw` already used O_EXCL for exactly this reason; the one
-    # module actually handling a secret did not.
-    #
-    # mode=0o600 at creation: `write_text` then `chmod` created the file at the process umask
-    # (0644 typically) and only narrowed it afterwards, leaving a window in which any other
-    # local user — or a backup, indexer or AV scan — could read the key. A file cannot be
-    # created wider than the mode passed here, so there is no window to lose.
-    # Where the kernel has no O_NOFOLLOW (Windows), the guarantee is rebuilt from two halves,
-    # and both are needed. Refusing a symlink before the open is the check; proving after the
-    # open that the handle is the *same file* that was checked is what closes the TOCTOU window
-    # the pre-check opens. A window here is the original symlink bug back again, just narrower.
-    checked: os.stat_result | None = None
-    if not _O_NOFOLLOW:
-        if env_file.is_symlink():
-            raise CredentialError(
-                f"{env_file} is a symbolic link (symlink). git reports whether the *name* is "
-                f"ignored, not where the link points, so writing through it could put the key "
-                f"into a tracked file. Remove the link and try again."
-            )
+    prefix = "" if env_file.name.startswith(".") else "."
+    lock_path = env_file.with_name(f"{prefix}{env_file.name}.lock")
+    with exclusive_file_lock(
+        lock_path,
+        label="credential store lock",
+        error_cls=CredentialError,
+        retry_s=0.01,
+    ):
+        checked: os.stat_result | None = None
+        if not _O_NOFOLLOW:
+            if env_file.is_symlink():
+                raise CredentialError(
+                    f"{env_file} is a symbolic link (symlink). git reports whether the *name* is "
+                    f"ignored, not where the link points, so writing through it could put the key "
+                    f"into a tracked file. Remove the link and try again."
+                )
+            try:
+                checked = os.lstat(env_file)
+            except FileNotFoundError:
+                checked = None
+            else:
+                if stat.S_ISLNK(checked.st_mode) or is_reparse_point(checked):
+                    raise CredentialError(
+                        f"{env_file} is a symbolic link (symlink). git reports whether the *name* "
+                        f"is ignored, not where the link points, so writing through it could put "
+                        f"the key into a tracked file. Remove the link and try again."
+                    )
+
+        existing: dict[str, str] = {}
+        opened_identity: tuple[int, int] | None = None
+        handle: int | None = None
         try:
-            checked = os.lstat(env_file)
+            handle = os.open(env_file, os.O_RDONLY | _O_NOFOLLOW)
         except FileNotFoundError:
-            checked = None  # nothing to race against; O_CREAT is about to make it
+            handle = None
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EMLINK):
+                raise CredentialError(
+                    f"{env_file} is a symbolic link (symlink). git reports whether the *name* is "
+                    f"ignored, not where the link points, so writing through it could put the key "
+                    f"into a tracked file. Remove the link and try again."
+                ) from exc
+            raise CredentialError(f"cannot write {env_file}: {exc}") from exc
 
-    try:
-        # Deliberately NO O_TRUNC. It empties the file at open time — before any check could
-        # run — so a hardlink guard placed after the open would fire only once the tracked file
-        # it protects had already been destroyed. Opening O_RDWR lets us read existing keys
-        # strictly through the verified descriptor after symlink/inode/hardlink checks pass.
-        handle = os.open(env_file, os.O_RDWR | os.O_CREAT | _O_NOFOLLOW, 0o600)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EMLINK):
-            raise CredentialError(
-                f"{env_file} is a symbolic link (symlink). git reports whether the *name* is "
-                f"ignored, not where the link points, so writing through it could put the key "
-                f"into a tracked file. Remove the link and try again."
-            ) from exc
-        raise CredentialError(f"cannot write {env_file}: {exc}") from exc
+        if handle is not None:
+            try:
+                opened = os.fstat(handle)
+                opened_identity = (opened.st_dev, opened.st_ino)
+                if not _O_NOFOLLOW:
+                    try:
+                        after = os.lstat(env_file)
+                    except OSError as exc:
+                        raise CredentialError(
+                            f"{env_file} was replaced between the symlink check and the open. "
+                            f"Refusing to write a key into a file whose identity changed "
+                            f"underneath the check."
+                        ) from exc
+                    if (
+                        env_file.is_symlink()
+                        or stat.S_ISLNK(after.st_mode)
+                        or is_reparse_point(after)
+                        or opened_identity != (after.st_dev, after.st_ino)
+                        or (
+                            checked is not None
+                            and opened_identity != (checked.st_dev, checked.st_ino)
+                        )
+                    ):
+                        raise CredentialError(
+                            f"{env_file} was replaced between the symlink check and the open. "
+                            f"Refusing to write a key into a file whose identity changed "
+                            f"underneath the check."
+                        )
+                if not stat.S_ISREG(opened.st_mode):
+                    raise CredentialError(f"{env_file} must be a regular file.")
+                links = opened.st_nlink
+                if links > 1:
+                    raise CredentialError(
+                        f"{env_file} has {links} hard links — writing to it would also rewrite "
+                        f"whatever else shares that inode, which may be a tracked file. Remove "
+                        f"the extra link and try again."
+                    )
+                with os.fdopen(handle, "r", encoding="utf-8") as reader:
+                    handle = -1
+                    existing = _parse_env(reader.read())
+            finally:
+                if handle is not None and handle >= 0:
+                    os.close(handle)
 
-    opened = os.fstat(handle)
-    # Second half of the O_NOFOLLOW reconstruction: the file that was opened must be the file
-    # that was checked. Windows reports real, comparable st_dev/st_ino from both fstat and
-    # lstat, so this is an identity test, not an approximation of one.
-    if checked is not None and (opened.st_dev, opened.st_ino) != (checked.st_dev, checked.st_ino):
-        os.close(handle)
-        raise CredentialError(
-            f"{env_file} was replaced between the symlink check and the open. Refusing to "
-            f"write a key into a file whose identity changed underneath the check."
-        )
-    if not stat.S_ISREG(opened.st_mode):
-        os.close(handle)
-        raise CredentialError(f"{env_file} must be a regular file.")
-
-    # O_NOFOLLOW rejects a *symlinked* .env. It says nothing about a hardlink, which is an
-    # ordinary regular file sharing an inode with — say — a tracked file. O_TRUNC would then
-    # rewrite that file's content with the key. The round-1 fix validated the path's NAME; this
-    # validates the file's IDENTITY, which is what the symlink bug was really about. Found by
-    # the second independent review, in the code written to fix the first one.
-    links = opened.st_nlink
-    if links > 1:
-        os.close(handle)
-        raise CredentialError(
-            f"{env_file} has {links} hard links — writing to it would also rewrite whatever "
-            f"else shares that inode, which may be a tracked file. Remove the extra link and "
-            f"try again."
-        )
-
-    # Narrow the file while it is still EMPTY, and before O_TRUNC. An existing file keeps its
-    # old mode through O_CREAT so this has to happen on every write regardless — but the
-    # *order* is the guarantee, and it used to be the other way round. On Windows the mode
-    # handed to `os.open` carries only the read-only bit, so a new `.env` lands at whatever its
-    # directory grants: measured on hawapc01 with `icacls` made to fail for real, the key was on
-    # disk at `Everyone:(F)` while the panel printed "Refusing to leave a credential at
-    # inherited permissions". The refusal named the state it had already created. Narrowing
-    # first means a failure here exposes an empty file, and staying above `ftruncate` means a
-    # refusal leaves the previous key intact instead of destroying it on the way out.
-    try:
-        restrict_to_owner(env_file)
-    except (CredentialError, OSError):
-        os.close(handle)
-        raise
-
-    with os.fdopen(handle, "r+", encoding="utf-8") as stream:
-        existing = _parse_env(stream.read())
         existing[name] = cleaned
         body = "# hawedit credentials. Git-ignored. Never commit this file.\n" + "".join(
             f"{key}={val}\n" for key, val in sorted(existing.items())
         )
-        stream.seek(0)
-        os.ftruncate(stream.fileno(), 0)  # safe now: this inode is ours alone
-        stream.write(body)
+
+        staging = env_file.with_name(f"{prefix}{env_file.name}.{uuid.uuid4().hex}.tmp")
+        staging_fd: int | None = None
+        try:
+            try:
+                staging_fd = os.open(
+                    staging,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW,
+                    0o600,
+                )
+            except OSError as exc:
+                raise CredentialError(f"cannot write {env_file}: {exc}") from exc
+            staging_opened = os.fstat(staging_fd)
+            if not _O_NOFOLLOW:
+                staging_after = os.lstat(staging)
+                if (
+                    staging.is_symlink()
+                    or stat.S_ISLNK(staging_after.st_mode)
+                    or is_reparse_point(staging_after)
+                    or (staging_opened.st_dev, staging_opened.st_ino)
+                    != (staging_after.st_dev, staging_after.st_ino)
+                ):
+                    raise CredentialError(
+                        f"{staging} identity changed during creation; refusing to write credential."
+                    )
+            # Narrow permissions while staging is still empty, before secret bytes hit disk.
+            restrict_to_owner(staging)
+            with os.fdopen(staging_fd, "w", encoding="utf-8") as stream:
+                staging_fd = -1
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+            # Re-verify target has not become a symlink or changed identity before replace.
+            try:
+                pre_replace = os.lstat(env_file)
+            except FileNotFoundError:
+                pass
+            else:
+                if (
+                    env_file.is_symlink()
+                    or stat.S_ISLNK(pre_replace.st_mode)
+                    or is_reparse_point(pre_replace)
+                ):
+                    raise CredentialError(
+                        f"{env_file} is a symbolic link (symlink). git reports whether the *name* "
+                        f"is ignored, not where the link points, so writing through it could put "
+                        f"the key into a tracked file. Remove the link and try again."
+                    )
+                if opened_identity is None:
+                    raise CredentialError(
+                        f"{env_file} was replaced between the symlink check and the write. "
+                        f"Refusing to overwrite a file whose identity changed underneath the check."
+                    )
+                if (pre_replace.st_dev, pre_replace.st_ino) != opened_identity:
+                    raise CredentialError(
+                        f"{env_file} was replaced between the symlink check and the write. "
+                        f"Refusing to write a key into a file whose identity changed underneath "
+                        f"the check."
+                    )
+                if pre_replace.st_nlink > 1:
+                    raise CredentialError(
+                        f"{env_file} has {pre_replace.st_nlink} hard links — writing to it would "
+                        f"also rewrite whatever else shares that inode, which may be a tracked "
+                        f"file. Remove the extra link and try again."
+                    )
+
+            for attempt in range(8):
+                try:
+                    os.replace(staging, env_file)
+                    break
+                except PermissionError as exc:
+                    if os.name != "nt" or attempt == 7:
+                        raise CredentialError(f"cannot write {env_file}: {exc}") from exc
+                    time.sleep(0.005 * (attempt + 1))
+                except OSError as exc:
+                    raise CredentialError(f"cannot write {env_file}: {exc}") from exc
+        except BaseException:
+            if staging_fd is not None and staging_fd >= 0:
+                with suppress(OSError):
+                    os.close(staging_fd)
+            with suppress(OSError):
+                staging.unlink(missing_ok=True)
+            raise
     return env_file
 
 

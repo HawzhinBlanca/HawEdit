@@ -21,6 +21,7 @@ from enum import Enum
 from typing import Any, Final, Protocol
 
 from hawedit.credentials import CredentialError
+from hawedit.gemini import Governance
 from hawedit.http_transport import read_bounded_response
 from hawedit.screener import TYPESAFE_API_KEY_ENV, TYPESAFE_API_URL
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
@@ -164,9 +165,11 @@ class GeminiStoryEvaluator:
         *,
         api_key: str | None = None,
         model_id: str = "gemini-4-hydrogen",
+        governance: Governance | None = None,
         transport: Callable[[urllib.request.Request], bytes] | None = None,
     ) -> None:
         self.model_id = model_id
+        self.governance = governance or Governance()
         resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
         if not resolved_key:
             from hawedit.credentials import read_credential
@@ -202,6 +205,7 @@ class GeminiStoryEvaluator:
     ) -> StoryEvaluationResult:
         if not sentences:
             raise StoryCondensationError("Cannot evaluate empty sentence sequence")
+        self.governance.assert_permits_upload()
 
         sentence_items = [
             {
@@ -270,10 +274,17 @@ class GeminiStoryEvaluator:
             raise StoryCondensationError("Gemini evaluation response returned no candidates")
         content = candidates[0].get("content")
         parts = content.get("parts") if isinstance(content, dict) else None
-        if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
+        if not isinstance(parts, list) or not parts:
             raise StoryCondensationError("Gemini evaluation response returned no content parts")
-        text_content = parts[0].get("text")
-        if not isinstance(text_content, str) or not text_content.strip():
+        text_content: str | None = None
+        for part in parts:
+            if not isinstance(part, dict) or part.get("thought"):
+                continue
+            candidate_text = part.get("text")
+            if isinstance(candidate_text, str) and candidate_text.strip():
+                text_content = candidate_text
+                break
+        if text_content is None:
             raise StoryCondensationError("Gemini evaluation response returned empty text")
         parsed = json.loads(text_content)
         if not isinstance(parsed, dict):
@@ -309,12 +320,17 @@ class GeminiStoryEvaluator:
                     raise StoryCondensationError(
                         f"Sentence evaluation missing required field: {s_key}"
                     )
+            if not isinstance(s_data["keep"], bool):
+                raise StoryCondensationError(
+                    f"Sentence evaluation field 'keep' must be a JSON boolean, "
+                    f"got {s_data['keep']!r}"
+                )
             evals.append(
                 SentenceEvaluation(
                     index=int(s_data["index"]),
                     narrative_role=str(s_data["narrative_role"]),
                     importance_score=float(s_data["importance_score"]),
-                    keep=bool(s_data["keep"]),
+                    keep=s_data["keep"],
                     reason=str(s_data.get("reason", "")),
                 )
             )
@@ -1018,26 +1034,32 @@ def condense_story(
 
     # Group consecutive retained sentences into continuous spans
     spans: list[tuple[int, int]] = []
+    span_sentence_groups: list[list[int]] = []
     curr_start = sentences[retained_indices_sorted[0]].start_ms
     curr_end = sentences[retained_indices_sorted[0]].end_ms
+    curr_indices = [retained_indices_sorted[0]]
 
     for idx in retained_indices_sorted[1:]:
         s = sentences[idx]
         # If consecutive with negligible gap (< 600ms), merge
         if s.start_ms - curr_end <= 600:
             curr_end = s.end_ms
+            curr_indices.append(idx)
         else:
             spans.append((curr_start, curr_end))
+            span_sentence_groups.append(curr_indices)
             curr_start = s.start_ms
             curr_end = s.end_ms
+            curr_indices = [idx]
     spans.append((curr_start, curr_end))
+    span_sentence_groups.append(curr_indices)
 
     total_condensed_ms = sum(end - start for start, end in spans)
     prune_ratio = (total_source_duration_ms - total_condensed_ms) / float(total_source_duration_ms)
 
     # Build narrative beats
     beats: list[StoryBeat] = []
-    for beat_num, span in enumerate(spans):
+    for beat_num, (span, beat_indices) in enumerate(zip(spans, span_sentence_groups, strict=True)):
         b_kind = (
             BeatKind.HOOK
             if beat_num == 0
@@ -1049,7 +1071,7 @@ def condense_story(
             StoryBeat(
                 beat_id=f"{story_id}-b{beat_num}",
                 beat_kind=b_kind,
-                sentence_indices=retained_indices_sorted,
+                sentence_indices=tuple(beat_indices),
                 in_ms=span[0],
                 out_ms=span[1],
                 importance_score=0.85 if b_kind == BeatKind.HOOK else 0.80,
@@ -1240,8 +1262,23 @@ def condense_multiple_arcs(
     )
 
     ranked_plans: list[CondensedStoryPlan] = []
-    for rank, p in enumerate(plans[:max_clips], start=1):
-        target_id = f"clip-{rank:02d}"
+    used_sentence_indices: set[int] = set()
+    used_envelopes: list[tuple[int, int]] = []
+    for p in plans:
+        if len(ranked_plans) >= max_clips:
+            break
+        p_indices = set(p.retained_sentence_indices)
+        p_env = (p.retained_spans[0][0], p.retained_spans[-1][1]) if p.retained_spans else None
+        if used_sentence_indices & p_indices:
+            continue
+        if p_env is not None and any(
+            p_env[0] < e_out and e_in < p_env[1] for e_in, e_out in used_envelopes
+        ):
+            continue
+        used_sentence_indices.update(p_indices)
+        if p_env is not None:
+            used_envelopes.append(p_env)
+        target_id = f"clip-{len(ranked_plans) + 1:02d}"
         if p.story_id != target_id:
             p = replace(p, story_id=target_id)
         ranked_plans.append(p)

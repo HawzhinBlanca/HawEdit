@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import struct
 import subprocess
 import tempfile
@@ -31,6 +30,7 @@ from hawedit.captions import find_ffmpeg
 from hawedit.http_transport import open_without_redirects
 from hawedit.ingest import SpeechSegment, detect_speech, extract_audio
 from hawedit.transcripts import Word
+from hawedit.v8.compiler import _safe_clip_media_id
 
 __all__ = [
     "DEFAULT_OMNI_ASR_ENDPOINTS",
@@ -618,7 +618,7 @@ def transcribe_episode_via_omni_http(
     if not merged:
         raise OmniHttpAsrError(f"Live HTTP OmniASR returned zero words for {source_mp4}")
 
-    safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "-", media_id).strip(".-") or "episode"
+    safe_id = _safe_clip_media_id(media_id, default="episode")
     tx_dir = work_dir / "transcripts"
     tx_dir.mkdir(parents=True, exist_ok=True)
     raw_path = tx_dir / f"{safe_id}.omni_http.transcript.json"

@@ -534,10 +534,33 @@ def test_local_omni_records_diagnostics_on_http_400_input_audio_and_image_reject
             f"<think>reasoning</think>\n{json.dumps(_valid_script_payload(), ensure_ascii=False)}"
         )
 
+    # Default strict fail-stop: rejected requested modality raises immediately (1 call).
+    strict_director = LocalOmniDirector(
+        base_url="http://127.0.0.1:1234/v1",
+        model_id="qwen3.8-27b-obliterated",
+        modality="omni",
+        transport=_lm_studio_text_only_server,
+    )
+    with pytest.raises(DirectorUnavailable, match="modality 'omni' was rejected"):
+        strict_director.direct_clip(
+            source_mp4=dummy_mp4,
+            clip_in_ms=0,
+            clip_out_ms=4_000,
+            clip_id="lmstudio-strict",
+            words=words,
+            video_proxy=dummy_mp4,
+        )
+    assert len(seen_user_contents) == 1
+    assert strict_director.last_modality_used is None
+    assert strict_director.last_diagnostics["modality_rejections"][0]["rejected_modality"] == "omni"
+
+    # Explicit allow_modality_fallback=True steps down omni -> vision -> text with full diagnostics.
+    seen_user_contents.clear()
     director = LocalOmniDirector(
         base_url="http://127.0.0.1:1234/v1",
         model_id="qwen3.8-27b-obliterated",
         modality="omni",
+        allow_modality_fallback=True,
         transport=_lm_studio_text_only_server,
     )
     script = director.direct_clip(

@@ -30,6 +30,7 @@ blueprint does not permit is refused rather than stored and discovered later.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import math
@@ -1083,16 +1084,65 @@ class TranscriptStore:
         D-136. Restored across the readiness merge, which dropped it with no conflict because
         HEAD's additions lived inside regions that branch had rewritten.
         """
+        if admission_policy is not None and (
+            not isinstance(admission_policy, str) or not admission_policy.strip()
+        ):
+            raise ValueError("admission policy must be a nonempty string")
+        safe_id = self._safe(media_id)
         path = self.raw_path(media_id)
         provenance = self._audio_provenance_path(media_id)
         admission_error = RawTranscriptImmutable(
             f"{path} lacks matching canonical admission provenance; "
             "use a new work directory or media_id. Historical transcript bytes are preserved."
         )
-        if admission_policy is not None and (
-            not isinstance(admission_policy, str) or not admission_policy.strip()
-        ):
-            raise ValueError("admission policy must be a nonempty string")
+        self._assert_root_identity()
+        lock = self.root / f".{safe_id}.transcript.raw.lock"
+        try:
+            with _exclusive_file_lock(lock):
+                self._assert_root_identity()
+                return self._reusable_raw_locked(
+                    media_id,
+                    audio_sha256,
+                    producer,
+                    media_sha256,
+                    path=path,
+                    provenance=provenance,
+                    admission_policy=admission_policy,
+                    admission_error=admission_error,
+                )
+        except RuntimeError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, PermissionError) or (
+                isinstance(cause, OSError)
+                and cause.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+            ):
+                # Read-only store root cannot open a lock file (and cannot admit concurrent
+                # writers); fall back to a verified direct read.
+                self._assert_root_identity()
+                return self._reusable_raw_locked(
+                    media_id,
+                    audio_sha256,
+                    producer,
+                    media_sha256,
+                    path=path,
+                    provenance=provenance,
+                    admission_policy=admission_policy,
+                    admission_error=admission_error,
+                )
+            raise
+
+    def _reusable_raw_locked(
+        self,
+        media_id: str,
+        audio_sha256: str,
+        producer: str,
+        media_sha256: str,
+        *,
+        path: Path,
+        provenance: Path,
+        admission_policy: str | None,
+        admission_error: RawTranscriptImmutable,
+    ) -> RawTranscript | None:
         if not path.is_file() or not provenance.is_file():
             if admission_policy is not None and (
                 path.exists() or provenance.exists() or self._digest_path(media_id).exists()
@@ -1115,8 +1165,8 @@ class TranscriptStore:
             return None
         if recorded.get("audio_sha256") != audio_sha256 or recorded.get("producer") != producer:
             return None
-        self.verify_raw_integrity(media_id)
-        raw = self.read_raw(media_id)
+        self._verify_raw_integrity_locked(media_id)
+        raw = self._read_raw_locked(media_id)
         if raw.media_sha256 != media_sha256:
             raise RawTranscriptImmutable(
                 f"{path} is not bound to source media SHA-256 {media_sha256}. The canonical "
@@ -1136,35 +1186,39 @@ class TranscriptStore:
 
         `audio_sha256` and `producer` record what made it so `reusable_raw` can answer. Both
         optional, and both required together: half a key cannot decide reuse. The sidecar is
-        written inside the same lock that publishes the raw, so a killed publish cannot leave a
-        reuse record pointing at a transcript that never appeared. D-136.
+        published atomically inside the same lock before the raw link appears, so a killed
+        publish cannot leave a half-written provenance file or an unbacked raw transcript. D-136.
         """
         if admission_policy is not None:
             if not isinstance(admission_policy, str) or not admission_policy.strip():
                 raise ValueError("admission policy must be a nonempty string")
             if audio_sha256 is None or producer is None:
                 raise ValueError("admission policy requires audio and producer provenance")
+        provenance_payload: bytes | None = None
+        if audio_sha256 is not None and producer is not None:
+            provenance_payload = (
+                json.dumps(
+                    {
+                        "audio_sha256": audio_sha256,
+                        "producer": producer,
+                        **({"admission_policy": admission_policy} if admission_policy else {}),
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
         self._assert_root_identity()
         lock = self.root / f".{self._safe(raw.media_id)}.transcript.raw.lock"
         with _exclusive_file_lock(lock):
             self._assert_root_identity()
-            path = self._write_raw_locked(raw)
-            if audio_sha256 is not None and producer is not None:
-                self._audio_provenance_path(raw.media_id).write_text(
-                    json.dumps(
-                        {
-                            "audio_sha256": audio_sha256,
-                            "producer": producer,
-                            **({"admission_policy": admission_policy} if admission_policy else {}),
-                        },
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-            return path
+            return self._write_raw_locked(raw, provenance_payload=provenance_payload)
 
-    def _write_raw_locked(self, raw: RawTranscript) -> Path:
+    def _write_raw_locked(
+        self,
+        raw: RawTranscript,
+        *,
+        provenance_payload: bytes | None = None,
+    ) -> Path:
         """Write the canonical transcript once.
 
         Raises:
@@ -1185,12 +1239,20 @@ class TranscriptStore:
         nonce = f"{os.getpid()}.{uuid.uuid4().hex}"
         staging = path.with_name(f".{path.name}.{nonce}.tmp")
         digest_staging = digest_path.with_name(f".{digest_path.name}.{nonce}.tmp")
+        provenance_path: Path | None = None
+        provenance_staging: Path | None = None
+        if provenance_payload is not None:
+            provenance_path = self._audio_provenance_path(raw.media_id)
+            provenance_staging = provenance_path.with_name(f".{provenance_path.name}.{nonce}.tmp")
         digest_published = False
+        provenance_published = False
         raw_published = False
 
         try:
             staging.write_bytes(payload)
             digest_staging.write_text(digest, encoding="ascii")
+            if provenance_staging is not None and provenance_payload is not None:
+                provenance_staging.write_bytes(provenance_payload)
             # Reserve the media_id by publishing the complete sidecar first. Crucially this
             # is itself write-once: a refused second writer must not replace the digest that
             # authenticates the already-published raw file.
@@ -1205,6 +1267,18 @@ class TranscriptStore:
                 ) from None
             digest_published = True
 
+            if provenance_staging is not None and provenance_path is not None:
+                try:
+                    os.link(provenance_staging, provenance_path)
+                except FileExistsError:
+                    raise RawTranscriptImmutable(
+                        f"{path} provenance sidecar already exists. transcript.raw.json is never "
+                        "modified after write (Kurdish invariant #1) — not even with identical "
+                        "content. If the ASR output genuinely changed, that is a new media_id or "
+                        "a new run directory."
+                    ) from None
+                provenance_published = True
+
             try:
                 os.link(staging, path)
             except FileExistsError:
@@ -1215,17 +1289,30 @@ class TranscriptStore:
                 ) from None
             raw_published = True
         finally:
-            # If publication of the raw name failed after this writer reserved the sidecar,
+            # If publication of the raw name failed after this writer reserved a sidecar,
             # remove only our own hard link. `samefile` prevents deleting a sidecar that an
             # external actor replaced while this writer was failing.
-            if digest_published and not raw_published:
-                try:
-                    if digest_path.samefile(digest_staging):
-                        digest_path.unlink()
-                except FileNotFoundError:
-                    pass
+            if not raw_published:
+                if (
+                    provenance_published
+                    and provenance_path is not None
+                    and provenance_staging is not None
+                ):
+                    try:
+                        if provenance_path.samefile(provenance_staging):
+                            provenance_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                if digest_published:
+                    try:
+                        if digest_path.samefile(digest_staging):
+                            digest_path.unlink()
+                    except FileNotFoundError:
+                        pass
             staging.unlink(missing_ok=True)
             digest_staging.unlink(missing_ok=True)
+            if provenance_staging is not None:
+                provenance_staging.unlink(missing_ok=True)
         path.chmod(0o444)  # advisory: root ignores this, the digest is the real evidence
         return path
 
@@ -1234,18 +1321,21 @@ class TranscriptStore:
         lock = self.root / f".{self._safe(media_id)}.transcript.raw.lock"
         with _exclusive_file_lock(lock):
             self._assert_root_identity()
-            path = self.raw_path(media_id)
-            try:
-                content = path.read_text(encoding="utf-8")
-            except FileNotFoundError as exc:
-                if self._digest_path(media_id).exists():
-                    raise RawTranscriptTampered(
-                        f"{path} is missing while its write-once digest exists. A previous "
-                        "publication was interrupted or the canonical raw was removed; use a "
-                        "new work directory rather than reconstructing immutable evidence."
-                    ) from exc
-                raise
-            return RawTranscript.from_json(content)
+            return self._read_raw_locked(media_id)
+
+    def _read_raw_locked(self, media_id: str) -> RawTranscript:
+        path = self.raw_path(media_id)
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            if self._digest_path(media_id).exists():
+                raise RawTranscriptTampered(
+                    f"{path} is missing while its write-once digest exists. A previous "
+                    "publication was interrupted or the canonical raw was removed; use a "
+                    "new work directory rather than reconstructing immutable evidence."
+                ) from exc
+            raise
+        return RawTranscript.from_json(content)
 
     def raw_digest(self, media_id: str) -> str:
         """The digest of the raw file as it is on disk right now."""

@@ -31,7 +31,10 @@ def write_blind_review(videos: Sequence[Path], path: Path) -> Path:
     for index, video in enumerate(order, 1):
         with video.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        url = quote(Path(os.path.relpath(video, path.parent)).as_posix(), safe="/")
+        try:
+            url = quote(Path(os.path.relpath(video, path.parent)).as_posix(), safe="/")
+        except ValueError:
+            url = video.resolve().as_uri()
         fields = "".join(
             f'<label>{label}<select required name="{key}">{choices}</select></label>'
             for key, label in criteria.items()

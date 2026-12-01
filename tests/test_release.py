@@ -40,6 +40,8 @@ ROOT = Path(__file__).resolve().parents[1]
 GATE_RUN_ID = 42_424_242
 GATE_JOB_ID = 91_919_191
 EXPECTED_GATE_STEPS = (
+    "the shell scripts must lint",
+    "the CODYSTEM guard must hold its boundary",
     "install",
     "fetch the pinned ffmpeg (libass + HarfBuzz + FriBidi)",
     "gate",
@@ -48,6 +50,7 @@ EXPECTED_GATE_STEPS = (
     "the pipeline must run over real media and refuse to claim completeness",
     "the gate must have left fresh test evidence",
     "the test-count floor must not have been ratcheted by this run",
+    "the coverage floor must not have been ratcheted by this run",
 )
 
 

@@ -14,6 +14,7 @@ import math
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from fractions import Fraction
@@ -663,8 +664,18 @@ def probe_audio_dynamics(
             silences.append(SilenceInterval(start_ms=start_ms, end_ms=end_ms, duration_ms=dur_ms))
             current_start = None
 
+    audio_dur_s = _parse_probe_float(
+        audio_info.get("duration"),
+        field="audio stream duration",
+        video_path=video_path,
+        allow_zero=True,
+    )
+    audio_duration_ms = (
+        int(round(audio_dur_s * 1000.0)) if audio_dur_s is not None else total_duration_ms
+    )
+
     total_silence_ms = sum(s.duration_ms for s in silences)
-    silence_share = round(total_silence_ms / total_duration_ms, 4) if total_duration_ms > 0 else 0.0
+    silence_share = round(total_silence_ms / audio_duration_ms, 4) if audio_duration_ms > 0 else 0.0
 
     sr_raw = _probe_optional_str(audio_info.get("sample_rate"))
     ch_raw = _probe_optional_str(audio_info.get("channels"))
@@ -678,7 +689,7 @@ def probe_audio_dynamics(
         codec=str(audio_info.get("codec_name", "unknown")),
         sample_rate=sample_rate,
         channels=channels,
-        duration_ms=total_duration_ms,
+        duration_ms=audio_duration_ms,
         integrated_lufs=(
             _SILENCE_DB_FLOOR if integrated_lufs == -math.inf else round(integrated_lufs, 2)
         ),
@@ -725,26 +736,63 @@ def _ass_time_to_ms(time_str: str) -> int:
     return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(cs.ljust(3, "0")[:3])
 
 
-def _parse_ass_dialogue_cues(ass_path: Path) -> list[tuple[int, int]]:
-    """Parse dialogue cue start and end times in milliseconds from ASS file."""
-    cues: list[tuple[int, int]] = []
+def _parse_ass_dialogue_cues_with_bands(ass_path: Path) -> list[tuple[int, int, str]]:
+    """Parse dialogue cue start/end times (ms) and vertical screen band from an ASS file."""
+    cues: list[tuple[int, int, str]] = []
     if not ass_path.is_file():
         return cues
 
     content = ass_path.read_text(encoding="utf-8", errors="replace")
+    style_alignments: dict[str, int] = {}
+    for line in content.splitlines():
+        trimmed = line.strip()
+        if trimmed.startswith("Style:"):
+            s_parts = [p.strip() for p in trimmed.split(":", 1)[1].split(",")]
+            if len(s_parts) >= 23:
+                with suppress(ValueError):
+                    style_alignments[s_parts[0]] = int(s_parts[18])
+
     for line in content.splitlines():
         if line.startswith("Dialogue:"):
             parts = line.split(",", 9)
             if len(parts) >= 10:
                 start_str, end_str = parts[1].strip(), parts[2].strip()
+                style_name = parts[3].strip()
+                text = parts[9]
                 try:
                     start_ms = _ass_time_to_ms(start_str)
                     end_ms = _ass_time_to_ms(end_str)
-                    if end_ms > start_ms:
-                        cues.append((start_ms, end_ms))
                 except Exception:
                     continue
+                if end_ms <= start_ms:
+                    continue
+                alignment: int | None = None
+                an_match = re.search(r"\\an([1-9])\b", text)
+                if an_match:
+                    alignment = int(an_match.group(1))
+                elif style_name in style_alignments:
+                    alignment = style_alignments[style_name]
+                if alignment in (7, 8, 9):
+                    band = "top"
+                elif alignment in (4, 5, 6):
+                    band = "center"
+                elif alignment in (1, 2, 3):
+                    band = "bottom"
+                elif style_name.startswith(("KurdishTop", "Hook", "Callout")):
+                    band = "top"
+                elif style_name == "EndCard":
+                    band = "center"
+                else:
+                    band = "bottom"
+                cues.append((start_ms, end_ms, band))
     return cues
+
+
+def _parse_ass_dialogue_cues(ass_path: Path) -> list[tuple[int, int]]:
+    """Parse dialogue cue start and end times in milliseconds from ASS file."""
+    return [
+        (start_ms, end_ms) for start_ms, end_ms, _ in _parse_ass_dialogue_cues_with_bands(ass_path)
+    ]
 
 
 def probe_face_tracking(
@@ -967,21 +1015,30 @@ def detect_caption_ink_in_band(
     min_comp_area = max(5, int(15 * scale_y * scale_y))
     min_outline_overlap = max(1, int(4 * scale_y))
 
+    band_h, band_w = gray.shape
+    pad = 1 if scale_y < 0.5 else 2
+    mean_gray = float(np.mean(gray))
     for i in range(1, num_labels):
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h_c = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h_c = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
         if (
             min_comp_h <= h_c <= max_comp_h
             and min_comp_w <= w <= max_comp_w
             and area >= min_comp_area
         ):
-            comp_mask = (labels == i).astype(np.uint8)
-            comp_outline = cv2.dilate(comp_mask, kernel) & dark
-            if int(np.sum(comp_outline)) >= min_outline_overlap or float(np.mean(gray)) < 70:
+            left = int(stats[i, cv2.CC_STAT_LEFT])
+            top = int(stats[i, cv2.CC_STAT_TOP])
+            y0 = max(0, top - pad)
+            y1 = min(band_h, top + h_c + pad)
+            x0 = max(0, left - pad)
+            x1 = min(band_w, left + w + pad)
+            comp_mask = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+            comp_outline = cv2.dilate(comp_mask, kernel) & dark[y0:y1, x0:x1]
+            if int(np.sum(comp_outline)) >= min_outline_overlap or mean_gray < 70:
                 text_pixels += area
                 text_comps += 1
-                text_mask |= comp_mask
+                text_mask[y0:y1, x0:x1] |= comp_mask
 
     row_bright = np.sum(bright, axis=1)
     max_row = float(np.max(row_bright)) if len(row_bright) > 0 else 0.0
@@ -997,23 +1054,27 @@ def detect_caption_ink_in_band(
         return True, _caption_stroke_contrast(band, text_mask)
 
     # Dark text / plate on bright background:
-    if float(np.mean(gray)) > 165:
+    if mean_gray > 165:
         num_dark_labels, dark_labels, dark_stats, _ = cv2.connectedComponentsWithStats(dark)
         dark_text_comps = 0
         dark_pixels = 0
         dark_mask = np.zeros(gray.shape, dtype=np.uint8)
         for i in range(1, num_dark_labels):
-            w = dark_stats[i, cv2.CC_STAT_WIDTH]
-            h_c = dark_stats[i, cv2.CC_STAT_HEIGHT]
-            area = dark_stats[i, cv2.CC_STAT_AREA]
+            w = int(dark_stats[i, cv2.CC_STAT_WIDTH])
+            h_c = int(dark_stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(dark_stats[i, cv2.CC_STAT_AREA])
             if (
                 min_comp_h <= h_c <= max_comp_h
                 and min_comp_w <= w <= max_comp_w
                 and area >= min_comp_area
             ):
+                left = int(dark_stats[i, cv2.CC_STAT_LEFT])
+                top = int(dark_stats[i, cv2.CC_STAT_TOP])
                 dark_text_comps += 1
                 dark_pixels += area
-                dark_mask |= (dark_labels == i).astype(np.uint8)
+                dark_mask[top : top + h_c, left : left + w] |= (
+                    dark_labels[top : top + h_c, left : left + w] == i
+                ).astype(np.uint8)
         if dark_text_comps >= 1 and dark_pixels >= min_text_pixels:
             return True, _caption_stroke_contrast(band, dark_mask)
 
@@ -1026,7 +1087,7 @@ def probe_caption_ink(
     source_video_path: Path | None = None,
 ) -> CaptionMeasurement:
     """Measure subtitle ink presence and contrast in the caption band."""
-    cues = _parse_ass_dialogue_cues(ass_path) if ass_path else []
+    cues = _parse_ass_dialogue_cues_with_bands(ass_path) if ass_path else []
     if not cues:
         return CaptionMeasurement(
             events_count=0,
@@ -1055,13 +1116,16 @@ def probe_caption_ink(
 
     try:
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1920
-        band_top = int(height * 0.65)
-        band_bottom = int(height * 0.95)
+        band_ranges = {
+            "top": (int(height * 0.02), int(height * 0.40)),
+            "center": (int(height * 0.30), int(height * 0.70)),
+            "bottom": (int(height * 0.65), int(height * 0.95)),
+        }
 
         events_with_ink = 0
         contrast_ratios: list[float] = []
 
-        for start_ms, end_ms in cues:
+        for start_ms, end_ms, band_name in cues:
             mid_ms = (start_ms + end_ms) / 2.0
             cap.set(cv2.CAP_PROP_POS_MSEC, mid_ms)
             ret, frame = cap.read()
@@ -1075,6 +1139,7 @@ def probe_caption_ink(
                 if ret_src:
                     src_frame = s_frame
 
+            band_top, band_bottom = band_ranges[band_name]
             has_ink, contrast = detect_caption_ink_in_band(
                 frame, band_top, band_bottom, source_frame=src_frame
             )

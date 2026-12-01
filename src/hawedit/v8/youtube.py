@@ -8,8 +8,31 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
+from typing import Final
 from urllib.parse import parse_qs, urlsplit
+
+from hawedit.atomic_fs import rename_directory_noreplace
+
+YOUTUBE_MAX_BYTES_ENV: Final[str] = "HAWEDIT_YOUTUBE_MAX_BYTES"
+DEFAULT_YOUTUBE_MAX_BYTES: Final[int] = 20 * 1024 * 1024 * 1024
+_MIN_DISK_FREE_BYTES: Final[int] = 1024 * 1024 * 1024
+
+
+def _resolve_youtube_max_bytes() -> int:
+    raw = os.environ.get(YOUTUBE_MAX_BYTES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_YOUTUBE_MAX_BYTES
+    try:
+        limit = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            f"{YOUTUBE_MAX_BYTES_ENV} must be a positive integer, got {raw!r}"
+        ) from exc
+    if limit <= 0:
+        raise ValueError(f"{YOUTUBE_MAX_BYTES_ENV} must be a positive integer, got {raw!r}")
+    return limit
 
 
 def youtube_video_id(url: str) -> str:
@@ -68,8 +91,16 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
             "Pinned FFmpeg binary is required for YouTube downloads; run scripts/fetch-ffmpeg.sh"
         )
     ffmpeg_args = ["--ffmpeg-location", str(ff.parent)]
-    with tempfile.TemporaryDirectory(dir=library) as staging:
-        bundle = Path(staging) / video_id
+    max_bytes = _resolve_youtube_max_bytes()
+    required_free = min(max_bytes, _MIN_DISK_FREE_BYTES)
+    free_bytes = shutil.disk_usage(library).free
+    if free_bytes < required_free:
+        raise ValueError(
+            f"Insufficient free disk space in {library} for YouTube download "
+            f"({free_bytes} bytes free; require at least {required_free} bytes)"
+        )
+    with tempfile.TemporaryDirectory(prefix=f".{video_id}-tmp-", dir=library) as staging:
+        bundle = Path(staging) / f"{video_id}.{uuid.uuid4().hex[:8]}"
         bundle.mkdir()
         cmd = [
             executable,
@@ -77,6 +108,8 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
             "--no-playlist",
             "--no-progress",
             "--write-info-json",
+            "--max-filesize",
+            str(max_bytes),
             *ffmpeg_args,
             "-f",
             "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]",
@@ -101,7 +134,7 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
             detail = f": {err_lines[-1][:200]}" if err_lines else ""
             raise ValueError(f"YouTube download failed to produce a matching MP4{detail}")
         try:
-            bundle.rename(cached)
+            rename_directory_noreplace(bundle, cached)
         except OSError:
             if _archived_movie(cached / info_name, video_id) is None:
                 raise

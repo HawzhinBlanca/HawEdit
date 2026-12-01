@@ -149,12 +149,15 @@ def _finite_float(value: object) -> float | None:
 
 def _candidates(
     root: Path, job_id: str, *, include_clips: bool = True
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, bool]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str | None, bool, int]:
+    report_bytes = 0
     try:
-        report = read_studio_record(root, job_id, "report").document
+        report_snapshot = read_studio_record(root, job_id, "report")
+        report_bytes = report_snapshot.size_bytes
+        report = report_snapshot.document
         is_v8_report = report.get("engine") == "v8"
         if not include_clips and not is_v8_report:
-            return [], [], None, False
+            return [], [], None, False, report_bytes
         manifest = report.get("episode_manifest")
         if not isinstance(manifest, dict):
             raise HistoryError("A scoped private candidate manifest is required")
@@ -176,7 +179,7 @@ def _candidates(
                         f"{'/'.join(quote(p, safe='') for p in review_parts)}"
                     )
         if not include_clips and (not rows or not isinstance(v8_meta_map, dict)):
-            return [], [], None, False
+            return [], [], None, False, report_bytes
         ids: set[str] = set()
         clips: list[dict[str, Any]] = []
         all_verified = bool(is_v8_report and rows)
@@ -217,7 +220,7 @@ def _candidates(
                 all_verified = False
             if not include_clips:
                 if not all_verified:
-                    return [], [], None, False
+                    return [], [], None, False, report_bytes
                 continue
             encoded_cid = quote(clip_id, safe="")
             clip_entry: dict[str, Any] = {
@@ -296,10 +299,10 @@ def _candidates(
                     if preview_verified:
                         clip_entry["preview_verified"] = True
             clips.append(clip_entry)
-        return clips, [], review_sheet_url, all_verified
+        return clips, [], review_sheet_url, all_verified, report_bytes
     except (ArtifactError, HistoryError, ValueError, OverflowError) as exc:
         if not include_clips:
-            return [], [], None, False
+            return [], [], None, False, report_bytes
         code = (
             "candidate_manifest_missing"
             if isinstance(exc, ArtifactError) and exc.status == 404
@@ -317,12 +320,13 @@ def _candidates(
             ],
             None,
             False,
+            report_bytes,
         )
 
 
-def read_historical_job(
+def _read_historical_job_with_bytes(
     jobs_root: Path, job_id: str, *, include_candidates: bool = True
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], int]:
     _root(jobs_root)
     try:
         validate_media_id(job_id)
@@ -338,12 +342,14 @@ def read_historical_job(
     recovery = recorded_status in {"queued", "running", "interrupted"}
     terminal = recorded_status in {"failed", "cancelled", "interrupted"}
     if include_candidates:
-        clips, diagnostics, review_sheet_url, v8_verified = _candidates(jobs_root, job_id)
+        clips, diagnostics, review_sheet_url, v8_verified, report_bytes = _candidates(
+            jobs_root, job_id
+        )
     elif recorded_status == "completed":
-        _, _, _, v8_verified = _candidates(jobs_root, job_id, include_clips=False)
+        _, _, _, v8_verified, report_bytes = _candidates(jobs_root, job_id, include_clips=False)
         clips, diagnostics, review_sheet_url = [], [], None
     else:
-        clips, diagnostics, review_sheet_url, v8_verified = [], [], None, False
+        clips, diagnostics, review_sheet_url, v8_verified, report_bytes = [], [], None, False, 0
     if recovery:
         status = "interrupted"
     elif terminal:
@@ -398,7 +404,26 @@ def read_historical_job(
         record_out["options"] = {"episode_source_id": source_id}
     if review_sheet_url is not None:
         record_out["review_sheet_url"] = review_sheet_url
+    return record_out, report_bytes
+
+
+def read_historical_job(
+    jobs_root: Path, job_id: str, *, include_candidates: bool = True
+) -> dict[str, Any]:
+    record_out, _ = _read_historical_job_with_bytes(
+        jobs_root, job_id, include_candidates=include_candidates
+    )
     return record_out
+
+
+_JOB_TS_RE = re.compile(r"job-(\d+)(?:-|\Z)")
+
+
+def _entry_sort_key(entry: os.DirEntry[str]) -> tuple[int, int, str]:
+    match = _JOB_TS_RE.match(entry.name)
+    if match is not None:
+        return (1, int(match.group(1)), entry.name)
+    return (0, 0, entry.name)
 
 
 def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
@@ -418,50 +443,48 @@ def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
     try:
         _root(jobs_root)
         with os.scandir(jobs_root) as entries:
-            for index, entry in enumerate(entries):
-                if index >= max_entries or read_bytes >= 8 * 1024**2 or time.monotonic() > deadline:
-                    result["truncated"] = True
-                    diagnostics.append(
-                        _diagnostic(
-                            None,
-                            "history_scan_limit",
-                            "Historical scan is partial; history reduction requires owner approval",
-                        )
+            ordered = sorted(entries, key=_entry_sort_key, reverse=True)
+        for index, entry in enumerate(ordered):
+            if index >= max_entries or read_bytes >= 8 * 1024**2 or time.monotonic() > deadline:
+                result["truncated"] = True
+                diagnostics.append(
+                    _diagnostic(
+                        None,
+                        "history_scan_limit",
+                        "Historical scan is partial; history reduction requires owner approval",
                     )
-                    break
-                job_id: str | None = None
+                )
+                break
+            job_id: str | None = None
+            try:
+                validate_media_id(entry.name)
+                job_id = entry.name
+                if not entry.is_dir(follow_symlinks=False):
+                    raise HistoryError(
+                        "Unrecognized historical storage entry is preserved but refused"
+                    )
                 try:
-                    validate_media_id(entry.name)
-                    job_id = entry.name
-                    if not entry.is_dir(follow_symlinks=False):
-                        raise HistoryError(
-                            "Unrecognized historical storage entry is preserved but refused"
-                        )
-                    try:
-                        record_size = (jobs_root / job_id / "job.json").lstat().st_size
-                        read_bytes += min(max(0, record_size), 2 * 1024**2)
-                    except OSError:
-                        read_bytes += 2 * 1024**2
-                    job = read_historical_job(jobs_root, job_id, include_candidates=False)
-                    if job["recorded_status"] == "completed":
-                        try:
-                            report_size = (jobs_root / job_id / "report.json").lstat().st_size
-                            read_bytes += min(max(0, report_size), 2 * 1024**2)
-                        except OSError:
-                            pass
-                    jobs.append(job)
-                except (HistoryError, ValueError, OSError) as exc:
-                    code = exc.code if isinstance(exc, HistoryError) else "history_record_refused"
-                    diagnostic = _diagnostic(
-                        job_id,
-                        code,
-                        "Historical entry is missing, malformed or linked; "
-                        "original bytes are preserved",
-                    )
-                    diagnostic["entry_sha256"] = hashlib.sha256(
-                        entry.name.encode("utf-8", errors="surrogatepass")
-                    ).hexdigest()
-                    diagnostics.append(diagnostic)
+                    record_size = (jobs_root / job_id / "job.json").lstat().st_size
+                    read_bytes += min(max(0, record_size), 2 * 1024**2)
+                except OSError:
+                    read_bytes += 2 * 1024**2
+                job, report_bytes = _read_historical_job_with_bytes(
+                    jobs_root, job_id, include_candidates=False
+                )
+                read_bytes += report_bytes
+                jobs.append(job)
+            except (HistoryError, ValueError, OSError) as exc:
+                code = exc.code if isinstance(exc, HistoryError) else "history_record_refused"
+                diagnostic = _diagnostic(
+                    job_id,
+                    code,
+                    "Historical entry is missing, malformed or linked; "
+                    "original bytes are preserved",
+                )
+                diagnostic["entry_sha256"] = hashlib.sha256(
+                    entry.name.encode("utf-8", errors="surrogatepass")
+                ).hexdigest()
+                diagnostics.append(diagnostic)
     except (HistoryError, OSError):
         result["available"] = False
         diagnostics.append(

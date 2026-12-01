@@ -43,6 +43,9 @@ from hawedit.atomic_fs import (
 )
 from hawedit.atomic_fs import rename_directory_noreplace
 from hawedit.atomic_fs import (
+    sha256_bound_file as _shared_sha256_bound_file,
+)
+from hawedit.atomic_fs import (
     strict_json_object as _shared_strict_object,
 )
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
@@ -227,7 +230,7 @@ def _contained_file(root: Path, relative: str) -> Path:
 
 
 def _video_identity(path: Path, duration_ms: int, frame_width: int) -> str:
-    before = hashlib.sha256(_read_bound_file(path, "study video", None)).hexdigest()
+    before = _shared_sha256_bound_file(path, "study video", error_cls=DiarizationAcceptanceError)
     try:
         dimensions = probe_stream(path, "stream=width,height", video_only=True)
         measured_duration = probe_duration_ms(path)
@@ -239,7 +242,7 @@ def _video_identity(path: Path, duration_ms: int, frame_width: int) -> str:
         raise DiarizationAcceptanceError(
             f"study video returned malformed dimensions {dimensions!r}"
         ) from exc
-    after = hashlib.sha256(_read_bound_file(path, "study video", None)).hexdigest()
+    after = _shared_sha256_bound_file(path, "study video", error_cls=DiarizationAcceptanceError)
     if after != before:
         raise DiarizationAcceptanceError("study video changed while ffprobe inspected it")
     if measured_duration != duration_ms:

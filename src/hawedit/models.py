@@ -1051,13 +1051,24 @@ class ModelStore:
                 entry.model_id, entry.component, entry.provisioning, True, "in-house code"
             )
         if entry.provisioning is Provisioning.CLOUD:
-            has_key = bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"))
+            from hawedit import credentials
+
+            has_key = bool(
+                (os.environ.get("GEMINI_API_KEY") or "").strip()
+                or (os.environ.get("GOOGLE_API_KEY") or "").strip()
+                or credentials.read_credential("GEMINI_API_KEY", credentials.ENV_FILE)
+                or credentials.read_credential("GOOGLE_API_KEY", credentials.ENV_FILE)
+            )
             return ModelStatus(
                 model_id=entry.model_id,
                 component=entry.component,
                 provisioning=entry.provisioning,
                 available=has_key,
-                detail="API credentials present" if has_key else "no API credentials in env",
+                detail=(
+                    "API credentials present"
+                    if has_key
+                    else "no API credentials in env or credentials store"
+                ),
             )
         if entry.provisioning is Provisioning.SYSTEM:
             from hawedit.captions import find_ffmpeg

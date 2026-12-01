@@ -394,22 +394,28 @@ def _validate_gate(gate_value: object, revision: str) -> dict[str, object]:
     expected = {
         "branch",
         "completed_at",
+        "conclusion",
         "event",
+        "job",
         "job_id",
         "job_url",
         "repository",
         "revision",
         "run_attempt",
         "run_id",
+        "status",
         "url",
         "workflow",
     }
     _exact_keys(gate, expected, "release provenance gate")
     required_text = {
         "branch": "main",
+        "conclusion": "success",
         "event": "push",
+        "job": "gate",
         "repository": _OFFICIAL_REPOSITORY,
         "revision": revision,
+        "status": "completed",
         "workflow": _GATE_WORKFLOW,
     }
     for field, required in required_text.items():

@@ -25,7 +25,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Final, Protocol, cast
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from hawedit.atomic_fs import sha256_file, write_text_atomic
 from hawedit.cli import use_utf8_streams
@@ -764,36 +764,48 @@ class JobManager:
         with self._lock:
             return job_id in self._live_jobs
 
+    def _format_live_job_locked(self, job_id: str) -> dict[str, Any] | None:
+        if job_id not in self._live_jobs or job_id not in self._jobs:
+            return None
+        job = self._jobs[job_id]
+        data = job.to_dict()
+        data["historical"] = False
+        data["stages"] = list(self._stages.get(job_id, []))
+        data["publication_verified"] = False
+        is_v8_job = isinstance(job.options, Mapping) and job.options.get("engine") == "v8"
+        data["v8_verified"] = bool(
+            job.status == "completed"
+            and is_v8_job
+            and job.clips
+            and all(
+                isinstance(clip, Mapping) and clip.get("preview_verified") is True
+                for clip in job.clips
+            )
+        )
+        review_url = next(
+            (
+                clip.get("review_sheet_url")
+                for clip in job.clips
+                if isinstance(clip, dict) and clip.get("review_sheet_url")
+            ),
+            None,
+        )
+        if review_url is not None:
+            data["review_sheet_url"] = review_url
+        return data
+
     def get_live_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
-            if job_id not in self._live_jobs or job_id not in self._jobs:
-                return None
-            job = self._jobs[job_id]
-            data = job.to_dict()
-            data["historical"] = False
-            data["stages"] = list(self._stages.get(job_id, []))
-            data["publication_verified"] = False
-            is_v8_job = isinstance(job.options, Mapping) and job.options.get("engine") == "v8"
-            data["v8_verified"] = bool(
-                job.status == "completed"
-                and is_v8_job
-                and job.clips
-                and all(
-                    isinstance(clip, Mapping) and clip.get("preview_verified") is True
-                    for clip in job.clips
-                )
-            )
-            review_url = next(
-                (
-                    clip.get("review_sheet_url")
-                    for clip in job.clips
-                    if isinstance(clip, dict) and clip.get("review_sheet_url")
-                ),
-                None,
-            )
-            if review_url is not None:
-                data["review_sheet_url"] = review_url
-            return data
+            return self._format_live_job_locked(job_id)
+
+    def get_live_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            result: list[dict[str, Any]] = []
+            for jid in self._live_jobs:
+                formatted = self._format_live_job_locked(jid)
+                if formatted is not None:
+                    result.append(formatted)
+            return result
 
     def active_queue_depth(self, *, client_token: str | None = None) -> int:
         with self._lock:
@@ -1150,6 +1162,19 @@ class JobManager:
             if opts.get("engine") == "v8":
                 self._run_v8_episode_job(job_id, source_file, job_work_dir, opts)
                 return
+
+            with self._lock:
+                legacy_integrity = self._source_integrity.get(job_id)
+            if legacy_integrity is not None:
+                expected_sha256, already_verified = legacy_integrity
+                if not already_verified:
+                    actual_sha256 = sha256_file(source_file)
+                    if actual_sha256 != expected_sha256:
+                        self._fail_job_safely(
+                            job_id,
+                            "Source bytes changed after upload; refusing to run pipeline",
+                        )
+                        return
 
             if is_desktop:
                 effective_opts: dict[str, Any] = {"max_clips": 5, **opts}
@@ -1864,6 +1889,17 @@ JOB_MANAGER = JobManager(create_dir=False)
 UPLOAD_STORE: UploadStore | None = None
 YOUTUBE_IMPORTS = YouTubeImports()
 
+_V8_DOCTOR_CACHE_TTL_S: Final[float] = 30.0
+_V8_DOCTOR_CACHE_LOCK = threading.Lock()
+_V8_DOCTOR_CACHE: tuple[object, float, dict[str, Any]] | None = None
+
+
+def clear_v8_doctor_cache() -> None:
+    """Clear the cached `/api/v8/doctor` response."""
+    global _V8_DOCTOR_CACHE
+    with _V8_DOCTOR_CACHE_LOCK:
+        _V8_DOCTOR_CACHE = None
+
 
 def _upload_store() -> UploadStore:
     if UPLOAD_STORE is None:
@@ -2088,7 +2124,15 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                             k: v for k, v in legacy_payload["options"].items() if k != "engine"
                         }
                 request = GenerationRequest.from_payload(legacy_payload)
-                source_path, _ = request.validate_source(_upload_store())
+                store = _upload_store()
+                if "source" in getattr(store, "__dict__", {}):
+                    source_path = store.source(request.source_id)
+                    source_sha256 = None
+                    hash_verified = False
+                else:
+                    source_path, source_sha256, hash_verified = store.source_for_job(
+                        request.source_id
+                    )
                 if protected_studio_enabled():
                     self._json_reply(
                         503,
@@ -2108,6 +2152,8 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                         options=dict(request.options),
                         desktop_mode=True,
                         max_active=_MAX_ACTIVE_HTTP_JOBS,
+                        source_sha256=source_sha256,
+                        source_hash_verified=hash_verified,
                     )
                 except JobQueueFullError as exc:
                     self._json_reply(409, {"code": "studio_busy", "error": str(exc)})
@@ -2173,11 +2219,25 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
     def do_HEAD(self) -> None:
         self.do_GET()
 
-    def _serve_v8_doctor(self) -> None:
+    def _serve_v8_doctor(self, *, refresh: bool = False) -> None:
+        global _V8_DOCTOR_CACHE
         try:
             doctor_mod = importlib.import_module("hawedit.v8.doctor")
-            report = doctor_mod.run_v8_doctor()
+            run_fn = doctor_mod.run_v8_doctor
+            now = time.monotonic()
+            if not refresh:
+                with _V8_DOCTOR_CACHE_LOCK:
+                    if (
+                        _V8_DOCTOR_CACHE is not None
+                        and _V8_DOCTOR_CACHE[0] is run_fn
+                        and now - _V8_DOCTOR_CACHE[1] < _V8_DOCTOR_CACHE_TTL_S
+                    ):
+                        self._json_reply(200, _V8_DOCTOR_CACHE[2])
+                        return
+            report = run_fn()
             payload = report.to_dict() if hasattr(report, "to_dict") else dict(report)
+            with _V8_DOCTOR_CACHE_LOCK:
+                _V8_DOCTOR_CACHE = (run_fn, time.monotonic(), payload)
             self._json_reply(200, payload)
         except Exception as exc:
             self._json_reply(503, {"error": f"V8 preflight doctor unavailable: {exc}"})
@@ -2551,7 +2611,9 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/v8/doctor":
-            self._serve_v8_doctor()
+            query = parse_qs(parsed.query, keep_blank_values=False)
+            refresh = query.get("refresh", [""])[-1].strip().lower() in {"1", "true", "yes"}
+            self._serve_v8_doctor(refresh=refresh)
             return
 
         if path == "/api/v8/presets":
@@ -2641,9 +2703,22 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         if path in {"/api/jobs", "/api/history"}:
             history = read_history(JOB_MANAGER._jobs_dir)
             if history["available"] and isinstance(history.get("jobs"), list):
-                history["jobs"] = [
-                    JOB_MANAGER.get_live_job(str(row["job_id"])) or row for row in history["jobs"]
-                ]
+                merged: list[dict[str, Any]] = []
+                seen_ids: set[str] = set()
+                for row in history["jobs"]:
+                    jid = str(row["job_id"])
+                    merged.append(JOB_MANAGER.get_live_job(jid) or row)
+                    seen_ids.add(jid)
+                for live_row in JOB_MANAGER.get_live_jobs():
+                    jid = str(live_row["job_id"])
+                    if jid not in seen_ids:
+                        merged.append(live_row)
+                        seen_ids.add(jid)
+                merged.sort(
+                    key=lambda item: (item.get("created_at") or 0, str(item.get("job_id") or "")),
+                    reverse=True,
+                )
+                history["jobs"] = merged
             if path == "/api/jobs":
                 if not history["available"]:
                     self._json_reply(

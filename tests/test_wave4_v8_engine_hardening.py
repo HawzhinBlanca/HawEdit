@@ -268,7 +268,6 @@ def test_render_tiktok_overlay_video_atomic_tmp_and_cleanup_on_failure(
     words = _make_words(["سڵاو", "کوردستان"])
     chunks = pace_viral_captions(words, duration_ms=400)
     out_mov = tmp_path / "clip.v8.overlay.mov"
-    expected_tmp = tmp_path / "clip.v8.overlay.tmp.mov"
     captured_cmds: list[list[str]] = []
 
     class _FailPopen:
@@ -300,11 +299,13 @@ def test_render_tiktok_overlay_video_atomic_tmp_and_cleanup_on_failure(
             height=128,
             y_center_px=64,
         )
-    assert Path(captured_cmds[0][-1]) == expected_tmp
-    assert not expected_tmp.exists()
+    fail_tmp = Path(captured_cmds[0][-1])
+    assert fail_tmp.parent == tmp_path
+    assert fail_tmp.name.startswith("clip.v8.overlay.") and fail_tmp.name.endswith(".tmp.mov")
+    assert not fail_tmp.exists()
     assert not out_mov.exists()
 
-    # Success path atomically promotes .tmp.mov -> final path.
+    # Success path atomically promotes unique .tmp.mov -> final path.
     class _OkPopen(_FailPopen):
         def __init__(self, cmd: list[str], **_kw: Any) -> None:
             super().__init__(cmd)
@@ -322,9 +323,11 @@ def test_render_tiktok_overlay_video_atomic_tmp_and_cleanup_on_failure(
         height=128,
         y_center_px=64,
     )
+    ok_tmp = Path(captured_cmds[1][-1])
+    assert ok_tmp != fail_tmp
     assert rendered == out_mov
     assert out_mov.read_bytes() == b"\x00\x00\x00\x18ftypqt  "
-    assert not expected_tmp.exists()
+    assert not ok_tmp.exists()
 
 
 def test_editorial_polish_wraps_llm_errors_and_sanitizes_newlines_and_checkmarks(
@@ -479,7 +482,6 @@ def test_hyperframes_strict_kurdish_font_css_and_atomic_tmp_cleanup(
     monkeypatch.setattr(hyperframes_subs, "_find_vendored_gsap", lambda _cli: fake_gsap)
 
     out_mov = tmp_path / "hf.v8.overlay.mov"
-    expected_tmp = tmp_path / "hf.v8.overlay.tmp.mov"
     seen_out: list[Path] = []
 
     def _fail_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -497,8 +499,10 @@ def test_hyperframes_strict_kurdish_font_css_and_atomic_tmp_cleanup(
             font_path=_VAZIRMATN_TTF,
             cli_path=fake_cli,
         )
-    assert seen_out == [expected_tmp]
-    assert not expected_tmp.exists()
+    assert len(seen_out) == 1
+    assert seen_out[0].parent == tmp_path
+    assert seen_out[0].name.startswith("hf.v8.overlay.") and seen_out[0].name.endswith(".tmp.mov")
+    assert not seen_out[0].exists()
     assert not out_mov.exists()
 
 
@@ -937,13 +941,27 @@ def test_broll_fail_closed_short_clip_seek_and_atomic_cache(
         ),
     )
 
-    # C4a: Gemini verification BRollError fails closed (zero unverified B-roll shipped).
+    # C4a: Gemini verification BRollError propagates (strict fail-stop on backend/transport outage),
+    # while clean verification rejection (passed=False) skips the candidate without raising.
     monkeypatch.setattr(
         broll,
         "verify_broll_relevance",
         lambda *_a, **_kw: (_ for _ in ()).throw(BRollError("gemini timeout")),
     )
-    items_gem, _ = resolve_visual_cues_to_broll(
+    with pytest.raises(BRollError, match="gemini timeout"):
+        resolve_visual_cues_to_broll(
+            cues,
+            {0: 5_000},
+            duration_ms=15_000,
+            cache_dir=tmp_path / "cache1",
+            broll_dir=broll_dir,
+            enable_web_stock=False,
+            enable_ai_images=False,
+            verify_with_gemini=True,
+            verify_with_local_vision=False,
+        )
+    monkeypatch.setattr(broll, "verify_broll_relevance", lambda *_a, **_kw: (False, 0.12))
+    items_gem_rejected, _ = resolve_visual_cues_to_broll(
         cues,
         {0: 5_000},
         duration_ms=15_000,
@@ -954,15 +972,28 @@ def test_broll_fail_closed_short_clip_seek_and_atomic_cache(
         verify_with_gemini=True,
         verify_with_local_vision=False,
     )
-    assert items_gem == ()
+    assert items_gem_rejected == ()
 
-    # C4b: Local vision verification BRollError fails closed as well.
+    # C4b: Local vision verification BRollError propagates loudly; passed=False skips cleanly.
     monkeypatch.setattr(
         broll,
         "verify_broll_relevance_local",
         lambda *_a, **_kw: (_ for _ in ()).throw(BRollError("local vision down")),
     )
-    items_loc, _ = resolve_visual_cues_to_broll(
+    with pytest.raises(BRollError, match="local vision down"):
+        resolve_visual_cues_to_broll(
+            cues,
+            {0: 5_000},
+            duration_ms=15_000,
+            cache_dir=tmp_path / "cache2",
+            broll_dir=broll_dir,
+            enable_web_stock=False,
+            enable_ai_images=False,
+            verify_with_gemini=False,
+            verify_with_local_vision=True,
+        )
+    monkeypatch.setattr(broll, "verify_broll_relevance_local", lambda *_a, **_kw: (False, 0.25))
+    items_loc_rejected, _ = resolve_visual_cues_to_broll(
         cues,
         {0: 5_000},
         duration_ms=15_000,
@@ -973,7 +1004,7 @@ def test_broll_fail_closed_short_clip_seek_and_atomic_cache(
         verify_with_gemini=False,
         verify_with_local_vision=True,
     )
-    assert items_loc == ()
+    assert items_loc_rejected == ()
 
     # M3a + C1: < 1.0 s clip seeks to dur/2 (< dur) with UTF-8 errors="replace".
     short_clip = tmp_path / "short.mp4"

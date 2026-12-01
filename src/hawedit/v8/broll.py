@@ -21,17 +21,19 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.atomic_fs import write_bytes_atomic, write_text_atomic
+from hawedit.atomic_fs import sha256_file, write_bytes_atomic, write_text_atomic
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
@@ -205,6 +207,49 @@ def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
 _write_bytes_atomic = write_bytes_atomic
 
 
+def _sniff_image_ext(data: bytes, fallback_mime: str = "image/jpeg") -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if fallback_mime == "image/png":
+        return ".png"
+    if fallback_mime == "image/webp":
+        return ".webp"
+    return ".jpg"
+
+
+def _sniff_image_mime(data: bytes, asset_path: Path) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    suffix = asset_path.suffix.lower()
+    if suffix == ".png":
+        return "image/png"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _stage_file_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with src.open("rb") as rfh, tmp.open("wb") as wfh:
+            shutil.copyfileobj(rfh, wfh, length=1024 * 1024)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) -> bytes:
     suffix = asset_path.suffix.lower()
     if suffix in (".jpg", ".jpeg", ".png", ".webp"):
@@ -294,11 +339,7 @@ def verify_broll_relevance(
         raise BRollError(f"Missing {GEMINI_API_KEY} for {model_id} B-roll semantic verification")
     tx = transport or _default_binary_transport(25.0)
     img_bytes = _extract_middle_frame_jpeg(asset_path, ffmpeg=ffmpeg)
-    mime = (
-        "image/png"
-        if asset_path.suffix.lower() == ".png"
-        else ("image/webp" if asset_path.suffix.lower() == ".webp" else "image/jpeg")
-    )
+    mime = _sniff_image_mime(img_bytes, asset_path)
     text_vec = _embed_gemini_parts(
         [{"text": query_en}], api_key=key, model_id=model_id, transport=tx
     )
@@ -356,11 +397,7 @@ def verify_broll_relevance_local(
     tx = transport or _default_binary_transport(45.0)
     resolved_model = _resolve_local_vision_model(resolved_url, model_id, tx)
     img_bytes = _extract_middle_frame_jpeg(asset_path, ffmpeg=ffmpeg)
-    mime = (
-        "image/png"
-        if asset_path.suffix.lower() == ".png"
-        else ("image/webp" if asset_path.suffix.lower() == ".webp" else "image/jpeg")
-    )
+    mime = _sniff_image_mime(img_bytes, asset_path)
     b64 = base64.b64encode(img_bytes).decode("ascii")
     prompt = (
         f'Evaluate this candidate B-roll image for the editorial visual query: "{query_en}".\n'
@@ -762,7 +799,12 @@ def extract_kurdish_insight_callouts(
     return tuple(chosen)
 
 
-def search_local_broll(broll_dir: Path, query_en: str) -> BRollAsset | None:
+def search_local_broll(
+    broll_dir: Path,
+    query_en: str,
+    *,
+    cache_dir: Path | None = None,
+) -> BRollAsset | None:
     """Match a local commercial B-roll clip/image from ``broll_dir`` by keyword overlap."""
     if not broll_dir.is_dir():
         return None
@@ -789,21 +831,30 @@ def search_local_broll(broll_dir: Path, query_en: str) -> BRollAsset | None:
     if best_path is None or best_score < 0.25:
         return None
     prov = best_path.with_name(f"{best_path.name}.provenance.json")
+    asset_path = best_path
     if not prov.is_file():
-        write_asset_provenance(
-            best_path,
-            provider="local_broll_dir",
-            license_name="local_studio_commercial",
-            query_en=query_en,
-            similarity=best_score,
-        )
+        target_cache = (cache_dir if cache_dir is not None else DEFAULT_BROLL_CACHE_DIR) / "local"
+        target_cache.mkdir(parents=True, exist_ok=True)
+        digest = sha256_file(best_path)[:16]
+        staged = target_cache / f"{best_path.stem}_{digest}{best_path.suffix.lower()}"
+        staged_prov = staged.with_name(f"{staged.name}.provenance.json")
+        if not staged.is_file() or not staged_prov.is_file():
+            _stage_file_atomic(best_path, staged)
+            write_asset_provenance(
+                staged,
+                provider="local_broll_dir",
+                license_name="local_studio_commercial",
+                query_en=query_en,
+                similarity=best_score,
+            )
+        asset_path = staged
     return BRollAsset(
-        path=best_path,
+        path=asset_path,
         provider="local_broll_dir",
         license_name="local_studio_commercial",
         query_en=query_en,
         similarity=round(best_score, 4),
-        is_video=best_path.suffix.lower() in _VIDEO_EXTS,
+        is_video=asset_path.suffix.lower() in _VIDEO_EXTS,
     )
 
 
@@ -829,25 +880,75 @@ def _cache_key(provider: str, query_en: str, layout: str) -> str:
     return hashlib.sha256(f"{provider}|{layout}|{norm}".encode()).hexdigest()[:16]
 
 
+def _find_cached_wikimedia(cache_dir: Path, key: str) -> Path | None:
+    for ext in (".jpg", ".png", ".webp"):
+        cand = cache_dir / f"wm_{key}{ext}"
+        if cand.is_file() and cand.with_name(f"{cand.name}.provenance.json").is_file():
+            return cand
+    return None
+
+
+def _promote_verified_wikimedia_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    if asset.path.stem == f"wm_{key}":
+        return asset
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            raw_prov = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(raw_prov, Mapping):
+                source_url = str(raw_prov.get("source_url", ""))
+        except (OSError, ValueError):
+            source_url = ""
+    ext = asset.path.suffix.lower() if asset.path.suffix.lower() in _IMAGE_EXTS else ".jpg"
+    promoted = cache_dir / f"wm_{key}{ext}"
+    _stage_file_atomic(asset.path, promoted)
+    write_asset_provenance(
+        promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        source_url=source_url,
+        similarity=asset.similarity,
+    )
+    for other_ext in (".jpg", ".png", ".webp"):
+        if other_ext == ext:
+            continue
+        stale = cache_dir / f"wm_{key}{other_ext}"
+        stale.unlink(missing_ok=True)
+        stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=asset.is_video,
+    )
+
+
 def _search_wikimedia_candidates(
     query_en: str,
     cache_dir: Path,
     *,
     layout: str = "broll_pip",
     max_candidates: int = 3,
+    promote_first: bool = False,
     transport: Transport | None = None,
 ) -> list[BRollAsset]:
     """Fetch up to ``max_candidates`` commercial-safe, clutter-filtered Wikimedia Commons photos."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = _cache_key("wikimedia", query_en, layout)
-    cached_jpg = cache_dir / f"wm_{key}.jpg"
-    if (
-        cached_jpg.is_file()
-        and cached_jpg.with_name(f"{cached_jpg.name}.provenance.json").is_file()
-    ):
+    cached_asset = _find_cached_wikimedia(cache_dir, key)
+    if cached_asset is not None:
         return [
             BRollAsset(
-                path=cached_jpg,
+                path=cached_asset,
                 provider="wikimedia_commons",
                 license_name="CC0/CC-BY",
                 query_en=query_en,
@@ -923,7 +1024,12 @@ def _search_wikimedia_candidates(
         img_status, img_bytes = tx(img_url, None, {})
         if img_status != 200 or len(img_bytes) < 4096:
             continue
-        slot_path = cached_jpg if not found else cache_dir / f"wm_{key}_{len(found)}.jpg"
+        ext = _sniff_image_ext(img_bytes, mime)
+        slot_path = (
+            cache_dir / f"wm_{key}{ext}"
+            if (promote_first and not found)
+            else cache_dir / f"wm_{key}_cand_{len(found)}{ext}"
+        )
         _write_bytes_atomic(slot_path, img_bytes)
         write_asset_provenance(
             slot_path,
@@ -955,7 +1061,12 @@ def search_wikimedia_broll(
 ) -> BRollAsset | None:
     """Fetch a commercial-safe (CC0 / Public Domain / CC-BY) photo from Wikimedia Commons."""
     cands = _search_wikimedia_candidates(
-        query_en, cache_dir, layout=layout, max_candidates=1, transport=transport
+        query_en,
+        cache_dir,
+        layout=layout,
+        max_candidates=1,
+        promote_first=True,
+        transport=transport,
     )
     return cands[0] if cands else None
 
@@ -1141,54 +1252,48 @@ def resolve_visual_cues_to_broll(
 
     def _verify_candidate(cand: BRollAsset, query_en: str) -> BRollAsset | None:
         if verify_with_gemini:
-            try:
-                passed, sim = verify_broll_relevance(
-                    cand.path,
-                    query_en,
-                    api_key=api_key,
-                    min_similarity=min_similarity,
-                    ffmpeg=ffmpeg,
-                    transport=transport,
+            passed, sim = verify_broll_relevance(
+                cand.path,
+                query_en,
+                api_key=api_key,
+                min_similarity=min_similarity,
+                ffmpeg=ffmpeg,
+                transport=transport,
+            )
+            return (
+                BRollAsset(
+                    path=cand.path,
+                    provider=cand.provider,
+                    license_name=cand.license_name,
+                    query_en=cand.query_en,
+                    similarity=sim,
+                    is_video=cand.is_video,
                 )
-                return (
-                    BRollAsset(
-                        path=cand.path,
-                        provider=cand.provider,
-                        license_name=cand.license_name,
-                        query_en=cand.query_en,
-                        similarity=sim,
-                        is_video=cand.is_video,
-                    )
-                    if passed
-                    else None
-                )
-            except BRollError:
-                return None
+                if passed
+                else None
+            )
         if verify_with_local_vision:
-            try:
-                passed, score = verify_broll_relevance_local(
-                    cand.path,
-                    query_en,
-                    base_url=local_vision_url,
-                    model_id=local_vision_model,
-                    min_score=min_local_vision_score,
-                    ffmpeg=ffmpeg,
-                    transport=transport,
+            passed, score = verify_broll_relevance_local(
+                cand.path,
+                query_en,
+                base_url=local_vision_url,
+                model_id=local_vision_model,
+                min_score=min_local_vision_score,
+                ffmpeg=ffmpeg,
+                transport=transport,
+            )
+            return (
+                BRollAsset(
+                    path=cand.path,
+                    provider=cand.provider,
+                    license_name=cand.license_name,
+                    query_en=cand.query_en,
+                    similarity=score,
+                    is_video=cand.is_video,
                 )
-                return (
-                    BRollAsset(
-                        path=cand.path,
-                        provider=cand.provider,
-                        license_name=cand.license_name,
-                        query_en=cand.query_en,
-                        similarity=score,
-                        is_video=cand.is_video,
-                    )
-                    if passed
-                    else None
-                )
-            except BRollError:
-                return None
+                if passed
+                else None
+            )
         return cand
 
     for cue in cues:
@@ -1228,7 +1333,7 @@ def resolve_visual_cues_to_broll(
 
         asset: BRollAsset | None = None
         if broll_dir is not None:
-            local_cand = search_local_broll(broll_dir, cue.query_en)
+            local_cand = search_local_broll(broll_dir, cue.query_en, cache_dir=cache_dir)
             if local_cand is not None:
                 asset = _verify_candidate(local_cand, cue.query_en)
         if asset is None and enable_web_stock:
@@ -1238,18 +1343,30 @@ def resolve_visual_cues_to_broll(
             if px is not None:
                 asset = _verify_candidate(px, cue.query_en)
             if asset is None and (verify_with_gemini or verify_with_local_vision):
+                wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
                 wm_cands = _search_wikimedia_candidates(
                     cue.query_en,
                     cache_dir,
                     layout=cue.layout,
                     max_candidates=3,
+                    promote_first=False,
                     transport=transport,
                 )
-                for wm in wm_cands:
-                    verified = _verify_candidate(wm, cue.query_en)
-                    if verified is not None:
-                        asset = verified
-                        break
+                try:
+                    for wm in wm_cands:
+                        verified = _verify_candidate(wm, cue.query_en)
+                        if verified is not None:
+                            asset = _promote_verified_wikimedia_candidate(
+                                verified, cache_dir=cache_dir, key=wm_key
+                            )
+                            break
+                finally:
+                    for wm in wm_cands:
+                        if wm.path.stem.startswith(f"wm_{wm_key}_cand_"):
+                            wm.path.unlink(missing_ok=True)
+                            wm.path.with_name(f"{wm.path.name}.provenance.json").unlink(
+                                missing_ok=True
+                            )
 
         if asset is None and enable_ai_images and ai_generated < max_ai_images:
             asset = generate_bespoke_broll_image(

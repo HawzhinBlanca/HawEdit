@@ -104,10 +104,6 @@ if [[ "$_tool_probe" != *hawedit-interpreter-ok* ]]; then
   exit 3
 fi
 
-# `${VAR-default}` (no colon) substitutes only when VAR is UNSET. An explicitly empty
-# override therefore stays empty and is caught by _noop_check below. With `${VAR:-default}`
-# an empty value would be silently replaced by the default, so `LINT_CMD=` would look like a
-# configured gate while expressing the intent to run nothing.
 # §4.3.6's golden render test runs only when an ffmpeg with libass/HarfBuzz is reachable.
 # Auto-discover one fetched by scripts/fetch-ffmpeg.sh so the safeguard is on by default
 # rather than opt-in — a golden test nobody remembers to enable protects nothing.
@@ -120,24 +116,12 @@ TEST_FLOOR="$here/scripts/test-count.floor"
 COVERAGE_FLOOR="$here/scripts/coverage.floor"
 COVERAGE_REPORT="$here/.gate/coverage-report.json"
 
-# Which steps did the caller replace? Recorded BEFORE the defaults are filled in, because
-# filling a default sets the variable and would make every step look overridden.
-# `${VAR+set}` is true for any assignment including the empty one, so this cannot be dodged
-# by passing an empty value.
+# Which steps did the caller replace? `${VAR+set}` is true for any assignment including the
+# empty one, so an explicit empty override (`LINT_CMD=`) is refused just like any other.
 _overridden=()
 for _var in LINT_CMD FORMAT_CMD TYPECHECK_CMD TEST_CMD; do
   if [[ -n "${!_var+set}" ]]; then _overridden+=("$_var"); fi
 done
-
-# `scripts` joined `src tests` in D-161. It had been checked by nothing: measured, `ruff` and
-# `mypy` both saw 0 of the directory's Python while `README.md` calls this step "lint +
-# typecheck + format + tests" without qualification. Adding it cost nothing — both pass on the
-# wider scope today — and `tests/test_gate.py` now derives the scope from this line, so a
-# directory of Python that no step reads fails rather than going quietly unchecked.
-LINT_CMD="${LINT_CMD-$PY -m ruff check src tests scripts}"
-FORMAT_CMD="${FORMAT_CMD-$PY -m ruff format --check src tests scripts}"
-TYPECHECK_CMD="${TYPECHECK_CMD-$PY -m mypy}"
-TEST_CMD="${TEST_CMD-$PY -m pytest --junitxml=$TEST_REPORT}"
 
 # Anti-cheat (audit finding #5). There was a blacklist here first, knowing five spellings of
 # "do nothing"; TEST_CMD="echo skipped" is a sixth and `pytest -k nothing_matches` a seventh.
@@ -154,29 +138,37 @@ fi
 
 # Recursion guard. The test suite invokes this gate to assert its refusal behaviour, so a
 # nested full run would fork-bomb: gate -> pytest -> gate -> pytest. A nested invocation may
-# lint and typecheck, but must never reach the test step.
+# pass `--fast` to lint and typecheck, but a nested full run refuses immediately before
+# spending time on lint or typecheck.
 GATE_DEPTH="${HAWEDIT_GATE_DEPTH:-0}"
 export HAWEDIT_GATE_DEPTH=$((GATE_DEPTH + 1))
 
+if [[ "$FAST" != "--fast" && "$GATE_DEPTH" -gt 0 ]]; then
+  echo "REFUSED: nested gate invocation (depth ${GATE_DEPTH}) — running the test step here would recurse into this gate. Use --fast in a nested call." >&2
+  exit 4
+fi
+
 run_step() {
-  echo "==> $1"
-  eval "$2"
+  local name="$1"
+  shift
+  echo "==> $name"
+  "$@"
 }
 
-run_step "lint"      "$LINT_CMD"
-run_step "typecheck" "$TYPECHECK_CMD"
+# `scripts` joined `src tests` in D-161. It had been checked by nothing: measured, `ruff` and
+# `mypy` both saw 0 of the directory's Python while `README.md` calls this step "lint +
+# typecheck + format + tests" without qualification. Adding it cost nothing — both pass on the
+# wider scope today — and `tests/test_gate.py` now derives the scope from these lines, so a
+# directory of Python that no step reads fails rather than going quietly unchecked.
+run_step "lint"      "$PY" -m ruff check src tests scripts
+run_step "typecheck" "$PY" -m mypy
 
 if [[ "$FAST" == "--fast" ]]; then
   echo "fast checks OK (lint + typecheck only — NOT the full gate, tests did not run)"
   exit 0
 fi
 
-if [[ "$GATE_DEPTH" -gt 0 ]]; then
-  echo "REFUSED: nested gate invocation (depth ${GATE_DEPTH}) — running the test step here would recurse into this gate. Use --fast, or override TEST_CMD, in a nested call." >&2
-  exit 4
-fi
-
-run_step "format"    "$FORMAT_CMD"
+run_step "format"    "$PY" -m ruff format --check src tests scripts
 
 # Layer 3 (audit finding #5). Refusing overrides closes the *deliberate* bypass. It does not
 # close the accidental one: a testpaths typo, a stray -k in addopts, or a collection error a
@@ -187,8 +179,9 @@ rm -f "$TEST_REPORT"
 rm -f "$COVERAGE_REPORT"
 started_at="$("$PY" -c 'import time; print(time.time())')"
 
-run_step "tests"     "$TEST_CMD"
+run_step "tests"     "$PY" -m pytest "--junitxml=$TEST_REPORT"
 
-run_step "test evidence" "\"$PY\" -m hawedit.gate \"$TEST_REPORT\" \"$TEST_FLOOR\" \"$started_at\" --coverage-floor \"$COVERAGE_FLOOR\" --coverage-report \"$COVERAGE_REPORT\""
+run_step "test evidence" "$PY" -m hawedit.gate "$TEST_REPORT" "$TEST_FLOOR" "$started_at" \
+  --coverage-floor "$COVERAGE_FLOOR" --coverage-report "$COVERAGE_REPORT"
 
 echo "VERIFY OK — hawedit gate green"

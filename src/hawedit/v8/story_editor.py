@@ -23,6 +23,8 @@ import math
 import os
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 import wave
@@ -613,7 +615,9 @@ def _resolve_gemini_key(explicit: str | None) -> str:
     return key
 
 
-_LOCAL_MODEL_CACHE: dict[str, str] = {}
+_LOCAL_MODEL_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+_LOCAL_MODEL_CACHE_TTL_S: Final[float] = 60.0
+_LOCAL_MODEL_CACHE: dict[str, tuple[str, float]] = {}
 
 
 def _resolve_local_model(
@@ -629,8 +633,14 @@ def _resolve_local_model(
     if env_m:
         return env_m
     norm_base = base_url.rstrip("/")
-    if use_cache and norm_base in _LOCAL_MODEL_CACHE:
-        return _LOCAL_MODEL_CACHE[norm_base]
+    if use_cache:
+        now = time.monotonic()
+        with _LOCAL_MODEL_CACHE_LOCK:
+            cached = _LOCAL_MODEL_CACHE.get(norm_base)
+            if cached is not None and (now - cached[1]) < _LOCAL_MODEL_CACHE_TTL_S:
+                return cached[0]
+            if cached is not None:
+                _LOCAL_MODEL_CACHE.pop(norm_base, None)
     endpoint = f"{norm_base}/models"
     status, body = transport(endpoint, None, {})
     if status != 200:
@@ -645,7 +655,8 @@ def _resolve_local_model(
     except ValueError as exc:
         raise StoryEditorError(str(exc)) from exc
     if use_cache:
-        _LOCAL_MODEL_CACHE[norm_base] = selected
+        with _LOCAL_MODEL_CACHE_LOCK:
+            _LOCAL_MODEL_CACHE[norm_base] = (selected, time.monotonic())
     return selected
 
 
@@ -807,16 +818,22 @@ def _format_indexed_episode_transcript(
         chunks.append((line_start_ms, line_end_ms, buf, 0))
 
     high_energy_lines: set[int] = set()
-    pcm = _load_pcm16_mono(audio_wav) if audio_wav is not None else None
-    if pcm is not None and chunks:
-        samples, sr = pcm
-        energies = [_line_rms(samples, sr, s_ms, e_ms) for s_ms, e_ms, _, _ in chunks]
-        nonzero = sorted(e for e in energies if e > 0.0)
-        if nonzero:
-            median_e = nonzero[len(nonzero) // 2]
-            p80_e = nonzero[min(len(nonzero) - 1, int(len(nonzero) * 0.80))]
-            thresh = max(p80_e, median_e * 1.30)
-            high_energy_lines = {i for i, e in enumerate(energies) if e >= thresh}
+    if audio_wav is not None and chunks:
+        win_start_ms = min(s_ms for s_ms, _, _, _ in chunks)
+        win_end_ms = max(e_ms for _, e_ms, _, _ in chunks)
+        pcm_slice = _load_pcm16_mono_slice(audio_wav, win_start_ms, win_end_ms)
+        if pcm_slice is not None:
+            samples, sr, offset_ms = pcm_slice
+            energies = [
+                _line_rms(samples, sr, s_ms - offset_ms, e_ms - offset_ms)
+                for s_ms, e_ms, _, _ in chunks
+            ]
+            nonzero = sorted(e for e in energies if e > 0.0)
+            if nonzero:
+                median_e = nonzero[len(nonzero) // 2]
+                p80_e = nonzero[min(len(nonzero) - 1, int(len(nonzero) * 0.80))]
+                thresh = max(p80_e, median_e * 1.30)
+                high_energy_lines = {i for i, e in enumerate(energies) if e >= thresh}
 
     lines: list[str] = []
     for c_idx, (s_ms, _e_ms, toks, gap_after) in enumerate(chunks):
@@ -4377,8 +4394,14 @@ def compile_story_to_assembly_spans(
     if audio_wav is not None:
         from hawedit.audio_signals import detect_laughter_and_reaction_spans
 
-        for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words):
-            all_protected.append((r_sp.start_ms, r_sp.end_ms))
+        seen_slices: set[tuple[int, int]] = set()
+        for sp in spans_to_tighten:
+            lo = max(0, sp.start_word_idx)
+            hi = min(len(eff_src_words), sp.end_word_idx + 1)
+            if hi > lo and (lo, hi) not in seen_slices:
+                seen_slices.add((lo, hi))
+                for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words[lo:hi]):
+                    all_protected.append((r_sp.start_ms, r_sp.end_ms))
 
     dropped_word_count = 0
     for sp in effective_keep_spans:

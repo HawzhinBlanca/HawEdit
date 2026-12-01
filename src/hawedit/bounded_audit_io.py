@@ -147,7 +147,12 @@ def _posix_capture(
 
 
 def capture_bounded(
-    command: list[str], *, timeout_seconds: int, stdout_limit: int, stderr_limit: int
+    command: list[str],
+    *,
+    timeout_seconds: int,
+    stdout_limit: int,
+    stderr_limit: int,
+    allow_when_uncertain: bool = False,
 ) -> NativeIOResult:
     """Capture exact finite streams; no success after EOF or root deadline expiry."""
     if type(timeout_seconds) is not int or not 0 < timeout_seconds <= 43200:
@@ -161,7 +166,7 @@ def capture_bounded(
         not isinstance(part, str) or not part or "\0" in part for part in command
     ):
         raise AuditCaptureError("audit command must contain nonempty strings without NUL")
-    if _UNCERTAIN:
+    if _UNCERTAIN and not allow_when_uncertain:
         raise AuditCaptureError(
             "audit execution uncertain; reconcile before further owner launches"
         )

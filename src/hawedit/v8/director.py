@@ -197,10 +197,9 @@ DIRECTOR_SYSTEM_PROMPT: Final[str] = (
     "handles all remaining 1-2 word / max-3-short <= 14 characters chunks automatically!).\n"
     "   - Pick semantic `power_word_index` on genuine story punchlines/concepts — NEVER on "
     "random loud filler words.\n\n"
-    "4. TRIM DEAD AIR, FILLERS & TANGENTS (`cuts`):\n"
-    "   - Emit `cuts: []` when the input proxy is already silence-trimmed; otherwise every cut "
-    "`[start_ms, end_ms]` MUST lie strictly OUTSIDE every word's `[start_ms, end_ms]` (never "
-    "slice mid-word).\n\n"
+    "4. TIMELINE CUTS (`cuts`):\n"
+    "   - Always emit `cuts: []` — real-media video/audio assembly handles silence tightening and "
+    "semantic slicing upstream and hard-rejects non-empty `cuts`.\n\n"
     "5. HOOK TITLE & EARNED MOTION-GRAPHIC CALLOUTS (`hook_title_ckb`, `visual_interrupts`):\n"
     "   - Write a punchy 4-6 word Central Kurdish (Sorani, Arabic script — NEVER English) "
     "`hook_title_ckb` using a curiosity-gap or emotional hook (never raw opening filler).\n"
@@ -1243,6 +1242,7 @@ class LocalOmniDirector:
         api_key: str | None = None,
         include_audio: bool = True,
         modality: LocalDirectorModality | None = None,
+        allow_modality_fallback: bool = False,
         keyframe_fps: float = 0.5,
         max_keyframes: int = 24,
         ffmpeg: Path | None = None,
@@ -1262,6 +1262,7 @@ class LocalOmniDirector:
         self.keyframe_fps: float = _validate_positive_finite(keyframe_fps, "keyframe_fps")
         self.max_keyframes: int = _validate_int_bound(max_keyframes, "max_keyframes", minimum=1)
         self.modality: LocalDirectorModality = resolved_modality
+        self.allow_modality_fallback: bool = bool(allow_modality_fallback)
         self.supports_vision: bool = resolved_modality in ("omni", "vision")
         self.supports_audio: bool = resolved_modality == "omni" and bool(include_audio)
         self.include_audio: bool = self.supports_audio
@@ -1385,7 +1386,9 @@ class LocalOmniDirector:
             if status == 200:
                 response = self._decode_json_object(text, url=url)
                 break
+            modality_rejected = False
             if active_modality == "omni" and _is_input_audio_rejection(status, text):
+                modality_rejected = True
                 rejections.append(
                     {
                         "rejected_modality": "omni",
@@ -1393,9 +1396,11 @@ class LocalOmniDirector:
                         "reason": _bounded_text(text),
                     }
                 )
-                active_modality = "vision" if frames else "text"
-                continue
-            if active_modality == "vision" and _is_image_url_rejection(status, text):
+                if self.allow_modality_fallback:
+                    active_modality = "vision" if frames else "text"
+                    continue
+            elif active_modality == "vision" and _is_image_url_rejection(status, text):
+                modality_rejected = True
                 rejections.append(
                     {
                         "rejected_modality": "vision",
@@ -1403,8 +1408,9 @@ class LocalOmniDirector:
                         "reason": _bounded_text(text),
                     }
                 )
-                active_modality = "text"
-                continue
+                if self.allow_modality_fallback:
+                    active_modality = "text"
+                    continue
             self.last_modality_used = None
             self.last_diagnostics = {
                 "configured_modality": self.modality,
@@ -1414,6 +1420,12 @@ class LocalOmniDirector:
                 "modality_rejections": rejections,
                 "error": f"HTTP {status}: {_bounded_text(text)}",
             }
+            if modality_rejected:
+                raise DirectorUnavailable(
+                    f"LocalOmniDirector requested modality {active_modality!r} was rejected "
+                    f"(HTTP {status} from {url}, strict fail-stop; pass --local-modality or "
+                    f"allow_modality_fallback=True to downgrade): {_bounded_text(text)}"
+                )
             raise DirectorUnavailable(
                 f"LocalOmniDirector HTTP {status} from {url}: {_bounded_text(text)}"
             )
@@ -1722,8 +1734,9 @@ class OfflineRestrainedDirector:
       acoustic-Z-score semantic power words, and 0-2 earned callouts ONLY on clips ``>= 28 s``.
     """
 
-    def __init__(self, *, audio_wav: Path | None = None) -> None:
+    def __init__(self, *, audio_wav: Path | None = None, emit_cuts: bool = True) -> None:
         self._default_audio_wav: Path | None = audio_wav
+        self._emit_cuts: bool = bool(emit_cuts)
 
     def direct_clip(
         self,
@@ -1772,38 +1785,40 @@ class OfflineRestrainedDirector:
                 cut_start = words[idx].end_ms + 75
                 cut_end = words[idx + 1].start_ms - 75
                 if cut_end > cut_start and cut_end <= duration_ms:
-                    cuts.append(
-                        CutRegion(
-                            start_ms=cut_start,
-                            end_ms=cut_end,
-                            kind="silence",
-                            reason=f"dead-air pause ({gap_ms} ms) tightened on word boundaries",
+                    if self._emit_cuts:
+                        cuts.append(
+                            CutRegion(
+                                start_ms=cut_start,
+                                end_ms=cut_end,
+                                kind="silence",
+                                reason=f"dead-air pause ({gap_ms} ms) tightened on word boundaries",
+                            )
                         )
-                    )
                     derived_jump_cuts.append((cut_start, gap_ms))
 
-        for idx, word in enumerate(words):
-            if idx < 2 or idx >= len(words) - 2:
-                continue
-            core = word.w.strip(_PUNCT_STRIP)
-            if core not in KURDISH_FILLER_TOKENS:
-                continue
-            prev_gap = word.start_ms - words[idx - 1].end_ms
-            next_gap = words[idx + 1].start_ms - word.end_ms
-            if prev_gap >= 120 and next_gap >= 120 and word.end_ms <= duration_ms:
-                overlaps = any(
-                    not (word.end_ms <= c.start_ms or word.start_ms >= c.end_ms) for c in cuts
-                )
-                if not overlaps:
-                    cuts.append(
-                        CutRegion(
-                            start_ms=word.start_ms,
-                            end_ms=word.end_ms,
-                            kind="filler",
-                            reason=f"isolated conversational filler `{core}`",
-                        )
+        if self._emit_cuts:
+            for idx, word in enumerate(words):
+                if idx < 2 or idx >= len(words) - 2:
+                    continue
+                core = word.w.strip(_PUNCT_STRIP)
+                if core not in KURDISH_FILLER_TOKENS:
+                    continue
+                prev_gap = word.start_ms - words[idx - 1].end_ms
+                next_gap = words[idx + 1].start_ms - word.end_ms
+                if prev_gap >= 120 and next_gap >= 120 and word.end_ms <= duration_ms:
+                    overlaps = any(
+                        not (word.end_ms <= c.start_ms or word.start_ms >= c.end_ms) for c in cuts
                     )
-        cuts.sort(key=lambda c: (c.start_ms, c.end_ms))
+                    if not overlaps:
+                        cuts.append(
+                            CutRegion(
+                                start_ms=word.start_ms,
+                                end_ms=word.end_ms,
+                                kind="filler",
+                                reason=f"isolated conversational filler `{core}`",
+                            )
+                        )
+            cuts.sort(key=lambda c: (c.start_ms, c.end_ms))
 
         # 3. Per-word acoustic energy Z-scores (or lexical salience if no WAV supplied).
         energy_scores = _compute_word_energy_zscores(repaired_words, resolved_wav)
@@ -2350,6 +2365,8 @@ def create_director_brain(
     timeout_s: float | None = None,
     include_audio: bool = True,
     modality: LocalDirectorModality | None = None,
+    allow_modality_fallback: bool = False,
+    emit_cuts: bool = True,
     audio_wav: Path | None = None,
     ffmpeg: Path | None = None,
     transport: Transport | None = None,
@@ -2371,11 +2388,12 @@ def create_director_brain(
             api_key=api_key,
             include_audio=include_audio,
             modality=modality,
+            allow_modality_fallback=allow_modality_fallback,
             ffmpeg=ffmpeg,
             transport=transport,
         )
     if backend == "offline":
-        return OfflineRestrainedDirector(audio_wav=audio_wav)
+        return OfflineRestrainedDirector(audio_wav=audio_wav, emit_cuts=emit_cuts)
     raise ValueError(
         f"Unsupported director backend {backend!r}; expected 'gemini', 'local-omni', or 'offline'."
     )

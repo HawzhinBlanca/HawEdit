@@ -17,6 +17,7 @@ import re
 import subprocess
 import tempfile
 import unicodedata
+import uuid
 from collections.abc import Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
@@ -463,11 +464,13 @@ def pace_viral_captions(
     paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
         prev_end = paced[-1].end_ms if paced else 0
-        start = max(chunk.start_ms, prev_end)
+        start = max(0, chunk.start_ms, prev_end)
         next_start = merged[index + 1].start_ms if index + 1 < len(merged) else duration_ms
         # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
         ceiling = min(next_start, duration_ms)
-        base_end = min(chunk.end_ms, ceiling) if ceiling > start else max(start + 1, chunk.end_ms)
+        if start >= duration_ms or ceiling <= start:
+            continue
+        base_end = min(max(start + 1, chunk.end_ms), ceiling)
         std_end = max(
             base_end,
             min(start + target_ms, chunk.end_ms + 240, ceiling),
@@ -486,8 +489,8 @@ def pace_viral_captions(
             lead_in = min(80, deficit, start - prev_end)
             if lead_in > 0:
                 start -= lead_in
-        if end < start:
-            end = start
+        if end <= start:
+            continue
         clamped_words = tuple(
             replace(
                 w,
@@ -2414,7 +2417,7 @@ def render_tiktok_overlay_video(
     band_infos: dict[int, Any] = {}
     output_mov_or_mkv.parent.mkdir(parents=True, exist_ok=True)
     tmp_output = output_mov_or_mkv.with_name(
-        f"{output_mov_or_mkv.stem}.tmp{output_mov_or_mkv.suffix}"
+        f"{output_mov_or_mkv.stem}.{uuid.uuid4().hex[:8]}.tmp{output_mov_or_mkv.suffix}"
     )
     tmp_output.unlink(missing_ok=True)
     cmd = [

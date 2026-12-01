@@ -438,10 +438,17 @@ def test_studio_preview_real_loopback_seeking(
 def test_studio_preview_busy_and_disconnect_release_snapshot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, measured_fixture: dict[str, Any]
 ) -> None:
+    import hawedit.studio_artifacts as studio_artifacts
+
     job, _, _ = install_preview(tmp_path, monkeypatch, measured_fixture)
-    with open_preview(job.parent, job.name, "clip-one"):
+    # Preparation semaphore rejects concurrent preparation with 503 busy.
+    with studio_artifacts._SNAPSHOTS:
         status, _, body = request(URL)
         assert status == 503 and b"busy" in body
+    # Once preparation finishes and streaming begins, the semaphore is already released.
+    with open_preview(job.parent, job.name, "clip-one"):
+        status, _, _ = request(URL)
+        assert status == 200
     with (
         pytest.raises(BrokenPipeError, match="consumer disconnected"),
         open_preview(job.parent, job.name, "clip-one"),

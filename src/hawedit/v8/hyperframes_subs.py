@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
@@ -317,19 +318,27 @@ def _compute_face_safe_card_y(
     if face_envelope is None:
         return default_y
     face_top, face_bottom = face_envelope
-    cap_y = max(y_center_px, 1420)
-    cap_top = cap_y - 150
-    cap_bottom = cap_y + 135
-    top_safe_y = face_top - card_height_px - 28
-    chest_safe_y = face_bottom + 42
-    lower_safe_y = min(canvas_height - card_height_px - 64, cap_bottom + 24)
+    scale_y = canvas_height / 1920.0
+    cap_y = max(y_center_px, int(round(1420 * scale_y)))
+    cap_top = cap_y - int(round(150 * scale_y))
+    cap_bottom = cap_y + int(round(135 * scale_y))
+    top_safe_y = face_top - card_height_px - int(round(28 * scale_y))
+    chest_safe_y = face_bottom + int(round(42 * scale_y))
+    lower_safe_y = max(
+        0,
+        min(
+            canvas_height - card_height_px - int(round(64 * scale_y)),
+            cap_bottom + int(round(24 * scale_y)),
+        ),
+    )
 
-    top_fits = top_safe_y >= 44
-    chest_fits = chest_safe_y + card_height_px <= cap_top - 20
+    top_min = int(round(44 * scale_y))
+    top_fits = top_safe_y >= top_min
+    chest_fits = chest_safe_y + card_height_px <= cap_top - int(round(20 * scale_y))
 
     if preferred_zone == "top":
         if top_fits:
-            return max(44, min(148, top_safe_y))
+            return max(top_min, min(int(round(148 * scale_y)), top_safe_y))
         if chest_fits:
             return chest_safe_y
         return lower_safe_y
@@ -338,7 +347,7 @@ def _compute_face_safe_card_y(
     if chest_fits:
         return chest_safe_y
     if top_fits:
-        return max(48, min(210, top_safe_y))
+        return max(int(round(48 * scale_y)), min(int(round(210 * scale_y)), top_safe_y))
     return lower_safe_y
 
 
@@ -1559,6 +1568,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       }}
 
       let lastChunkIdx = -1;
+      let lastRenderedMs = 0;
       let wordEls = [];
       let wordRects = [];
       let lastChecklistKey = "";
@@ -1568,7 +1578,12 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         if (isSplit) return Math.round(DATA.height * 0.5);
         // Platform-UI-safe sweet spot (~1340 px on 1920h, well above TikTok/Reels bottom chrome)
         // while dynamically respecting the speaker's chin envelope when faces sit low.
-        let baseY = Math.min(1360, Math.max(1290, DATA.y_center_px - 40));
+        const yScale = DATA.height / 1920.0;
+        const minY = Math.round(1290 * yScale);
+        const maxY = Math.round(1360 * yScale);
+        const chinPad = Math.round(90 * yScale);
+        const chinCap = Math.round(1410 * yScale);
+        let baseY = Math.min(maxY, Math.max(minY, DATA.y_center_px - Math.round(40 * yScale)));
         const fboxes = DATA.face_boxes || [];
         let maxChin = 0;
         for (let i = 0; i < fboxes.length; i++) {{
@@ -1577,8 +1592,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             maxChin = fb[3];
           }}
         }}
-        if (maxChin > 0 && maxChin + 90 > baseY) {{
-          baseY = Math.min(1410, maxChin + 90);
+        if (maxChin > 0 && maxChin + chinPad > baseY) {{
+          baseY = Math.min(chinCap, maxChin + chinPad);
         }}
         return Math.round(baseY);
       }}
@@ -1606,6 +1621,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       }}
 
       function renderAtMs(tMs) {{
+        lastRenderedMs = tMs;
         const isSplit = inSplitScreen(tMs);
         splitScrim.style.opacity = splitScrimAlpha(tMs).toFixed(4);
 
@@ -1931,6 +1947,12 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       window.__timelines["main"] = tl;
       renderAtMs(0);
       tl.seek(0);
+      if (document.fonts && document.fonts.ready) {{
+        document.fonts.ready.then(() => {{
+          lastChunkIdx = -1;
+          renderAtMs(lastRenderedMs);
+        }});
+      }}
     </script>
   </body>
 </html>
@@ -2009,7 +2031,7 @@ def render_hyperframes_overlay_video(
     )
 
     tmp_output = output_mov_or_webm.with_name(
-        f"{output_mov_or_webm.stem}.tmp{output_mov_or_webm.suffix}"
+        f"{output_mov_or_webm.stem}.{uuid.uuid4().hex[:8]}.tmp{output_mov_or_webm.suffix}"
     )
     tmp_output.unlink(missing_ok=True)
     committed = False

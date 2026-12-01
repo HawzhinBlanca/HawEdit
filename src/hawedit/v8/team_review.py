@@ -43,7 +43,8 @@ def _read_bounded_zip_member(archive: zipfile.ZipFile, name: str, max_bytes: int
     info = archive.getinfo(name)
     if info.file_size > max_bytes:
         raise ValueError(f"Review asset {name!r} exceeds size limit ({info.file_size} bytes)")
-    data = archive.read(info)
+    with archive.open(info, "r") as stream:
+        data = stream.read(max_bytes + 1)
     if len(data) > max_bytes:
         raise ValueError(f"Review asset {name!r} exceeds size limit ({len(data)} bytes)")
     return data

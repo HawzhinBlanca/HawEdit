@@ -286,11 +286,11 @@ def assert_private_windows_path(path: Path, *, require_protected: bool) -> None:
             ace_pointer = wintypes.LPVOID()
             if not advapi32.GetAce(dacl, index, ctypes.byref(ace_pointer)):
                 raise _win_error(f"GetAce({path}, {index})")
+            if ace_pointer.value is None:
+                raise WindowsSecurityError(f"private staging path has a null ACE: {path}")
             ace = ctypes.cast(ace_pointer, ctypes.POINTER(_AccessAllowedAce)).contents
             if ace.Header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
                 raise WindowsSecurityError(f"private staging path has a non-allow ACE: {path}")
-            if ace_pointer.value is None:
-                raise WindowsSecurityError(f"private staging path has a null ACE: {path}")
             sid_pointer = wintypes.LPVOID(ace_pointer.value + _AccessAllowedAce.SidStart.offset)
             principal = _sid_string(sid_pointer)
             if principal not in allowed:

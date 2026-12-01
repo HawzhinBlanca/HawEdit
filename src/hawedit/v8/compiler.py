@@ -13,6 +13,7 @@ import struct
 import subprocess
 import tempfile
 import time
+import uuid
 import wave
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
@@ -1386,27 +1387,32 @@ _MAX_SOCIAL_POST_BYTES: Final[int] = 64 * 1024
 _MAX_SOCIAL_VARIANT_TOTAL_BYTES: Final[int] = 512 * 1024 * 1024
 
 
-def _safe_clip_media_id(stem: str) -> str:
+def _safe_clip_media_id(stem: str, *, default: str = "clip") -> str:
     """Sanitize and UTF-8-byte-cap ``source_mp4.stem`` into a valid ``validate_media_id``."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", stem)
     cleaned = re.sub(r"\.{2,}", ".", cleaned)
     cleaned = re.sub(r"^[\s.]+|[\s.]+$", "", cleaned)
     if not cleaned:
-        cleaned = "clip"
+        cleaned = (
+            f"{default}-{hashlib.sha256(stem.encode('utf-8', errors='replace')).hexdigest()[:12]}"
+            if stem
+            else default
+        )
     if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
-        cleaned = f"clip_{cleaned}"
+        cleaned = f"{default}_{cleaned}"
     raw = cleaned.encode("utf-8")
     if len(raw) > 180:
         digest = hashlib.sha256(stem.encode("utf-8", errors="replace")).hexdigest()[:12]
+        reserve = max(5, len(default) + 1)
         prefix = re.sub(
             r"[\s.]+$",
             "",
-            raw[: 180 - 1 - len(digest) - 5].decode("utf-8", errors="ignore"),
+            raw[: 180 - 1 - len(digest) - reserve].decode("utf-8", errors="ignore"),
         )
-        cleaned = f"{prefix}-{digest}" if prefix else f"clip-{digest}"
+        cleaned = f"{prefix}-{digest}" if prefix else f"{default}-{digest}"
         cleaned = re.sub(r"^[\s.]+", "", re.sub(r"\.{2,}", ".", cleaned))
         if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_MEDIA_STEMS:
-            cleaned = f"clip_{cleaned}"
+            cleaned = f"{default}_{cleaned}"
     return validate_media_id(cleaned)
 
 
@@ -3160,11 +3166,20 @@ def compile_v8_clip(
                     model_id=active_cfg.director_model,
                     base_url=active_cfg.omni_url,
                     modality=active_cfg.local_modality,
+                    emit_cuts=not use_real_media,
                     audio_wav=director_audio_wav,
                     ffmpeg=active_cfg.ffmpeg,
                 )
             except (DirectorUnavailable, ValueError) as exc:
                 raise V8CompileError(f"Failed to initialize V8 director: {exc}") from exc
+
+        def _effective_local_modality() -> str | None:
+            resolved = (
+                getattr(active_dir, "last_modality_used", None)
+                or getattr(active_dir, "modality", None)
+                or active_cfg.local_modality
+            )
+            return str(resolved) if resolved is not None else None
 
         active_sub: V8SubtitleRendererProtocol = (
             subtitle_renderer
@@ -3422,7 +3437,7 @@ def compile_v8_clip(
                     include_cards=active_cfg.show_cards,
                     include_visual_cues=active_cfg.enable_broll,
                     audio_wav=proofread_wav,
-                    local_modality=active_cfg.local_modality,
+                    local_modality=_effective_local_modality(),
                 )
             except EditorialPolishError as exc:
                 raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
@@ -3484,7 +3499,7 @@ def compile_v8_clip(
                 verify_with_gemini=(active_cfg.director_backend == "gemini"),
                 verify_with_local_vision=(
                     active_cfg.director_backend == "local-omni"
-                    and active_cfg.local_modality != "text"
+                    and _effective_local_modality() != "text"
                 ),
                 local_vision_url=active_cfg.omni_url,
                 local_vision_model=active_cfg.director_model,
@@ -3771,7 +3786,7 @@ def compile_v8_clip(
             use_real_media
             and director is None
             and active_cfg.director_backend == "local-omni"
-            and active_cfg.local_modality == "text"
+            and _effective_local_modality() == "text"
             and script.word_repairs
         ):
             script = replace(script, word_repairs=())
@@ -3838,7 +3853,7 @@ def compile_v8_clip(
             use_real_media
             and director is None
             and active_cfg.director_backend == "local-omni"
-            and active_cfg.local_modality == "text"
+            and _effective_local_modality() == "text"
             and effective_words
         ):
             normalized_beats = _normalize_and_spread_caption_beats(
@@ -4549,7 +4564,7 @@ def composite_subtitle_overlay_onto_clean_base(
     enc = resolve_encoder(encoder, binary)
     v_args = deliverable_video_args(enc, crf=crf, fps=fps, deliverable=deliverable)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
-    staged = output_mp4.with_suffix(".remux.tmp.mp4")
+    staged = output_mp4.with_suffix(f".remux.{uuid.uuid4().hex[:8]}.tmp.mp4")
     staged.unlink(missing_ok=True)
     cmd = [
         str(binary),
@@ -5072,7 +5087,7 @@ def remux_v8_clip_subtitles(
         default_sub.set_cold_open_end_ms(cold_open_end_ms)
         active_sub = default_sub
 
-    staged_mp4 = out_dir / f"{clip_id}.remux_stage.mp4"
+    staged_mp4 = out_dir / f"{clip_id}.remux_stage.{uuid.uuid4().hex[:8]}.mp4"
     staged_mp4.unlink(missing_ok=True)
     staged_social_zip: Path | None = None
     srt_path = out_dir / f"{clip_id}.v8.srt"
@@ -5265,8 +5280,10 @@ def remux_v8_clip_subtitles(
                                     out.write(chunk)
                             seen_variants.add(arcname)
                             preserved_variants.append((dest, arcname))
-                except (OSError, zipfile.BadZipFile):
-                    preserved_variants = []
+                except (OSError, zipfile.BadZipFile) as exc:
+                    raise V8CompileError(
+                        f"Failed to read existing social handoff zip {social_zip}: {exc}"
+                    ) from exc
             staged_social_zip = write_social_handoff(
                 staged_mp4, staged_srt, staged_cover, post_text, variants=preserved_variants
             )

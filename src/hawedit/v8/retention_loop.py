@@ -13,13 +13,14 @@ import csv
 import hashlib
 import json
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import exclusive_file_lock, write_text_atomic
 
 __all__ = [
     "CALIBRATION_MAX_MULT",
@@ -279,9 +280,20 @@ def append_outcome_records(ledger_path: Path, records: Sequence[RetentionOutcome
     if not records:
         return 0
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    with ledger_path.open("a", encoding="utf-8") as fh:
-        for rec in records:
-            fh.write(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n")
+    lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
+    payload = "".join(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n" for rec in records)
+    with (
+        exclusive_file_lock(
+            lock_path,
+            label="retention outcome ledger lock",
+            error_cls=RetentionLoopError,
+            create_parent=True,
+        ),
+        ledger_path.open("a", encoding="utf-8") as fh,
+    ):
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
     return len(records)
 
 

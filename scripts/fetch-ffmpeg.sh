@@ -31,6 +31,9 @@ case "$dest" in
   /* | [A-Za-z]:/*) ;;
   *) refuse "HAWEDIT_FFMPEG_DIR must be an absolute path when it is set." ;;
 esac
+while [[ "$dest" != "/" && "$dest" != [A-Za-z]:/ && "$dest" == */ ]]; do
+  dest="${dest%/}"
+done
 
 prepare_install_root() {
   if [[ -L "$dest" ]]; then
@@ -49,11 +52,20 @@ prepare_install_root() {
 
   # Resolve after creation. This catches a linked final component even on systems whose `test -L`
   # does not expose directory reparse points.
-  local resolved expected owner mode
+  local resolved expected parent_resolved leaf owner mode
   resolved="$(cd -P "$dest" && pwd -P)"
-  expected="${here}/.ffmpeg"
-  if [[ "$resolved" != "$expected" ]]; then
-    refuse "${dest} resolves outside its checkout (${resolved})."
+  if [[ -z "${HAWEDIT_FFMPEG_DIR:-}" ]]; then
+    expected="${here}/.ffmpeg"
+    if [[ "$resolved" != "$expected" ]]; then
+      refuse "${dest} resolves outside its checkout (${resolved})."
+    fi
+  else
+    parent_resolved="$(cd -P "$(dirname -- "$dest")" && pwd -P)"
+    leaf="$(basename -- "$dest")"
+    expected="${parent_resolved%/}/${leaf}"
+    if [[ "$resolved" != "$expected" ]]; then
+      refuse "${dest} resolves outside its configured root (${resolved})."
+    fi
   fi
 
   # Downloads occur only on Linux. Refuse a root another account can replace or mutate while curl,
@@ -67,6 +79,26 @@ prepare_install_root() {
     if (( (8#$mode & 0022) != 0 )); then
       refuse "${dest} mode ${mode} permits another account to mutate the install root."
     fi
+  fi
+}
+
+verify_archive_sha256() {
+  local file="$1" expected="$2" actual
+  [[ -f "$file" ]] || return 1
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$file" | cut -d' ' -f1)"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "$file" | cut -d' ' -f1)"
+  else
+    echo "✗ no sha256sum or shasum on this machine, so the download cannot be verified." >&2
+    return 1
+  fi
+  if [[ "$actual" != "$expected" ]]; then
+    echo "✗ ${file} does not match the recorded digest." >&2
+    echo "    expected  ${expected}" >&2
+    echo "    actual    ${actual}" >&2
+    return 1
   fi
 }
 
@@ -222,8 +254,14 @@ echo "==> downloading ffmpeg (~140 MB) from ${url}"
 # A retried partial transfer is still refused by the exact digest before unzip. D-123.
 curl --fail --silent --show-error --location --retry 3 --retry-delay 2 --retry-all-errors \
   --proto '=https' --tlsv1.2 -o "$archive" "$url"
-bash "$(dirname "$0")/verify-sha256.sh" "$archive" "$linux_zip_sha256" || \
-  refuse "ffmpeg archive SHA-256 did not match; nothing was unpacked or published."
+verify_helper="$(dirname "$0")/verify-sha256.sh"
+if [[ -f "$verify_helper" && ! -L "$verify_helper" ]]; then
+  bash "$verify_helper" "$archive" "$linux_zip_sha256" || \
+    refuse "ffmpeg archive SHA-256 did not match; nothing was unpacked or published."
+else
+  verify_archive_sha256 "$archive" "$linux_zip_sha256" || \
+    refuse "ffmpeg archive SHA-256 did not match; nothing was unpacked or published."
+fi
 
 mkdir -m 700 -- "$extract" "$payload"
 unzip -q "$archive" -d "$extract"

@@ -208,10 +208,14 @@ def measure_hand_motion_saliency(
         n_samples = max(2, min(max_samples, (end_ms - start_ms) // 250 + 1))
         step_ms = max(100, (end_ms - start_ms) // n_samples)
         prev_roi: np.ndarray[tuple[int, ...], np.dtype[np.float32]] | None = None
+        last_frame_idx: int | None = None
         diffs: list[float] = []
         for idx in range(n_samples):
             t_ms = min(end_ms - 1, start_ms + idx * step_ms)
             frame_idx = max(0, int(round(t_ms * fps / 1000.0)))
+            if frame_idx == last_frame_idx:
+                continue
+            last_frame_idx = frame_idx
             cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_idx))
             ok, frame = cap.read()
             if not ok or frame is None:

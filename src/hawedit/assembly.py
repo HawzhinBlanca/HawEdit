@@ -13,9 +13,11 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
+import uuid
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, Final
 
@@ -68,6 +70,7 @@ __all__ = [
 
 _MIN_E3_PAD_MS: Final = 30
 _MAX_E3_PAD_MS: Final = 120
+_PER_SPAN_SEEK_GAP_MS: Final = 120_000
 _COLD_OPEN_MIN_CLIP_MS: Final = 25_000
 _COLD_OPEN_LATE_FRACTION: Final = 0.40
 _COLD_OPEN_MIN_BODY_OFFSET_MS: Final = 5_000
@@ -331,11 +334,50 @@ def assembly_seek_args(spans: Sequence[AssemblySpan]) -> tuple[list[str], int]:
     return (["-ss", f"{seek_in / 1000.0:.3f}", "-t", f"{dur_ms / 1000.0:.3f}"], seek_in)
 
 
+def _needs_per_span_inputs(spans: Sequence[AssemblySpan]) -> bool:
+    """Return True when multi-span assembly has out-of-order/overlapping spans or >120s gaps."""
+    if len(spans) <= 1:
+        return False
+    for prev, curr in pairwise(spans):
+        if curr.source_in_ms < prev.source_out_ms:
+            return True
+        if curr.source_in_ms - prev.source_out_ms > _PER_SPAN_SEEK_GAP_MS:
+            return True
+    return False
+
+
+def _per_span_input_args(
+    spans: Sequence[AssemblySpan],
+    source_video_path: Path,
+) -> tuple[list[str], tuple[int, ...]]:
+    """Build per-span fast input-seek args (``-ss ... -t ... -i source``) and their offsets."""
+    if not spans:
+        raise ValueError("Cannot compute per-span seek args for empty spans")
+    args: list[str] = []
+    offsets: list[int] = []
+    for sp in spans:
+        seek_in = sp.source_in_ms - 1_000 if sp.source_in_ms >= 2_000 else 0
+        dur_ms = (sp.source_out_ms + 1_000) - seek_in
+        args.extend(
+            [
+                "-ss",
+                f"{seek_in / 1000.0:.3f}",
+                "-t",
+                f"{dur_ms / 1000.0:.3f}",
+                "-i",
+                str(source_video_path),
+            ]
+        )
+        offsets.append(seek_in)
+    return args, tuple(offsets)
+
+
 def assembled_splice_filter(
     spans: Sequence[AssemblySpan],
     *,
     crossfade_ms: int = 0,
     input_offset_ms: int = 0,
+    input_offsets_ms: Sequence[int] | None = None,
 ) -> str:
     """Generate the FFmpeg filtergraph splicing participating spans in order (Task T4.9, D-394).
 
@@ -348,7 +390,15 @@ def assembled_splice_filter(
         raise ValueError("Cannot create splice filter for empty spans")
     if crossfade_ms < 0:
         raise ValueError(f"crossfade_ms must be non-negative, got {crossfade_ms}")
-    if input_offset_ms < 0 or input_offset_ms > min(sp.source_in_ms for sp in spans):
+    if input_offsets_ms is not None:
+        if len(input_offsets_ms) != len(spans):
+            raise ValueError(
+                f"input_offsets_ms length ({len(input_offsets_ms)}) must match spans ({len(spans)})"
+            )
+        for offset, sp in zip(input_offsets_ms, spans, strict=True):
+            if offset < 0 or offset > sp.source_in_ms:
+                raise ValueError(f"input_offsets_ms entry out of range: {offset}")
+    elif input_offset_ms < 0 or input_offset_ms > min(sp.source_in_ms for sp in spans):
         raise ValueError(f"input_offset_ms out of range: {input_offset_ms}")
 
     v_trims: list[str] = []
@@ -357,8 +407,10 @@ def assembled_splice_filter(
 
     n = len(spans)
     for i, span in enumerate(spans):
-        in_s = (span.source_in_ms - input_offset_ms) / 1000.0
-        out_s = (span.source_out_ms - input_offset_ms) / 1000.0
+        src_idx = i if input_offsets_ms is not None else 0
+        offset_ms = input_offsets_ms[i] if input_offsets_ms is not None else input_offset_ms
+        in_s = (span.source_in_ms - offset_ms) / 1000.0
+        out_s = (span.source_out_ms - offset_ms) / 1000.0
         span_dur_ms = span.source_out_ms - span.source_in_ms
         if crossfade_ms > 0:
             eff_fade_ms = min(crossfade_ms, max(4, span_dur_ms // 4))
@@ -378,8 +430,10 @@ def assembled_splice_filter(
                 )
             )
         a_chain = ",".join(["asetpts=PTS-STARTPTS", *fades])
-        v_trims.append(f"[0:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{i}]")
-        a_trims.append(f"[0:a]atrim=start={in_s:.3f}:end={out_s:.3f},{a_chain}[a{i}]")
+        v_trims.append(
+            f"[{src_idx}:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{i}]"
+        )
+        a_trims.append(f"[{src_idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},{a_chain}[a{i}]")
         concat_inputs.append(f"[v{i}][a{i}]")
 
     concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[v_concat][a_concat]"
@@ -434,7 +488,7 @@ def render_assembled_reel(
 
     work_dir.mkdir(parents=True, exist_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    ass_path = work_dir / "assembled.ass"
+    ass_path = work_dir / f"{output_path.stem}.{uuid.uuid4().hex[:8]}.ass"
     ass_content = build_ass(
         reel.assembled_sentences,
         font_size=VIRAL_FONT_SIZE,
@@ -450,8 +504,13 @@ def render_assembled_reel(
     )
     ass_path.write_text(ass_content, encoding="utf-8")
 
-    seek_args, input_offset_ms = assembly_seek_args(reel.spans)
-    splice_part = assembled_splice_filter(reel.spans, input_offset_ms=input_offset_ms)
+    if _needs_per_span_inputs(reel.spans):
+        input_args, per_span_offsets = _per_span_input_args(reel.spans, source_video_path)
+        splice_part = assembled_splice_filter(reel.spans, input_offsets_ms=per_span_offsets)
+    else:
+        seek_args, input_offset_ms = assembly_seek_args(reel.spans)
+        input_args = [*seek_args, "-i", str(source_video_path)]
+        splice_part = assembled_splice_filter(reel.spans, input_offset_ms=input_offset_ms)
     sub_filter = subtitle_filter(ass_path, resolved_fonts)
 
     video_filter = crop_filter(
@@ -496,9 +555,7 @@ def render_assembled_reel(
             "-hide_banner",
             "-loglevel",
             "error",
-            *seek_args,
-            "-i",
-            str(source_video_path),
+            *input_args,
             *filter_args,
             "-map",
             "[v_out]",
