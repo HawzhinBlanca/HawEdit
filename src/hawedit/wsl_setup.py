@@ -497,7 +497,7 @@ def wsl_native_path(path: Path) -> str | None:
     through `\\wsl.localhost\Ubuntu` is already talking about that distribution's filesystem,
     and the worker runs inside it.
     """
-    text = path.as_posix()
+    text = path.as_posix().replace("\\", "/")
     for prefix in _WSL_UNC_PREFIXES:
         if text.lower().startswith(prefix):
             remainder = text[len(prefix) :]

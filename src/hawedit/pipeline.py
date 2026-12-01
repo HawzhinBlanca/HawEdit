@@ -1852,6 +1852,10 @@ def _resolve_camera(
     ffmpeg: Path | None,
     non_face_layout: str = "fail",
 ) -> _CameraResolution | StageSkipped:
+    if non_face_layout not in ("fail", "blurred_fill"):
+        raise ValueError(
+            f"invalid non_face_layout {non_face_layout!r}; expected 'fail' or 'blurred_fill'"
+        )
     turns = tuple(
         turn
         for turn in ingested.diarization or ()

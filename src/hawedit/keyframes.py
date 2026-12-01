@@ -103,6 +103,8 @@ def extract_judge_frames(
                 check=False,
                 timeout=max(30.0, 10.0 + 2.0 * duration_s),
             )
+        except subprocess.TimeoutExpired as exc:
+            raise KeyframeError(f"ffmpeg timed out extracting Stage 4 keyframes: {exc}") from exc
         except OSError as exc:
             raise KeyframeError(f"cannot launch ffmpeg for Stage 4 keyframes: {exc}") from exc
         try:

@@ -92,30 +92,29 @@ class TeaserOverlapReport:
     per_gold_overlap_ms: tuple[tuple[str, int], ...]
 
 
-def _read_pcm_mono_float32(audio_path: Path) -> tuple[Any, int]:
-    """Read a mono or multi-channel PCM WAV into a normalized 1-D float32 numpy array."""
+def _decode_pcm_mono_float32(
+    raw_bytes: bytes,
+    *,
+    n_channels: int,
+    sampwidth: int,
+) -> Any:
+    """Decode interleaved PCM bytes into a normalized 1-D mono float32 numpy array."""
     import numpy as np
 
-    with wave.open(str(audio_path), "rb") as wf:
-        sample_rate = wf.getframerate()
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        n_frames = wf.getnframes()
-        if sample_rate <= 0:
-            raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
-        if n_channels < 1:
-            raise ValueError(f"Invalid WAV channel count: {n_channels}")
-        raw_bytes = wf.readframes(n_frames)
-
-    if n_frames == 0:
-        return np.empty(0, dtype=np.float32), sample_rate
+    if sampwidth not in (1, 2, 3, 4):
+        raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+    frame_bytes = sampwidth * n_channels
+    usable_len = (len(raw_bytes) // frame_bytes) * frame_bytes
+    if usable_len == 0:
+        return np.empty(0, dtype=np.float32)
+    buf = memoryview(raw_bytes)[:usable_len]
 
     if sampwidth == 2:
-        samples = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        samples = np.frombuffer(buf, dtype="<i2").astype(np.float32) / 32768.0
     elif sampwidth == 1:
-        samples = (np.frombuffer(raw_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        samples = (np.frombuffer(buf, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
     elif sampwidth == 3:
-        raw_u8 = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 3)
+        raw_u8 = np.frombuffer(buf, dtype=np.uint8).reshape(-1, 3)
         packed = (
             raw_u8[:, 0].astype(np.int32)
             | (raw_u8[:, 1].astype(np.int32) << 8)
@@ -124,15 +123,39 @@ def _read_pcm_mono_float32(audio_path: Path) -> tuple[Any, int]:
         # Sign-extend 24-bit signed PCM into 32-bit signed integers.
         signed = (packed << 8) >> 8
         samples = signed.astype(np.float32) / 8388608.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw_bytes, dtype="<i4").astype(np.float32) / 2147483648.0
     else:
-        raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+        samples = np.frombuffer(buf, dtype="<i4").astype(np.float32) / 2147483648.0
 
     if n_channels > 1:
         samples = samples.reshape(-1, n_channels).mean(axis=1, dtype=np.float32)
+    return samples
 
-    return samples, sample_rate
+
+def _read_pcm_mono_float32(audio_path: Path) -> tuple[Any, int]:
+    """Read a mono or multi-channel PCM WAV into a normalized 1-D float32 numpy array."""
+    import numpy as np
+
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            n_frames = wf.getnframes()
+            if sample_rate <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            if n_frames == 0:
+                return np.empty(0, dtype=np.float32), sample_rate
+            raw_bytes = wf.readframes(n_frames)
+    except wave.Error as exc:
+        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
+
+    return _decode_pcm_mono_float32(raw_bytes, n_channels=n_channels, sampwidth=sampwidth), (
+        sample_rate
+    )
 
 
 def _count_local_peaks_above(values: Sequence[float], threshold: float) -> int:
@@ -181,43 +204,102 @@ def analyze_sentence_audio(
     """
     import numpy as np
 
-    samples, sample_rate = _read_pcm_mono_float32(audio_path)
-    if not sentences:
-        return ()
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            if sample_rate <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            if not sentences:
+                return ()
 
-    total_samples = int(samples.size)
+            win_samples = max(1, int(round(sample_rate * (BURST_FRAME_MS / 1000.0))))
+            raw_bounds: list[tuple[int, int]] = []
+            for sent in sentences:
+                raw_s = max(0, int(round(sent.start_ms * sample_rate / 1000.0)))
+                raw_e = max(raw_s, int(round(sent.end_ms * sample_rate / 1000.0)))
+                raw_bounds.append((raw_s, raw_e))
+
+            order = sorted(range(len(sentences)), key=lambda i: raw_bounds[i][0])
+            next_pos = 0
+            active: list[int] = []
+            sent_sq_sum = [0.0] * len(sentences)
+            sent_count = [0] * len(sentences)
+            frame_rms_list: list[float] = []
+            total_samples = 0
+            total_sq_sum = 0.0
+
+            # Stream 100 ms chunks so 2h+ podcast WAVs stay bounded in RAM.
+            while True:
+                raw_bytes = wf.readframes(win_samples)
+                if not raw_bytes:
+                    break
+                chunk = _decode_pcm_mono_float32(
+                    raw_bytes, n_channels=n_channels, sampwidth=sampwidth
+                )
+                n = int(chunk.size)
+                if n == 0:
+                    break
+                chunk_start = total_samples
+                chunk_end = total_samples + n
+                sq = chunk * chunk
+                chunk_sq_sum = float(np.sum(sq, dtype=np.float64))
+                total_sq_sum += chunk_sq_sum
+                if n == win_samples:
+                    frame_rms_list.append(math.sqrt(chunk_sq_sum / n))
+
+                while next_pos < len(order) and raw_bounds[order[next_pos]][0] < chunk_end:
+                    s_i = order[next_pos]
+                    next_pos += 1
+                    rs, re_ = raw_bounds[s_i]
+                    if re_ > rs and re_ > chunk_start:
+                        active.append(s_i)
+                if active:
+                    still_active: list[int] = []
+                    for s_i in active:
+                        rs, re_ = raw_bounds[s_i]
+                        lo = max(chunk_start, rs) - chunk_start
+                        hi = min(chunk_end, re_) - chunk_start
+                        if hi > lo:
+                            sent_sq_sum[s_i] += float(np.sum(sq[lo:hi], dtype=np.float64))
+                            sent_count[s_i] += hi - lo
+                        if re_ > chunk_end:
+                            still_active.append(s_i)
+                    active = still_active
+                total_samples = chunk_end
+    except wave.Error as exc:
+        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
+
     if total_samples == 0:
         raise ValueError(f"Audio WAV contains zero frames: {audio_path}")
 
-    # Compute 100 ms frame RMS envelope once for the whole episode.
-    win_samples = max(1, int(round(sample_rate * (BURST_FRAME_MS / 1000.0))))
-    n_full_frames = total_samples // win_samples
-    if n_full_frames > 0:
-        trimmed = samples[: n_full_frames * win_samples].reshape(n_full_frames, win_samples)
-        frame_rms_arr = np.sqrt(np.mean(trimmed * trimmed, axis=1, dtype=np.float64))
+    if frame_rms_list:
+        frame_rms_arr = np.asarray(frame_rms_list, dtype=np.float64)
         ep_frame_mean = float(np.mean(frame_rms_arr))
         ep_frame_std = float(np.std(frame_rms_arr))
         burst_threshold = ep_frame_mean + BURST_STD_FACTOR * ep_frame_std
-        frame_rms_list: list[float] = frame_rms_arr.tolist()
     else:
-        single_rms = float(np.sqrt(np.mean(samples * samples, dtype=np.float64)))
+        single_rms = math.sqrt(total_sq_sum / total_samples)
         frame_rms_list = [single_rms]
         burst_threshold = single_rms
 
-    # First pass: raw per-sentence linear RMS & dBFS.
     sent_rms: list[float] = []
     sent_rms_db: list[float] = []
     sent_sample_bounds: list[tuple[int, int]] = []
-    for sent in sentences:
-        s_idx = max(0, min(total_samples, int(round(sent.start_ms * sample_rate / 1000.0))))
-        e_idx = max(s_idx, min(total_samples, int(round(sent.end_ms * sample_rate / 1000.0))))
+    for idx, (raw_s, raw_e) in enumerate(raw_bounds):
+        s_idx = min(total_samples, raw_s)
+        e_idx = min(total_samples, raw_e)
         sent_sample_bounds.append((s_idx, e_idx))
-        if e_idx <= s_idx:
+        if sent_count[idx] <= 0:
             rms = 0.0
             rms_db = _RMS_DB_FLOOR
         else:
-            seg = samples[s_idx:e_idx]
-            rms = float(np.sqrt(np.mean(seg * seg, dtype=np.float64)))
+            rms = math.sqrt(sent_sq_sum[idx] / sent_count[idx])
             rms_db = 20.0 * math.log10(max(rms, _EPS))
         sent_rms.append(rms)
         sent_rms_db.append(rms_db)
@@ -284,43 +366,30 @@ def _read_pcm_mono_slice_float32(
     """Read only ``[start_ms, end_ms]`` of a PCM WAV into a normalized mono float32 array."""
     import numpy as np
 
-    with wave.open(str(audio_path), "rb") as wf:
-        sample_rate = wf.getframerate()
-        n_channels = wf.getnchannels()
-        sampwidth = wf.getsampwidth()
-        total_frames = wf.getnframes()
-        if sample_rate <= 0:
-            raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
-        if n_channels < 1:
-            raise ValueError(f"Invalid WAV channel count: {n_channels}")
-        start_frame = max(0, min(total_frames, int(round(start_ms * sample_rate / 1000.0))))
-        end_frame = max(start_frame, min(total_frames, int(round(end_ms * sample_rate / 1000.0))))
-        if end_frame <= start_frame:
-            return np.empty(0, dtype=np.float32), sample_rate, start_frame
-        wf.setpos(start_frame)
-        raw_bytes = wf.readframes(end_frame - start_frame)
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sample_rate = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sample_rate <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sample_rate}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            start_frame = max(0, min(total_frames, int(round(start_ms * sample_rate / 1000.0))))
+            end_frame = max(
+                start_frame, min(total_frames, int(round(end_ms * sample_rate / 1000.0)))
+            )
+            if end_frame <= start_frame:
+                return np.empty(0, dtype=np.float32), sample_rate, start_frame
+            wf.setpos(start_frame)
+            raw_bytes = wf.readframes(end_frame - start_frame)
+    except wave.Error as exc:
+        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
 
-    if sampwidth == 2:
-        samples = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
-    elif sampwidth == 1:
-        samples = (np.frombuffer(raw_bytes, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-    elif sampwidth == 3:
-        raw_u8 = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 3)
-        packed = (
-            raw_u8[:, 0].astype(np.int32)
-            | (raw_u8[:, 1].astype(np.int32) << 8)
-            | (raw_u8[:, 2].astype(np.int32) << 16)
-        )
-        signed = (packed << 8) >> 8
-        samples = signed.astype(np.float32) / 8388608.0
-    elif sampwidth == 4:
-        samples = np.frombuffer(raw_bytes, dtype="<i4").astype(np.float32) / 2147483648.0
-    else:
-        raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
-
-    if n_channels > 1:
-        samples = samples.reshape(-1, n_channels).mean(axis=1, dtype=np.float32)
-
+    samples = _decode_pcm_mono_float32(raw_bytes, n_channels=n_channels, sampwidth=sampwidth)
     return samples, sample_rate, start_frame
 
 
@@ -543,16 +612,15 @@ def detect_laughter_and_reaction_spans(
     3–13 Hz chuckle/laugh syllable bursts above ``-34 dBFS`` with energy modulation ratio
     ``>= 1.55`` (rejecting flat room hum/noise).
     """
-    if not words or not audio_path.is_file():
+    if not words:
         return ()
-    try:
-        samples, sr = _read_pcm_mono_float32(audio_path)
-    except (OSError, ValueError, wave.Error):
+    min_start_ms = max(0, min(min(w.start_ms, w.end_ms) for w in words))
+    max_end_ms = max(max(w.start_ms, w.end_ms) for w in words) + max(0, max_protected_ms)
+    samples, sr, start_frame = _read_pcm_mono_slice_float32(audio_path, min_start_ms, max_end_ms)
+    slice_samples = int(samples.shape[0])
+    if slice_samples == 0 or sr <= 0:
         return ()
-    total_samples = int(samples.shape[0])
-    if total_samples == 0 or sr <= 0:
-        return ()
-    audio_dur_ms = int(round(total_samples * 1000.0 / sr))
+    audio_dur_ms = int(round((start_frame + slice_samples) * 1000.0 / sr))
 
     # Candidate windows: inter-word pauses >= min_gap_ms plus trailing post-punchline reaction beat.
     candidates: list[tuple[int, int]] = []
@@ -570,8 +638,8 @@ def detect_laughter_and_reaction_spans(
     detected: list[ReactionAudioSpan] = []
 
     for gs, ge in candidates:
-        s0 = max(0, min(total_samples, int(round(gs * sr / 1000.0))))
-        s1 = max(s0, min(total_samples, int(round(ge * sr / 1000.0))))
+        s0 = max(0, min(slice_samples, int(round(gs * sr / 1000.0)) - start_frame))
+        s1 = max(s0, min(slice_samples, int(round(ge * sr / 1000.0)) - start_frame))
         seg = samples[s0:s1]
         n_frames = int(seg.shape[0]) // frame_n
         if n_frames < 8:

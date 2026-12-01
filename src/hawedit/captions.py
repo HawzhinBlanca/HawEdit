@@ -28,6 +28,7 @@ a viewer must see what was said, spelled as the speaker's transcript spells it.
 from __future__ import annotations
 
 import math
+import os
 import re
 import stat
 import threading
@@ -136,7 +137,20 @@ DEFAULT_CAPTION_FONT: Final = "Vazirmatn"
 DEFAULT_MAX_CHARS_PER_LINE: Final = 32
 DEFAULT_MAX_LINE_WIDTH_PX: Final = 850
 
-_ASS_OVERRIDE = re.compile(r"[{}]")
+_ASS_OVERRIDE = re.compile(r"[{}\0]")
+_ASS_LINEBREAK = re.compile(r"[\r\n\v\f\x85\u2028\u2029]+")
+_ASS_ESCAPE_SEQ = re.compile(r"\\[Nnh]")
+_FORBIDDEN_FONT_NAME_CHARS: Final = "\r\n,\0{}"
+
+
+def _is_valid_font_name(font_name: object) -> bool:
+    return (
+        isinstance(font_name, str)
+        and bool(font_name.strip())
+        and len(font_name) <= 256
+        and not any(char in font_name for char in _FORBIDDEN_FONT_NAME_CHARS)
+    )
+
 
 # The fixed Kurdish line §4.3.6's golden render uses. Chosen to exercise the joining
 # behaviour that `shaping=simple` gets wrong — `لە` and the initial form of `هەولێر` — plus
@@ -883,29 +897,39 @@ def assert_ass_fonts_cover_kurdish(
 
 
 def _escape_filter_path(path: Path) -> str:
-    """Escape a path for an ffmpeg filtergraph argument.
+    """Escape a path for an ffmpeg filtergraph argument (`ass=` / `fontsdir=`).
 
     An unescaped `:` silently truncates the argument and the filter then renders with
     default options — including `shaping=auto`, which is the exact failure §4.3 is about.
+    Unescaped `=` breaks option key/value parsing (`Option '...' not found`) and `;`, `,`,
+    `[`, `]`, `'` split or corrupt the filtergraph.
 
-    **Two backslashes, not one.** ffmpeg unescapes a filter option twice: once when it splits
-    the filtergraph description into filters and their arguments, and again when the filter
-    parses its own options. A single backslash survives the first pass and is consumed by the
-    second, so the `:` it was protecting reappears as a separator. The old single-escape form
-    was therefore wrong on every platform; it only ever *showed* on one, because a POSIX path
-    rarely contains any of these characters and the substitutions simply never fired.
+    FFmpeg unescapes filter options in two passes:
+    1. Filtergraph parsing (`avfilter_graph_parse2`): consumes `\\` and treats `'`, `,`, `;`,
+       `[`, `]` as structural tokens.
+    2. Filter option parsing (`av_opt_set_from_string`): consumes `\\` and treats `:`, `=`, `'`
+       as separators/quotes.
 
-    Windows separators become `/`, which ffmpeg accepts everywhere. A Windows path carries
-    two metacharacters at once — the drive `:` and `\\` as the separator — and escaping
-    backslashes through two passes is a second problem that not having them removes.
-
-    Measured on hawapc01 against the real binary, all three forms on the same font directory:
-    `C\\:\\\\Users\\\\…` and `C\\:/Users/…` both die with "No option name near"; `C\\\\:/Users/…`
-    renders. `tests/test_captions.py` pins the survivor.
+    On Windows (and Windows drive paths like `C:\\...` tested verbatim on POSIX CI), `\\` is
+    normalized to `/`, which ffmpeg accepts everywhere; on POSIX, literal backslashes are
+    preserved and escaped through both passes (`\\\\`). Control characters (`\\r`, `\\n`, `\\0`)
+    are refused outright.
     """
-    escaped = str(path).replace("\\", "/")
-    for character in (":", "'", "[", "]", ","):
-        escaped = escaped.replace(character, f"\\\\{character}")
+    raw = str(path)
+    if any(ch in raw for ch in ("\r", "\n", "\0")):
+        raise ValueError(f"filter path must not contain control characters: {raw!r}")
+    if os.name == "nt" or (
+        len(raw) >= 3 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":" and raw[2] == "\\"
+    ):
+        raw = raw.replace("\\", "/")
+    # Pass 2 (av_opt_set_from_string): escape \, :, =, '
+    escaped = raw.replace("\\", "\\\\")
+    for character in (":", "=", "'"):
+        escaped = escaped.replace(character, f"\\{character}")
+    # Pass 1 (avfilter_graph_parse2): escape \, ', ,, ;, [, ]
+    escaped = escaped.replace("\\", "\\\\")
+    for character in ("'", ",", ";", "[", "]"):
+        escaped = escaped.replace(character, f"\\{character}")
     return escaped
 
 
@@ -1339,10 +1363,7 @@ def measure_rendered_caption_width(
     if (
         not isinstance(text, str)
         or len(text.encode("utf-8")) > 8192
-        or not isinstance(font_name, str)
-        or not font_name.strip()
-        or len(font_name) > 256
-        or any(char in font_name for char in "\r\n,")
+        or not _is_valid_font_name(font_name)
         or type(font_size) is not int
         or not 1 <= font_size <= 512
         or type(canvas_width) is not int
@@ -2114,8 +2135,10 @@ def _ass_time(milliseconds: int) -> str:
 
 
 def _escape_ass_text(text: str) -> str:
-    """Neutralise ASS override braces so transcript text is never read as markup."""
-    return _ASS_OVERRIDE.sub("", text)
+    """Neutralise ASS override braces, raw line breaks, and \\N/\\n/\\h escapes."""
+    cleaned = _ASS_OVERRIDE.sub("", text)
+    cleaned = _ASS_LINEBREAK.sub(" ", cleaned)
+    return _ASS_ESCAPE_SEQ.sub(" ", cleaned)
 
 
 class EmphasisCategory(Enum):
@@ -2411,6 +2434,8 @@ def build_ass(
         ValueError: no sentences, or a sentence that never closed (invariant #2 — a
             fragment is rejected, never rendered).
     """
+    if not _is_valid_font_name(font_name):
+        raise ValueError(f"invalid ASS font_name: {font_name!r}")
     if not sentences:
         raise ValueError("no sentences to caption")
     # The same sequence `pipeline.py` hands to `build_srt`, so the same refusal applies: an

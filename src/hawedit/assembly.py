@@ -10,7 +10,9 @@ strict §2 thresholds on hook strength and misleading-edit risk (AC-8).
 
 from __future__ import annotations
 
+import os
 import subprocess
+import tempfile
 from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -25,6 +27,7 @@ from hawedit.captions import (
     VIRAL_FONT_SIZE,
     VIRAL_THEME,
     CaptionStyle,
+    assert_rtl_stack,
     build_ass,
     find_ffmpeg,
     subtitle_filter,
@@ -38,7 +41,13 @@ from hawedit.condenser import interval_overlap_ms, score_interior_sentence
 from hawedit.judge import EditorialJudge, InputMode, JudgeRequest, JudgeVerdict
 from hawedit.keyframes import extract_judge_frames
 from hawedit.normalize import normalize_sorani
-from hawedit.render import crop_filter
+from hawedit.render import (
+    RenderError,
+    _assert_fonts_dir_provenance,
+    _publish_render,
+    crop_filter,
+    linked_libraries,
+)
 from hawedit.sentences import Sentence, _is_dangling_fragment, assert_deliverable_order
 from hawedit.silence import KURDISH_FILLER_TOKENS, audio_cut_fade_filters
 from hawedit.transcripts import Word
@@ -394,18 +403,32 @@ def render_assembled_reel(
     """Render a real 9:16 vertical reel concatenating assembled spans with burned ASS subtitles."""
     if not source_video_path.is_file():
         raise FileNotFoundError(f"Source video not found: {source_video_path}")
-    if output_path.exists():
+    if os.path.lexists(output_path):
         raise FileExistsError(f"Output file already exists: {output_path}")
 
     binary = ffmpeg or find_ffmpeg()
     if binary is None:
-        raise RuntimeError("ffmpeg binary not found")
+        raise RenderError("ffmpeg binary not found")
+
+    try:
+        buildconf_proc = subprocess.run(
+            [str(binary), "-hide_banner", "-buildconf"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RenderError(f"failed to probe ffmpeg {binary}: {exc}") from exc
+    assert_rtl_stack(buildconf_proc.stdout, linked_libraries(binary))
 
     resolved_fonts = fonts_dir or (Path(__file__).resolve().parents[2] / "assets" / "fonts")
-    if not resolved_fonts.is_dir():
+    if not os.path.lexists(resolved_fonts):
         raise FileNotFoundError(f"Fonts directory not found: {resolved_fonts}")
+    _assert_fonts_dir_provenance(resolved_fonts)
 
     work_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     ass_path = work_dir / "assembled.ass"
     ass_content = build_ass(
         reel.assembled_sentences,
@@ -422,7 +445,8 @@ def render_assembled_reel(
     )
     ass_path.write_text(ass_content, encoding="utf-8")
 
-    splice_part = assembled_splice_filter(reel.spans)
+    seek_args, input_offset_ms = assembly_seek_args(reel.spans)
+    splice_part = assembled_splice_filter(reel.spans, input_offset_ms=input_offset_ms)
     sub_filter = subtitle_filter(ass_path, resolved_fonts)
 
     video_filter = crop_filter(
@@ -444,52 +468,82 @@ def render_assembled_reel(
     )
     full_filter = f"{splice_part};{v_chain};{a_chain}"
 
-    duration_s = reel.total_duration_ms / 1000.0
-    cmd = [
-        str(binary),
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-i",
-        str(source_video_path),
-        "-filter_complex",
-        full_filter,
-        "-map",
-        "[v_out]",
-        "-map",
-        "[a_out]",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "fast",
-        "-crf",
-        "23",
-        "-pix_fmt",
-        "yuv420p",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        "-t",
-        f"{duration_s:.3f}",
-        str(output_path),
-    ]
+    with tempfile.NamedTemporaryFile(
+        dir=output_path.parent,
+        prefix=f".{output_path.stem}.",
+        suffix=output_path.suffix or ".mp4",
+        delete=False,
+    ) as staging_file:
+        staging = Path(staging_file.name)
+    filter_script: Path | None = None
+    try:
+        if len(full_filter) > 8_000:
+            filter_script = staging.with_suffix(".filtergraph.txt")
+            filter_script.write_text(full_filter, encoding="utf-8")
+            filter_args = ["-filter_complex_script", str(filter_script)]
+        else:
+            filter_args = ["-filter_complex", full_filter]
 
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=max(120.0, 60.0 + 4.0 * duration_s),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"FFmpeg assembly render failed (exit {result.returncode}):\n{result.stderr}"
-        )
+        duration_s = reel.total_duration_ms / 1000.0
+        timeout_s = max(120.0, 60.0 + 4.0 * duration_s)
+        cmd = [
+            str(binary),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *seek_args,
+            "-i",
+            str(source_video_path),
+            *filter_args,
+            "-map",
+            "[v_out]",
+            "-map",
+            "[a_out]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-t",
+            f"{duration_s:.3f}",
+            "-y",
+            str(staging),
+        ]
 
-    if not output_path.is_file() or output_path.stat().st_size == 0:
-        raise RuntimeError(f"Assembled render produced empty output at {output_path}")
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_s,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RenderError(
+                f"FFmpeg assembly render timed out or failed after {timeout_s:.1f}s: {exc}"
+            ) from exc
+        if result.returncode != 0:
+            raise RenderError(
+                f"FFmpeg assembly render failed (exit {result.returncode}):\n{result.stderr}"
+            )
+
+        if not staging.is_file() or staging.stat().st_size == 0:
+            raise RenderError(f"Assembled render produced empty output at {output_path}")
+
+        _publish_render(staging, output_path)
+    finally:
+        staging.unlink(missing_ok=True)
+        if filter_script is not None:
+            filter_script.unlink(missing_ok=True)
 
     return output_path
 

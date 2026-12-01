@@ -3045,9 +3045,11 @@ def test_assembled_reel_and_pipeline_emit_phone_readable_popup_captions(
 
     def _stub_render(*args: Any, **kwargs: Any) -> Any:
         cmd = args[0] if args else kwargs.get("args", ())
-        if isinstance(cmd, list | tuple) and str(out_mp4) in [str(x) for x in cmd]:
-            out_mp4.write_bytes(b"mp4")
-            return subprocess.CompletedProcess(cmd, 0)
+        if isinstance(cmd, list | tuple):
+            tokens = [str(x) for x in cmd]
+            if "-y" in tokens and str(src) in tokens:
+                Path(tokens[-1]).write_bytes(b"mp4")
+                return subprocess.CompletedProcess(cmd, 0)
         return orig_run(*args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", _stub_render)

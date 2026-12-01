@@ -57,9 +57,18 @@ _SILENCE_END_RE: Final = re.compile(
     r"silence_end:\s*(-?[\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)"
 )
 _SCENE_SHOWINFO_RE: Final = re.compile(r"pts_time:([\d.]+)")
-_EBUR128_I_RE: Final = re.compile(r"Integrated loudness:\s+I:\s*(-?[\d.]+)\s*LUFS")
-_EBUR128_TP_RE: Final = re.compile(r"True peak:\s+Peak:\s*(-?[\d.]+)\s*dBFS")
-_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:\s+LRA:\s*(-?[\d.]+)\s*LU")
+_EBUR128_I_RE: Final = re.compile(
+    r"Integrated loudness:\s+I:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*LUFS",
+    re.IGNORECASE,
+)
+_EBUR128_TP_RE: Final = re.compile(
+    r"True peak:\s+Peak:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dBFS",
+    re.IGNORECASE,
+)
+_EBUR128_LRA_RE: Final = re.compile(
+    r"Loudness range:\s+LRA:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*LU",
+    re.IGNORECASE,
+)
 
 # D-335: a Haar box shorter than this share of the frame height is caption text, not a face.
 MIN_FACE_HEIGHT_SHARE: Final = 0.05
@@ -379,6 +388,65 @@ def _file_sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _probe_optional_str(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "n/a":
+        return None
+    return text
+
+
+def _parse_probe_float(
+    value: Any,
+    *,
+    field: str,
+    video_path: Path,
+    allow_zero: bool = False,
+) -> float | None:
+    text = _probe_optional_str(value)
+    if text is None:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError as exc:
+        raise MeasureError(f"invalid ffprobe {field} for {video_path}: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0 or (not allow_zero and parsed == 0.0):
+        raise MeasureError(f"invalid ffprobe {field} for {video_path}: {value!r}")
+    return parsed
+
+
+def _parse_probe_fps(video_stream: dict[str, Any], video_path: Path) -> tuple[float, str]:
+    avg_raw = _probe_optional_str(video_stream.get("avg_frame_rate"))
+    r_raw = _probe_optional_str(video_stream.get("r_frame_rate"))
+    if avg_raw is not None and avg_raw != "0/0":
+        raw_ratio = avg_raw
+    elif r_raw is not None and r_raw != "0/0":
+        raw_ratio = r_raw
+    else:
+        raise MeasureError(
+            f"missing or zero frame rate in {video_path} "
+            f"(avg_frame_rate={video_stream.get('avg_frame_rate')!r}, "
+            f"r_frame_rate={video_stream.get('r_frame_rate')!r})"
+        )
+    try:
+        if "/" in raw_ratio:
+            num_s, den_s = raw_ratio.split("/", 1)
+            num, den = float(num_s), float(den_s)
+            if not (math.isfinite(num) and math.isfinite(den)) or den == 0.0:
+                raise MeasureError(f"invalid frame rate {raw_ratio!r} in {video_path}")
+            fps = num / den
+        else:
+            fps = float(raw_ratio)
+    except ValueError as exc:
+        raise MeasureError(f"invalid frame rate {raw_ratio!r} in {video_path}") from exc
+    if not math.isfinite(fps) or not (1.0 <= fps <= 240.0):
+        raise MeasureError(
+            f"frame rate out of valid range [1.0, 240.0] for {video_path}: {raw_ratio!r} ({fps})"
+        )
+    return fps, raw_ratio
+
+
 def probe_container(
     video_path: Path,
     ffprobe: Path,
@@ -426,16 +494,19 @@ def probe_container(
     height = int(video_stream.get("height", 0))
     codec = str(video_stream.get("codec_name", "unknown"))
     pix_fmt = str(video_stream.get("pix_fmt", "unknown"))
-    r_frame_rate = str(video_stream.get("r_frame_rate", "25/1"))
+    fps, fps_ratio = _parse_probe_fps(video_stream, video_path)
 
-    if "/" in r_frame_rate:
-        num, den = r_frame_rate.split("/", 1)
-        fps = float(num) / float(den) if float(den) != 0 else 25.0
-    else:
-        fps = float(r_frame_rate) if r_frame_rate else 25.0
-
-    dur_str = video_stream.get("duration") or format_info.get("duration", "0")
-    duration_s = float(dur_str)
+    dur_raw = _probe_optional_str(video_stream.get("duration"))
+    duration_s = _parse_probe_float(
+        video_stream.get("duration"), field="stream duration", video_path=video_path
+    )
+    if duration_s is None:
+        dur_raw = _probe_optional_str(format_info.get("duration"))
+        duration_s = _parse_probe_float(
+            format_info.get("duration"), field="format duration", video_path=video_path
+        )
+    if duration_s is None:
+        raise MeasureError(f"missing ffprobe duration for {video_path}")
     duration_ms = int(round(duration_s * 1000.0))
 
     nb_frames = video_stream.get("nb_frames")
@@ -444,14 +515,26 @@ def probe_container(
     else:
         frames_count = int(round(duration_s * fps))
 
-    bitrate_raw = format_info.get("bit_rate") or video_stream.get("bit_rate", "0")
-    bitrate_kbps = float(bitrate_raw) / 1000.0 if bitrate_raw else 0.0
+    bitrate_bps = _parse_probe_float(
+        format_info.get("bit_rate"),
+        field="format bit_rate",
+        video_path=video_path,
+        allow_zero=True,
+    )
+    if bitrate_bps is None:
+        bitrate_bps = _parse_probe_float(
+            video_stream.get("bit_rate"),
+            field="stream bit_rate",
+            video_path=video_path,
+            allow_zero=True,
+        )
+    bitrate_kbps = (bitrate_bps / 1000.0) if bitrate_bps is not None else 0.0
 
     video_meas = VideoMeasurement(
         width=width,
         height=height,
         fps=round(fps, 4),
-        fps_ratio=r_frame_rate,
+        fps_ratio=fps_ratio,
         duration_ms=duration_ms,
         frames_count=frames_count,
         bitrate_kbps=round(bitrate_kbps, 2),
@@ -462,17 +545,28 @@ def probe_container(
         color_primaries=video_stream.get("color_primaries"),
     )
 
+    size_raw = _probe_optional_str(format_info.get("size"))
+    if size_raw is None:
+        size_bytes = video_path.stat().st_size
+    else:
+        try:
+            size_bytes = int(size_raw)
+        except ValueError as exc:
+            raise MeasureError(f"invalid ffprobe size for {video_path}: {size_raw!r}") from exc
+        if size_bytes < 0:
+            raise MeasureError(f"invalid ffprobe size for {video_path}: {size_raw!r}")
+
     file_summary = FileSummary(
         path=str(video_path.resolve()),
         sha256=_file_sha256(video_path),
-        size_bytes=int(format_info.get("size", video_path.stat().st_size)),
+        size_bytes=size_bytes,
     )
 
     audio_info = audio_stream or {
         "codec_name": "none",
         "sample_rate": 0,
         "channels": 0,
-        "duration": dur_str,
+        "duration": dur_raw or str(duration_s),
     }
     return video_meas, audio_info, file_summary
 
@@ -506,10 +600,34 @@ def probe_audio_dynamics(
     i_match = _EBUR128_I_RE.search(stderr)
     tp_match = _EBUR128_TP_RE.search(stderr)
     lra_match = _EBUR128_LRA_RE.search(stderr)
+    if i_match is None or tp_match is None or lra_match is None:
+        missing = [
+            name
+            for name, match in (
+                ("integrated_lufs", i_match),
+                ("true_peak_db", tp_match),
+                ("lra_lu", lra_match),
+            )
+            if match is None
+        ]
+        raise MeasureError(
+            f"missing ebur128 summary ({', '.join(missing)}) in ffmpeg output for {video_path}"
+        )
 
-    integrated_lufs = float(i_match.group(1)) if i_match else -70.0
-    true_peak_db = float(tp_match.group(1)) if tp_match else -70.0
-    lra_lu = float(lra_match.group(1)) if lra_match else 0.0
+    integrated_lufs = float(i_match.group(1))
+    true_peak_db = float(tp_match.group(1))
+    lra_lu = float(lra_match.group(1))
+    if (
+        math.isnan(integrated_lufs)
+        or integrated_lufs == math.inf
+        or math.isnan(true_peak_db)
+        or true_peak_db == math.inf
+        or not math.isfinite(lra_lu)
+    ):
+        raise MeasureError(
+            f"invalid ebur128 summary values for {video_path}: "
+            f"I={integrated_lufs}, TP={true_peak_db}, LRA={lra_lu}"
+        )
 
     silences: list[SilenceInterval] = []
     current_start: float | None = None
@@ -531,13 +649,23 @@ def probe_audio_dynamics(
     total_silence_ms = sum(s.duration_ms for s in silences)
     silence_share = round(total_silence_ms / total_duration_ms, 4) if total_duration_ms > 0 else 0.0
 
+    sr_raw = _probe_optional_str(audio_info.get("sample_rate"))
+    ch_raw = _probe_optional_str(audio_info.get("channels"))
+    try:
+        sample_rate = int(sr_raw) if sr_raw is not None else 0
+        channels = int(ch_raw) if ch_raw is not None else 0
+    except ValueError as exc:
+        raise MeasureError(f"invalid audio stream metadata for {video_path}: {exc}") from exc
+
     return AudioMeasurement(
         codec=str(audio_info.get("codec_name", "unknown")),
-        sample_rate=int(audio_info.get("sample_rate", 0)),
-        channels=int(audio_info.get("channels", 0)),
+        sample_rate=sample_rate,
+        channels=channels,
         duration_ms=total_duration_ms,
-        integrated_lufs=round(integrated_lufs, 2),
-        true_peak_db=round(true_peak_db, 2),
+        integrated_lufs=(
+            round(integrated_lufs, 2) if math.isfinite(integrated_lufs) else integrated_lufs
+        ),
+        true_peak_db=round(true_peak_db, 2) if math.isfinite(true_peak_db) else true_peak_db,
         lra_lu=round(lra_lu, 2),
         silences=silences,
         total_silence_ms=total_silence_ms,

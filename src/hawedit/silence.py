@@ -651,20 +651,36 @@ def silence_trim_filter(
     retained_intervals_ms: Sequence[tuple[int, int]],
     *,
     video_in: str = "[0:v]",
+    clip_duration_ms: int | None = None,
 ) -> str:
     """Generate FFmpeg filtergraph segments to trim, fade cuts, and concat retained intervals.
 
-    Returns empty string if retained_intervals_ms has <= 1 interval.
-    Outputs video pad [v_tightened] and audio pad [a_tightened].
-    When ``video_in`` is an intermediate filter pad (not ``"[0:v]"``), splits it across
-    all retained intervals so FFmpeg can fan it into each ``trim`` branch.
+    Returns empty string only for no-op plans (empty intervals, or a single full-clip interval
+    starting at 0 with no trailing trim). For a non-noop single retained interval (e.g. leading
+    or trailing filler excision), emits a direct trim/atrim pair into [v_tightened]/[a_tightened].
+    When ``video_in`` is an intermediate filter pad (not ``"[0:v]"``) and there are multiple
+    intervals, splits it across all retained intervals so FFmpeg can fan it into each ``trim``
+    branch.
     """
-    if len(retained_intervals_ms) <= 1:
+    if not retained_intervals_ms:
         return ""
+
+    n = len(retained_intervals_ms)
+    if n == 1:
+        start_ms, end_ms = retained_intervals_ms[0]
+        if start_ms <= 0 and (clip_duration_ms is None or end_ms >= clip_duration_ms):
+            return ""
+        if start_ms < 0 or end_ms <= start_ms:
+            raise ValueError(f"invalid retained silence interval: ({start_ms}, {end_ms})")
+        s_sec = start_ms / 1000.0
+        e_sec = end_ms / 1000.0
+        return (
+            f"{video_in}trim=start={s_sec:.3f}:end={e_sec:.3f},setpts=PTS-STARTPTS[v_tightened];"
+            f"[0:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},asetpts=PTS-STARTPTS[a_tightened]"
+        )
 
     parts: list[str] = []
     concat_inputs: list[str] = []
-    n = len(retained_intervals_ms)
     use_split = video_in != "[0:v]"
     if use_split:
         split_pads = "".join(f"[v_in_{idx}]" for idx in range(n))

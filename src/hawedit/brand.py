@@ -10,6 +10,8 @@ Provides structured branding assets and automated filter generation for:
 from __future__ import annotations
 
 import json
+import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -38,6 +40,27 @@ DEFAULT_PROGRESS_BAR_HEIGHT: Final[int] = 6
 _VALID_POSITIONS: Final[frozenset[str]] = frozenset(
     {"top_right", "top_left", "bottom_right", "bottom_left"}
 )
+_FFMPEG_COLOR_RE: Final = re.compile(
+    r"^(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|0x[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|[a-zA-Z]{3,20})"
+    r"(@(0(\.\d+)?|1(\.0+)?))?$"
+)
+
+
+def _validate_ffmpeg_color(color: str, *, field_name: str = "color") -> None:
+    if not isinstance(color, str) or not color or not color.strip():
+        raise ValueError(f"{field_name} must not be empty")
+    if _FFMPEG_COLOR_RE.fullmatch(color) is None:
+        raise ValueError(f"invalid FFmpeg {field_name}: {color!r}")
+
+
+def _validate_positive_finite(value: float, field_name: str) -> None:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or value <= 0.0
+    ):
+        raise ValueError(f"{field_name} must be positive and finite, got {value}")
 
 
 class BrandKitError(Exception):
@@ -82,12 +105,11 @@ class ProgressBarConfig:
     position: str = "bottom"
 
     def __post_init__(self) -> None:
-        if self.height_px <= 0:
+        if isinstance(self.height_px, bool) or self.height_px <= 0:
             raise ValueError(f"height_px must be positive, got {self.height_px}")
         if self.position not in ("bottom", "top"):
             raise ValueError(f"position must be 'bottom' or 'top', got {self.position!r}")
-        if not self.color or not self.color.strip():
-            raise ValueError("color must not be empty")
+        _validate_ffmpeg_color(self.color)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,10 +123,13 @@ class ProgressBarConfig:
     def from_dict(cls, data: dict[str, Any]) -> ProgressBarConfig:
         if not isinstance(data, dict):
             raise TypeError("ProgressBarConfig data must be a dictionary")
+        raw_height = data.get("height_px", DEFAULT_PROGRESS_BAR_HEIGHT)
+        if isinstance(raw_height, bool):
+            raise ValueError(f"height_px must be positive, got {raw_height}")
         return cls(
             enabled=bool(data.get("enabled", False)),
             color=str(data.get("color", DEFAULT_PROGRESS_BAR_COLOR)),
-            height_px=int(data.get("height_px", DEFAULT_PROGRESS_BAR_HEIGHT)),
+            height_px=int(raw_height),
             position=str(data.get("position", "bottom")),
         )
 
@@ -121,8 +146,8 @@ class EndCardConfig:
     background_color: str = "#000000"
 
     def __post_init__(self) -> None:
-        if self.duration_s <= 0.0:
-            raise ValueError(f"duration_s must be positive, got {self.duration_s}")
+        _validate_positive_finite(self.duration_s, "duration_s")
+        _validate_ffmpeg_color(self.background_color, field_name="background_color")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,9 +163,12 @@ class EndCardConfig:
     def from_dict(cls, data: dict[str, Any]) -> EndCardConfig:
         if not isinstance(data, dict):
             raise TypeError("EndCardConfig data must be a dictionary")
+        raw_dur = data.get("duration_s", 2.0)
+        if isinstance(raw_dur, bool):
+            raise ValueError(f"duration_s must be positive and finite, got {raw_dur}")
         return cls(
             enabled=bool(data.get("enabled", False)),
-            duration_s=float(data.get("duration_s", 2.0)),
+            duration_s=float(raw_dur),
             title_ckb=data.get("title_ckb"),
             subtitle_ckb=data.get("subtitle_ckb"),
             handle=data.get("handle"),
@@ -162,11 +190,16 @@ class BrandKit:
     end_card: EndCardConfig = field(default_factory=EndCardConfig)
 
     def __post_init__(self) -> None:
-        if self.logo_width <= 0:
+        if isinstance(self.logo_width, bool) or self.logo_width <= 0:
             raise ValueError(f"logo_width must be positive, got {self.logo_width}")
-        if not (0.0 < self.logo_opacity <= 1.0):
+        if (
+            isinstance(self.logo_opacity, bool)
+            or not isinstance(self.logo_opacity, int | float)
+            or not math.isfinite(self.logo_opacity)
+            or not (0.0 < self.logo_opacity <= 1.0)
+        ):
             raise ValueError(f"logo_opacity must be in (0.0, 1.0], got {self.logo_opacity}")
-        if self.logo_margin < 0:
+        if isinstance(self.logo_margin, bool) or self.logo_margin < 0:
             raise ValueError(f"logo_margin must be non-negative, got {self.logo_margin}")
         if self.logo_position not in _VALID_POSITIONS:
             raise ValueError(
@@ -218,13 +251,23 @@ class BrandKit:
         progress = ProgressBarConfig.from_dict(data.get("progress_bar", {}))
         end_card = EndCardConfig.from_dict(data.get("end_card", {}))
 
+        raw_logo_width = data.get("logo_width", DEFAULT_LOGO_WIDTH)
+        raw_logo_opacity = data.get("logo_opacity", DEFAULT_LOGO_OPACITY)
+        raw_logo_margin = data.get("logo_margin", DEFAULT_LOGO_MARGIN)
+        if isinstance(raw_logo_width, bool):
+            raise ValueError(f"logo_width must be positive, got {raw_logo_width}")
+        if isinstance(raw_logo_opacity, bool):
+            raise ValueError(f"logo_opacity must be in (0.0, 1.0], got {raw_logo_opacity}")
+        if isinstance(raw_logo_margin, bool):
+            raise ValueError(f"logo_margin must be non-negative, got {raw_logo_margin}")
+
         return cls(
             speaker_metadata=speakers,
             logo_path=logo_path,
             logo_position=str(data.get("logo_position", "top_right")),
-            logo_width=int(data.get("logo_width", DEFAULT_LOGO_WIDTH)),
-            logo_opacity=float(data.get("logo_opacity", DEFAULT_LOGO_OPACITY)),
-            logo_margin=int(data.get("logo_margin", DEFAULT_LOGO_MARGIN)),
+            logo_width=int(raw_logo_width),
+            logo_opacity=float(raw_logo_opacity),
+            logo_margin=int(raw_logo_margin),
             progress_bar=progress,
             end_card=end_card,
         )
@@ -263,10 +306,14 @@ def progress_bar_filter(
     canvas_height: int = 1920,
 ) -> str:
     """Generate FFmpeg drawbox filter for dynamic playback progress bar."""
-    if duration_s <= 0.0:
-        raise ValueError(f"duration_s must be positive, got {duration_s}")
-    if height_px <= 0:
+    _validate_positive_finite(duration_s, "duration_s")
+    if isinstance(height_px, bool) or height_px <= 0:
         raise ValueError(f"height_px must be positive, got {height_px}")
+    if position not in ("bottom", "top"):
+        raise ValueError(f"position must be 'bottom' or 'top', got {position!r}")
+    if isinstance(canvas_height, bool) or canvas_height <= 0:
+        raise ValueError(f"canvas_height must be positive, got {canvas_height}")
+    _validate_ffmpeg_color(color)
     y = canvas_height - height_px if position == "bottom" else 0
     return (
         f"drawbox=x=0:y={y}:w='iw*min(t/{duration_s:.3f},1.0)':h={height_px}:color={color}:t=fill"

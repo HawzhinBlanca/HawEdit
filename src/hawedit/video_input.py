@@ -275,6 +275,8 @@ def extract_window_frames(
                 check=False,
                 timeout=max(60.0, 10.0 + 4.0 * (window.duration_ms / 1000)),
             )
+        except subprocess.TimeoutExpired as exc:
+            raise VideoInputError(f"ffmpeg timed out extracting {window.window_id}: {exc}") from exc
         except OSError as exc:
             raise VideoInputError(f"cannot launch ffmpeg for {window.window_id}: {exc}") from exc
         if result.returncode != 0:
@@ -395,7 +397,10 @@ def load_window_images(frames: WindowFrames, processor: Any | None = None) -> li
     """
     from PIL import Image
 
-    images = [Image.open(path).convert("RGB") for path in frames.paths]
+    images: list[Any] = []
+    for path in frames.paths:
+        with Image.open(path) as img:
+            images.append(img.convert("RGB"))
     return images if processor is None else align_to_patch_grid(processor, images)
 
 

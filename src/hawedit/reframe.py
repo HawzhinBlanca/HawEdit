@@ -65,6 +65,98 @@ _ROLLING_MOTION_WINDOW_MS: Final = 1_500
 _SPEAKER_SWITCH_DWELL_MS: Final = 2_000
 _SPEAKER_SWITCH_RATIO: Final = 1.6
 _SPEAKER_SWITCH_MIN_ENERGY: Final = 2.0
+_VALID_DETECTOR_KINDS: Final = ("auto", "yunet", "haar")
+
+
+def _validate_detector_kind(detector_kind: str) -> str:
+    if detector_kind not in _VALID_DETECTOR_KINDS:
+        raise ValueError(
+            f"detector_kind must be one of {_VALID_DETECTOR_KINDS}, got {detector_kind!r}"
+        )
+    return detector_kind
+
+
+def _load_haar_cascades(cv2: Any) -> tuple[Any, Any]:
+    cascades = Path(cv2.data.haarcascades)
+    detectors: dict[str, Any] = {}
+    for name in ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml"):
+        classifier = cv2.CascadeClassifier(str(cascades / name))
+        if classifier.empty():
+            raise RuntimeError(f"OpenCV could not load its face detector at {cascades / name}")
+        detectors[name] = classifier
+    return detectors["haarcascade_frontalface_default.xml"], detectors[
+        "haarcascade_profileface.xml"
+    ]
+
+
+def _load_yunet_detector(cv2: Any, detector_kind: str, yunet_model_path: Path | None) -> Any:
+    if detector_kind not in ("auto", "yunet"):
+        return None
+    model_file = (
+        yunet_model_path
+        if yunet_model_path is not None
+        else Path(__file__).resolve().parents[2] / "models" / "face_detection_yunet.onnx"
+    )
+    if detector_kind == "yunet":
+        if not model_file.is_file():
+            raise RuntimeError(
+                f"YuNet face detector requested, but model file does not exist: {model_file}"
+            )
+        if not hasattr(cv2, "FaceDetectorYN"):
+            raise RuntimeError(
+                "YuNet face detector requested, but cv2.FaceDetectorYN is unavailable"
+            )
+        try:
+            detector = cv2.FaceDetectorYN.create(
+                str(model_file),
+                "",
+                (320, 320),
+                score_threshold=0.6,
+                nms_threshold=0.3,
+                top_k=10,
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"OpenCV could not load YuNet face detector at {model_file}: {exc}"
+            ) from exc
+        if detector is None:
+            raise RuntimeError(f"OpenCV FaceDetectorYN.create returned None for {model_file}")
+        return detector
+    if model_file.is_file() and hasattr(cv2, "FaceDetectorYN"):
+        try:
+            return cv2.FaceDetectorYN.create(
+                str(model_file),
+                "",
+                (320, 320),
+                score_threshold=0.6,
+                nms_threshold=0.3,
+                top_k=10,
+            )
+        except Exception:
+            return None
+    return None
+
+
+def _detect_yunet_faces(
+    yunet_detector: Any,
+    frame: Any,
+    width: int,
+    height: int,
+    *,
+    strict: bool,
+) -> list[tuple[int, int, int, int]]:
+    if yunet_detector is None:
+        return []
+    try:
+        yunet_detector.setInputSize((width, height))
+        _, y_faces = yunet_detector.detect(frame)
+    except Exception as exc:
+        if strict:
+            raise RuntimeError(f"YuNet face detection failed: {exc}") from exc
+        return []
+    if y_faces is None:
+        return []
+    return [(int(f[0]), int(f[1]), int(f[2]), int(f[3])) for f in y_faces]
 
 
 class SpeakerAssociationError(RuntimeError):
@@ -544,7 +636,7 @@ class OpenCvFaceTracker:
             raise ValueError("face-tracking fps must be finite and positive")
         self.sample_fps = sample_fps
         self.enable_tracker = enable_tracker
-        self.detector_kind = detector_kind
+        self.detector_kind = _validate_detector_kind(detector_kind)
         self.yunet_model_path = yunet_model_path
         self.last_intra_shot_switches_ms: tuple[int, ...] = ()
 
@@ -564,37 +656,10 @@ class OpenCvFaceTracker:
             raise RuntimeError("face tracking needs the media extra (OpenCV)") from exc
         cv2: Any = imported_cv2
 
-        cascades = Path(cv2.data.haarcascades)
-        detectors = {}
-        for name in ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml"):
-            classifier = cv2.CascadeClassifier(str(cascades / name))
-            if classifier.empty():
-                raise RuntimeError(f"OpenCV could not load its face detector at {cascades / name}")
-            detectors[name] = classifier
-        frontal = detectors["haarcascade_frontalface_default.xml"]
-        profile = detectors["haarcascade_profileface.xml"]
-
-        yunet_detector: Any = None
-        if self.detector_kind in ("auto", "yunet"):
-            model_file = self.yunet_model_path
-            if model_file is None:
-                repo_model = (
-                    Path(__file__).resolve().parents[2] / "models" / "face_detection_yunet.onnx"
-                )
-                if repo_model.is_file():
-                    model_file = repo_model
-            if model_file is not None and model_file.is_file() and hasattr(cv2, "FaceDetectorYN"):
-                try:
-                    yunet_detector = cv2.FaceDetectorYN.create(
-                        str(model_file),
-                        "",
-                        (320, 320),
-                        score_threshold=0.6,
-                        nms_threshold=0.3,
-                        top_k=10,
-                    )
-                except Exception:
-                    yunet_detector = None
+        frontal, profile = (
+            (None, None) if self.detector_kind == "yunet" else _load_haar_cascades(cv2)
+        )
+        yunet_detector = _load_yunet_detector(cv2, self.detector_kind, self.yunet_model_path)
 
         capture = cv2.VideoCapture(str(source))
         if not capture.isOpened():
@@ -633,17 +698,10 @@ class OpenCvFaceTracker:
                     break
                 height, width = frame.shape[:2]
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces: list[tuple[int, int, int, int]] = []
-                if yunet_detector is not None:
-                    try:
-                        yunet_detector.setInputSize((width, height))
-                        _, y_faces = yunet_detector.detect(frame)
-                        if y_faces is not None:
-                            for f in y_faces:
-                                faces.append((int(f[0]), int(f[1]), int(f[2]), int(f[3])))
-                    except Exception:
-                        faces = []
-                if not faces:
+                faces = _detect_yunet_faces(
+                    yunet_detector, frame, width, height, strict=(self.detector_kind == "yunet")
+                )
+                if not faces and self.detector_kind != "yunet":
                     faces = _detect_haar_faces(cv2, frontal, profile, gray)
                 # Drop background noise/blinds in upper edge (y < 8% frame height)
                 faces = [f for f in faces if f[1] >= int(height * 0.08)]
@@ -918,7 +976,7 @@ class MotionSpeakerTracker:
         self.min_face_area = min_face_area
         self.motion_threshold = motion_threshold
         self.ambiguity_ratio = ambiguity_ratio
-        self.detector_kind = detector_kind
+        self.detector_kind = _validate_detector_kind(detector_kind)
         self.yunet_model_path = yunet_model_path
         self.confirmed_speaker_centers: dict[str, int] = {}
 
@@ -948,37 +1006,10 @@ class MotionSpeakerTracker:
             raise RuntimeError("speaker tracking needs the media extra (OpenCV)") from exc
         cv2: Any = imported_cv2
 
-        cascades = Path(cv2.data.haarcascades)
-        detectors = {}
-        for name in ("haarcascade_frontalface_default.xml", "haarcascade_profileface.xml"):
-            classifier = cv2.CascadeClassifier(str(cascades / name))
-            if classifier.empty():
-                raise RuntimeError(f"OpenCV could not load its face detector at {cascades / name}")
-            detectors[name] = classifier
-        frontal = detectors["haarcascade_frontalface_default.xml"]
-        profile = detectors["haarcascade_profileface.xml"]
-
-        yunet_detector: Any = None
-        if self.detector_kind in ("auto", "yunet"):
-            model_file = self.yunet_model_path
-            if model_file is None:
-                repo_model = (
-                    Path(__file__).resolve().parents[2] / "models" / "face_detection_yunet.onnx"
-                )
-                if repo_model.is_file():
-                    model_file = repo_model
-            if model_file is not None and model_file.is_file() and hasattr(cv2, "FaceDetectorYN"):
-                try:
-                    yunet_detector = cv2.FaceDetectorYN.create(
-                        str(model_file),
-                        "",
-                        (320, 320),
-                        score_threshold=0.6,
-                        nms_threshold=0.3,
-                        top_k=10,
-                    )
-                except Exception:
-                    yunet_detector = None
+        frontal, profile = (
+            (None, None) if self.detector_kind == "yunet" else _load_haar_cascades(cv2)
+        )
+        yunet_detector = _load_yunet_detector(cv2, self.detector_kind, self.yunet_model_path)
 
         capture = cv2.VideoCapture(str(source))
         if not capture.isOpened():
@@ -1041,17 +1072,10 @@ class MotionSpeakerTracker:
 
                 active_speaker = active[0].speaker
 
-                faces: list[tuple[int, int, int, int]] = []
-                if yunet_detector is not None:
-                    try:
-                        yunet_detector.setInputSize((width, height))
-                        _, y_faces = yunet_detector.detect(frame)
-                        if y_faces is not None:
-                            for f in y_faces:
-                                faces.append((int(f[0]), int(f[1]), int(f[2]), int(f[3])))
-                    except Exception:
-                        faces = []
-                if not faces:
+                faces = _detect_yunet_faces(
+                    yunet_detector, frame, width, height, strict=(self.detector_kind == "yunet")
+                )
+                if not faces and self.detector_kind != "yunet":
                     faces = boxes(frontal, gray) + boxes(profile, gray)
                     faces += [
                         (width - (x + w), y, w, h)
@@ -1730,16 +1754,26 @@ def compute_two_person_split_crops(
     """
     if source_width <= 0 or source_height <= 0:
         raise ValueError(f"source dimensions must be positive: {source_width}x{source_height}")
+    if source_width < 2 or source_height < 2:
+        raise ValueError(
+            "source dimensions must be at least 2x2 for even split crops: "
+            f"{source_width}x{source_height}"
+        )
     if target_width <= 0 or target_height <= 0:
         raise ValueError(f"target dimensions must be positive: {target_width}x{target_height}")
-    if pane_aspect_ratio <= 0:
+    if not math.isfinite(pane_aspect_ratio) or pane_aspect_ratio <= 0:
         raise ValueError(f"pane_aspect_ratio must be positive: {pane_aspect_ratio}")
 
-    pane_crop_h = min(source_height, int(round(source_width / pane_aspect_ratio)))
-    pane_crop_w = int(round(pane_crop_h * pane_aspect_ratio))
-    if pane_crop_w > source_width:
+    if source_width >= source_height * pane_aspect_ratio:
+        pane_crop_h = source_height
+        pane_crop_w = min(source_width, int(round(pane_crop_h * pane_aspect_ratio)))
+    else:
         pane_crop_w = source_width
-        pane_crop_h = int(round(pane_crop_w / pane_aspect_ratio))
+        pane_crop_h = min(source_height, int(round(pane_crop_w / pane_aspect_ratio)))
+    max_even_w = source_width - (source_width % 2)
+    max_even_h = source_height - (source_height % 2)
+    pane_crop_w = max(2, min(max_even_w, pane_crop_w - (pane_crop_w % 2)))
+    pane_crop_h = max(2, min(max_even_h, pane_crop_h - (pane_crop_h % 2)))
 
     def _crop_for_center(cx: int, cy: int | None) -> tuple[int, int, int, int]:
         left = int(round(cx - pane_crop_w / 2.0))

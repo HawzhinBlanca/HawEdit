@@ -33,11 +33,11 @@ difference is real on this build rather than theoretical.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 from collections.abc import Sequence
@@ -51,7 +51,14 @@ if TYPE_CHECKING:
     from hawedit.assembly import AssemblySpan
     from hawedit.edit_plan import VisualEditPlan
 
-from hawedit.brand import BrandKit, logo_overlay_coordinates
+from hawedit.atomic_fs import (
+    file_identity,
+    is_reparse_point,
+    read_bound_file,
+    reject_duplicate_json_keys,
+    sha256_file,
+)
+from hawedit.brand import BrandKit, _validate_ffmpeg_color, logo_overlay_coordinates
 from hawedit.captions import (
     FontCoverageError,
     assert_ass_fonts_cover_kurdish,
@@ -348,6 +355,11 @@ def measure_audio_loudness(
     """
     if binary is None:
         binary = find_ffmpeg()
+    if binary is None:
+        raise RenderError(
+            "cannot measure loudness: no ffmpeg available — "
+            "run hawedit-ffmpeg-setup or set HAWEDIT_FFMPEG"
+        )
     if not source.exists():
         raise RenderError(f"cannot measure loudness: source file {source} does not exist")
     if duration_ms <= 0:
@@ -362,9 +374,18 @@ def measure_audio_loudness(
 
     has_assembly = assembly_spans is not None and len(assembly_spans) > 0
     if has_assembly and assembly_spans is not None:
-        intervals_for_trim = tuple((sp.source_in_ms, sp.source_out_ms) for sp in assembly_spans)
-        input_cut_args: list[str] = []
-    elif len(retained_intervals_ms) > 1:
+        from hawedit.assembly import assembly_seek_args
+
+        input_cut_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
+        intervals_for_trim = tuple(
+            (sp.source_in_ms - assembly_offset_ms, sp.source_out_ms - assembly_offset_ms)
+            for sp in assembly_spans
+        )
+    elif retained_intervals_ms and (
+        len(retained_intervals_ms) > 1
+        or retained_intervals_ms[0][0] > 0
+        or retained_intervals_ms[0][1] < duration_ms
+    ):
         intervals_for_trim = tuple(retained_intervals_ms)
         input_cut_args = ["-ss", f"{in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
     else:
@@ -372,21 +393,30 @@ def measure_audio_loudness(
         input_cut_args = ["-ss", f"{in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
 
     if intervals_for_trim:
-        atrim_parts: list[str] = []
-        concat_in: list[str] = []
         n = len(intervals_for_trim)
-        for idx, (s_ms, e_ms) in enumerate(intervals_for_trim):
-            s_sec = s_ms / 1000.0
-            e_sec = e_ms / 1000.0
-            fades = audio_cut_fade_filters(e_ms - s_ms, fade_in=(idx > 0), fade_out=(idx < n - 1))
-            a_seg = ",".join(["asetpts=PTS-STARTPTS", *fades])
-            atrim_parts.append(f"[0:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},{a_seg}[a{idx}]")
-            concat_in.append(f"[a{idx}]")
-        atrim_graph = (
-            f"{';'.join(atrim_parts)};"
-            f"{''.join(concat_in)}concat=n={n}:v=0:a=1[a_tightened];"
-            f"[a_tightened]{af_chain}"
-        )
+        if n == 1:
+            s_ms, e_ms = intervals_for_trim[0]
+            atrim_graph = (
+                f"[0:a]atrim=start={s_ms / 1000.0:.3f}:end={e_ms / 1000.0:.3f},"
+                f"asetpts=PTS-STARTPTS,{af_chain}"
+            )
+        else:
+            atrim_parts: list[str] = []
+            concat_in: list[str] = []
+            for idx, (s_ms, e_ms) in enumerate(intervals_for_trim):
+                s_sec = s_ms / 1000.0
+                e_sec = e_ms / 1000.0
+                fades = audio_cut_fade_filters(
+                    e_ms - s_ms, fade_in=(idx > 0), fade_out=(idx < n - 1)
+                )
+                a_seg = ",".join(["asetpts=PTS-STARTPTS", *fades])
+                atrim_parts.append(f"[0:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},{a_seg}[a{idx}]")
+                concat_in.append(f"[a{idx}]")
+            atrim_graph = (
+                f"{';'.join(atrim_parts)};"
+                f"{''.join(concat_in)}concat=n={n}:v=0:a=1[a_tightened];"
+                f"[a_tightened]{af_chain}"
+            )
         audio_stream_args = ["-filter_complex", atrim_graph]
     else:
         audio_stream_args = ["-af", af_chain]
@@ -421,9 +451,9 @@ def measure_audio_loudness(
             check=False,
             timeout=timeout_s,
         )
-    except subprocess.TimeoutExpired as exc:
+    except (OSError, subprocess.TimeoutExpired) as exc:
         raise RenderError(
-            f"loudness measurement timed out after {timeout_s:.1f}s for {source}"
+            f"loudness measurement failed or timed out after {timeout_s:.1f}s for {source}: {exc}"
         ) from exc
 
     if proc.returncode != 0:
@@ -1256,7 +1286,7 @@ def crop_filter(
     )
     x_expr = f"min(max({centre_x}-out_w/2\\,0)\\,in_w-out_w)"
 
-    shot_dims: list[tuple[int, int, int]] = []
+    shot_dims: list[tuple[int, int, int | None]] = []
     if per_shot_boxes:
         for _s_in, _s_out, s_y, s_h in per_shot_boxes:
             eff_y = s_y if s_y is not None else face_center_y
@@ -1270,28 +1300,37 @@ def crop_filter(
                 target_face_height_share=target_face_height_share,
                 max_vertical_zoom=max_vertical_zoom,
             )
-            shot_dims.append((sw, sh, eff_y if eff_y is not None else source_height // 2))
+            shot_dims.append((sw, sh, eff_y))
     else:
-        shot_dims.append(
-            (crop_w, crop_h, face_center_y if face_center_y is not None else source_height // 2)
-        )
+        shot_dims.append((crop_w, crop_h, face_center_y))
 
-    if len(shot_dims) > 1 and len({d[2] for d in shot_dims}) > 1:
-        expr = str(shot_dims[-1][2])
-        for idx in range(len(shot_dims) - 2, -1, -1):
-            # Snap 2 ms early matching _interpolated() (D-360) so x, y, w, and h
-            # transition on the exact same video frame under fractional -ss timebase rounding.
-            cut_t = max(0.0, (per_shot_boxes[idx + 1][0] - clip_in_ms - 2) / 1000.0)
-            expr = f"if(lt(t\\,{cut_t:.3f})\\,{shot_dims[idx][2]}\\,{expr})"
-        y_center_expr = expr
-    else:
-        y_center_expr = str(shot_dims[0][2])
-
-    if face_center_y is not None or (per_shot_boxes and per_shot_boxes[0][2] is not None):
+    centre_y = source_height // 2
+    has_any_face = face_center_y is not None or any(b[2] is not None for b in per_shot_boxes)
+    if not has_any_face:
+        y_expr = f"min(max({centre_y}-out_h/2\\,0)\\,in_h-out_h)"
+    elif all(d[2] is not None for d in shot_dims):
+        face_ys = [d[2] for d in shot_dims if d[2] is not None]
+        if len(face_ys) > 1 and len(set(face_ys)) > 1:
+            expr = str(face_ys[-1])
+            for idx in range(len(face_ys) - 2, -1, -1):
+                # Snap 2 ms early matching _interpolated() (D-360) so x, y, w, and h
+                # transition on the exact same video frame under fractional -ss timebase rounding.
+                cut_t = max(0.0, (per_shot_boxes[idx + 1][0] - clip_in_ms - 2) / 1000.0)
+                expr = f"if(lt(t\\,{cut_t:.3f})\\,{face_ys[idx]}\\,{expr})"
+            y_center_expr = expr
+        else:
+            y_center_expr = str(face_ys[0])
         y_expr = f"min(max({y_center_expr}-{FACE_COMPOSITION_LINE}*out_h\\,0)\\,in_h-out_h)"
     else:
-        centre_y = source_height // 2
-        y_expr = f"min(max({centre_y}-out_h/2\\,0)\\,in_h-out_h)"
+        shot_y_terms = [
+            f"{d[2]}-{FACE_COMPOSITION_LINE}*out_h" if d[2] is not None else f"{centre_y}-out_h/2"
+            for d in shot_dims
+        ]
+        raw_y_expr = shot_y_terms[-1]
+        for idx in range(len(shot_y_terms) - 2, -1, -1):
+            cut_t = max(0.0, (per_shot_boxes[idx + 1][0] - clip_in_ms - 2) / 1000.0)
+            raw_y_expr = f"if(lt(t\\,{cut_t:.3f})\\,{shot_y_terms[idx]}\\,{raw_y_expr})"
+        y_expr = f"min(max({raw_y_expr}\\,0)\\,in_h-out_h)"
 
     commands_dict: dict[int, tuple[int, int]] = {}
 
@@ -1508,6 +1547,33 @@ class RenderResult:
         return self.measured_duration_ms
 
 
+_MIN_FRAME_RATE_FPS: Final[float] = 1.0
+_MAX_FRAME_RATE_FPS: Final[float] = 240.0
+_MAX_PROVENANCE_SIDECAR_BYTES: Final[int] = 64 * 1024
+_SHA256_HEX_RE: Final = re.compile(r"^[0-9a-fA-F]{64}$")
+_FONT_PROVENANCE_SUFFIXES: Final[frozenset[str]] = frozenset(
+    {".ttf", ".otf", ".ttc", ".woff", ".woff2"}
+)
+
+
+def _parse_frame_rate_ratio(raw: str) -> float | None:
+    text = raw.strip()
+    if not text or text.upper() == "N/A":
+        return None
+    parts = text.split("/")
+    if len(parts) != 2:
+        return None
+    try:
+        numerator = int(parts[0])
+        denominator = int(parts[1])
+    except ValueError:
+        return None
+    if numerator <= 0 or denominator <= 0:
+        return None
+    value = numerator / denominator
+    return value if math.isfinite(value) else None
+
+
 def frame_duration_ms(video: Path, ffmpeg: Path | None = None) -> int:
     """One frame of `video`, in milliseconds, from the file's own rate.
 
@@ -1515,28 +1581,42 @@ def frame_duration_ms(video: Path, ffmpeg: Path | None = None) -> int:
     rate would make the tolerance below either too tight for one source or too loose for
     another, and "too loose" is the direction that ships a truncated clip.
     """
-    return round(1000 / frame_rate(video, ffmpeg))
+    rate = frame_rate(video, ffmpeg)
+    if isinstance(rate, bool) or not math.isfinite(rate) or rate <= 0.0:
+        raise RenderError(f"could not read a frame rate from {video}: invalid rate {rate!r}")
+    return max(1, round(1000 / rate))
 
 
 def frame_rate(video: Path, ffmpeg: Path | None = None) -> float:
-    """`video`'s frame rate, from `r_frame_rate`, kept as the exact ratio ffprobe reports.
+    """`video`'s frame rate, from `avg_frame_rate` (falling back to `r_frame_rate`).
 
     `30000/1001` is 29.97002997…, and rounding it to 30 here is the difference between an EDL
     that selects drop-frame numbering and one that drifts. `delivery.ms_to_timecode` can make
-    that decision only if it is told the source's true rate.
+    that decision only if it is told the source's true rate. Probing `avg_frame_rate` first
+    avoids VFR container timebases like `90000/1` that `r_frame_rate` reports.
     """
     try:
-        rate = probe_stream(video, "stream=r_frame_rate", ffmpeg, video_only=True)
+        avg_raw = probe_stream(video, "stream=avg_frame_rate", ffmpeg, video_only=True)
     except IngestError as exc:
         raise RenderError(str(exc)) from exc
-    try:
-        numerator, denominator = (int(part) for part in rate.split("/"))
-        if numerator <= 0 or denominator <= 0:
-            raise ValueError(rate)
-    except ValueError as exc:
+    rate_val = _parse_frame_rate_ratio(avg_raw)
+    raw_used = avg_raw
+    if rate_val is None:
+        try:
+            r_raw = probe_stream(video, "stream=r_frame_rate", ffmpeg, video_only=True)
+        except IngestError as exc:
+            raise RenderError(str(exc)) from exc
+        rate_val = _parse_frame_rate_ratio(r_raw)
+        raw_used = r_raw
+    if rate_val is None:
         # A video file whose frame rate cannot be read is not a file to guess about.
-        raise RenderError(f"could not read a frame rate from {video}: {rate!r}") from exc
-    return numerator / denominator
+        raise RenderError(f"could not read a frame rate from {video}: {raw_used!r}")
+    if not math.isfinite(rate_val) or not (_MIN_FRAME_RATE_FPS <= rate_val <= _MAX_FRAME_RATE_FPS):
+        raise RenderError(
+            f"could not read a frame rate from {video}: out-of-range rate {rate_val!r} fps "
+            f"(expected {_MIN_FRAME_RATE_FPS:g}..{_MAX_FRAME_RATE_FPS:g})"
+        )
+    return rate_val
 
 
 def assert_encoded_span(measured_ms: int, requested_ms: int, frame_ms: int) -> None:
@@ -1574,30 +1654,97 @@ class ProvenanceViolation(RenderError):
 
 def assert_asset_provenance(asset_path: Path) -> None:
     """Verify that an external asset has a matching .provenance.json sidecar."""
+    try:
+        before_asset = os.lstat(asset_path)
+    except OSError as exc:
+        raise ProvenanceViolation(f"cannot inspect asset {asset_path.name}: {exc}") from exc
+    if stat.S_ISLNK(before_asset.st_mode) or is_reparse_point(before_asset):
+        raise ProvenanceViolation(
+            f"asset {asset_path.name} must not be a symlink or reparse point: {asset_path}"
+        )
+    if not stat.S_ISREG(before_asset.st_mode) or before_asset.st_nlink != 1:
+        raise ProvenanceViolation(
+            f"asset {asset_path.name} must be a regular, non-hardlinked file: {asset_path}"
+        )
+
     provenance_path = asset_path.with_name(f"{asset_path.name}.provenance.json")
-    if not provenance_path.is_file():
+    if not os.path.lexists(provenance_path):
         raise ProvenanceViolation(
             f"asset {asset_path.name} lacks provenance sidecar: expected {provenance_path.name}"
         )
+    raw_sidecar = read_bound_file(
+        provenance_path,
+        f"provenance sidecar for {asset_path.name}",
+        max_bytes=_MAX_PROVENANCE_SIDECAR_BYTES,
+        error_cls=ProvenanceViolation,
+    )
     try:
-        data = json.loads(provenance_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+        data = json.loads(
+            raw_sidecar.decode("utf-8"),
+            object_pairs_hook=lambda pairs: reject_duplicate_json_keys(
+                pairs,
+                error_cls=ProvenanceViolation,
+                label=f"duplicate key in provenance sidecar for {asset_path.name}",
+            ),
+        )
+    except ProvenanceViolation:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ProvenanceViolation(
             f"invalid provenance sidecar for {asset_path.name}: {exc}"
         ) from exc
     if not isinstance(data, dict):
         raise ProvenanceViolation(f"provenance sidecar for {asset_path.name} must be a JSON object")
     expected_sha256 = data.get("sha256")
-    if not expected_sha256 or not isinstance(expected_sha256, str):
+    if not isinstance(expected_sha256, str) or _SHA256_HEX_RE.fullmatch(expected_sha256) is None:
         raise ProvenanceViolation(
-            f"provenance sidecar for {asset_path.name} is missing a valid 'sha256' field"
+            f"provenance sidecar for {asset_path.name} is missing a valid 64-hex 'sha256' field"
         )
-    actual_sha256 = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+    try:
+        actual_sha256 = sha256_file(asset_path)
+        after_asset = os.lstat(asset_path)
+    except OSError as exc:
+        raise ProvenanceViolation(f"cannot read asset {asset_path.name}: {exc}") from exc
+    if (
+        file_identity(after_asset) != file_identity(before_asset)
+        or after_asset.st_ctime_ns != before_asset.st_ctime_ns
+    ):
+        raise ProvenanceViolation(f"asset {asset_path.name} changed while being verified")
     if actual_sha256.lower() != expected_sha256.lower():
         raise ProvenanceViolation(
             f"provenance sha256 mismatch for {asset_path.name}: "
             f"expected {expected_sha256}, got {actual_sha256}"
         )
+
+
+def _assert_fonts_dir_provenance(fonts_dir: Path) -> None:
+    """Verify provenance for every font file under ``fonts_dir`` and refuse symlinks."""
+    try:
+        root_stat = os.lstat(fonts_dir)
+    except OSError as exc:
+        raise ProvenanceViolation(f"cannot inspect fonts directory {fonts_dir}: {exc}") from exc
+    if stat.S_ISLNK(root_stat.st_mode) or is_reparse_point(root_stat):
+        raise ProvenanceViolation(
+            f"fonts directory must not be a symlink or reparse point: {fonts_dir}"
+        )
+    if not stat.S_ISDIR(root_stat.st_mode):
+        raise ProvenanceViolation(f"fonts directory is not a directory: {fonts_dir}")
+
+    for entry in sorted(fonts_dir.rglob("*")):
+        try:
+            entry_stat = os.lstat(entry)
+        except OSError as exc:
+            raise ProvenanceViolation(
+                f"cannot inspect entry in fonts directory {entry}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat):
+            raise ProvenanceViolation(
+                f"symlink or reparse point refused inside fonts directory: {entry}"
+            )
+        if stat.S_ISDIR(entry_stat.st_mode):
+            continue
+        if entry.suffix.lower() in _FONT_PROVENANCE_SUFFIXES:
+            assert_asset_provenance(entry)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2048,20 +2195,30 @@ def render_clip(
     if binary is None:
         raise RenderError("no ffmpeg available — run hawedit-ffmpeg-setup or set HAWEDIT_FFMPEG")
 
-    version = subprocess.run(
-        [str(binary), "-hide_banner", "-version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30.0,
-    ).stdout.splitlines()[0]
-    buildconf = subprocess.run(
-        [str(binary), "-hide_banner", "-buildconf"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30.0,
-    ).stdout
+    try:
+        version_proc = subprocess.run(
+            [str(binary), "-hide_banner", "-version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+        buildconf_proc = subprocess.run(
+            [str(binary), "-hide_banner", "-buildconf"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RenderError(f"failed to probe ffmpeg {binary}: {exc}") from exc
+    version_lines = version_proc.stdout.splitlines()
+    if version_proc.returncode != 0 or not version_lines:
+        raise RenderError(
+            f"failed to read ffmpeg version from {binary} (exit {version_proc.returncode})"
+        )
+    version = version_lines[0]
+    buildconf = buildconf_proc.stdout
     # §4.3.2: a build that accepts shaping=complex may still lack HarfBuzz, and the failure is
     # invisible until a client sees the captions. Checked here, not only in the golden test.
     assert_rtl_stack(buildconf, linked_libraries(binary))
@@ -2088,10 +2245,7 @@ def render_clip(
         assert_ass_fonts_cover_kurdish(ass_text, fonts_dir)
     except FontCoverageError as exc:
         raise RenderError(str(exc)) from exc
-    for font_file in sorted(fonts_dir.glob("*.ttf")):
-        assert_asset_provenance(font_file)
-    for font_file in sorted(fonts_dir.glob("*.otf")):
-        assert_asset_provenance(font_file)
+    _assert_fonts_dir_provenance(fonts_dir)
     # Measured on the real fixture: asking for 0..8000 ms of a 4162 ms source makes ffmpeg
     # exit 0 and write 4180 ms. Nothing in the numbers is wrong — the clip is internally
     # consistent — so the only place to catch it is against the media itself, before encoding.
@@ -2156,170 +2310,189 @@ def render_clip(
     ) as staging_file:
         staging = Path(staging_file.name)
 
-    decode_threads = [] if (deliverable or has_assembly) else ["-threads", "1"]
-    color_metadata = list(DELIVERY_COLOR_ARGS) if deliverable else []
-    clip_fps = fps if fps is not None else frame_rate(source, binary)
-    video_args = deliverable_video_args(encoder, crf, fps=clip_fps, deliverable=deliverable)
+    filter_script: Path | None = None
+    sfx_wav_path: Path | None = None
+    try:
+        decode_threads = [] if (deliverable or has_assembly) else ["-threads", "1"]
+        color_metadata = list(DELIVERY_COLOR_ARGS) if deliverable else []
+        clip_fps = fps if fps is not None else frame_rate(source, binary)
+        if (
+            isinstance(clip_fps, bool)
+            or not math.isfinite(clip_fps)
+            or not (_MIN_FRAME_RATE_FPS <= clip_fps <= _MAX_FRAME_RATE_FPS)
+        ):
+            raise RenderError(
+                f"invalid frame rate {clip_fps!r} fps "
+                f"(expected {_MIN_FRAME_RATE_FPS:g}..{_MAX_FRAME_RATE_FPS:g})"
+            )
+        video_args = deliverable_video_args(encoder, crf, fps=clip_fps, deliverable=deliverable)
 
-    effective_duration_ms = (
-        sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
-        if (has_assembly and assembly_spans is not None)
-        else (
-            (duration_ms - silence_plan.total_removed_ms)
-            if (silence_plan is not None and silence_plan.total_removed_ms > 0)
-            else duration_ms
+        effective_duration_ms = (
+            sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
+            if (has_assembly and assembly_spans is not None)
+            else (
+                (duration_ms - silence_plan.total_removed_ms)
+                if (silence_plan is not None and silence_plan.total_removed_ms > 0)
+                else duration_ms
+            )
         )
-    )
 
-    loudness_p1: LoudnessStats | None = None
-    loudness_p2: LoudnessStats | None = None
-    use_speech_chain = deliverable if speech_chain is None else speech_chain
-    use_two_pass = deliverable or two_pass_loudness
-    fade_cfg = (15, 60) if use_speech_chain and effective_duration_ms >= 500 else None
-    if use_two_pass:
-        loudness_p1 = measure_audio_loudness(
-            source=source,
-            in_ms=clip.in_ms,
-            duration_ms=duration_ms,
-            binary=binary,
-            speech_chain=use_speech_chain,
-            retained_intervals_ms=silence_plan.retained_intervals_ms if silence_plan else (),
-            assembly_spans=assembly_spans if has_assembly else None,
-        )
-        af_chain = audio_filter(
-            measured=loudness_p1,
-            linear=True,
-            speech_chain=use_speech_chain,
-            boundary_fade_ms=fade_cfg,
-            duration_ms=effective_duration_ms,
-        )
-        loglevel_args = ["-loglevel", "info"]
-    else:
-        af_chain = audio_filter(
-            speech_chain=use_speech_chain,
-            boundary_fade_ms=fade_cfg,
-            duration_ms=effective_duration_ms,
-        )
-        loglevel_args = ["-loglevel", "error"]
+        loudness_p1: LoudnessStats | None = None
+        loudness_p2: LoudnessStats | None = None
+        use_speech_chain = deliverable if speech_chain is None else speech_chain
+        use_two_pass = deliverable or two_pass_loudness
+        fade_cfg = (15, 60) if use_speech_chain and effective_duration_ms >= 500 else None
+        if use_two_pass:
+            loudness_p1 = measure_audio_loudness(
+                source=source,
+                in_ms=clip.in_ms,
+                duration_ms=duration_ms,
+                binary=binary,
+                speech_chain=use_speech_chain,
+                retained_intervals_ms=(
+                    silence_plan.retained_intervals_ms
+                    if (silence_plan is not None and silence_plan.total_removed_ms > 0)
+                    else ()
+                ),
+                assembly_spans=assembly_spans if has_assembly else None,
+            )
+            af_chain = audio_filter(
+                measured=loudness_p1,
+                linear=True,
+                speech_chain=use_speech_chain,
+                boundary_fade_ms=fade_cfg,
+                duration_ms=effective_duration_ms,
+            )
+            loglevel_args = ["-loglevel", "info"]
+        else:
+            af_chain = audio_filter(
+                speech_chain=use_speech_chain,
+                boundary_fade_ms=fade_cfg,
+                duration_ms=effective_duration_ms,
+            )
+            loglevel_args = ["-loglevel", "error"]
 
-    has_pb = brand_kit is not None and brand_kit.progress_bar.enabled
-    sub_f = subtitle_filter(ass_path, fonts_dir) if burn_subtitles else "null"
-    extra_inputs: list[str] = []
-    has_logo = brand_kit is not None and brand_kit.logo_path is not None
-    has_b_roll = len(b_roll) > 0
-    has_silence = silence_plan is not None and silence_plan.total_removed_ms > 0
-    has_music = music_bed_path is not None
-    has_sfx = (
-        (
-            cinema_sfx_events_ms is not None
-            or bool(cinema_riser_events_ms)
-            or cinema_music_mood != "none"
-            or cinema_music_stem_path is not None
+        has_pb = brand_kit is not None and brand_kit.progress_bar.enabled
+        sub_f = subtitle_filter(ass_path, fonts_dir) if burn_subtitles else "null"
+        extra_inputs: list[str] = []
+        has_logo = brand_kit is not None and brand_kit.logo_path is not None
+        has_b_roll = len(b_roll) > 0
+        has_silence = silence_plan is not None and silence_plan.total_removed_ms > 0
+        has_music = music_bed_path is not None
+        has_sfx = (
+            (
+                cinema_sfx_events_ms is not None
+                or bool(cinema_riser_events_ms)
+                or cinema_music_mood != "none"
+                or cinema_music_stem_path is not None
+            )
+            and not has_music
+            and effective_duration_ms >= 3_000
         )
-        and not has_music
-        and effective_duration_ms >= 3_000
-    )
-    has_assembly = assembly_spans is not None and len(assembly_spans) > 0
-    has_sub_overlay = burn_subtitles and subtitle_overlay_path is not None
-    has_split_windows = len(split_screen_windows) > 0
+        has_assembly = assembly_spans is not None and len(assembly_spans) > 0
+        has_sub_overlay = burn_subtitles and subtitle_overlay_path is not None
+        has_split_windows = len(split_screen_windows) > 0
 
-    current_input_idx = 1
-    logo_input_idx: int | None = None
-    if has_logo and brand_kit is not None and brand_kit.logo_path is not None:
-        extra_inputs.extend(["-i", str(brand_kit.logo_path)])
-        logo_input_idx = current_input_idx
-        current_input_idx += 1
-
-    b_roll_inputs: list[tuple[int, BRollItem]] = []
-    if has_b_roll:
-        for b_item in b_roll:
-            extra_inputs.extend(["-i", str(b_item.path)])
-            b_roll_inputs.append((current_input_idx, b_item))
+        current_input_idx = 1
+        logo_input_idx: int | None = None
+        if has_logo and brand_kit is not None and brand_kit.logo_path is not None:
+            extra_inputs.extend(["-i", str(brand_kit.logo_path)])
+            logo_input_idx = current_input_idx
             current_input_idx += 1
 
-    music_input_idx: int | None = None
-    if has_music and music_bed_path is not None:
-        if not music_bed_path.is_file():
-            raise FileNotFoundError(f"music bed file not found: {music_bed_path}")
-        extra_inputs.extend(["-i", str(music_bed_path)])
-        music_input_idx = current_input_idx
-        current_input_idx += 1
+        b_roll_inputs: list[tuple[int, BRollItem]] = []
+        if has_b_roll:
+            for b_item in b_roll:
+                extra_inputs.extend(["-i", str(b_item.path)])
+                b_roll_inputs.append((current_input_idx, b_item))
+                current_input_idx += 1
 
-    sfx_wav_path: Path | None = None
-    sfx_input_idx: int | None = None
-    if has_sfx:
-        sfx_wav_path = staging.with_suffix(".sfx.wav")
-        mood_val: MusicMood = (
-            cinema_music_mood  # type: ignore[assignment]
-            if cinema_music_mood in ("none", "curious", "cinematic", "energetic")
-            else "none"
-        )
-        write_cinema_sfx_wav(
-            sfx_wav_path,
-            effective_duration_ms,
-            transition_ms=cinema_sfx_events_ms or (),
-            pop_ms=cinema_pop_events_ms,
-            riser_ms=cinema_riser_events_ms,
-            sample_rate=DELIVERY_AUDIO_RATE,
-            music_mood=mood_val,
-            speech_intervals_ms=cinema_speech_intervals_ms,
-            music_stem_path=cinema_music_stem_path,
-        )
-        extra_inputs.extend(["-i", str(sfx_wav_path)])
-        sfx_input_idx = current_input_idx
-        current_input_idx += 1
+        music_input_idx: int | None = None
+        if has_music and music_bed_path is not None:
+            if not music_bed_path.is_file():
+                raise FileNotFoundError(f"music bed file not found: {music_bed_path}")
+            extra_inputs.extend(["-i", str(music_bed_path)])
+            music_input_idx = current_input_idx
+            current_input_idx += 1
 
-    sub_overlay_input_idx: int | None = None
-    if has_sub_overlay and subtitle_overlay_path is not None:
-        if not subtitle_overlay_path.is_file():
-            raise RenderError(f"subtitle overlay file not found: {subtitle_overlay_path}")
-        extra_inputs.extend(["-i", str(subtitle_overlay_path)])
-        sub_overlay_input_idx = current_input_idx
-        current_input_idx += 1
-
-    filter_script: Path | None = None
-    filter_script_content: str | None = None
-    assembly_input_args: list[str] = []
-    if (
-        has_logo
-        or has_pb
-        or has_silence
-        or has_music
-        or has_sfx
-        or has_assembly
-        or has_b_roll
-        or has_sub_overlay
-        or has_split_windows
-    ):
-        framed_before_silence = False
-        if has_assembly and assembly_spans is not None:
-            from hawedit.assembly import assembled_splice_filter, assembly_seek_args
-
-            assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
-            # Enforce >= 12 ms seam fade on multi-cut crossfades (0 uses 30 ms default).
-            effective_crossfade_ms = (
-                max(_MIN_ASSEMBLY_SEAM_FADE_MS, assembly_crossfade_ms)
-                if (len(assembly_spans) > 1 and assembly_crossfade_ms > 0)
-                else assembly_crossfade_ms
+        sfx_input_idx: int | None = None
+        if has_sfx:
+            sfx_wav_path = staging.with_suffix(".sfx.wav")
+            mood_val: MusicMood = (
+                cinema_music_mood  # type: ignore[assignment]
+                if cinema_music_mood in ("none", "curious", "cinematic", "energetic")
+                else "none"
             )
-            splice_str = assembled_splice_filter(
-                assembly_spans,
-                crossfade_ms=effective_crossfade_ms,
-                input_offset_ms=assembly_offset_ms,
+            write_cinema_sfx_wav(
+                sfx_wav_path,
+                effective_duration_ms,
+                transition_ms=cinema_sfx_events_ms or (),
+                pop_ms=cinema_pop_events_ms,
+                riser_ms=cinema_riser_events_ms,
+                sample_rate=DELIVERY_AUDIO_RATE,
+                music_mood=mood_val,
+                speech_intervals_ms=cinema_speech_intervals_ms,
+                music_stem_path=cinema_music_stem_path,
             )
-            trim_prefix = f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
-            v_in = "[v_cfr]"
-            a_in = "[a_concat]"
-        elif has_silence and silence_plan is not None:
-            # Frame on the native pre-trim PTS timeline BEFORE silence_trim_filter resets
-            # per-segment PTS via setpts=PTS-STARTPTS. Otherwise fractional -ss offsets and
-            # concat frame rounding shift camera cuts by up to 1 frame relative to crop_filter,
-            # producing 1-frame double-cut flashes on every source shot boundary.
-            stf = silence_trim_filter(
-                silence_plan.retained_intervals_ms,
-                video_in="[v_framed]",
-            )
-            if stf:
+            extra_inputs.extend(["-i", str(sfx_wav_path)])
+            sfx_input_idx = current_input_idx
+            current_input_idx += 1
+
+        sub_overlay_input_idx: int | None = None
+        if has_sub_overlay and subtitle_overlay_path is not None:
+            if not subtitle_overlay_path.is_file():
+                raise RenderError(f"subtitle overlay file not found: {subtitle_overlay_path}")
+            extra_inputs.extend(["-i", str(subtitle_overlay_path)])
+            sub_overlay_input_idx = current_input_idx
+            current_input_idx += 1
+
+        filter_script_content: str | None = None
+        assembly_input_args: list[str] = []
+        if (
+            has_logo
+            or has_pb
+            or has_silence
+            or has_music
+            or has_sfx
+            or has_assembly
+            or has_b_roll
+            or has_sub_overlay
+            or has_split_windows
+        ):
+            framed_before_silence = False
+            if has_assembly and assembly_spans is not None:
+                from hawedit.assembly import assembled_splice_filter, assembly_seek_args
+
+                assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
+                # Enforce >= 12 ms seam fade on multi-cut crossfades (0 uses 30 ms default).
+                effective_crossfade_ms = (
+                    max(_MIN_ASSEMBLY_SEAM_FADE_MS, assembly_crossfade_ms)
+                    if (len(assembly_spans) > 1 and assembly_crossfade_ms > 0)
+                    else assembly_crossfade_ms
+                )
+                splice_str = assembled_splice_filter(
+                    assembly_spans,
+                    crossfade_ms=effective_crossfade_ms,
+                    input_offset_ms=assembly_offset_ms,
+                )
+                trim_prefix = f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
+                v_in = "[v_cfr]"
+                a_in = "[a_concat]"
+            elif has_silence and silence_plan is not None:
+                # Frame on the native pre-trim PTS timeline BEFORE silence_trim_filter resets
+                # per-segment PTS via setpts=PTS-STARTPTS. Otherwise fractional -ss offsets and
+                # concat frame rounding shift camera cuts by up to 1 frame relative to crop_filter,
+                # producing 1-frame double-cut flashes on every source shot boundary.
+                stf = silence_trim_filter(
+                    silence_plan.retained_intervals_ms,
+                    video_in="[v_framed]",
+                    clip_duration_ms=duration_ms,
+                )
+                if not stf:
+                    raise RenderError(
+                        f"silence plan removed {silence_plan.total_removed_ms} ms "
+                        "but produced an empty trim filter"
+                    )
                 trim_prefix = (
                     f"[0:v]{video_filter}[v_framed];{stf};[v_tightened]fps={clip_fps}[v_cfr];"
                 )
@@ -2330,245 +2503,279 @@ def render_clip(
                 trim_prefix = ""
                 v_in = "[0:v]"
                 a_in = "[0:a]"
-        else:
-            trim_prefix = ""
-            v_in = "[0:v]"
-            a_in = "[0:a]"
 
-        # Optional per-window 50/50 banter split-screen overlay (V10.2 D-394, V18 D-397):
-        # apply any zoompan cinema_motion ONLY to the single-speaker base stream BEFORE compositing
-        # split-screen overlays so digital zoom can never warp the divider or clip split speakers.
-        applied_cinema_before_split = False
-        if has_split_windows and not framed_before_silence:
-            split_clauses: list[str] = [f"{v_in}split={len(split_screen_windows) + 1}[v_sp_main]"]
-            split_src_tags = [f"[v_sp_src_{i}]" for i in range(len(split_screen_windows))]
-            split_clauses[0] += "".join(split_src_tags)
-            if cinema_motion and "zoompan" in cinema_motion:
-                if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                    split_clauses.append(
-                        f"[v_sp_main]{video_filter}[v_sp_pre_cm];"
-                        f"[v_sp_pre_cm]{cinema_motion}[v_sp_cur_0]"
+            # Optional per-window 50/50 banter split-screen overlay (V10.2 D-394, V18 D-397):
+            # apply any zoompan cinema_motion ONLY to the single-speaker base stream BEFORE
+            # compositing split-screen overlays so digital zoom cannot warp the divider or faces.
+            applied_cinema_before_split = False
+            if has_split_windows:
+                if framed_before_silence:
+                    raise ValueError(
+                        "split_screen_windows cannot be combined with silence trimming "
+                        "(framed_before_silence=True)"
                     )
-                else:
-                    split_clauses.append(f"[v_sp_main]{video_filter},{cinema_motion}[v_sp_cur_0]")
-                applied_cinema_before_split = True
-            else:
-                split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
-            pane_h = VERTICAL_HEIGHT // 2
-            scale_flags = ":flags=lanczos" if deliverable else ""
-            for w_idx, (sw_s, sw_e, top_c, bot_c) in enumerate(split_screen_windows):
-                tx, ty, tw, th = top_c
-                bx, by, bw, bh = bot_c
-                s_s = sw_s / 1000.0
-                e_s = max(s_s + 0.01, (sw_e - 5) / 1000.0)
-                cur_tag = f"[v_sp_cur_{w_idx}]"
-                nxt_tag = f"[v_sp_cur_{w_idx + 1}]"
-                split_clauses.append(
-                    f"[v_sp_src_{w_idx}]split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
-                    f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
-                    f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
-                    f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
-                    f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
-                    f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
-                    f"drawbox=x=0:y={pane_h - 2}:w={VERTICAL_WIDTH}:h=4:color=0xFFD700@0.95:t=fill"
-                    f"[sp_comp_{w_idx}];"
-                    f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
-                    f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})'"
-                    f"{nxt_tag}"
-                )
-            trim_prefix += ";".join(split_clauses) + ";"
-            v_in = f"[v_sp_cur_{len(split_screen_windows)}]"
-            framed_before_silence = True
-        post_cinema_motion = None if applied_cinema_before_split else cinema_motion
-
-        if has_b_roll:
-            if framed_before_silence:
-                if post_cinema_motion:
-                    v_base = f"{v_in}{post_cinema_motion}[v_cinema];"
-                    v_current = "[v_cinema]"
-                else:
-                    v_base = ""
-                    v_current = v_in
-            else:
-                if post_cinema_motion:
+                for w_idx, (sw_s, sw_e, top_c, bot_c) in enumerate(split_screen_windows):
+                    if sw_s < 0 or sw_e <= sw_s:
+                        raise ValueError(
+                            f"split_screen_windows[{w_idx}] has invalid interval ({sw_s}, {sw_e})"
+                        )
+                    for pane_name, (cx, cy, cw, ch) in (("top", top_c), ("bottom", bot_c)):
+                        if cw <= 0 or ch <= 0:
+                            raise ValueError(
+                                f"split_screen_windows[{w_idx}] {pane_name} crop dimensions must "
+                                f"be positive, got {cw}x{ch}"
+                            )
+                        if cx < 0 or cy < 0:
+                            raise ValueError(
+                                f"split_screen_windows[{w_idx}] {pane_name} crop coordinates must "
+                                f"be non-negative, got ({cx}, {cy})"
+                            )
+                        if cx + cw > source_width or cy + ch > source_height:
+                            raise ValueError(
+                                f"split_screen_windows[{w_idx}] {pane_name} crop box "
+                                f"({cx}, {cy}, {cw}, {ch}) exceeds source dimensions "
+                                f"{source_width}x{source_height}"
+                            )
+                split_clauses: list[str] = [
+                    f"{v_in}split={len(split_screen_windows) + 1}[v_sp_main]"
+                ]
+                split_src_tags = [f"[v_sp_src_{i}]" for i in range(len(split_screen_windows))]
+                split_clauses[0] += "".join(split_src_tags)
+                if cinema_motion and "zoompan" in cinema_motion:
                     if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                        v_base = (
-                            f"{v_in}{video_filter}[v_pre_cm];[v_pre_cm]{post_cinema_motion}[v_cut];"
+                        split_clauses.append(
+                            f"[v_sp_main]{video_filter}[v_sp_pre_cm];"
+                            f"[v_sp_pre_cm]{cinema_motion}[v_sp_cur_0]"
                         )
                     else:
-                        v_base = f"{v_in}{video_filter},{post_cinema_motion}[v_cut];"
+                        split_clauses.append(
+                            f"[v_sp_main]{video_filter},{cinema_motion}[v_sp_cur_0]"
+                        )
+                    applied_cinema_before_split = True
                 else:
-                    v_base = f"{v_in}{video_filter}[v_cut];"
-                v_current = "[v_cut]"
-            broll_steps = ""
-            for idx, (b_in_idx, b_item) in enumerate(b_roll_inputs):
-                clause, v_current = build_broll_overlay_clause(
-                    b_in_idx, b_item, idx, v_current, fps=clip_fps
-                )
-                broll_steps += clause
-            if has_sub_overlay and sub_overlay_input_idx is not None:
-                v_sub_chain = (
-                    f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
-                    f"{v_current}[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
-                )
-            else:
-                v_sub_chain = f"{v_current}{sub_f}[v_sub]"
-            full_video = f"{v_base}{broll_steps}{v_sub_chain}"
-        else:
-            if has_sub_overlay and sub_overlay_input_idx is not None:
-                ov_prep = f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
-                ov_op = "[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
-                ov_end = f"[v_pre_sub]{ov_op}"
+                    split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
+                pane_h = VERTICAL_HEIGHT // 2
+                scale_flags = ":flags=lanczos" if deliverable else ""
+                for w_idx, (sw_s, sw_e, top_c, bot_c) in enumerate(split_screen_windows):
+                    tx, ty, tw, th = top_c
+                    bx, by, bw, bh = bot_c
+                    s_s = sw_s / 1000.0
+                    e_s = max(s_s + 0.01, (sw_e - 5) / 1000.0)
+                    cur_tag = f"[v_sp_cur_{w_idx}]"
+                    nxt_tag = f"[v_sp_cur_{w_idx + 1}]"
+                    split_clauses.append(
+                        f"[v_sp_src_{w_idx}]split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
+                        f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
+                        f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
+                        f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
+                        f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
+                        f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
+                        f"drawbox=x=0:y={pane_h - 2}:w={VERTICAL_WIDTH}:h=4:"
+                        f"color=0xFFD700@0.95:t=fill[sp_comp_{w_idx}];"
+                        f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
+                        f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})'"
+                        f"{nxt_tag}"
+                    )
+                trim_prefix += ";".join(split_clauses) + ";"
+                v_in = f"[v_sp_cur_{len(split_screen_windows)}]"
+                framed_before_silence = True
+            post_cinema_motion = None if applied_cinema_before_split else cinema_motion
+
+            if has_b_roll:
                 if framed_before_silence:
+                    if post_cinema_motion:
+                        v_base = f"{v_in}{post_cinema_motion}[v_cinema];"
+                        v_current = "[v_cinema]"
+                    else:
+                        v_base = ""
+                        v_current = v_in
+                else:
+                    if post_cinema_motion:
+                        if effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
+                            v_base = (
+                                f"{v_in}{video_filter}[v_pre_cm];"
+                                f"[v_pre_cm]{post_cinema_motion}[v_cut];"
+                            )
+                        else:
+                            v_base = f"{v_in}{video_filter},{post_cinema_motion}[v_cut];"
+                    else:
+                        v_base = f"{v_in}{video_filter}[v_cut];"
+                    v_current = "[v_cut]"
+                broll_steps = ""
+                for idx, (b_in_idx, b_item) in enumerate(b_roll_inputs):
+                    clause, v_current = build_broll_overlay_clause(
+                        b_in_idx, b_item, idx, v_current, fps=clip_fps
+                    )
+                    broll_steps += clause
+                if has_sub_overlay and sub_overlay_input_idx is not None:
+                    v_sub_chain = (
+                        f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
+                        f"{v_current}[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
+                    )
+                else:
+                    v_sub_chain = f"{v_current}{sub_f}[v_sub]"
+                full_video = f"{v_base}{broll_steps}{v_sub_chain}"
+            else:
+                if has_sub_overlay and sub_overlay_input_idx is not None:
+                    ov_prep = f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
+                    ov_op = "[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
+                    ov_end = f"[v_pre_sub]{ov_op}"
+                    if framed_before_silence:
+                        v_base = (
+                            f"{v_in}{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                            if post_cinema_motion
+                            else f"{ov_prep}{v_in}{ov_op}"
+                        )
+                    elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
+                        v_base = (
+                            f"{v_in}{video_filter}[v_split];"
+                            f"[v_split]{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                            if post_cinema_motion
+                            else f"{v_in}{video_filter}[v_split];{ov_prep}[v_split]{ov_op}"
+                        )
+                    else:
+                        v_base = (
+                            f"{v_in}{video_filter},{post_cinema_motion}[v_pre_sub];"
+                            f"{ov_prep}{ov_end}"
+                            if post_cinema_motion
+                            else f"{v_in}{video_filter}[v_pre_sub];{ov_prep}{ov_end}"
+                        )
+                elif framed_before_silence:
                     v_base = (
-                        f"{v_in}{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        f"{v_in}{post_cinema_motion},{sub_f}[v_sub]"
                         if post_cinema_motion
-                        else f"{ov_prep}{v_in}{ov_op}"
+                        else f"{v_in}{sub_f}[v_sub]"
                     )
                 elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
                     v_base = (
                         f"{v_in}{video_filter}[v_split];"
-                        f"[v_split]{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        f"[v_split]{post_cinema_motion},{sub_f}[v_sub]"
                         if post_cinema_motion
-                        else f"{v_in}{video_filter}[v_split];{ov_prep}[v_split]{ov_op}"
+                        else f"{v_in}{video_filter}[v_split];[v_split]{sub_f}[v_sub]"
                     )
                 else:
                     v_base = (
-                        f"{v_in}{video_filter},{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
+                        f"{v_in}{video_filter},{post_cinema_motion},{sub_f}[v_sub]"
                         if post_cinema_motion
-                        else f"{v_in}{video_filter}[v_pre_sub];{ov_prep}{ov_end}"
+                        else f"{v_in}{video_filter},{sub_f}[v_sub]"
                     )
-            elif framed_before_silence:
-                v_base = (
-                    f"{v_in}{post_cinema_motion},{sub_f}[v_sub]"
-                    if post_cinema_motion
-                    else f"{v_in}{sub_f}[v_sub]"
+                full_video = v_base
+
+            v_current = "[v_sub]"
+            logo_steps = ""
+            if has_logo and brand_kit is not None and brand_kit.logo_path is not None:
+                assert logo_input_idx is not None
+                logo_x, logo_y = logo_overlay_coordinates(
+                    brand_kit.logo_position, brand_kit.logo_margin
                 )
-            elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                v_base = (
-                    f"{v_in}{video_filter}[v_split];[v_split]{post_cinema_motion},{sub_f}[v_sub]"
-                    if post_cinema_motion
-                    else f"{v_in}{video_filter}[v_split];[v_split]{sub_f}[v_sub]"
+                logo_prep = (
+                    f"[{logo_input_idx}:v]scale={brand_kit.logo_width}:-2,format=rgba,"
+                    f"colorchannelmixer=aa={brand_kit.logo_opacity:.2f}[logo];"
+                )
+                logo_overlay = (
+                    f"{v_current}[logo]overlay={logo_x}:{logo_y}:eof_action=repeat[v_branded];"
+                )
+                logo_steps = f"{logo_prep}{logo_overlay}"
+                v_current = "[v_branded]"
+
+            if has_pb and brand_kit is not None:
+                pb_dur_s = max(0.05, effective_duration_ms / 1000.0)
+                pb_h = brand_kit.progress_bar.height_px
+                pb_y = VERTICAL_HEIGHT - pb_h if brand_kit.progress_bar.position == "bottom" else 0
+                pb_c = brand_kit.progress_bar.color
+                _validate_ffmpeg_color(pb_c)
+                v_pb = (
+                    f"color=c={pb_c}:s={VERTICAL_WIDTH}x{pb_h}:r={clip_fps:g}"
+                    f":d={pb_dur_s + 1.0:.3f}[pb_bar];"
+                    f"{v_current}[pb_bar]overlay=x='-W+W*min(t/{pb_dur_s:.3f},1.0)'"
+                    f":y={pb_y}:eof_action=repeat[v_out]"
                 )
             else:
-                v_base = (
-                    f"{v_in}{video_filter},{post_cinema_motion},{sub_f}[v_sub]"
-                    if post_cinema_motion
-                    else f"{v_in}{video_filter},{sub_f}[v_sub]"
+                v_pb = f"{v_current}null[v_out]"
+            outer_span_ms = (
+                sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
+                if (has_assembly and assembly_spans is not None)
+                else effective_duration_ms
+            )
+            outer_fades = ",".join(
+                audio_cut_fade_filters(outer_span_ms, fade_in=True, fade_out=True)
+            )
+            speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
+
+            if has_music:
+                assert music_input_idx is not None
+                dur_s = effective_duration_ms / 1000.0
+                sc_filter = "sidechaincompress=threshold=0.03:ratio=6:attack=80:release=400"
+                mix_filter = "amix=inputs=2:weights=1.0 1.0:dropout_transition=2"
+                a_chain = (
+                    f"[{music_input_idx}:a]aloop=loop=-1:size=2e+09,atrim=0:{dur_s:.3f},"
+                    f"asetpts=PTS-STARTPTS,volume={music_ducking_volume:.2f}[music_in];"
+                    f"{a_in}asplit=2[dia_mix][dia_sc];"
+                    f"[music_in][dia_sc]{sc_filter}[ducked_music];"
+                    f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
+                    f"[a_mixed]{speech_af},"
+                    f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
                 )
-            full_video = v_base
+            elif has_sfx and sfx_input_idx is not None:
+                a_chain = (
+                    f"[{sfx_input_idx}:a]aformat=channel_layouts=stereo[sfx_st];"
+                    f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
+                    f"[dia_norm][sfx_st]amix=inputs=2:duration=first:"
+                    f"dropout_transition=0:normalize=0,"
+                    f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
+                )
+            else:
+                a_chain = f"{a_in}{speech_af}[a_out]"
 
-        v_current = "[v_sub]"
-        logo_steps = ""
-        if has_logo and brand_kit is not None and brand_kit.logo_path is not None:
-            assert logo_input_idx is not None
-            logo_x, logo_y = logo_overlay_coordinates(
-                brand_kit.logo_position, brand_kit.logo_margin
-            )
-            logo_prep = (
-                f"[{logo_input_idx}:v]scale={brand_kit.logo_width}:-2,format=rgba,"
-                f"colorchannelmixer=aa={brand_kit.logo_opacity:.2f}[logo];"
-            )
-            logo_overlay = (
-                f"{v_current}[logo]overlay={logo_x}:{logo_y}:eof_action=repeat[v_branded];"
-            )
-            logo_steps = f"{logo_prep}{logo_overlay}"
-            v_current = "[v_branded]"
-
-        if has_pb and brand_kit is not None:
-            pb_dur_s = max(0.05, effective_duration_ms / 1000.0)
-            pb_h = brand_kit.progress_bar.height_px
-            pb_y = VERTICAL_HEIGHT - pb_h if brand_kit.progress_bar.position == "bottom" else 0
-            pb_c = brand_kit.progress_bar.color
-            v_pb = (
-                f"color=c={pb_c}:s={VERTICAL_WIDTH}x{pb_h}:r={clip_fps:g}:d={pb_dur_s + 1.0:.3f}"
-                f"[pb_bar];"
-                f"{v_current}[pb_bar]overlay=x='-W+W*min(t/{pb_dur_s:.3f},1.0)'"
-                f":y={pb_y}:eof_action=repeat[v_out]"
-            )
+            full_complex = f"{trim_prefix}{full_video};{logo_steps}{v_pb};{a_chain}"
+            if len(full_complex) > 8_000:
+                filter_script = staging.with_suffix(".filtergraph.txt")
+                filter_script_content = full_complex
+                stream_filter_args = [
+                    "-filter_complex_script",
+                    str(filter_script),
+                    "-map",
+                    "[v_out]",
+                    "-map",
+                    "[a_out]",
+                ]
+            else:
+                stream_filter_args = [
+                    "-filter_complex",
+                    full_complex,
+                    "-map",
+                    "[v_out]",
+                    "-map",
+                    "[a_out]",
+                ]
         else:
-            v_pb = f"{v_current}null[v_out]"
-        outer_span_ms = (
-            sum(sp.source_out_ms - sp.source_in_ms for sp in assembly_spans)
-            if (has_assembly and assembly_spans is not None)
-            else effective_duration_ms
-        )
-        outer_fades = ",".join(audio_cut_fade_filters(outer_span_ms, fade_in=True, fade_out=True))
-        speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
-
-        if has_music:
-            assert music_input_idx is not None
-            dur_s = effective_duration_ms / 1000.0
-            sc_filter = "sidechaincompress=threshold=0.03:ratio=6:attack=80:release=400"
-            mix_filter = "amix=inputs=2:weights=1.0 1.0:dropout_transition=2"
-            a_chain = (
-                f"[{music_input_idx}:a]aloop=loop=-1:size=2e+09,atrim=0:{dur_s:.3f},"
-                f"asetpts=PTS-STARTPTS,volume={music_ducking_volume:.2f}[music_in];"
-                f"{a_in}asplit=2[dia_mix][dia_sc];"
-                f"[music_in][dia_sc]{sc_filter}[ducked_music];"
-                f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
-                f"[a_mixed]{speech_af},alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
+            v_filters = [video_filter]
+            if cinema_motion:
+                v_filters.append(cinema_motion)
+            v_filters.append(sub_f)
+            outer_fades = ",".join(
+                audio_cut_fade_filters(effective_duration_ms, fade_in=True, fade_out=True)
             )
-        elif has_sfx and sfx_input_idx is not None:
-            a_chain = (
-                f"[{sfx_input_idx}:a]aformat=channel_layouts=stereo[sfx_st];"
-                f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
-                f"[dia_norm][sfx_st]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-                f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
-            )
-        else:
-            a_chain = f"{a_in}{speech_af}[a_out]"
+            speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
+            vf_chain = ",".join(v_filters)
+            if len(vf_chain) > 8_000:
+                filter_script = staging.with_suffix(".filtergraph.txt")
+                filter_script_content = vf_chain
+                stream_filter_args = [
+                    "-filter_script:v",
+                    str(filter_script),
+                    "-af",
+                    speech_af,
+                ]
+            else:
+                stream_filter_args = [
+                    "-vf",
+                    vf_chain,
+                    "-af",
+                    speech_af,
+                ]
 
-        full_complex = f"{trim_prefix}{full_video};{logo_steps}{v_pb};{a_chain}"
-        if len(full_complex) > 8_000:
-            filter_script = staging.with_suffix(".filtergraph.txt")
-            filter_script_content = full_complex
-            stream_filter_args = [
-                "-filter_complex_script",
-                str(filter_script),
-                "-map",
-                "[v_out]",
-                "-map",
-                "[a_out]",
-            ]
-        else:
-            stream_filter_args = [
-                "-filter_complex",
-                full_complex,
-                "-map",
-                "[v_out]",
-                "-map",
-                "[a_out]",
-            ]
-    else:
-        v_filters = [video_filter]
-        if cinema_motion:
-            v_filters.append(cinema_motion)
-        v_filters.append(sub_f)
-        outer_fades = ",".join(
-            audio_cut_fade_filters(effective_duration_ms, fade_in=True, fade_out=True)
-        )
-        speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
-        vf_chain = ",".join(v_filters)
-        if len(vf_chain) > 8_000:
-            filter_script = staging.with_suffix(".filtergraph.txt")
-            filter_script_content = vf_chain
-            stream_filter_args = [
-                "-filter_script:v",
-                str(filter_script),
-                "-af",
-                speech_af,
-            ]
-        else:
-            stream_filter_args = [
-                "-vf",
-                vf_chain,
-                "-af",
-                speech_af,
-            ]
-
-    timeout_s = max(60.0, (duration_ms / 1000.0) * 10.0)
-    try:
+        timeout_s = max(60.0, (duration_ms / 1000.0) * 10.0)
         if filter_script is not None and filter_script_content is not None:
             filter_script.write_text(filter_script_content, encoding="utf-8")
         try:

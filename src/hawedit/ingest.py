@@ -193,9 +193,34 @@ def probe_stream(
     return result.stdout.decode().strip()
 
 
+def _parse_probe_duration_s(raw: str | None, source: Path, field: str) -> float | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text.lower() == "n/a":
+        return None
+    try:
+        seconds = float(text)
+    except ValueError as exc:
+        raise IngestError(f"ffprobe returned invalid {field} for {source}: {raw!r}") from exc
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise IngestError(f"ffprobe returned invalid {field} for {source}: {raw!r}")
+    return seconds
+
+
 def probe_duration_ms(source: Path, ffmpeg: Path | None = None) -> int:
     """Media duration in milliseconds, via ffprobe beside the ffmpeg binary."""
-    return round(float(probe_stream(source, "format=duration", ffmpeg)) * 1000)
+    fmt_raw = probe_stream(source, "format=duration", ffmpeg)
+    seconds = _parse_probe_duration_s(fmt_raw, source, "format=duration")
+    if seconds is None:
+        stream_raw = probe_stream(source, "stream=duration", ffmpeg, video_only=True)
+        seconds = _parse_probe_duration_s(stream_raw, source, "stream=duration")
+    if seconds is None:
+        raise IngestError(f"ffprobe returned no duration for {source} (format={fmt_raw!r})")
+    duration_ms = round(seconds * 1000)
+    if duration_ms <= 0:
+        raise IngestError(f"ffprobe returned non-positive duration for {source}: {seconds!r} s")
+    return duration_ms
 
 
 def _invalid_lock(metadata: os.stat_result) -> bool:
