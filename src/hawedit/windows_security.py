@@ -222,12 +222,18 @@ def _query_token_sid(info_class: int) -> str:
         kernel32.CloseHandle(token)
 
 
+@lru_cache(maxsize=8)
+def _query_token_sid_cached(info_class: int, pid: int) -> str:
+    _ = pid
+    return _query_token_sid(info_class)
+
+
 def _current_user_sid() -> str:
-    return _query_token_sid(_TOKEN_USER)
+    return _query_token_sid_cached(_TOKEN_USER, os.getpid())
 
 
 def _current_token_owner_sid() -> str:
-    return _query_token_sid(_TOKEN_OWNER)
+    return _query_token_sid_cached(_TOKEN_OWNER, os.getpid())
 
 
 def create_private_directory(path: Path) -> None:

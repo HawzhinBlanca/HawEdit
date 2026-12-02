@@ -1183,7 +1183,7 @@ class OmniAsrBackend:
             if frame_count <= 0:
                 raise RuntimeError("OmniASR CTC returned no acoustic frames for a speech segment")
             segment_logits = logits[0, :frame_count]
-            log_probs = torch.log_softmax(segment_logits.float(), dim=-1).cpu()
+            log_probs = torch.log_softmax(segment_logits.float(), dim=-1)
             # This is the official omnilingual-asr CTC greedy decoder: collapse consecutive
             # ids, then let the tokenizer's skip-special decoder remove blank/special ids.
             sequence = torch.argmax(segment_logits, dim=-1)
@@ -1214,8 +1214,14 @@ class OmniAsrBackend:
         blank = 0
         needed = sorted({blank, *(token for group in token_groups for token in group)})
         compact_id = {token: index for index, token in enumerate(needed)}
-        columns = torch.tensor(needed)
-        compact = log_probs.index_select(1, columns).tolist()
+        lp_device = getattr(log_probs, "device", None)
+        columns = (
+            torch.tensor(needed, device=lp_device)
+            if lp_device is not None
+            else torch.tensor(needed)
+        )
+        selected = log_probs.index_select(1, columns)
+        compact = (selected.cpu() if hasattr(selected, "cpu") else selected).tolist()
         compact_groups = tuple(
             (surface, tuple(compact_id[token] for token in group))
             for surface, group in zip(surfaces, token_groups, strict=True)

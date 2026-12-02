@@ -4426,10 +4426,18 @@ def compile_v8_clip(
                 verdict = _critique(rendered_mp4, script, repaired_words)
                 if not verdict.approved:
                     if revisions < active_cfg.max_critique_revisions and verdict.patch is not None:
+                        prev_script = script
                         script = _normalize_critique_word_repairs(
                             apply_critique_patch(script, verdict.patch),
                             effective_words=effective_words,
                             prior_repaired_words=repaired_words,
+                        )
+                        subs_unchanged = (
+                            script.hook_title_ckb == prev_script.hook_title_ckb
+                            and script.word_repairs == prev_script.word_repairs
+                            and script.caption_beats == prev_script.caption_beats
+                            and script.visual_interrupts == prev_script.visual_interrupts
+                            and script.cuts == prev_script.cuts
                         )
                         if use_real_media and rendered_mp4.is_file():
                             rendered_mp4.unlink()
@@ -4440,7 +4448,7 @@ def compile_v8_clip(
                             camera_jumps,
                             subtitles,
                             rendered_mp4,
-                        ) = _run(script)
+                        ) = _run(script, reuse_subs=subtitles if subs_unchanged else None)
                         (
                             script,
                             repaired_words,

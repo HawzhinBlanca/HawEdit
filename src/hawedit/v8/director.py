@@ -2320,6 +2320,17 @@ def critique_rendered_clip(
     ffmpeg: Path | None = None,
 ) -> CritiqueVerdict:
     """Build a 480p @ 2 fps preview of ``rendered_mp4`` and run Watch-Before-Ship critique."""
+    # Offline and text-only local directors ignore preview_mp4 completely; skip the FFmpeg pass.
+    if preview_out_mp4 is None and (
+        isinstance(brain, OfflineRestrainedDirector)
+        or (isinstance(brain, LocalOmniDirector) and not brain.supports_vision)
+    ):
+        return brain.critique_clip(
+            rendered_mp4=rendered_mp4,
+            script=script,
+            words=words,
+            preview_mp4=None,
+        )
     if preview_out_mp4 is not None:
         preview = build_critique_preview(
             rendered_mp4,

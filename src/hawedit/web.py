@@ -2609,7 +2609,9 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             return
         self._headers_sent = False
         try:
-            with open_preview(JOB_MANAGER._jobs_dir, job_id, clip_id) as preview:
+            with open_preview(
+                JOB_MANAGER._jobs_dir, job_id, clip_id, spool=(self.command != "HEAD")
+            ) as preview:
                 self._stream_opened_range(
                     preview.stream,
                     preview.size,
@@ -2767,14 +2769,16 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     if not (isinstance(d, dict) and d.get("job_id") in post_skip_ids)
                 ]
             if history["available"] and isinstance(history.get("jobs"), list):
+                live_by_id: dict[str, dict[str, Any]] = {}
+                for live_row in (*live_rows, *post_live_rows):
+                    live_by_id[str(live_row["job_id"])] = live_row
                 merged: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
                 for row in history["jobs"]:
                     jid = str(row["job_id"])
-                    merged.append(JOB_MANAGER.get_live_job(jid) or row)
+                    merged.append(live_by_id.get(jid) or row)
                     seen_ids.add(jid)
-                for live_row in (*live_rows, *post_live_rows):
-                    jid = str(live_row["job_id"])
+                for jid, live_row in live_by_id.items():
                     if jid not in seen_ids:
                         merged.append(live_row)
                         seen_ids.add(jid)

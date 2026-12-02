@@ -273,17 +273,33 @@ def _extract_lr_asd_crop(gray: NDArray[np.uint8], det: FaceDetectionFrame) -> ND
     bs = max(det.w, det.h) * 0.5
     if bs < 1.0:
         return np.zeros((_LIGHT_ASD_IMG, _LIGHT_ASD_IMG), dtype=np.float32)
+    h, w = gray.shape[:2]
     bsi = max(2, int(bs * (1.0 + 2.0 * cs)) + 2)
-    padded = np.pad(gray, ((bsi, bsi), (bsi, bsi)), mode="constant", constant_values=110)
+    # Match exact padded coordinate arithmetic without allocating a full-frame padded copy.
+    pad_h = h + 2 * bsi
+    pad_w = w + 2 * bsi
     my = det.cy + bsi
     mx = det.cx + bsi
-    y0 = max(0, int(my - bs))
-    y1 = max(y0 + 1, min(padded.shape[0], int(my + bs * (1.0 + 2.0 * cs))))
-    x0 = max(0, int(mx - bs * (1.0 + cs)))
-    x1 = max(x0 + 1, min(padded.shape[1], int(mx + bs * (1.0 + cs))))
-    face = padded[y0:y1, x0:x1]
-    if face.size == 0:
+    py0 = max(0, int(my - bs))
+    py1 = max(py0 + 1, min(pad_h, int(my + bs * (1.0 + 2.0 * cs))))
+    px0 = max(0, int(mx - bs * (1.0 + cs)))
+    px1 = max(px0 + 1, min(pad_w, int(mx + bs * (1.0 + cs))))
+    crop_h = py1 - py0
+    crop_w = px1 - px0
+    if crop_h <= 0 or crop_w <= 0:
         return np.zeros((_LIGHT_ASD_IMG, _LIGHT_ASD_IMG), dtype=np.float32)
+    sy0, sy1 = py0 - bsi, py1 - bsi
+    sx0, sx1 = px0 - bsi, px1 - bsi
+    if sy0 >= 0 and sx0 >= 0 and sy1 <= h and sx1 <= w:
+        face = gray[sy0:sy1, sx0:sx1]
+    else:
+        face = np.full((crop_h, crop_w), 110, dtype=np.uint8)
+        iy0 = max(0, sy0)
+        iy1 = min(h, sy1)
+        ix0 = max(0, sx0)
+        ix1 = min(w, sx1)
+        if iy1 > iy0 and ix1 > ix0:
+            face[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0] = gray[iy0:iy1, ix0:ix1]
     r224 = cv2.resize(face, (224, 224), interpolation=cv2.INTER_AREA)
     return np.asarray(r224[56:168, 56:168], dtype=np.float32)
 

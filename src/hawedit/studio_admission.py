@@ -273,10 +273,11 @@ def _validate(
         seen.add(name)
     workflows = tables["workflow_status"]
     ids = [row["workflow_uuid"] for row in workflows]
+    id_set = set(ids)
     if any(
         not isinstance(value, str) or not re.fullmatch(r"studio-[0-9a-f]{64}", value)
         for value in ids
-    ) or len(set(ids)) != len(ids):
+    ) or len(id_set) != len(ids):
         raise StudioStorageError("Raw journal workflow identities are invalid or duplicate")
     if workflows and _QUEUE not in seen:
         raise StudioStorageError("Raw journal studio queue is missing")
@@ -365,7 +366,7 @@ def _validate(
         if row["serialization"] != "portable_json":
             raise StudioStorageError("Raw journal step serialization must be portable_json")
         if (
-            row["workflow_uuid"] not in ids
+            row["workflow_uuid"] not in id_set
             or row["function_name"] not in policy.step_names
             or row["child_workflow_id"] is not None
         ):

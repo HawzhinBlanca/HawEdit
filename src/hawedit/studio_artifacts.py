@@ -277,8 +277,10 @@ def inspect_review_candidate(
 
 
 @contextmanager
-def open_preview(jobs_root: Path, job_id: str, clip_id: str) -> Iterator[PreviewSnapshot]:
-    """Copy/hash one declared private MP4 before serving any bytes; no filename search."""
+def open_preview(
+    jobs_root: Path, job_id: str, clip_id: str, *, spool: bool = True
+) -> Iterator[PreviewSnapshot]:
+    """Hash 100% of live bytes (and copy when ``spool=True``) before serving; no filename search."""
     if not _SNAPSHOTS.acquire(timeout=5):
         raise ArtifactError("Preview preparation is busy; retry shortly", status=503)
     sem_held = True
@@ -294,9 +296,9 @@ def open_preview(jobs_root: Path, job_id: str, clip_id: str) -> Iterator[Preview
         )
         size, digest, duration = _measurement_evidence(record)
         job_root = root / job_id
-        if shutil.disk_usage(job_root).free < max(0, size - _MEMORY_LIMIT) + 16 * 1024**2:
+        if spool and shutil.disk_usage(job_root).free < max(0, size - _MEMORY_LIMIT) + 16 * 1024**2:
             raise ArtifactError("Insufficient storage for a verified preview snapshot", status=503)
-        # Serve the hash-verified copy, not an original that can change after validation.
+        # Serve the hash-verified copy (or an empty buffer on HEAD after full live byte hash).
         with tempfile.SpooledTemporaryFile(
             max_size=_MEMORY_LIMIT, mode="w+b", dir=str(job_root)
         ) as snapshot:
@@ -311,7 +313,8 @@ def open_preview(jobs_root: Path, job_id: str, clip_id: str) -> Iterator[Preview
                     if copied > size or time.monotonic() > deadline:
                         raise ArtifactError("Candidate evidence exceeds preview preparation bounds")
                     hasher.update(chunk)
-                    snapshot.write(chunk)
+                    if spool:
+                        snapshot.write(chunk)
             if copied != size or hasher.hexdigest() != digest:
                 raise ArtifactError("Candidate bytes do not match measurement evidence")
             for path, original in (
