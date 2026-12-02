@@ -42,7 +42,7 @@ from hawedit.atomic_fs import (
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
 from hawedit.ingest import IngestError, probe_duration_ms
 from hawedit.render import BRollItem
 from hawedit.transcripts import Word
@@ -398,11 +398,15 @@ def verify_broll_relevance_local(
     transport: Transport | None = None,
 ) -> tuple[bool, float]:
     """Verify B-roll visual relevance & zero text clutter using local VLM vision (D-398)."""
-    resolved_url = (
+    raw_url = (
         base_url.strip()
         if base_url and base_url.strip()
         else os.environ.get(OMNI_URL_ENV, DEFAULT_OMNI_URL).strip() or DEFAULT_OMNI_URL
-    ).rstrip("/")
+    )
+    try:
+        resolved_url = validate_local_endpoint_url(raw_url, label="verify_broll_relevance_local")
+    except ValueError as exc:
+        raise BRollError(str(exc)) from exc
     tx = transport or _default_binary_transport(45.0)
     resolved_model = _resolve_local_vision_model(resolved_url, model_id, tx)
     img_bytes = _extract_middle_frame_jpeg(asset_path, ffmpeg=ffmpeg)

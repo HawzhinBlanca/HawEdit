@@ -7,24 +7,79 @@ this boundary so a provider/proxy redirect becomes an HTTP 3xx refusal at the or
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, Final, TypeVar
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlparse, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 __all__ = [
     "TRANSIENT_HTTP_STATUSES",
     "call_with_transient_retry",
+    "is_loopback_host",
     "is_transient_transport_error",
     "open_without_redirects",
     "read_bounded_response",
+    "validate_local_endpoint_url",
+    "validate_model_id",
 ]
 
 _T = TypeVar("_T")
 
 TRANSIENT_HTTP_STATUSES: Final[frozenset[int]] = frozenset({429, 502, 503, 504})
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
+_MODEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def is_loopback_host(hostname: str | None) -> bool:
+    """Return True iff ``hostname`` refers strictly to the local loopback interface."""
+    if not hostname:
+        return False
+    return hostname.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+
+
+def validate_local_endpoint_url(
+    raw_url: str,
+    *,
+    label: str = "endpoint",
+    require_loopback: bool = False,
+) -> str:
+    """Validate an OpenAI/ASR local-or-HTTPS endpoint URL and strip trailing slashes.
+
+    Refuses non-http(s) schemes, embedded credentials, fragments, control characters, and
+    cleartext ``http://`` to any non-loopback host (even without an API key, because Kurdish
+    transcripts, audio, and video frames must not cross networks unencrypted).
+    """
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"{label} base_url must be a valid http(s) URL, got {raw_url!r}")
+    cleaned = raw_url.strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"{label} base_url contains invalid whitespace or control chars")
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{label} base_url must be a valid http(s) URL, got {raw_url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{label} base_url must not embed credentials: {raw_url!r}")
+    if parsed.fragment:
+        raise ValueError(f"{label} base_url must not contain a URL fragment: {raw_url!r}")
+    loopback = is_loopback_host(parsed.hostname)
+    if require_loopback and not loopback:
+        raise ValueError(f"{label} requires a loopback endpoint for confidential footage")
+    if parsed.scheme == "http" and not loopback:
+        raise ValueError(f"{label} requires https:// for non-loopback hosts: {raw_url!r}")
+    return cleaned.rstrip("/")
+
+
+def validate_model_id(model_id: str, *, label: str = "model_id") -> str:
+    """Validate a provider model identifier against path/query injection."""
+    if not isinstance(model_id, str) or not model_id.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    cleaned = model_id.strip()
+    if not _MODEL_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"{label} contains invalid characters: {model_id!r}")
+    return cleaned
 
 
 class _RejectRedirects(HTTPRedirectHandler):

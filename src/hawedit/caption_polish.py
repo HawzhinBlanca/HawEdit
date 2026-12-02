@@ -326,9 +326,9 @@ class LocalLlmJsonClient:
             if base_url is None
             else base_url.strip()
         )
-        parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"base_url must be a valid http(s) URL, got {raw_url!r}")
+        from hawedit.http_transport import validate_local_endpoint_url
+
+        normalized_url = validate_local_endpoint_url(raw_url, label="LocalLlmJsonClient")
         if (
             isinstance(timeout_s, bool)
             or not isinstance(timeout_s, int | float)
@@ -337,7 +337,7 @@ class LocalLlmJsonClient:
         ):
             raise ValueError(f"timeout_s must be a positive finite number, got {timeout_s!r}")
 
-        self.base_url: str = raw_url.rstrip("/")
+        self.base_url: str = normalized_url
         self.timeout_s: float = float(timeout_s)
         resolved_model = (
             os.environ.get(LOCAL_LLM_MODEL_ENV, "") if model is None else model

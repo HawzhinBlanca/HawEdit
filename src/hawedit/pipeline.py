@@ -4877,10 +4877,14 @@ def _run_pipeline_impl(
     effective_governance: Any = None
     for candidate_obj in (
         judge,
+        getattr(judge, "_client", None),
         discover,
         discover_owner,
         getattr(discover_owner, "_judge", None),
         getattr(discover, "_judge", None),
+        pairwise_comparator,
+        getattr(pairwise_comparator, "_judge", None),
+        getattr(pairwise_comparator, "_client", None),
     ):
         if candidate_obj is None:
             continue

@@ -27,7 +27,7 @@ from typing import Any, Final
 
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.captions import find_ffmpeg
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
 from hawedit.ingest import SpeechSegment, detect_speech, extract_audio
 from hawedit.transcripts import Word
 from hawedit.v8.compiler import _safe_clip_media_id
@@ -67,10 +67,12 @@ class AsrEndpointPair:
     align_url: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.asr_url.strip():
-            raise OmniHttpAsrError("AsrEndpointPair.asr_url must be non-empty")
-        if self.align_url is not None and not self.align_url.strip():
-            raise OmniHttpAsrError("AsrEndpointPair.align_url cannot be blank when provided")
+        try:
+            validate_local_endpoint_url(self.asr_url, label="AsrEndpointPair.asr_url")
+            if self.align_url is not None:
+                validate_local_endpoint_url(self.align_url, label="AsrEndpointPair.align_url")
+        except ValueError as exc:
+            raise OmniHttpAsrError(str(exc)) from exc
 
 
 def parse_asr_endpoint_spec(spec: str) -> AsrEndpointPair:

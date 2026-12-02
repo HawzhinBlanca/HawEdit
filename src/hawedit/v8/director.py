@@ -45,6 +45,8 @@ from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
+    validate_local_endpoint_url,
+    validate_model_id,
 )
 from hawedit.sentences import Sentence
 from hawedit.silence import KURDISH_FILLER_TOKENS
@@ -843,9 +845,7 @@ class GeminiVideoDirector:
         ffmpeg: Path | None = None,
         transport: Transport | None = None,
     ) -> None:
-        if not isinstance(model_id, str) or not model_id.strip():
-            raise ValueError("model_id must be a non-empty string")
-        self.model_id: str = model_id.strip()
+        self.model_id: str = validate_model_id(model_id, label="model_id")
         self.timeout_s: float = _validate_positive_finite(timeout_s, "timeout_s")
         self._api_key: str | None = api_key.strip() if api_key and api_key.strip() else None
         self._ffmpeg: Path | None = ffmpeg
@@ -1259,11 +1259,9 @@ class LocalOmniDirector:
             if base_url is None
             else base_url.strip()
         )
-        parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise ValueError(f"base_url must be a valid http(s) URL, got {raw_url!r}")
+        normalized_url = validate_local_endpoint_url(raw_url, label="LocalOmniDirector")
         resolved_modality = _resolve_local_modality(modality, include_audio=bool(include_audio))
-        self.base_url: str = raw_url.rstrip("/")
+        self.base_url: str = normalized_url
         self.timeout_s: float = _validate_positive_finite(timeout_s, "timeout_s")
         self.keyframe_fps: float = _validate_positive_finite(keyframe_fps, "keyframe_fps")
         self.max_keyframes: int = _validate_int_bound(max_keyframes, "max_keyframes", minimum=1)
@@ -1278,15 +1276,6 @@ class LocalOmniDirector:
         self.last_modality_used: LocalDirectorModality | None = None
         self.last_diagnostics: dict[str, Any] = {}
         self._api_key: str | None = api_key.strip() if api_key and api_key.strip() else None
-        if (
-            self._api_key is not None
-            and parsed.scheme == "http"
-            and (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
-        ):
-            raise ValueError(
-                "LocalOmniDirector requires https:// when sending an api_key to a "
-                f"non-loopback host: {raw_url!r}"
-            )
         self._ffmpeg: Path | None = ffmpeg
         self._transport: Transport = transport or _make_http_transport(self.timeout_s)
 

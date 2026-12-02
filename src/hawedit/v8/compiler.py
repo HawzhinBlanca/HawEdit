@@ -24,7 +24,7 @@ from typing import Any, Final, Literal, Protocol, TypeVar
 
 from hawedit import measure as _measure
 from hawedit.assembly import AssemblySpan, plan_viral_story_cut
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import cached_file_sha256, replace_atomic, write_text_atomic
 from hawedit.audio_signals import (
     detect_laughter_and_reaction_spans,
     detect_voiced_hesitation_spans,
@@ -346,6 +346,7 @@ class V8CompileConfig:
     enable_local_vlm: bool = True
     measure_vmaf: bool = False
     crf_override: int | None = None
+    confidential: bool = False
 
     def __post_init__(self) -> None:
         if self.director_backend not in _DIRECTOR_BACKENDS:
@@ -384,6 +385,26 @@ class V8CompileConfig:
                 "--audio-proofread requires an audio-capable backend "
                 "(--director gemini or --director local-omni --local-modality omni)"
             )
+        if self.confidential:
+            from hawedit.http_transport import validate_local_endpoint_url
+
+            if self.director_backend == "gemini":
+                raise V8CompileError(
+                    "V8 confidential mode refuses non-ZDR Gemini Developer API director; "
+                    "use director_backend='offline' or loopback 'local-omni'"
+                )
+            if self.allow_web_stock:
+                raise V8CompileError(
+                    "V8 confidential mode refuses external web stock B-roll egress "
+                    "(allow_web_stock=True)"
+                )
+            if self.omni_url is not None and self.omni_url.strip():
+                try:
+                    validate_local_endpoint_url(
+                        self.omni_url, label="V8CompileConfig.omni_url", require_loopback=True
+                    )
+                except ValueError as exc:
+                    raise V8CompileError(str(exc)) from exc
         try:
             get_client_style_preset(self.style_preset, accent_hex_override=self.brand_accent_hex)
         except ValueError as exc:
@@ -1424,9 +1445,9 @@ def _safe_clip_media_id(stem: str, *, default: str = "clip") -> str:
 
 @functools.lru_cache(maxsize=64)
 def _cached_source_sha256(resolved_path: str, mtime_ns: int, size: int) -> str:
+    """Backward-compatible wrapper; production render uses ``cached_file_sha256`` directly."""
     _ = (mtime_ns, size)
-    with Path(resolved_path).open("rb") as media_fh:
-        return hashlib.file_digest(media_fh, "sha256").hexdigest()
+    return cached_file_sha256(Path(resolved_path), force_full=True)
 
 
 def _replace_with_retry(src: Path, dst: Path) -> None:
@@ -1502,8 +1523,7 @@ class DefaultV8ClipRenderer:
         encoder = resolve_encoder(config.encoder, binary)
 
         raw_text = " ".join(w.w for w in words)
-        st = source_mp4.stat()
-        media_sha256 = _cached_source_sha256(str(source_mp4.resolve()), st.st_mtime_ns, st.st_size)
+        media_sha256 = cached_file_sha256(source_mp4)
         clip_obj = Clip(
             clip_id=script.clip_id,
             media_id=_safe_clip_media_id(source_mp4.stem),
@@ -3086,8 +3106,27 @@ def compile_v8_clip(
 ) -> V8CompileResult:
     """Compile one V8/V10.2 clip: Perceive -> Direct -> Validate -> Compile -> Critique."""
     cfg = config if config is not None else V8CompileConfig()
-    if not clip_id.strip() or not source_mp4.is_file():
-        raise V8CompileError(f"Invalid clip_id or missing source video: {source_mp4}")
+    try:
+        validate_media_id(clip_id)
+    except ValueError as exc:
+        raise V8CompileError(f"Invalid clip_id {clip_id!r}: {exc}") from exc
+    if not source_mp4.is_file():
+        raise V8CompileError(f"Missing source video: {source_mp4}")
+    if cfg.confidential and director is not None:
+        from hawedit.http_transport import validate_local_endpoint_url
+        from hawedit.v8.director import GeminiVideoDirector, LocalOmniDirector
+
+        if isinstance(director, GeminiVideoDirector):
+            raise V8CompileError(
+                "V8 confidential mode refuses GeminiVideoDirector (non-ZDR Developer API)"
+            )
+        if isinstance(director, LocalOmniDirector):
+            try:
+                validate_local_endpoint_url(
+                    director.base_url, label="LocalOmniDirector", require_loopback=True
+                )
+            except ValueError as exc:
+                raise V8CompileError(str(exc)) from exc
     if clip_in_ms < 0 or clip_out_ms <= clip_in_ms:
         raise V8CompileError(f"Invalid clip span [{clip_in_ms}, {clip_out_ms})")
     raw_duration_ms = clip_out_ms - clip_in_ms
@@ -3098,8 +3137,14 @@ def compile_v8_clip(
         raise V8CompileError(f"words must be non-empty and within [0, {raw_duration_ms}] ms")
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out_dir = out_dir.resolve()
     output_mp4 = out_dir / f"{clip_id}.v8.mp4"
     script_path = out_dir / f"{clip_id}.director.json"
+    if (
+        output_mp4.resolve().parent != resolved_out_dir
+        or script_path.resolve().parent != resolved_out_dir
+    ):
+        raise V8CompileError(f"clip_id {clip_id!r} escapes output directory")
 
     use_real_media = clip_renderer is None
     if use_real_media and cfg.music_stem_path is not None:
@@ -4669,7 +4714,7 @@ def composite_subtitle_overlay_onto_clean_base(
             raise V8CompileError(
                 f"Subtitle overlay composite failed onto {clean_base_mp4.name}: {err}"
             )
-        staged.replace(output_mp4)
+        replace_atomic(staged, output_mp4)
     finally:
         staged.unlink(missing_ok=True)
     return output_mp4

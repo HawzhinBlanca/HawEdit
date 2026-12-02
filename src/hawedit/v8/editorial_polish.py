@@ -31,6 +31,8 @@ from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
     is_transient_transport_error,
+    validate_local_endpoint_url,
+    validate_model_id,
 )
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_WEAK_EDGE_WORDS
@@ -374,7 +376,10 @@ def _call_polish_llm(
         if not key:
             raise EditorialPolishError(f"Missing {GEMINI_API_KEY} for Gemini editorial polish")
         tx = transport or _default_transport(DEFAULT_GEMINI_TIMEOUT_S)
-        mid = (model_id or DEFAULT_GEMINI_DIRECTOR_MODEL).strip()
+        try:
+            mid = validate_model_id(model_id or DEFAULT_GEMINI_DIRECTOR_MODEL, label="model_id")
+        except ValueError as exc:
+            raise EditorialPolishError(str(exc)) from exc
         url = f"{API_ROOT}/models/{mid}:generateContent"
         gen_cfg: dict[str, Any] = {
             "temperature": 0.2,
@@ -425,11 +430,15 @@ def _call_polish_llm(
             raise EditorialPolishError("Gemini polish returned non-object JSON")
         return parsed
 
-    resolved_url = (
+    raw_url = (
         base_url.strip()
         if base_url and base_url.strip()
         else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
-    ).rstrip("/")
+    )
+    try:
+        resolved_url = validate_local_endpoint_url(raw_url, label="EditorialPolish")
+    except ValueError as exc:
+        raise EditorialPolishError(str(exc)) from exc
     tx = transport or _default_transport(DEFAULT_OMNI_TIMEOUT_S)
     resolved_model = (
         model_id if model_id is not None else os.environ.get(OMNI_MODEL_ENV, "")
