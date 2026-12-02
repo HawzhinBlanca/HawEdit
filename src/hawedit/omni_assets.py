@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import importlib.metadata
 import os
-import shutil
 import stat
 import sys
 import tempfile
@@ -386,8 +385,9 @@ def open_verified_omni_assets(
         for stream in reversed(streams):
             stream.close()
         if alias_root.exists():
-            alias_root.chmod(0o700)
-            shutil.rmtree(alias_root)
+            from hawedit.atomic_fs import rmtree_readonly_safe
+
+            rmtree_readonly_safe(alias_root)
 
 
 def assert_omni_card_integrity(*, card_path: Path | None = None) -> Path:
@@ -581,12 +581,9 @@ def _download_one(
         return _verify_asset(asset, cache_dir)
     finally:
         if temporary.exists():
-            from contextlib import suppress
+            from hawedit.atomic_fs import rmtree_readonly_safe
 
-            for entry in temporary.rglob("*"):
-                with suppress(OSError):
-                    os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
-            shutil.rmtree(temporary)
+            rmtree_readonly_safe(temporary)
 
 
 def provision_omni_assets(

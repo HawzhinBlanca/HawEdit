@@ -14,6 +14,7 @@ import hashlib
 import importlib
 import json
 import os
+import shutil
 import stat
 import threading
 import time
@@ -34,6 +35,7 @@ __all__ = [
     "reject_duplicate_json_keys",
     "rename_directory_noreplace",
     "replace_atomic",
+    "rmtree_readonly_safe",
     "sha256_bound_file",
     "sha256_file",
     "stream_bound_file",
@@ -558,3 +560,34 @@ def rename_directory_noreplace(source: Path, destination: Path) -> None:
         if error in {errno.EEXIST, errno.ENOTEMPTY}:
             raise FileExistsError(error, os.strerror(error), destination)
         raise OSError(error, os.strerror(error), destination)
+
+
+def rmtree_readonly_safe(path: Path) -> None:
+    """Remove a directory tree even when staged entries were marked read-only (0o444 on Windows).
+
+    Refuses to traverse symlinks/reparse points and clears user write bits top-down before
+    calling ``shutil.rmtree``.
+    """
+    try:
+        root_stat = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(root_stat.st_mode) or is_reparse_point(root_stat):
+        os.unlink(path)
+        return
+    with suppress(OSError):
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
+        root_path = Path(root)
+        for name in dirs:
+            entry = root_path / name
+            with suppress(OSError):
+                entry_stat = os.lstat(entry)
+                if not (stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat)):
+                    os.chmod(entry, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        for name in files:
+            entry = root_path / name
+            with suppress(OSError):
+                if not stat.S_ISLNK(os.lstat(entry).st_mode):
+                    os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
+    shutil.rmtree(path)

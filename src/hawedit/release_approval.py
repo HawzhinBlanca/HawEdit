@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -777,7 +776,9 @@ def _publish(output_dir: Path, payloads: Mapping[str, bytes]) -> Path:
     except BaseException as primary:
         if staging.exists():
             try:
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
             except OSError as cleanup:
                 primary.add_note(f"release approval staging cleanup also failed: {cleanup}")
         if isinstance(primary, FileExistsError):

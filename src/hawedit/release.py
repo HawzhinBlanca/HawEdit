@@ -1115,7 +1115,9 @@ def build_local_reproducible_wheel(
             _publish_directory(staging, output)
         finally:
             if staging.exists():
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
 
     return LocalWheelArtifact(
         output_dir=output,
@@ -1219,7 +1221,9 @@ def build_reproducible_wheel(
             _publish_directory(staging, output)
         finally:
             if staging.exists():
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
 
     return ReleaseArtifact(
         output_dir=output,
