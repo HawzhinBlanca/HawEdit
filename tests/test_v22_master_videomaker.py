@@ -2227,6 +2227,10 @@ def test_non_semantic_reaction_span_remapping_and_spliced_audio_proofread(
             ReactionAudioSpan(start_ms=2_550, end_ms=3_150, kind="laughter", score=2.1),
         ),
     )
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.detect_voiced_hesitation_spans",
+        lambda *_a, **_kw: (),
+    )
     monkeypatch.setattr("hawedit.v8.compiler.detect_exact_shot_cuts_ms", lambda *_a, **_kw: ())
     monkeypatch.setattr(
         "hawedit.v8.compiler._build_spliced_director_proxy",

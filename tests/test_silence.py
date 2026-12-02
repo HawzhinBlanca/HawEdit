@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import array
+import math
+import wave
+from pathlib import Path
+
 import pytest
 
 from hawedit.boundary import Boundary
@@ -774,3 +779,93 @@ def test_restart_opt_in_does_not_treat_unmarked_morphology_as_a_partial_word() -
     tightened, removed = tighten_silence(words, detect_restarts=True)
     assert tightened == words
     assert removed == 0
+
+
+def test_extra_remove_intervals_and_c1_c2_audio_guards(tmp_path: Path) -> None:
+    """C1/C2: edge-bleed/silence-chasm/unvoiced-breath rejected; hesitation yields to protected."""
+    from hawedit.audio_signals import (
+        detect_laughter_and_reaction_spans,
+        detect_voiced_hesitation_spans,
+    )
+
+    sr = 16_000
+
+    # 1. C1: dead air (-50 dB) with 30 ms speech bleed at word edges, 550 ms silence hole
+    # between trailing vowel and steady drone (Cosmos s33-47 pattern), AND high-freq unvoiced
+    # intake breath (4 kHz) must NOT trigger laughter or reaction_burst.
+    n = sr * 5
+    samples = [0.0005] * n
+    # Word 0 [0..400], Word 1 [1200..1500]: 30ms bleed at 400..430 and 1170..1200 around dead air
+    for i in range(int(0.40 * sr), int(0.43 * sr)):
+        samples[i] = 0.25 * math.sin(2.0 * math.pi * 220.0 * (i / sr))
+    for i in range(int(1.17 * sr), int(1.20 * sr)):
+        samples[i] = 0.25 * math.sin(2.0 * math.pi * 220.0 * (i / sr))
+    # Word 1 [1200..1500], Word 2 [2900..3200]: trailing vowel [1500..1700], 550ms silence,
+    # then steady -22 dB 150 Hz voiced drone [2250..2800].
+    for i in range(int(1.50 * sr), int(1.70 * sr)):
+        samples[i] = 0.14 * math.sin(2.0 * math.pi * 160.0 * (i / sr))
+    for i in range(int(2.25 * sr), int(2.80 * sr)):
+        samples[i] = 0.11 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+    # Word 2 [2900..3200], Word 3 [4300..4600]: loud unvoiced 4 kHz breath burst [3500..3760].
+    for i in range(int(3.50 * sr), int(3.76 * sr)):
+        env = math.sin(math.pi * (i - 3.50 * sr) / (0.26 * sr))
+        samples[i] = 0.35 * env * math.sin(2.0 * math.pi * 4000.0 * (i / sr))
+    wav_c1 = tmp_path / "c1_bleed.wav"
+    with wave.open(str(wav_c1), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(
+            array.array("h", (int(max(-1.0, min(1.0, s)) * 32767.0) for s in samples)).tobytes()
+        )
+    w_c1 = (
+        _make_word("ئەها", 0, 400),
+        _make_word("کە", 1_200, 1_500),
+        _make_word("باگراوندێکی", 2_900, 3_200),
+        _make_word("باشی", 4_300, 4_600),
+    )
+    assert detect_laughter_and_reaction_spans(wav_c1, w_c1) == ()
+
+    # 2. C2: steady periodic 150 Hz vowel hesitation in 550 ms gap is detected and excised via
+    # extra_remove_intervals, unless shielded by protected_intervals / protected_spans.
+    n2 = sr * 2
+    s2 = [0.0005] * n2
+    for i in range(int(0.40 * sr), int(0.95 * sr)):
+        s2[i] = 0.15 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+    wav_c2 = tmp_path / "c2_hes.wav"
+    with wave.open(str(wav_c2), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(
+            array.array("h", (int(max(-1.0, min(1.0, s)) * 32767.0) for s in s2)).tobytes()
+        )
+    w_c2 = (_make_word("ئێ", 100, 400), _make_word("باشە", 950, 1_300))
+    hes = detect_voiced_hesitation_spans(wav_c2, w_c2)
+    assert len(hes) == 1
+    assert (hes[0].start_ms, hes[0].end_ms) == (445, 905)
+    assert detect_voiced_hesitation_spans(wav_c2, w_c2, protected_spans=((400, 950),)) == ()
+
+    # plan_silence_tightening excises extra_remove_intervals, while protected_intervals wins.
+    plan_cut = plan_silence_tightening(
+        w_c2,
+        clip_in_ms=100,
+        clip_out_ms=1_400,
+        threshold_ms=700,
+        target_gap_ms=150,
+        extra_remove_intervals=((445, 905),),
+    )
+    assert plan_cut.removed_intervals_ms == ((345, 805),)
+    assert plan_cut.total_removed_ms == 460
+
+    plan_prot = plan_silence_tightening(
+        w_c2,
+        clip_in_ms=100,
+        clip_out_ms=1_400,
+        threshold_ms=700,
+        target_gap_ms=150,
+        protected_intervals=((445, 905),),
+        extra_remove_intervals=((445, 905),),
+    )
+    assert plan_prot.removed_intervals_ms == ()
+    assert plan_prot.total_removed_ms == 0

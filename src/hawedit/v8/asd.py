@@ -14,6 +14,7 @@ import importlib
 import math
 import re
 import subprocess
+import threading
 import wave
 from collections import defaultdict
 from collections.abc import Sequence
@@ -68,6 +69,7 @@ __all__ = [
     "locked_crops_to_focus_points",
     "locked_crops_to_render_inputs",
     "measure_crop_stability",
+    "preflight_asd_onnx",
     "score_active_speakers",
     "snap_locked_crops_to_cuts",
 ]
@@ -511,55 +513,96 @@ def _score_with_mouth_av_corr(
     return tuple(item for item in out if item is not None)
 
 
+_ONNX_SESSION_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+_ONNX_SESSION_CACHE_MAX: Final[int] = 8
+_ONNX_SESSION_CACHE: dict[tuple[str, int, int, int | None, bool], tuple[Any, Any]] = {}
+
+
 def _load_onnx_session(
     model_path: Path,
     gpu_device_id: int | None,
     *,
     use_gpu: bool | None = None,
 ) -> Any:
+    if use_gpu is not None and type(use_gpu) is not bool:
+        raise TypeError(f"use_gpu must be bool or None, got {type(use_gpu).__name__}")
+    if gpu_device_id is not None:
+        _req_int(gpu_device_id, "gpu_device_id")
+    want_gpu = use_gpu if use_gpu is not None else (gpu_device_id is not None)
+    if want_gpu and gpu_device_id is None:
+        raise ValueError("gpu_device_id must be set when use_gpu=True")
     if not model_path.is_file():
         raise FileNotFoundError(f"Light-ASD ONNX model not found: {model_path}")
+    resolved_path = model_path.resolve()
+    try:
+        st = resolved_path.stat()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"Light-ASD ONNX model not found: {model_path}") from None
+    except OSError as exc:
+        raise ActiveSpeakerError(
+            f"Failed to stat Light-ASD ONNX model {model_path}: {exc}"
+        ) from exc
     try:
         ort = importlib.import_module("onnxruntime")
     except ImportError as exc:
         raise ActiveSpeakerError(
             "onnxruntime is required when onnx_model_path is specified"
         ) from exc
-    avail = set(ort.get_available_providers())
-    want_gpu = use_gpu if use_gpu is not None else (gpu_device_id is not None)
-    providers: list[str | tuple[str, dict[str, int]]]
-    if want_gpu:
-        if gpu_device_id is None:
-            raise ValueError("gpu_device_id must be set when use_gpu=True")
-        if "CUDAExecutionProvider" not in avail:
+
+    cache_key = (str(resolved_path), st.st_mtime_ns, st.st_size, gpu_device_id, want_gpu)
+    with _ONNX_SESSION_CACHE_LOCK:
+        cached = _ONNX_SESSION_CACHE.get(cache_key)
+        if cached is not None and cached[0] is ort.InferenceSession:
+            return cached[1]
+        avail = set(ort.get_available_providers())
+        providers: list[str | tuple[str, dict[str, int]]]
+        if want_gpu:
+            assert gpu_device_id is not None
+            if "CUDAExecutionProvider" not in avail:
+                raise ActiveSpeakerError(
+                    f"Failed to load Light-ASD ONNX model {model_path}: "
+                    f"CUDAExecutionProvider unavailable (available={sorted(avail)}); "
+                    "pass use_gpu=False for explicit CPU mode"
+                )
+            providers = [("CUDAExecutionProvider", {"device_id": gpu_device_id})]
+        else:
+            if "CPUExecutionProvider" not in avail:
+                raise ActiveSpeakerError(
+                    f"Failed to load Light-ASD ONNX model {model_path}: "
+                    f"CPUExecutionProvider unavailable (available={sorted(avail)})"
+                )
+            providers = ["CPUExecutionProvider"]
+        try:
+            sess = ort.InferenceSession(str(resolved_path), providers=providers)
+        except Exception as exc:
             raise ActiveSpeakerError(
-                f"Failed to load Light-ASD ONNX model {model_path}: "
-                f"CUDAExecutionProvider unavailable (available={sorted(avail)}); "
-                "pass use_gpu=False for explicit CPU mode"
-            )
-        providers = [("CUDAExecutionProvider", {"device_id": gpu_device_id})]
-    else:
-        if "CPUExecutionProvider" not in avail:
-            raise ActiveSpeakerError(
-                f"Failed to load Light-ASD ONNX model {model_path}: "
-                f"CPUExecutionProvider unavailable (available={sorted(avail)})"
-            )
-        providers = ["CPUExecutionProvider"]
-    try:
-        sess = ort.InferenceSession(str(model_path), providers=providers)
-    except Exception as exc:
-        raise ActiveSpeakerError(
-            f"Failed to load Light-ASD ONNX model {model_path}: {exc}"
-        ) from exc
-    if want_gpu:
-        get_providers = getattr(sess, "get_providers", None)
-        active = list(get_providers()) if callable(get_providers) else []
-        if "CUDAExecutionProvider" not in active:
-            raise ActiveSpeakerError(
-                f"Light-ASD ONNX session did not activate CUDAExecutionProvider on "
-                f"cuda:{gpu_device_id} (active={active}; zero silent CPU fallback)"
-            )
-    return sess
+                f"Failed to load Light-ASD ONNX model {model_path}: {exc}"
+            ) from exc
+        if want_gpu:
+            get_providers = getattr(sess, "get_providers", None)
+            active = list(get_providers()) if callable(get_providers) else []
+            if "CUDAExecutionProvider" not in active:
+                raise ActiveSpeakerError(
+                    f"Light-ASD ONNX session did not activate CUDAExecutionProvider on "
+                    f"cuda:{gpu_device_id} (active={active}; zero silent CPU fallback)"
+                )
+        if (
+            len(_ONNX_SESSION_CACHE) >= _ONNX_SESSION_CACHE_MAX
+            and cache_key not in _ONNX_SESSION_CACHE
+        ):
+            _ONNX_SESSION_CACHE.pop(next(iter(_ONNX_SESSION_CACHE)))
+        _ONNX_SESSION_CACHE[cache_key] = (ort.InferenceSession, sess)
+        return sess
+
+
+def preflight_asd_onnx(
+    path: Path | str,
+    *,
+    gpu_device_id: int | None = 1,
+    use_gpu: bool | None = None,
+) -> None:
+    """Validate and warm-cache a Light-ASD ONNX session fail-fast before heavy pipeline work."""
+    _load_onnx_session(Path(path), gpu_device_id, use_gpu=use_gpu)
 
 
 def _score_with_light_asd_onnx(
@@ -711,6 +754,23 @@ def _coalesce_runs(runs: list[tuple[int, int, int]]) -> list[tuple[int, int, int
     return merged
 
 
+def _infer_speaking_threshold(scores: Sequence[ActiveSpeakerScore]) -> float | None:
+    """Infer effective speaking threshold for smoothed scores, or None if no raw score speaks."""
+    pos = [sc.score for sc in scores if sc.is_speaking]
+    if not pos:
+        return None
+    neg = [sc.score for sc in scores if not sc.is_speaking]
+    if not neg:
+        return -math.inf
+    default_t = 0.0 if scores[0].backend == "light_asd_onnx" else DEFAULT_SPEAKING_THRESHOLD
+    lo, hi = max(neg), min(pos)
+    if lo < default_t <= hi:
+        return default_t
+    if lo < hi:
+        return 0.5 * (lo + hi)
+    return default_t
+
+
 def _plan_shot_speaker_runs(
     shot_start: int,
     shot_end: int,
@@ -718,11 +778,45 @@ def _plan_shot_speaker_runs(
     shot_scores: Sequence[ActiveSpeakerScore],
     min_switch_hold_ms: int,
 ) -> list[tuple[int, int, int]]:
-    det_tracks = {d.track_id for d in shot_dets}
+    track_ts: dict[int, set[int]] = defaultdict(set)
+    for d in shot_dets:
+        track_ts[d.track_id].add(d.at_ms)
+    det_tracks = set(track_ts)
+    n_det_ts = len({d.at_ms for d in shot_dets})
+    # Exclude transient shot-boundary leak tracks (<20% occupancy or <3 frames) when a real
+    # track anchors >=30% of the shot's timestamps.
+    if n_det_ts >= 4 and any(len(ts) * 10 >= 3 * n_det_ts for ts in track_ts.values()):
+        eligible = {tid for tid, ts in track_ts.items() if len(ts) >= 3 and len(ts) * 5 >= n_det_ts}
+        if eligible:
+            det_tracks = eligible
+
+    filtered_scores = [sc for sc in shot_scores if sc.track_id in det_tracks]
+    scored_ts = sorted({sc.at_ms for sc in filtered_scores})
+    # Smooth per-track logits over ~320 ms in multi-face shots to eliminate 1-frame flicker.
+    if len(det_tracks) >= 2 and len(scored_ts) >= 5:
+        steps = [b - a for a, b in pairwise(scored_ts) if b > a]
+        median_step = float(np.median(steps)) if steps else 100.0
+        radius = max(1, 4 if median_step <= 60.0 else 2)
+        thresh = _infer_speaking_threshold(filtered_scores)
+        by_track_scores: dict[int, list[ActiveSpeakerScore]] = defaultdict(list)
+        for sc in filtered_scores:
+            by_track_scores[sc.track_id].append(sc)
+        smoothed: list[ActiveSpeakerScore] = []
+        for track_items in by_track_scores.values():
+            ordered = sorted(track_items, key=lambda sc: sc.at_ms)
+            raw_vals = [sc.score for sc in ordered]
+            n_vals = len(raw_vals)
+            for idx, sc in enumerate(ordered):
+                lo = max(0, idx - radius)
+                hi = min(n_vals, idx + radius + 1)
+                sm = sum(raw_vals[lo:hi]) / float(hi - lo)
+                is_sp = False if thresh is None else (sm >= thresh)
+                smoothed.append(ActiveSpeakerScore(sc.at_ms, sc.track_id, sm, is_sp, sc.backend))
+        filtered_scores = smoothed
+
     by_ts: dict[int, list[ActiveSpeakerScore]] = defaultdict(list)
-    for sc in shot_scores:
-        if sc.track_id in det_tracks:
-            by_ts[sc.at_ms].append(sc)
+    for sc in filtered_scores:
+        by_ts[sc.at_ms].append(sc)
 
     events = [
         (at_ms, max(sp, key=lambda sc: (sc.score, -sc.track_id)).track_id)
@@ -739,7 +833,8 @@ def _plan_shot_speaker_runs(
         else:
             counts: dict[int, int] = defaultdict(int)
             for d in shot_dets:
-                counts[d.track_id] += 1
+                if d.track_id in det_tracks:
+                    counts[d.track_id] += 1
             best = max(counts, key=lambda t: (counts[t], -t))
         return [(shot_start, shot_end, best)]
 

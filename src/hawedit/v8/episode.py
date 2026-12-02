@@ -24,9 +24,10 @@ from hawedit.audio_signals import SentenceAudioMetrics, analyze_sentence_audio
 from hawedit.captions import find_ffmpeg
 from hawedit.ingest import extract_audio, ingest, probe_duration_ms
 from hawedit.normalize import normalize_sorani
+from hawedit.render import assert_asset_provenance
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence, segment_sentences
 from hawedit.transcripts import NormalizedTranscript, TranscriptStore, Word
-from hawedit.v8.asd import ActiveSpeakerError
+from hawedit.v8.asd import ActiveSpeakerError, preflight_asd_onnx
 from hawedit.v8.compiler import (
     DirectorBackend,
     ReelQualityError,
@@ -34,6 +35,7 @@ from hawedit.v8.compiler import (
     V8CompileConfig,
     V8CompileError,
     V8CompileResult,
+    _resolve_default_asd_onnx,
     _safe_clip_media_id,
     compile_v8_clip,
     load_transcript_words,
@@ -1214,6 +1216,16 @@ def compile_v8_episode(
         )
     if transcript_path is not None and not transcript_path.is_file():
         raise V8EpisodeError(f"Transcript file not found: {transcript_path}")
+
+    if cfg.music_stem_path is not None:
+        assert_asset_provenance(cfg.music_stem_path)
+    if clip_compiler is None and cfg.enable_asd:
+        resolved_onnx = _resolve_default_asd_onnx(cfg.asd_onnx_path)
+        if resolved_onnx is not None:
+            try:
+                preflight_asd_onnx(resolved_onnx, use_gpu=False)
+            except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
+                raise V8EpisodeError(f"Active speaker ONNX preflight failed: {exc}") from exc
 
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / ".work"

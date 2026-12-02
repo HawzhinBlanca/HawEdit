@@ -25,7 +25,10 @@ from typing import Any, Final, Literal, Protocol, TypeVar
 from hawedit import measure as _measure
 from hawedit.assembly import AssemblySpan, plan_viral_story_cut
 from hawedit.atomic_fs import write_text_atomic
-from hawedit.audio_signals import detect_laughter_and_reaction_spans
+from hawedit.audio_signals import (
+    detect_laughter_and_reaction_spans,
+    detect_voiced_hesitation_spans,
+)
 from hawedit.boundary import Boundary
 from hawedit.brand import BrandKit, ProgressBarConfig
 from hawedit.caption_polish import repair_kurdish_asr_orthography
@@ -35,6 +38,7 @@ from hawedit.ingest import probe_duration_ms, probe_stream
 from hawedit.render import (
     BRollItem,
     Reframe,
+    assert_asset_provenance,
     deliverable_video_args,
     frame_rate,
     render_clip,
@@ -61,6 +65,7 @@ from hawedit.v8.asd import (
     detect_exact_shot_cuts_ms,
     locked_crops_to_render_inputs,
     measure_crop_stability,
+    preflight_asd_onnx,
     score_active_speakers,
     snap_locked_crops_to_cuts,
 )
@@ -1286,7 +1291,7 @@ class DefaultV8ActiveSpeakerTracker:
                     raw_boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
                     deduped: list[tuple[float, float, float, float]] = []
                     for bx, by, bw, bh in raw_boxes:
-                        if bw <= 16.0 or bh <= 16.0 or by < proxy_h * 0.06:
+                        if bw <= 16.0 or bh <= 16.0 or (by + bh * 0.5) < proxy_h * 0.06:
                             continue
                         overlap = False
                         for kx, ky, kw, kh in deduped:
@@ -2120,6 +2125,16 @@ def _prepare_real_timeline(
     )
     clip_reaction_spans = tuple((rs, re_) for rs, re_, _ in raw_reaction_spans)
     fillers = KURDISH_FILLER_TOKENS if config.excise_fillers else None
+    clip_hesitation_spans: tuple[tuple[int, int], ...] = (
+        tuple(
+            (h.start_ms, h.end_ms)
+            for h in detect_voiced_hesitation_spans(
+                clip_wav, tightened_words, protected_spans=clip_reaction_spans
+            )
+        )
+        if config.excise_fillers and config.silence_threshold_ms > 0
+        else ()
+    )
 
     silence_plan: SilencePlan | None = None
     assembly_spans: tuple[AssemblySpan, ...] | None = None
@@ -2183,6 +2198,11 @@ def _prepare_real_timeline(
                     for rs, re_ in clip_reaction_spans
                     if re_ > sp_off and rs < sp_off + sp.duration_ms
                 )
+                sp_hesitations = tuple(
+                    (max(0, hs - sp_off), min(sp.duration_ms, he - sp_off))
+                    for hs, he in clip_hesitation_spans
+                    if he > sp_off and hs < sp_off + sp.duration_ms
+                )
                 sp_plan = plan_silence_tightening(
                     sp_words_rel,
                     0,
@@ -2191,6 +2211,7 @@ def _prepare_real_timeline(
                     target_gap_ms=config.silence_target_gap_ms,
                     filler_tokens=fillers,
                     protected_intervals=sp_protected,
+                    extra_remove_intervals=sp_hesitations,
                 )
                 if sp_plan.total_removed_ms > 0 and sp_plan.retained_intervals_ms:
                     sub_intervals = sp_plan.retained_intervals_ms
@@ -2240,6 +2261,7 @@ def _prepare_real_timeline(
             target_gap_ms=config.silence_target_gap_ms,
             filler_tokens=fillers,
             protected_intervals=clip_reaction_spans,
+            extra_remove_intervals=clip_hesitation_spans,
         )
         if plan.total_removed_ms > 0:
             silence_plan = plan
@@ -3059,6 +3081,15 @@ def compile_v8_clip(
     script_path = out_dir / f"{clip_id}.director.json"
 
     use_real_media = clip_renderer is None
+    if use_real_media and cfg.music_stem_path is not None:
+        assert_asset_provenance(cfg.music_stem_path)
+    if use_real_media and speaker_tracker is None and cfg.enable_asd:
+        resolved_onnx = _resolve_default_asd_onnx(cfg.asd_onnx_path)
+        if resolved_onnx is not None:
+            try:
+                preflight_asd_onnx(resolved_onnx, use_gpu=False)
+            except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
+                raise V8CompileError(f"Active speaker ONNX preflight failed: {exc}") from exc
     with tempfile.TemporaryDirectory(prefix=f"hawedit-v8-{clip_id[:16]}-") as work_str:
         work_dir = Path(work_str)
         prepared: _PreparedTimeline | None = None

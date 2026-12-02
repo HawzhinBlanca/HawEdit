@@ -150,6 +150,38 @@ class TestChunkViralKurdishWords:
         chunks = chunk_viral_kurdish_words(words)
         assert [c.text for c in chunks] == ["باشە.", "ئێستا بڕۆین"]
 
+    def test_proclitic_lookahead_widened_for_emphasis_pause(self) -> None:
+        # 350 ms emphasis pause after 'کە' (between 260 and 450 ms) must not dangle 'هەیە کە'.
+        words = [
+            Word("هەیە", 0, 300, 0.99),
+            Word("کە", 320, 500, 0.99),
+            Word("باگراوندێکی", 850, 1_400, 0.99),
+        ]
+        chunks = chunk_viral_kurdish_words(words)
+        assert chunks[0].text == "هەیە"
+        assert chunks[0].words[-1].text != "کە"
+
+        # 3-word candidate ending in proclitic with 380 ms emphasis pause also avoids dangling.
+        words_3 = [
+            Word("من", 0, 180, 0.99),
+            Word("بڵێم", 200, 400, 0.99),
+            Word("کە", 420, 560, 0.99),
+            Word("جوانە", 940, 1_260, 0.99),
+        ]
+        chunks_3 = chunk_viral_kurdish_words(words_3)
+        assert chunks_3[0].text == "من بڵێم"
+        assert chunks_3[0].words[-1].text != "کە"
+
+        # Hard break or > 450 ms pause still forbids lookahead across the boundary.
+        chunks_hard = chunk_viral_kurdish_words(words, hard_breaks_ms=[650])
+        assert chunks_hard[0].text == "هەیە کە"
+        words_long_gap = [
+            Word("هەیە", 0, 300, 0.99),
+            Word("کە", 320, 500, 0.99),
+            Word("باگراوندێکی", 1_000, 1_550, 0.99),
+        ]
+        assert chunk_viral_kurdish_words(words_long_gap)[0].text == "هەیە کە"
+
     def test_invalid_inputs_fail_stop(self) -> None:
         with pytest.raises(ValueError, match="max_short_3_chars"):
             chunk_viral_kurdish_words([], max_short_3_chars=2)

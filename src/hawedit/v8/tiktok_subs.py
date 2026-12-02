@@ -348,6 +348,7 @@ def chunk_viral_kurdish_words(
             and (items[b].start_ms - items[a].end_ms) <= pause_split_ms
         )
 
+    proclitic_lookahead_ms = max(pause_split_ms, 450)
     chunks: list[ViralCaptionChunk] = []
     i = 0
     while i < n:
@@ -365,7 +366,7 @@ def chunk_viral_kurdish_words(
                     i + 2 < n
                     and not _ends_sentence(items[i + 1].text)
                     and not _crosses_break(items[i + 1].end_ms, items[i + 2].start_ms)
-                    and (items[i + 2].start_ms - items[i + 1].end_ms) <= pause_split_ms
+                    and (items[i + 2].start_ms - items[i + 1].end_ms) <= proclitic_lookahead_ms
                 )
                 if can_third:
                     group = (items[i], items[i + 1], items[i + 2])
@@ -384,7 +385,7 @@ def chunk_viral_kurdish_words(
                     i + 3 < n
                     and not _ends_sentence(items[i + 2].text)
                     and not _crosses_break(items[i + 2].end_ms, items[i + 3].start_ms)
-                    and (items[i + 3].start_ms - items[i + 2].end_ms) <= pause_split_ms
+                    and (items[i + 3].start_ms - items[i + 2].end_ms) <= proclitic_lookahead_ms
                 )
                 dangles = _clean(items[i + 2].text) in _CAPTION_NON_TRAILING and has_next_after_3
                 leads_proc = _clean(items[i].text) in _CAPTION_NON_TRAILING and (
@@ -430,7 +431,7 @@ def pace_viral_captions(
                 prior.end_ms <= br + 40 and chunk.start_ms >= br - 40 for br in hard_breaks_ms
             )
             has_next_close = (
-                g_idx + 1 < len(groups) and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 350
+                g_idx + 1 < len(groups) and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
             )
             dangles_end = has_next_close and _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
             prior_is_dangling_proc = (
@@ -438,7 +439,7 @@ def pace_viral_captions(
                 and _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
-                and chunk.start_ms - prior.end_ms <= 260
+                and chunk.start_ms - prior.end_ms <= 450
                 and not crosses_hard
                 and not _ends_sentence(prior.words[-1].text)
             )

@@ -29,6 +29,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,7 +42,11 @@ from hawedit.caption_polish import repair_kurdish_asr_orthography
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import (
+    TRANSIENT_HTTP_STATUSES,
+    call_with_transient_retry,
+    open_without_redirects,
+)
 from hawedit.sentences import Sentence
 from hawedit.silence import KURDISH_FILLER_TOKENS
 from hawedit.transcripts import Word
@@ -105,6 +110,7 @@ MAX_GEMINI_INLINE_BYTES: Final[int] = 15 * 1024 * 1024
 MAX_OMNI_AUDIO_BYTES: Final[int] = 12 * 1024 * 1024
 MAX_DIRECTOR_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024
 _MAX_ERROR_CHARS: Final[int] = 512
+_RETRYABLE_GEMINI_STATUSES: Final[frozenset[int]] = TRANSIENT_HTTP_STATUSES | {0}
 _FFMPEG_PROXY_TIMEOUT_S: Final[float] = 120.0
 _MIN_MAJOR_JUMP_CUT_MS: Final[int] = 600
 
@@ -120,6 +126,7 @@ _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     r"```(?:json)?\s*(.*?)\s*```",
     flags=re.DOTALL | re.IGNORECASE,
 )
+_BARE_HEX6_RE: Final[re.Pattern[str]] = re.compile(r"[0-9A-Fa-f]{6}")
 _PUNCT_STRIP: Final[str] = " \t\n\r.,!?:;،؛؟۔…\"'«»()[]"
 _KURDISH_STOP_WORDS: Final[frozenset[str]] = frozenset(
     {
@@ -734,6 +741,18 @@ def _parse_director_script_json(
         merged["visual_interrupts"] = _sanitize_local_visual_interrupts(
             merged["visual_interrupts"], duration_ms=duration_ms
         )
+    raw_beats = merged.get("caption_beats")
+    if isinstance(raw_beats, list):
+        norm_beats: list[Any] = []
+        for beat in raw_beats:
+            if isinstance(beat, Mapping):
+                color = beat.get("accent_color")
+                if isinstance(color, str):
+                    stripped = color.strip()
+                    if _BARE_HEX6_RE.fullmatch(stripped):
+                        beat = {**beat, "accent_color": f"#{stripped}"}
+            norm_beats.append(beat)
+        merged["caption_beats"] = norm_beats
     try:
         script = DirectorScript.from_dict(merged)
         if not script.hook_title_ckb.strip():
@@ -855,6 +874,7 @@ class GeminiVideoDirector:
         self.timeout_s: float = _validate_positive_finite(timeout_s, "timeout_s")
         self._api_key: str | None = api_key.strip() if api_key and api_key.strip() else None
         self._ffmpeg: Path | None = ffmpeg
+        self._injected_transport: bool = transport is not None
         self._transport: Transport = transport or _make_http_transport(self.timeout_s)
 
     def _resolve_headers(self) -> dict[str, str]:
@@ -905,7 +925,18 @@ class GeminiVideoDirector:
             },
         }
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        status, body = self._transport(url, body_bytes, self._resolve_headers())
+        headers = self._resolve_headers()
+        try:
+            status, body = call_with_transient_retry(
+                lambda: self._transport(url, body_bytes, headers),
+                is_retryable_result=lambda res: res[0] in _RETRYABLE_GEMINI_STATUSES,
+                sleep_fn=(lambda _s: None) if self._injected_transport else time.sleep,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise DirectorUnavailable(
+                f"GeminiVideoDirector ({self.model_id}) request failed — HTTP 0: "
+                f"{_bounded_text(str(exc))}"
+            ) from exc
         if status != 200:
             raise DirectorUnavailable(
                 f"GeminiVideoDirector ({self.model_id}) request failed — "
@@ -1282,6 +1313,7 @@ class LocalOmniDirector:
                 f"non-loopback host: {raw_url!r}"
             )
         self._ffmpeg: Path | None = ffmpeg
+        self._injected_transport: bool = transport is not None
         self._transport: Transport = transport or _make_http_transport(self.timeout_s)
 
     def _headers(self, *, json_body: bool) -> dict[str, str]:

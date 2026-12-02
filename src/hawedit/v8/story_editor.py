@@ -37,7 +37,11 @@ from typing import Any, Final, Literal
 from hawedit.assembly import AssemblySpan
 from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import (
+    TRANSIENT_HTTP_STATUSES,
+    call_with_transient_retry,
+    open_without_redirects,
+)
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import (
@@ -616,6 +620,7 @@ def _resolve_gemini_key(explicit: str | None) -> str:
 
 
 _LOCAL_MODEL_CACHE_LOCK: Final[threading.Lock] = threading.Lock()
+_RETRYABLE_GEMINI_STATUSES: Final[frozenset[int]] = TRANSIENT_HTTP_STATUSES | {0}
 _LOCAL_MODEL_CACHE_TTL_S: Final[float] = 60.0
 _LOCAL_MODEL_CACHE: dict[str, tuple[str, float]] = {}
 
@@ -692,7 +697,16 @@ def _call_structured_llm(
             ensure_ascii=False,
         ).encode("utf-8")
         url = f"{API_ROOT}/models/{resolved_model}:generateContent"
-        status, body = tx(url, payload, {"x-goog-api-key": key})
+        try:
+            status, body = call_with_transient_retry(
+                lambda: tx(url, payload, {"x-goog-api-key": key}),
+                is_retryable_result=lambda res: res[0] in _RETRYABLE_GEMINI_STATUSES,
+                sleep_fn=(lambda _s: None) if transport is not None else time.sleep,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise StoryEditorError(
+                f"Gemini {resolved_model} request failed (HTTP 0): {str(exc)[:_MAX_ERROR_CHARS]}"
+            ) from exc
         if status != 200:
             raise StoryEditorError(
                 f"Gemini {resolved_model} request failed (HTTP {status}): {body[:_MAX_ERROR_CHARS]}"
@@ -3971,8 +3985,6 @@ def _detect_spoken_filler_indices(
     keep_spans: Sequence[WordSpan],
 ) -> set[int]:
     """Identify pure Kurdish verbal crutches & non-emphatic spoken stumbles/restarts."""
-    # shortcut: text-only pruning misses voiced 'umm/uh' omitted by OmniASR CTC; use
-    # --director gemini or add an acoustic disfluency detector when local-only audio requires it.
     found: set[int] = set()
     for sp in keep_spans:
         s_idx, e_idx = sp.start_word_idx, sp.end_word_idx
@@ -4391,17 +4403,29 @@ def compile_story_to_assembly_spans(
     all_protected: list[tuple[int, int]] = [
         (int(ps), int(pe)) for ps, pe in protected_intervals_ms if pe > ps
     ]
+    hesitation_spans: list[tuple[int, int]] = []
     if audio_wav is not None:
-        from hawedit.audio_signals import detect_laughter_and_reaction_spans
+        from hawedit.audio_signals import (
+            detect_laughter_and_reaction_spans,
+            detect_voiced_hesitation_spans,
+        )
 
+        ordered_slices: list[tuple[int, int]] = []
         seen_slices: set[tuple[int, int]] = set()
         for sp in spans_to_tighten:
             lo = max(0, sp.start_word_idx)
             hi = min(len(eff_src_words), sp.end_word_idx + 1)
             if hi > lo and (lo, hi) not in seen_slices:
                 seen_slices.add((lo, hi))
+                ordered_slices.append((lo, hi))
                 for r_sp in detect_laughter_and_reaction_spans(audio_wav, eff_src_words[lo:hi]):
                     all_protected.append((r_sp.start_ms, r_sp.end_ms))
+        if auto_prune_fillers and max_internal_pause_ms > 0:
+            for lo, hi in ordered_slices:
+                for h_sp in detect_voiced_hesitation_spans(
+                    audio_wav, eff_src_words[lo:hi], protected_spans=all_protected
+                ):
+                    hesitation_spans.append((h_sp.start_ms, h_sp.end_ms))
 
     dropped_word_count = 0
     for sp in effective_keep_spans:
@@ -4421,11 +4445,18 @@ def compile_story_to_assembly_spans(
                     and gap_ms <= 1_100
                     and any(min(gap_e, pe) - max(gap_s, ps) >= 120 for ps, pe in all_protected)
                 )
+                gap_has_hesitation = bool(
+                    cur
+                    and not gap_is_protected
+                    and any(hs >= gap_s and he <= gap_e for hs, he in hesitation_spans)
+                )
                 if (
                     cur
                     and max_internal_pause_ms > 0
-                    and gap_ms >= max_internal_pause_ms
-                    and not gap_is_protected
+                    and (
+                        (gap_ms >= max_internal_pause_ms and not gap_is_protected)
+                        or gap_has_hesitation
+                    )
                 ):
                     raw_runs.append((cur, sp.role))
                     cur = [idx]
@@ -4584,6 +4615,19 @@ def compile_story_to_assembly_spans(
                 raw_in = max(0, first_w.start_ms - lead)
                 min_in = max(prev_end, first_w.start_ms - min(half_pause_pad, gap_before))
             max_in = first_w.start_ms
+            if hesitation_spans:
+                hes_before = max(
+                    (
+                        he
+                        for hs, he in hesitation_spans
+                        if hs >= prev_end and he <= first_w.start_ms
+                    ),
+                    default=None,
+                )
+                if hes_before is not None:
+                    raw_in = max(raw_in, hes_before)
+                    min_in = max(min_in, hes_before)
+                    max_in = max(min_in, max_in)
 
         next_src_start = (
             eff_src_words[last_idx + 1].start_ms
@@ -4643,10 +4687,24 @@ def compile_story_to_assembly_spans(
                         last_w.end_ms + tail,
                     )
             else:
+                hes_after = (
+                    min(
+                        (
+                            hs
+                            for hs, he in hesitation_spans
+                            if hs >= last_w.end_ms and he <= next_src_start
+                        ),
+                        default=None,
+                    )
+                    if hesitation_spans
+                    else None
+                )
                 if pcm is not None and gap_after > 40:
                     end_cap = min(
                         max_source_ms, last_w.end_ms + min(240, max(half_pause_pad, gap_after - 40))
                     )
+                    if hes_after is not None:
+                        end_cap = min(end_cap, hes_after)
                     rel_out = _extend_end_to_pcm_release(
                         pcm[0],
                         pcm[1],
@@ -4667,6 +4725,10 @@ def compile_story_to_assembly_spans(
                         next_src_start,
                         last_w.end_ms + min(half_pause_pad, gap_after),
                     )
+                if hes_after is not None:
+                    raw_out = min(raw_out, hes_after)
+                    max_out = min(max_out, hes_after)
+                    min_out = min(min_out, max_out)
 
         if pcm is not None:
             samples, sr, pcm_offset_ms = pcm

@@ -338,6 +338,7 @@ def plan_silence_tightening(
     speech_intervals: Sequence[tuple[int, int]] = (),
     protected_intervals: Sequence[tuple[int, int] | Any] = (),
     uncertain_intervals: Sequence[tuple[int, int]] = (),
+    extra_remove_intervals: Sequence[tuple[int, int]] = (),
     min_word_conf: float = 0.0,
     review_uncertain: bool = False,
     policy: SilencePolicy | None = None,
@@ -423,7 +424,7 @@ def plan_silence_tightening(
 
     to_preserve = _merge_intervals([*speech_preserve, *protected_preserve, *uncertain_preserve])
 
-    if len(clip_words) == 0:
+    if len(clip_words) == 0 and not extra_remove_intervals:
         return SilencePlan(
             clip_in_ms=clip_in_ms,
             clip_out_ms=clip_out_ms,
@@ -448,7 +449,7 @@ def plan_silence_tightening(
     filler_cut_edges: set[int] = set()
 
     if excised_count == 0:
-        if len(clip_words) <= 1:
+        if len(clip_words) <= 1 and not extra_remove_intervals:
             return SilencePlan(
                 clip_in_ms=clip_in_ms,
                 clip_out_ms=clip_out_ms,
@@ -545,6 +546,15 @@ def plan_silence_tightening(
                 raw_removed.append((trail_cut_start, trail_cut_end))
                 if keep_trail < _MIN_CUT_PADDING_MS:
                     filler_cut_edges.add(clip_in_ms + trail_cut_start)
+
+    if extra_remove_intervals:
+        for ex_s, ex_e in extra_remove_intervals:
+            if ex_e > clip_in_ms and ex_s < clip_out_ms:
+                rel_s = max(0, int(ex_s) - clip_in_ms)
+                rel_e = min(clip_dur, int(ex_e) - clip_in_ms)
+                if rel_e > rel_s:
+                    raw_removed.append((rel_s, rel_e))
+        raw_removed = _merge_intervals(raw_removed)
 
     # Detect preserved intervals and review triggers
     preserved_source_spans: list[tuple[int, int]] = []

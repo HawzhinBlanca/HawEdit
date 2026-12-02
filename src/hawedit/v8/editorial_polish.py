@@ -17,6 +17,7 @@ import base64
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -26,7 +27,12 @@ from typing import Any, Final, Literal
 
 from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import (
+    TRANSIENT_HTTP_STATUSES,
+    call_with_transient_retry,
+    is_transient_transport_error,
+    open_without_redirects,
+)
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_WEAK_EDGE_WORDS
 from hawedit.v8.director import (
@@ -53,6 +59,7 @@ __all__ = [
 ]
 
 MAX_POLISH_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
+_RETRYABLE_GEMINI_STATUSES: Final[frozenset[int]] = TRANSIENT_HTTP_STATUSES | {0}
 _KURDISH_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 _STRIP_EDGE: Final[str] = ".,،!؟?؛;:\"'«»()[] "
 _UNSUPPORTED_DECORATIVE_CHARS: Final[str] = "\u2713\u2714"
@@ -403,7 +410,25 @@ def _call_polish_llm(
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        status, raw = tx(url, body, {"x-goog-api-key": key})
+
+        def _is_retryable_polish_exc(exc: Exception) -> bool:
+            if is_transient_transport_error(exc):
+                return True
+            return (
+                isinstance(exc, EditorialPolishError)
+                and exc.__cause__ is not None
+                and is_transient_transport_error(exc.__cause__)
+            )
+
+        try:
+            status, raw = call_with_transient_retry(
+                lambda: tx(url, body, {"x-goog-api-key": key}),
+                is_retryable_result=lambda res: res[0] in _RETRYABLE_GEMINI_STATUSES,
+                is_retryable_exc=_is_retryable_polish_exc,
+                sleep_fn=(lambda _s: None) if transport is not None else time.sleep,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise EditorialPolishError(f"Transport error calling {url}: {exc}") from exc
         if status != 200:
             detail = raw.decode("utf-8", errors="replace")[:300]
             raise EditorialPolishError(f"Gemini polish failed (HTTP {status}): {detail}")

@@ -31,9 +31,11 @@ __all__ = [
     "SentenceAudioMetrics",
     "TeaserGoldSpan",
     "TeaserOverlapReport",
+    "VoicedHesitationSpan",
     "analyze_sentence_audio",
     "analyze_word_energy_peaks",
     "detect_laughter_and_reaction_spans",
+    "detect_voiced_hesitation_spans",
     "evaluate_teaser_overlap",
 ]
 
@@ -557,6 +559,12 @@ def evaluate_teaser_overlap(
     )
 
 
+_HESITATION_CONTEXT_TOKENS: Final[frozenset[str]] = frozenset(
+    {"ئێ", "ئا", "یانی", "یەعنی", "وەڵا", "وەڵڵا", "لە", "کە", "بە", "بۆ", "و"}
+)
+_HESITATION_STRIP_CHARS: Final[str] = " \t\n\r.,!?:؛،؟«»\"'()[]…-–—"
+
+
 @dataclass(frozen=True, slots=True)
 class ReactionAudioSpan:
     """CPU-detected laughter or vocal reaction span inside an inter-word pause (D-401)."""
@@ -571,6 +579,98 @@ class ReactionAudioSpan:
             raise ValueError(f"Invalid ReactionAudioSpan [{self.start_ms}, {self.end_ms})")
 
 
+@dataclass(frozen=True, slots=True)
+class VoicedHesitationSpan:
+    """CPU-detected untranscribed voiced hesitation drone inside an inter-word gap."""
+
+    start_ms: int
+    end_ms: int
+    score: float
+
+    def __post_init__(self) -> None:
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise ValueError(f"Invalid VoicedHesitationSpan [{self.start_ms}, {self.end_ms})")
+
+
+def _read_wave_frames_bounded(
+    wf: wave.Wave_read,
+    start_frame: int,
+    n_frames: int,
+    *,
+    n_channels: int,
+    sampwidth: int,
+    chunk_frames: int,
+) -> Any:
+    """Read ``n_frames`` from ``start_frame`` in bounded chunks into mono float32 samples."""
+    import numpy as np
+
+    if n_frames <= 0:
+        return np.empty(0, dtype=np.float32)
+    wf.setpos(start_frame)
+    chunks: list[Any] = []
+    remaining = n_frames
+    step = max(1, chunk_frames)
+    while remaining > 0:
+        to_read = min(remaining, step)
+        raw_bytes = wf.readframes(to_read)
+        if not raw_bytes:
+            break
+        dec = _decode_pcm_mono_float32(raw_bytes, n_channels=n_channels, sampwidth=sampwidth)
+        n_read = int(dec.shape[0])
+        if n_read == 0:
+            break
+        chunks.append(dec)
+        remaining -= n_read
+        if n_read < to_read:
+            break
+    if not chunks:
+        return np.empty(0, dtype=np.float32)
+    return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
+
+
+def _spectral_voice_metrics(seg: Any, sr: int) -> tuple[float, float]:
+    """Return ``(low_hi_db, spectral_flatness)`` for 80..1200 Hz vs 2000..7500 Hz."""
+    import numpy as np
+
+    n = int(seg.size)
+    if n < 64:
+        return _RMS_DB_FLOOR, 1.0
+    win = np.hanning(n).astype(np.float32)
+    spec = np.abs(np.fft.rfft(seg * win)) + 1e-12
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    psd = spec * spec
+    low_e = float(np.sum(psd[(freqs >= 80.0) & (freqs <= 1200.0)]))
+    high_e = float(np.sum(psd[(freqs >= 2000.0) & (freqs <= 7500.0)]))
+    low_hi_db = 10.0 * math.log10(max(low_e, 1e-12) / max(high_e, 1e-12))
+    band = psd[(freqs >= 80.0) & (freqs <= 6000.0)]
+    if band.size == 0:
+        return low_hi_db, 1.0
+    flatness = float(np.exp(np.mean(np.log(band))) / max(float(np.mean(band)), 1e-12))
+    return low_hi_db, flatness
+
+
+def _f0_autocorr_peak(seg: Any, sr: int) -> float:
+    """Normalized autocorrelation peak in human F0 range (75..320 Hz)."""
+    import numpy as np
+
+    n = int(seg.size)
+    max_len = min(n, max(512, int(round(sr * 0.2))))
+    if max_len < 64:
+        return 0.0
+    sl = (seg[:max_len] - float(np.mean(seg[:max_len]))).astype(np.float64)
+    d2 = float(np.dot(sl, sl))
+    if d2 <= 1e-8:
+        return 0.0
+    lag_lo = max(1, sr // 320)
+    lag_hi = min(int(sl.size) // 2, int(math.ceil(sr / 75.0)) + 1)
+    if lag_hi <= lag_lo:
+        return 0.0
+    n_fft = 1 << (2 * int(sl.size) - 1).bit_length()
+    spec = np.fft.rfft(sl, n=n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)
+    return float(np.max(ac[lag_lo:lag_hi]) / d2)
+
+
 def detect_laughter_and_reaction_spans(
     audio_path: Path,
     words: Sequence[Word],
@@ -580,15 +680,19 @@ def detect_laughter_and_reaction_spans(
 ) -> tuple[ReactionAudioSpan, ...]:
     """Detect rhythmic laughter pulses and vocal reaction bursts in inter-word gaps (D-401).
 
-    Pure CPU ``wave`` + ``numpy`` analysis (zero external weights): inspects inter-word pauses
-    (and up to ``max_protected_ms``, default ``1100`` ms, after the final word) for rhythmic
-    3–13 Hz chuckle/laugh syllable bursts above ``-34 dBFS`` with energy modulation ratio
-    ``>= 1.55`` (rejecting flat room hum/noise).
+    Pure CPU ``wave`` + ``numpy`` analysis (zero external weights): insets inter-word pauses by
+    60 ms on both sides (and 60 ms at the start of the trailing post-word beat) to eliminate
+    word-edge speech bleed, splits active vocal clusters so dead-silence holes are never bridged,
+    and checks rhythmic modulation (laughter) or voiced spectral ratio (reaction bursts).
     """
     if not words:
         return ()
 
     frame_ms = 25
+    inset_ms = 60
+    act_thresh = 10.0 ** (-34.0 / 20.0)
+    cluster_rms_floor = 10.0 ** (-32.0 / 20.0)
+    deep_valley_floor = 10.0 ** (-42.0 / 20.0)
     detected: list[ReactionAudioSpan] = []
 
     try:
@@ -608,23 +712,28 @@ def detect_laughter_and_reaction_spans(
 
             audio_dur_ms = int(round(total_frames * 1000.0 / sr))
 
-            # Candidate windows: inter-word pauses >= min_gap_ms plus trailing post-punchline beat.
+            # Inset inter-word gaps on both sides and trailing beat start to prevent speech bleed.
             candidates: list[tuple[int, int]] = []
             for i in range(len(words) - 1):
                 gs, ge = words[i].end_ms, words[i + 1].start_ms
                 if ge - gs >= min_gap_ms:
-                    candidates.append((max(0, gs), min(audio_dur_ms, ge)))
+                    ins_s = max(0, gs + inset_ms)
+                    ins_e = min(audio_dur_ms, ge - inset_ms)
+                    if ins_e > ins_s:
+                        candidates.append((ins_s, ins_e))
             tail_s = words[-1].end_ms
             tail_e = min(audio_dur_ms, tail_s + max_protected_ms)
             if tail_e - tail_s >= min_gap_ms:
-                candidates.append((max(0, tail_s), tail_e))
+                ins_s = max(0, tail_s + inset_ms)
+                if tail_e > ins_s:
+                    candidates.append((ins_s, tail_e))
 
             frame_n = max(1, int(round(sr * frame_ms / 1000.0)))
             chunk_frames = frame_n * 40  # ~1 s bounded chunks for O(1) audio RAM on 2h+ WAVs.
 
-            for gs, ge in candidates:
-                s0 = max(0, min(total_frames, int(round(gs * sr / 1000.0))))
-                s1 = max(s0, min(total_frames, int(round(ge * sr / 1000.0))))
+            for ins_s, ins_e in candidates:
+                s0 = max(0, min(total_frames, int(round(ins_s * sr / 1000.0))))
+                s1 = max(s0, min(total_frames, int(round(ins_e * sr / 1000.0))))
                 expected_blocks = (s1 - s0) // frame_n
                 if expected_blocks < 8:
                     continue
@@ -650,51 +759,227 @@ def detect_laughter_and_reaction_spans(
                     if n_read < to_read:
                         break
 
-                n_frames = len(rms_vals)
-                if n_frames < 8:
+                if len(rms_vals) < 8:
                     continue
-                peak_rms = max(rms_vals)
-                if peak_rms <= _EPS:
-                    continue
-                peak_db = 20.0 * math.log10(peak_rms)
-                if peak_db < -34.0:
+                active_indices = [i for i, v in enumerate(rms_vals) if v >= act_thresh]
+                if len(active_indices) < 6:
                     continue
 
-                ordered_rms = sorted(rms_vals)
-                med_rms = max(_EPS, ordered_rms[len(ordered_rms) // 2])
-                mod_ratio = peak_rms / med_rms
-                # Reject steady room hum / flat HVAC noise with low envelope modulation.
-                if mod_ratio < 1.55:
-                    continue
+                # Partition active frames so dead-silence gaps (>200 ms) never fuse into one span.
+                clusters: list[list[int]] = []
+                cur_cluster: list[int] = [active_indices[0]]
+                for idx in active_indices[1:]:
+                    if idx - cur_cluster[-1] - 1 <= 8:
+                        cur_cluster.append(idx)
+                    else:
+                        clusters.append(cur_cluster)
+                        cur_cluster = [idx]
+                clusters.append(cur_cluster)
 
-                # Count rhythmic burst peaks separated by >= 75 ms (3 frames @ 25 ms -> 3..13 Hz).
-                thresh = max(10.0 ** (-34.0 / 20.0), med_rms * 1.45)
-                peak_indices: list[int] = []
-                for idx in range(1, n_frames - 1):
-                    v = rms_vals[idx]
+                for cl in clusters:
+                    if len(cl) < 6:
+                        continue
+                    c_lo, c_hi = cl[0], cl[-1]
+                    sub_rms = rms_vals[c_lo : c_hi + 1]
+                    n_sub = len(sub_rms)
+                    active_share = len(cl) / n_sub
+                    cluster_rms = math.sqrt(sum(v * v for v in sub_rms) / n_sub)
+                    if cluster_rms < cluster_rms_floor:
+                        continue
+
+                    peak_rms = max(sub_rms)
+                    if peak_rms <= _EPS:
+                        continue
+                    peak_db = 20.0 * math.log10(peak_rms)
+                    if peak_db < -34.0:
+                        continue
+
+                    ordered_rms = sorted(sub_rms)
+                    med_rms = max(_EPS, ordered_rms[n_sub // 2])
+                    p25_rms = max(_EPS, ordered_rms[n_sub // 4])
+                    # Deep silent inter-burst valleys (< -42 dB) expose high-duty rhythmic bursts.
+                    baseline_rms = p25_rms if p25_rms < deep_valley_floor else med_rms
+                    mod_ratio = peak_rms / baseline_rms
+                    if mod_ratio < 1.55:
+                        continue
+
+                    # Rhythmic burst peaks >= 75 ms apart with genuine inter-peak envelope dip.
+                    thresh = max(act_thresh, baseline_rms * 1.45)
+                    peak_indices: list[int] = []
+                    for idx in range(1, n_sub - 1):
+                        v = sub_rms[idx]
+                        if v >= thresh and v >= sub_rms[idx - 1] and v >= sub_rms[idx + 1]:
+                            if not peak_indices:
+                                peak_indices.append(idx)
+                            elif (idx - peak_indices[-1]) >= 3:
+                                prev_p = peak_indices[-1]
+                                valley = min(sub_rms[prev_p : idx + 1])
+                                if min(sub_rms[prev_p], v) / max(_EPS, valley) >= 1.45:
+                                    peak_indices.append(idx)
+
+                    act_s = ins_s + c_lo * frame_ms
+                    act_e = min(ins_e, ins_s + (c_hi + 1) * frame_ms, act_s + max_protected_ms)
+                    if act_e - act_s < 160:
+                        continue
+
                     if (
-                        v >= thresh
-                        and v >= rms_vals[idx - 1]
-                        and v >= rms_vals[idx + 1]
-                        and (not peak_indices or (idx - peak_indices[-1]) >= 3)
+                        len(peak_indices) >= 2
+                        and peak_db >= -30.0
+                        and (act_e - act_s) >= 240
+                        and active_share >= 0.30
                     ):
-                        peak_indices.append(idx)
+                        score = round(
+                            min(1.0, 0.45 + 0.12 * len(peak_indices) + 0.05 * mod_ratio), 3
+                        )
+                        detected.append(ReactionAudioSpan(act_s, act_e, "laughter", score))
+                    elif peak_db >= -20.0 and mod_ratio >= 2.2 and active_share >= 0.25:
+                        as0 = max(0, min(total_frames, int(round(act_s * sr / 1000.0))))
+                        as1 = max(as0, min(total_frames, int(round(act_e * sr / 1000.0))))
+                        act_seg = _read_wave_frames_bounded(
+                            wf,
+                            as0,
+                            min(as1 - as0, chunk_frames),
+                            n_channels=n_channels,
+                            sampwidth=sampwidth,
+                            chunk_frames=chunk_frames,
+                        )
+                        low_hi_db, _ = _spectral_voice_metrics(act_seg, sr)
+                        if low_hi_db >= 2.0:
+                            score = round(min(1.0, 0.40 + 0.08 * mod_ratio), 3)
+                            detected.append(
+                                ReactionAudioSpan(act_s, act_e, "reaction_burst", score)
+                            )
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
 
-                active_indices = [i for i, v in enumerate(rms_vals) if v >= 10.0 ** (-36.0 / 20.0)]
-                if not active_indices:
+    return tuple(detected)
+
+
+def detect_voiced_hesitation_spans(
+    audio_path: Path,
+    words: Sequence[Word],
+    *,
+    protected_spans: Sequence[tuple[int, int]] = (),
+    min_gap_ms: int = 240,
+    max_gap_ms: int = 1_400,
+) -> tuple[VoicedHesitationSpan, ...]:
+    """Detect untranscribed voiced hesitation drones (e.g. 'ئێێێ'/'aaa') in inter-word gaps.
+
+    Pure CPU ``wave`` + ``numpy`` analysis calibrated on real Kurdish podcast pauses: insets
+    gaps in ``[min_gap_ms, max_gap_ms]`` by 45 ms on both sides, skips ``protected_spans``,
+    and requires audible steady periodic vowel energy plus duration/filler-context guard.
+    """
+    import numpy as np
+
+    if min_gap_ms <= 0:
+        raise ValueError(f"min_gap_ms must be positive, got {min_gap_ms}")
+    if max_gap_ms < min_gap_ms:
+        raise ValueError(f"max_gap_ms ({max_gap_ms}) must be >= min_gap_ms ({min_gap_ms})")
+    if len(words) < 2:
+        return ()
+
+    inset_ms = 45
+    detected: list[VoicedHesitationSpan] = []
+
+    try:
+        with wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sr <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sr}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            if total_frames <= 0:
+                return ()
+
+            audio_dur_ms = int(round(total_frames * 1000.0 / sr))
+            min_samples = max(64, int(round(sr * 0.032)))
+            subframe_n = max(1, sr // 50)
+
+            for i in range(len(words) - 1):
+                gs, ge = words[i].end_ms, words[i + 1].start_ms
+                gap_ms = ge - gs
+                if gap_ms < min_gap_ms or gap_ms > max_gap_ms:
                     continue
-                act_s = gs + active_indices[0] * frame_ms
-                act_e = min(ge, gs + (active_indices[-1] + 1) * frame_ms, act_s + max_protected_ms)
-                if act_e - act_s < 160:
+                if any(ps < ge and pe > gs for ps, pe in protected_spans):
                     continue
 
-                if len(peak_indices) >= 2 and peak_db >= -30.0 and (act_e - act_s) >= 240:
-                    score = round(min(1.0, 0.45 + 0.12 * len(peak_indices) + 0.05 * mod_ratio), 3)
-                    detected.append(ReactionAudioSpan(act_s, act_e, "laughter", score))
-                elif peak_db >= -22.0 and mod_ratio >= 2.2:
-                    score = round(min(1.0, 0.40 + 0.08 * mod_ratio), 3)
-                    detected.append(ReactionAudioSpan(act_s, act_e, "reaction_burst", score))
-    except wave.Error as exc:
+                ins_s = max(0, gs + inset_ms)
+                ins_e = min(audio_dur_ms, ge - inset_ms)
+                interior_dur_ms = ins_e - ins_s
+                if interior_dur_ms < 140:
+                    continue
+
+                w_prev = words[i].w.strip(_HESITATION_STRIP_CHARS)
+                w_next = words[i + 1].w.strip(_HESITATION_STRIP_CHARS)
+                if (
+                    interior_dur_ms < 320
+                    and w_prev not in _HESITATION_CONTEXT_TOKENS
+                    and w_next not in _HESITATION_CONTEXT_TOKENS
+                ):
+                    continue
+
+                s0 = max(0, min(total_frames, int(round(ins_s * sr / 1000.0))))
+                s1 = max(s0, min(total_frames, int(round(ins_e * sr / 1000.0))))
+                if s1 - s0 < min_samples:
+                    continue
+
+                seg = _read_wave_frames_bounded(
+                    wf,
+                    s0,
+                    s1 - s0,
+                    n_channels=n_channels,
+                    sampwidth=sampwidth,
+                    chunk_frames=sr,
+                )
+                n = int(seg.size)
+                if n < min_samples:
+                    continue
+
+                rms = float(np.sqrt(np.mean(seg * seg, dtype=np.float64)))
+                rms_db = 20.0 * math.log10(max(rms, _EPS))
+                if not (-30.0 <= rms_db <= -10.0):
+                    continue
+
+                nf = n // subframe_n
+                if nf < 3:
+                    continue
+                blocks = seg[: nf * subframe_n].reshape(nf, subframe_n)
+                f_rms = np.sqrt(np.mean(blocks * blocks, axis=1, dtype=np.float64))
+                cv = float(np.std(f_rms) / max(float(np.mean(f_rms)), _EPS))
+                if cv > 0.42:
+                    continue
+
+                zcr = float(np.mean(np.abs(np.diff(np.signbit(seg).astype(np.int8)))))
+                if zcr > 0.085:
+                    continue
+
+                low_hi_db, flatness = _spectral_voice_metrics(seg, sr)
+                if low_hi_db < 16.0 or flatness > 0.015:
+                    continue
+
+                f0_ac = _f0_autocorr_peak(seg, sr)
+                if f0_ac < 0.65:
+                    continue
+
+                score = round(
+                    min(
+                        1.0,
+                        max(
+                            0.0,
+                            0.50 * f0_ac
+                            + 0.30 * (1.0 - min(1.0, cv))
+                            + 0.20 * min(1.0, low_hi_db / 30.0),
+                        ),
+                    ),
+                    3,
+                )
+                detected.append(VoicedHesitationSpan(ins_s, ins_e, score))
+    except (wave.Error, EOFError) as exc:
         raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
 
     return tuple(detected)
