@@ -614,6 +614,7 @@ class OwnedStudioRuntime:
             raise ValueError("Studio drain timeout must be finite, positive and at most10 seconds")
         if self._state == "closed":
             return
+        was_starting = self._state == "starting"
         self._state = "draining"
         self._activation.set()
         if self._owned_engine is not None:
@@ -624,7 +625,8 @@ class OwnedStudioRuntime:
             module = importlib.import_module("dbos._dbos")
             if module._dbos_global_instance is not instance:
                 raise StudioStorageError("Foreign DBOS instance present; owned lease retained")
-            self._verify_owner()
+            if not was_starting:
+                self._verify_owner()
             for stop in instance.poller_stop_events + instance.background_thread_stop_events:
                 stop.set()
             database = instance._sys_db_field
@@ -650,10 +652,11 @@ class OwnedStudioRuntime:
                 )
         if self._owned_engine is not None and self._owned_engine.has_connections():
             raise StudioStorageError("Studio database connections remain live; lease retained")
+        registry = self._registry
         if instance is not None:
-            self._verify_owner()
+            if not was_starting:
+                self._verify_owner()
             DBOS.destroy()
-            registry = self._registry
             for name, function in self._functions.items():
                 if (
                     name not in self._baseline_functions
@@ -661,12 +664,14 @@ class OwnedStudioRuntime:
                 ):
                     del registry.workflow_info_map[name]
                     registry.function_type_map.pop(name, None)
-            for name, queue in self._queues.items():
-                if registry.queue_info_map.get(name) is queue:
-                    del registry.queue_info_map[name]
             if registry.dbos is instance:
                 registry.dbos = None
             self._instance = None
+        # Always clear owned queues even if launch failed before self._instance was assigned.
+        for name, queue in list(self._queues.items()):
+            if registry.queue_info_map.get(name) is queue:
+                del registry.queue_info_map[name]
+        self._queues.clear()
         if self._owned_engine is not None:
             self._owned_engine.close()
         if self._lease is not None:

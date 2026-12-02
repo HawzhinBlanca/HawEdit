@@ -40,7 +40,6 @@ from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
-    open_without_redirects,
 )
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.transcripts import Word
@@ -580,35 +579,15 @@ STORY_REFINER_SCHEMA: Final[dict[str, Any]] = {
 
 
 def _make_story_transport(timeout_s: float) -> Transport:
-    def _send(url: str, body: bytes | None, headers: Mapping[str, str]) -> tuple[int, str]:
-        req_headers = dict(headers)
-        if body is not None:
-            req_headers.setdefault("Content-Type", "application/json")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers=req_headers,
-            method="POST" if body is not None else "GET",
-        )
-        try:
-            with open_without_redirects(req, timeout=timeout_s) as resp:
-                raw = resp.read(MAX_STORY_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_STORY_RESPONSE_BYTES:
-                    raise StoryEditorError(
-                        f"Story editor response from {url} exceeded {MAX_STORY_RESPONSE_BYTES} B"
-                    )
-                return int(resp.status), raw.decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            try:
-                err_raw = exc.read(MAX_STORY_RESPONSE_BYTES + 1)
-                detail = err_raw[: _MAX_ERROR_CHARS * 4].decode("utf-8", errors="replace")
-            except OSError:
-                detail = ""
-            return int(exc.code), detail
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return 0, str(exc)
+    from hawedit.v8._llm_http import make_text_http_transport
 
-    return _send
+    return make_text_http_transport(
+        timeout_s,
+        max_response_bytes=MAX_STORY_RESPONSE_BYTES,
+        error_cls=StoryEditorError,
+        label="Story editor",
+        max_error_bytes=_MAX_ERROR_CHARS * 4,
+    )
 
 
 def _resolve_gemini_key(explicit: str | None) -> str:
@@ -1283,11 +1262,11 @@ _STAT_IMPACT_UNITS: Final[tuple[str, ...]] = ("ساڵ", "ملیۆن", "ملیا�
 def _is_high_impact_stat_hero(hero: str) -> bool:
     """Reject trivial conversational counts like '1' ('1 comment') while keeping #1, 20%, 24/7."""
     h = hero.strip()
-    if not h or not any(ch.isdigit() for ch in h):
+    if not h or not any(ch.isdecimal() for ch in h):
         return False
     if any(sym in h for sym in _STAT_IMPACT_CHARS) or any(u in h for u in _STAT_IMPACT_UNITS):
         return True
-    digits = "".join(ch for ch in h if ch.isdigit())
+    digits = "".join(ch for ch in h if ch.isdecimal())
     return bool(digits) and int(digits) >= 5
 
 
@@ -1460,7 +1439,7 @@ def format_episode_transcript_dom(
         text = " ".join(toks)
         has_stat = (
             any(
-                ct in _DOM_STAT_MARKERS or "%" in t or (ct.isdigit() and int(ct) >= 10)
+                ct in _DOM_STAT_MARKERS or "%" in t or (ct.isdecimal() and int(ct) >= 10)
                 for t, ct in zip(toks, clean_toks, strict=True)
             )
             or "پلەی یەک" in text
@@ -4296,7 +4275,7 @@ def compile_story_to_assembly_spans(
         if recipe.cold_open_span is not None
         else effective_keep_spans
     )
-    pcm: tuple[Sequence[int], int, int] | None = None
+    pcm_chunks: list[tuple[int, int, Sequence[int], int]] = []
     if audio_wav is not None:
         span_starts = [
             words[idx].start_ms
@@ -4315,31 +4294,63 @@ def compile_story_to_assembly_spans(
                 max(clip_pad_before_ms, voice_clearance_ms, target_pause_ms // 2, 500) + 250
             )
             pad_after = max(clip_pad_after_ms, 420, target_pause_ms // 2, 500) + 250
-            pcm = _load_pcm16_mono_slice(
-                audio_wav,
-                max(0, min(span_starts) - pad_before),
-                max(span_ends) + pad_after,
-            )
+            # Cluster nearby span windows (<=30s gap) so wide cross-chapter cuts never load a
+            # continuous 45-minute WAV slice into RAM.
+            raw_windows: list[tuple[int, int]] = []
+            for sp in spans_to_tighten:
+                sp_w = [
+                    words[idx]
+                    for idx in range(sp.start_word_idx, sp.end_word_idx + 1)
+                    if 0 <= idx < len(words)
+                ]
+                if sp_w:
+                    raw_windows.append(
+                        (max(0, sp_w[0].start_ms - pad_before), sp_w[-1].end_ms + pad_after)
+                    )
+            raw_windows.sort()
+            merged_windows: list[tuple[int, int]] = []
+            for ws, we in raw_windows:
+                if merged_windows and ws <= merged_windows[-1][1] + 30_000:
+                    merged_windows[-1] = (merged_windows[-1][0], max(merged_windows[-1][1], we))
+                else:
+                    merged_windows.append((ws, we))
+            for ws, we in merged_windows:
+                loaded = _load_pcm16_mono_slice(audio_wav, ws, we)
+                if loaded is not None:
+                    c_samples, c_sr, c_off = loaded
+                    c_end = c_off + (len(c_samples) * 1000) // max(1, c_sr)
+                    pcm_chunks.append((c_off, c_end, c_samples, c_sr))
     max_source_ms = (
         source_duration_ms
         if source_duration_ms is not None
         else max(w.end_ms for w in words) + clip_pad_after_ms
     )
 
+    def _pcm_for(start_ms: int, end_ms: int) -> tuple[Sequence[int], int, int] | None:
+        for c_off, c_end, c_samples, c_sr in pcm_chunks:
+            if c_off <= start_ms and end_ms <= c_end:
+                return (c_samples, c_sr, c_off)
+        for c_off, c_end, c_samples, c_sr in pcm_chunks:
+            if c_off <= start_ms <= c_end or c_off <= end_ms <= c_end:
+                return (c_samples, c_sr, c_off)
+        return None
+
     # Tighten CTC-smeared silence edges and trim swallowed voiced 'umm/uh' islands against PCM.
     eff_src_words = list(words)
-    if pcm is not None:
-        samples, sr, pcm_offset_ms = pcm
+    if pcm_chunks:
         floor_rms = 32768.0 * (10.0 ** (-35.0 / 20.0))
-        step_n = max(1, (sr * 20) // 1000)
 
         def _win_rms(ms: int) -> float:
-            i0 = max(0, min(len(samples) - 1, int((ms - pcm_offset_ms) * sr // 1000)))
-            i1 = min(len(samples), i0 + step_n)
-            if i1 <= i0:
-                return 0.0
-            sq = sum(s * s for s in samples[i0:i1])
-            return math.sqrt(sq / (i1 - i0))
+            for c_off, c_end, c_samples, c_sr in pcm_chunks:
+                if c_off <= ms <= c_end and c_samples:
+                    step_n = max(1, (c_sr * 20) // 1000)
+                    i0 = max(0, min(len(c_samples) - 1, int((ms - c_off) * c_sr // 1000)))
+                    i1 = min(len(c_samples), i0 + step_n)
+                    if i1 <= i0:
+                        return 0.0
+                    sq = sum(s * s for s in c_samples[i0:i1])
+                    return math.sqrt(sq / (i1 - i0))
+            return 0.0
 
         for sp in spans_to_tighten:
             for idx in range(sp.start_word_idx, sp.end_word_idx + 1):
@@ -4607,6 +4618,7 @@ def compile_story_to_assembly_spans(
         last_idx = run_indices[-1]
         first_w = eff_src_words[first_idx]
         last_w = eff_src_words[last_idx]
+        pcm = _pcm_for(first_w.start_ms, last_w.end_ms)
 
         # Compute safe non-overlapping audio bounds around the run without clipping syllables.
         prev_end = eff_src_words[first_idx - 1].end_ms if first_idx > 0 else 0

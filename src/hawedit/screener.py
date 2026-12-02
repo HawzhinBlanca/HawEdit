@@ -10,20 +10,38 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, NoReturn, Protocol
+from typing import TYPE_CHECKING, Any, Final, NoReturn, Protocol
 
+from hawedit.atomic_fs import reject_duplicate_json_keys
 from hawedit.credentials import CredentialError
 from hawedit.discovery import MergedCandidate
 from hawedit.http_transport import read_bounded_response
 
+if TYPE_CHECKING:
+    from hawedit.gemini import Governance
+    from hawedit.judge import BilledCall
+
 TYPESAFE_API_KEY_ENV: Final[str] = "TYPESAFE_API_KEY"
 TYPESAFE_API_URL: Final[str] = "https://api.typesafe.ai/v1/systemone"
+_MODEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _MAX_RESPONSE_BYTES: Final[int] = 2 * 1024**2
 ScreenerTransport = Callable[[urllib.request.Request], bytes]
+
+
+def _assert_screener_governance(governance: Governance | None, provider: str) -> None:
+    if governance is not None and governance.confidential:
+        from hawedit.gemini import GeminiUnavailable
+
+        raise GeminiUnavailable(
+            f"confidential footage cannot be uploaded to {provider}; only a zero-data-retention "
+            "Vertex route is authorized for confidential transcripts"
+        )
 
 
 def _identifier(value: object, field: str) -> str:
@@ -56,12 +74,9 @@ def _boolean(value: object) -> bool:
 
 
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("Screener JSON repeats a field")
-        result[name] = value
-    return result
+    return reject_duplicate_json_keys(
+        pairs, error_cls=ValueError, label="Screener JSON repeats a field"
+    )
 
 
 def _constant(value: str) -> NoReturn:
@@ -225,9 +240,15 @@ class GeminiFlashScreener:
         *,
         api_key: str | None = None,
         model_id: str = "gemini-4-hydrogen",
+        governance: Governance | None = None,
         transport: Callable[[urllib.request.Request], bytes] | None = None,
     ) -> None:
+        if not isinstance(model_id, str) or not _MODEL_ID_RE.fullmatch(model_id):
+            raise ValueError(f"Invalid Gemini screener model_id: {model_id!r}")
+        _assert_screener_governance(governance, "Gemini Developer API screener")
         self.model_id = model_id
+        self._governance = governance
+        self.last_billed_call: BilledCall | None = None
         resolved_key = api_key or os.environ.get("GEMINI_API_KEY")
         if not resolved_key:
             # Check HawEdit's credential vault
@@ -256,7 +277,9 @@ class GeminiFlashScreener:
         *,
         top_k: int = 5,
     ) -> tuple[ScreenedCandidate, ...]:
+        _assert_screener_governance(self._governance, "Gemini Developer API screener")
         expected = _inputs(candidates, top_k)
+        self.last_billed_call = None
         if not candidates:
             return ()
 
@@ -297,6 +320,20 @@ class GeminiFlashScreener:
 
         raw_bytes = self._transport(req)
         response_json = _response(raw_bytes)
+        from hawedit.judge import USD_PER_MILLION_TOKENS, BilledCall
+
+        usage = response_json.get("usageMetadata")
+        prompt_tokens = 0
+        if isinstance(usage, dict):
+            raw_pt = usage.get("promptTokenCount")
+            if type(raw_pt) is int and raw_pt >= 0:
+                prompt_tokens = raw_pt
+        self.last_billed_call = BilledCall(
+            model=self.model_id,
+            tokens=prompt_tokens,
+            cost_usd_estimate=(prompt_tokens / 1_000_000.0) * USD_PER_MILLION_TOKENS,
+            stage="screener",
+        )
         choices = response_json.get("candidates")
         if not isinstance(choices, list) or len(choices) != 1:
             raise ValueError("Screener response lacks exactly one structured completion")
@@ -369,9 +406,24 @@ class JevScreener:
         *,
         api_key: str | None = None,
         api_url: str = TYPESAFE_API_URL,
+        governance: Governance | None = None,
         transport: Callable[[urllib.request.Request], bytes] | None = None,
     ) -> None:
+        parsed_url = urllib.parse.urlsplit(api_url)
+        if (
+            parsed_url.scheme != "https"
+            or (parsed_url.hostname or "").lower() != "api.typesafe.ai"
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or parsed_url.fragment
+        ):
+            raise ValueError(
+                "JevScreener api_url must be an HTTPS https://api.typesafe.ai/... URL, "
+                f"got {api_url!r}"
+            )
+        _assert_screener_governance(governance, "TypeSafe Jev screener")
         self.api_url = api_url
+        self._governance = governance
         resolved_key = api_key or os.environ.get(TYPESAFE_API_KEY_ENV)
         if not resolved_key:
             from hawedit.credentials import read_credential
@@ -395,6 +447,7 @@ class JevScreener:
 
     def screen_one(self, candidate_id: str, transcript: str) -> ScreenedCandidate:
         """Screen a single candidate span via TypeSafe Jev."""
+        _assert_screener_governance(self._governance, "TypeSafe Jev screener")
         _identifier(candidate_id, "candidate_id")
         if not isinstance(transcript, str) or not transcript.strip():
             raise ValueError("Screener input requires actual nonempty transcript text")
@@ -507,6 +560,7 @@ def get_screener(
     *,
     gemini_key: str | None = None,
     typesafe_key: str | None = None,
+    governance: Governance | None = None,
     transport: ScreenerTransport | None = None,
 ) -> CandidateScreener | None:
     """Factory function to resolve candidate screener with fail-stop validation."""
@@ -514,9 +568,9 @@ def get_screener(
         return None
     normalized = name.lower().strip()
     if normalized in ("gemini", "gemini-flash", "flash", "flash-lite"):
-        return GeminiFlashScreener(api_key=gemini_key, transport=transport)
+        return GeminiFlashScreener(api_key=gemini_key, governance=governance, transport=transport)
     if normalized in ("jev", "typesafe", "typesafe-jev"):
-        return JevScreener(api_key=typesafe_key, transport=transport)
+        return JevScreener(api_key=typesafe_key, governance=governance, transport=transport)
     raise ValueError(
         f"Unknown screener name: {name!r}; valid choices are 'none', 'gemini-flash', 'jev'"
     )

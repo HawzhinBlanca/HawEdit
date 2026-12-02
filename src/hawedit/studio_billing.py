@@ -591,10 +591,6 @@ class GuardedGeminiTransport:
         call = snapshot.calls.get((request_hash, occurrence))
         return call.response if call is not None else None
 
-    def _pool_used(self, db: sqlite3.Connection) -> int:
-        snapshot = self._inspect(db, admission=True)
-        return snapshot.used.get(self.policy.authorization_sha256, 0)
-
     def _validate_response(self, body: str, tokens: int) -> None:
         _validate_usage(body, tokens, self.policy)
 

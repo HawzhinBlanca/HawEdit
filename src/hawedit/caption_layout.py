@@ -155,6 +155,7 @@ def plan_caption_layout(
     max_line_width_px: int = DEFAULT_MAX_LINE_WIDTH_PX,
     max_words_per_event: int | None = None,
     frame_dimensions: tuple[int, int] = (1080, 1920),
+    ffmpeg: Path | None = None,
 ) -> CaptionLayoutPlan:
     """Plan readable caption layout avoiding essential visual regions without text drift.
 
@@ -184,6 +185,7 @@ def plan_caption_layout(
     chunk_kwargs: dict[str, Any] = {
         "max_chars": max_chars_per_line,
         "max_width_px": max_line_width_px,
+        "ffmpeg": ffmpeg,
     }
     if max_words_per_event is not None:
         chunk_kwargs["max_words"] = max_words_per_event

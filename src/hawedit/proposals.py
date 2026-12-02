@@ -109,7 +109,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -589,6 +589,38 @@ def render_boundary_revision(
         if revised_clip.output is not None
         else CaptionStyle.WORD_HIGHLIGHT
     )
+    return _render_approved_revision(
+        work_dir=work_dir,
+        revision_id=revision_id,
+        revision_path=revision_path,
+        revision_raw=revision_raw,
+        revision=revision,
+        report=report,
+        source=source,
+        selected=selected,
+        revised_clip=revised_clip,
+        caption_style=caption_style,
+        prior_reviewed=prior_reviewed,
+        ffmpeg=ffmpeg,
+    )
+
+
+def _render_approved_revision(
+    *,
+    work_dir: Path,
+    revision_id: str,
+    revision_path: Path,
+    revision_raw: bytes,
+    revision: dict[str, Any],
+    report: Mapping[str, Any],
+    source: Path,
+    selected: Sequence[Sentence],
+    revised_clip: Clip,
+    caption_style: CaptionStyle,
+    prior_reviewed: bool,
+    ffmpeg: Path | None,
+) -> dict[str, Any]:
+    """Render one claimed boundary or caption revision and persist its sidecars/status."""
     revisions_dir = work_dir / "revisions"
     ass_path = revisions_dir / f"{revision_id}.ass"
     render_path = revisions_dir / f"{revision_id}.mp4"
@@ -603,6 +635,7 @@ def render_boundary_revision(
         style=caption_style,
         clip_in_ms=revised_clip.in_ms,
         clip_duration_ms=clip_duration_ms,
+        ffmpeg=ffmpeg,
     )
     try:
         with _staged_revision_text(ass_path, ass_text) as staging:
@@ -638,7 +671,6 @@ def render_boundary_revision(
 
     revision["requires_review"] = True
     revision["prior_qc_invalidated"] = prior_reviewed
-
     revision["clip"] = revised_clip.to_dict()
     revision["ass_path"] = str(ass_path)
     revision["render_path"] = str(render_path)
@@ -656,7 +688,7 @@ def render_boundary_revision(
         revision["srt_path"] = str(srt_path)
         revision["edl_path"] = str(edl_path)
         revision["status"] = "rendered"
-    except (DeliveryError, UndeliverableOrder, OSError) as exc:
+    except (DeliveryError, RenderError, UndeliverableOrder, OSError) as exc:
         # The MP4/ASS above are real successes and stay — only the two sidecars are missing, and
         # the status says exactly that rather than either silently dropping them from the
         # record or discarding a render that worked. Same D-072 reasoning `pipeline.py`'s own
@@ -942,76 +974,20 @@ def render_caption_revision(
         qc=Qc(auto_pass=False, flags=(), human_reviewed=False),
     )
 
-    revisions_dir = work_dir / "revisions"
-    ass_path = revisions_dir / f"{revision_id}.ass"
-    render_path = revisions_dir / f"{revision_id}.mp4"
-    srt_path = revisions_dir / f"{revision_id}.srt"
-    edl_path = revisions_dir / f"{revision_id}.edl"
-    _refuse_existing_revision_artifacts((ass_path, render_path, srt_path, edl_path))
-    _claim_revision_render(revision_path, revision_raw)
-    clip_duration_ms = revised_clip.out_ms - revised_clip.in_ms
-
-    ass_text = build_ass(
-        selected, style=style, clip_in_ms=revised_clip.in_ms, clip_duration_ms=clip_duration_ms
+    return _render_approved_revision(
+        work_dir=work_dir,
+        revision_id=revision_id,
+        revision_path=revision_path,
+        revision_raw=revision_raw,
+        revision=revision,
+        report=report,
+        source=source,
+        selected=selected,
+        revised_clip=revised_clip,
+        caption_style=style,
+        prior_reviewed=prior_reviewed,
+        ffmpeg=ffmpeg,
     )
-    try:
-        with _staged_revision_text(ass_path, ass_text) as staging:
-            width, height = proxy_dimensions(source, ffmpeg)
-            verify_caption_integrity(
-                staging,
-                expected_text=" ".join(s.text for s in selected),
-                fonts_dir=FONTS_DIR,
-            )
-            render_clip(
-                revised_clip,
-                source,
-                staging,
-                FONTS_DIR,
-                render_path,
-                source_width=width,
-                source_height=height,
-                ffmpeg=ffmpeg,
-                for_review=True,
-            )
-            os.link(staging, ass_path)
-    except (IngestError, RenderError, ValueError, CaptionVerificationError, OSError) as exc:
-        revision["status"] = "render_failed"
-        revision["render_error"] = str(exc)
-        write_text_atomic(revision_path, json.dumps(revision, ensure_ascii=False, indent=2))
-        raise
-
-    try:
-        rendered_sha = sha256_file(render_path).lower()
-        revision["rendered_sha256"] = rendered_sha
-    except OSError:
-        pass
-
-    revision["requires_review"] = True
-    revision["prior_qc_invalidated"] = prior_reviewed
-
-    revision["clip"] = revised_clip.to_dict()
-    revision["ass_path"] = str(ass_path)
-    revision["render_path"] = str(render_path)
-
-    try:
-        srt = build_srt(selected, clip_in_ms=revised_clip.in_ms, clip_duration_ms=clip_duration_ms)
-        edl = build_edl(
-            clip_in_ms=revised_clip.in_ms,
-            clip_out_ms=revised_clip.out_ms,
-            fps=frame_rate(source, ffmpeg),
-            title=f"{report['media_id']} {revised_clip.clip_id}",
-        )
-        _publish_revision_text(srt_path, srt)
-        _publish_revision_text(edl_path, edl)
-        revision["srt_path"] = str(srt_path)
-        revision["edl_path"] = str(edl_path)
-        revision["status"] = "rendered"
-    except (DeliveryError, UndeliverableOrder, OSError) as exc:
-        revision["status"] = "rendered_without_delivery_sidecars"
-        revision["delivery_error"] = str(exc)
-
-    write_text_atomic(revision_path, json.dumps(revision, ensure_ascii=False, indent=2))
-    return revision
 
 
 # --- Offline replay (D-A13) -------------------------------------------------------------------

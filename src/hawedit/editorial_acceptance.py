@@ -15,9 +15,7 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
@@ -26,6 +24,39 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
+from hawedit._acceptance_common import (
+    RFC3339_UTC_RE as _RFC3339_UTC,
+)
+from hawedit._acceptance_common import (
+    assert_directory as _shared_assert_directory,
+)
+from hawedit._acceptance_common import (
+    bound_directory as _shared_bound_directory,
+)
+from hawedit._acceptance_common import (
+    load_strict_json_file as _shared_load_json,
+)
+from hawedit._acceptance_common import (
+    validate_exact_bool as _shared_exact_bool,
+)
+from hawedit._acceptance_common import (
+    validate_exact_fields as _shared_exact_fields,
+)
+from hawedit._acceptance_common import (
+    validate_exact_int as _shared_exact_int,
+)
+from hawedit._acceptance_common import (
+    validate_one_line as _shared_one_line,
+)
+from hawedit._acceptance_common import (
+    validate_relative_path as _shared_relative_path,
+)
+from hawedit._acceptance_common import (
+    validate_sha256_digest as _shared_sha256_digest,
+)
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
 from hawedit.atomic_fs import (
     canonical_json_bytes as _canonical_json,
 )
@@ -93,12 +124,6 @@ MAX_STUDY_ITEMS: Final = 500
 SIGNATURE_NAMESPACE: Final = "hawedit-editorial-study-v1"
 _SCHEMA: Final = 1
 _MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_SIGNER_FINGERPRINT = re.compile(rb"\bkey (SHA256:[A-Za-z0-9+/=]{20,})\b")
-_PLACEHOLDERS: Final = frozenset(
-    {"", "unknown", "tbd", "todo", "none", "n/a", "unrecorded", "placeholder"}
-)
 _VERDICT_FIELDS: Final = {
     "candidate_id",
     "clip_in_ms",
@@ -141,32 +166,15 @@ class EditorialAcceptanceError(ValueError):
 
 
 def _one_line(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise EditorialAcceptanceError(f"{field} must be a string")
-    if (
-        not value
-        or value.strip() != value
-        or not value.isprintable()
-        or value.splitlines() != [value]
-    ):
-        raise EditorialAcceptanceError(
-            f"{field} must be non-empty, trimmed, printable, and one line"
-        )
-    if value.casefold() in _PLACEHOLDERS:
-        raise EditorialAcceptanceError(f"{field} is placeholder text, not acceptance evidence")
-    return value
+    return _shared_one_line(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _exact_bool(value: object, field: str) -> bool:
-    if type(value) is not bool:
-        raise EditorialAcceptanceError(f"{field} must be a JSON boolean")
-    return value
+    return _shared_exact_bool(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _exact_int(value: object, field: str, *, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise EditorialAcceptanceError(f"{field} must be an integer >= {minimum}")
-    return value
+    return _shared_exact_int(value, field, error_cls=EditorialAcceptanceError, minimum=minimum)
 
 
 def _finite_number(value: object, field: str, *, positive: bool = False) -> float:
@@ -184,9 +192,7 @@ def _finite_number(value: object, field: str, *, positive: bool = False) -> floa
 
 
 def _digest(value: object, field: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise EditorialAcceptanceError(f"{field} must be a lowercase SHA-256 digest")
-    return value
+    return _shared_sha256_digest(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
@@ -194,12 +200,7 @@ def _strict_object(value: object, field: str) -> dict[str, Any]:
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
-    actual = set(value)
-    if actual != expected:
-        raise EditorialAcceptanceError(
-            f"{field} fields do not match schema; "
-            f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
-        )
+    _shared_exact_fields(value, expected, field, error_cls=EditorialAcceptanceError)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -236,41 +237,25 @@ def _verified_video_identity(path: Path, label: str, expected_duration_ms: int) 
 
 
 def _load_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-    payload = _read_bound_file(path, label, maximum=_MAX_JSON_BYTES)
-    try:
-        value = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise EditorialAcceptanceError(f"{label} is not strict UTF-8 JSON: {exc}") from exc
-    return _strict_object(value, label), payload
+    return _shared_load_json(
+        path,
+        label,
+        max_bytes=_MAX_JSON_BYTES,
+        error_cls=EditorialAcceptanceError,
+        read_file=lambda target, lbl, maximum: _read_bound_file(target, lbl, maximum=maximum),
+    )
 
 
 def _relative_path(value: object, field: str) -> str:
-    text = _one_line(value, field)
-    if "\\" in text:
-        raise EditorialAcceptanceError(f"{field} must use forward slashes")
-    relative = PurePosixPath(text)
-    if relative.is_absolute() or any(
-        part in {"", ".", ".."} or ":" in part for part in relative.parts
-    ):
-        raise EditorialAcceptanceError(f"{field} must be one contained relative path")
-    return text
+    return _shared_relative_path(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _bound_directory(path: Path, label: str) -> tuple[Path, tuple[int, int]]:
-    absolute = Path(os.path.abspath(path))
-    try:
-        info = os.lstat(absolute)
-    except OSError as exc:
-        raise EditorialAcceptanceError(f"cannot inspect {label} {absolute}: {exc}") from exc
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        raise EditorialAcceptanceError(f"{label} must be one real directory: {absolute}")
-    return absolute, (info.st_dev, info.st_ino)
+    return _shared_bound_directory(path, label, error_cls=EditorialAcceptanceError)
 
 
 def _assert_directory(path: Path, identity: tuple[int, int], label: str) -> None:
-    _, actual = _bound_directory(path, label)
-    if actual != identity:
-        raise EditorialAcceptanceError(f"{label} identity changed: {path}")
+    _shared_assert_directory(path, identity, label, error_cls=EditorialAcceptanceError)
 
 
 def _contained_media(root: Path, relative: str) -> Path:
@@ -992,55 +977,23 @@ def _verify_signature(
     ssh_keygen: str,
 ) -> _SignatureEvidence:
     signature = _read_bound_file(signature_path, "editorial signature", maximum=1024 * 1024)
-    executable = shutil.which(ssh_keygen)
-    if executable is None:
-        raise EditorialAcceptanceError(f"OpenSSH verifier {ssh_keygen!r} is unavailable")
-    with tempfile.TemporaryDirectory(prefix="hawedit-editorial-signature-") as temporary:
-        directory = Path(temporary)
-        signature_snapshot = directory / "document.sig"
-        signers_snapshot = directory / "allowed_signers"
-        signature_snapshot.write_bytes(signature)
-        signers_snapshot.write_bytes(allowed_signers_bytes)
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(signers_snapshot),
-                    "-I",
-                    identity,
-                    "-n",
-                    SIGNATURE_NAMESPACE,
-                    "-s",
-                    str(signature_snapshot),
-                ],
-                input=document_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise EditorialAcceptanceError(
-                f"editorial signature verification failed: {exc}"
-            ) from exc
-    if result.returncode != 0:
-        raise EditorialAcceptanceError("editorial signature verification failed")
-    verifier_output = result.stdout + b"\n" + result.stderr
-    if len(verifier_output) > 8192:
-        raise EditorialAcceptanceError("OpenSSH signature-verifier output exceeded 8192 bytes")
-    fingerprints = {
-        match.group(1).decode("ascii") for match in _SIGNER_FINGERPRINT.finditer(verifier_output)
-    }
-    if len(fingerprints) != 1:
-        raise EditorialAcceptanceError(
-            "OpenSSH signature verification did not identify exactly one signing key"
-        )
+    verified = _shared_verify_openssh_signature(
+        document_bytes=document_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed_signers_bytes,
+        identity=identity,
+        namespace=SIGNATURE_NAMESPACE,
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-editorial-signature-",
+        error_cls=EditorialAcceptanceError,
+        label="editorial signature",
+        signature_filename="document.sig",
+    )
+    assert verified.key_fingerprint is not None
     return _SignatureEvidence(
-        hashlib.sha256(document_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        fingerprints.pop(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.key_fingerprint,
     )
 
 

@@ -633,7 +633,13 @@ class NativeJob:
             if pid == self._pid or pid in self._observed:
                 continue
             handle = int(self._k.OpenProcess(0x00100000 | 0x1000, False, pid) or 0)
-            _check(handle, "Native member observation")
+            if not handle:
+                last_error = ctypes.get_last_error()
+                # A short-lived descendant exiting between members() and OpenProcess() yields
+                # ERROR_INVALID_PARAMETER (87); confirm it already left the job before ignoring.
+                if last_error == 87 and pid not in self.members():
+                    continue
+                raise NativeProcessError(f"Native member observation failed (Win32 {last_error})")
             try:
                 inside = w.BOOL()
                 _check(
@@ -641,6 +647,9 @@ class NativeJob:
                     "Observed native membership",
                 )
                 if not inside.value or int(self._k.GetProcessId(handle)) != pid:
+                    if pid not in self.members():
+                        self._k.CloseHandle(handle)
+                        continue
                     raise NativeProcessError("Observed native identity changed")
                 self._observed[pid] = handle
             except BaseException:

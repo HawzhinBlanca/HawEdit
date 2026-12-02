@@ -13,10 +13,7 @@ import hashlib
 import json
 import math
 import os
-import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -25,6 +22,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
+from hawedit._acceptance_common import (
+    RFC3339_UTC_RE as _RFC3339_UTC,
+)
+from hawedit._acceptance_common import (
+    load_strict_json_file as _shared_load_json,
+)
+from hawedit._acceptance_common import (
+    validate_exact_bool as _shared_exact_bool,
+)
+from hawedit._acceptance_common import (
+    validate_exact_fields as _shared_exact_fields,
+)
+from hawedit._acceptance_common import (
+    validate_one_line as _shared_one_line,
+)
+from hawedit._acceptance_common import (
+    validate_sha256_digest as _shared_sha256_digest,
+)
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
 from hawedit.atomic_fs import (
     canonical_json_bytes as _canonical_json,
 )
@@ -61,16 +79,11 @@ __all__ = [
 SIGNATURE_NAMESPACE: Final = "hawedit-corpus-acceptance-v1"
 _SCHEMA: Final = 1
 _MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 _KIT_FILENAMES: Final = (
     "INSTRUCTIONS.txt",
     "approval.template.json",
     "corpus-acceptance.json",
     "coverage.json",
-)
-_PLACEHOLDERS: Final = frozenset(
-    {"", "unknown", "tbd", "todo", "none", "n/a", "unrecorded", "placeholder"}
 )
 
 
@@ -79,30 +92,15 @@ class CorpusAcceptanceError(ValueError):
 
 
 def _one_line(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise CorpusAcceptanceError(f"{field} must be a string")
-    if (
-        not value
-        or value.strip() != value
-        or not value.isprintable()
-        or value.splitlines() != [value]
-    ):
-        raise CorpusAcceptanceError(f"{field} must be non-empty, trimmed, printable, and one line")
-    if value.casefold() in _PLACEHOLDERS:
-        raise CorpusAcceptanceError(f"{field} is placeholder text, not acceptance evidence")
-    return value
+    return _shared_one_line(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _exact_bool(value: object, field: str) -> bool:
-    if type(value) is not bool:
-        raise CorpusAcceptanceError(f"{field} must be a JSON boolean")
-    return value
+    return _shared_exact_bool(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _sha256(value: object, field: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise CorpusAcceptanceError(f"{field} must be a lowercase SHA-256 digest")
-    return value
+    return _shared_sha256_digest(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
@@ -110,13 +108,7 @@ def _strict_object(value: object, field: str) -> dict[str, Any]:
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
-    actual = set(value)
-    if actual != expected:
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
-        raise CorpusAcceptanceError(
-            f"{field} fields do not match schema; missing={missing}, extra={extra}"
-        )
+    _shared_exact_fields(value, expected, field, error_cls=CorpusAcceptanceError)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -134,12 +126,13 @@ def _stable_digest(path: Path, label: str) -> str:
 
 
 def _load_json_bytes(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-    payload = _read_bound_file(path, label, max_bytes=_MAX_JSON_BYTES)
-    try:
-        decoded = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CorpusAcceptanceError(f"{label} is not strict UTF-8 JSON: {exc}") from exc
-    return _strict_object(decoded, label), payload
+    return _shared_load_json(
+        path,
+        label,
+        max_bytes=_MAX_JSON_BYTES,
+        error_cls=CorpusAcceptanceError,
+        read_file=lambda target, lbl, maximum: _read_bound_file(target, lbl, max_bytes=maximum),
+    )
 
 
 def _load_corpus_bytes(path: Path) -> tuple[Corpus, bytes]:
@@ -800,43 +793,22 @@ def _verify_approval(
     allowed_signers = _read_bound_file(
         allowed_signers_path, "allowed signers", max_bytes=1024 * 1024
     )
-    executable = shutil.which(ssh_keygen)
-    if executable is None:
-        raise CorpusAcceptanceError(f"OpenSSH signature verifier {ssh_keygen!r} is unavailable")
-    with tempfile.TemporaryDirectory(prefix="hawedit-corpus-signature-") as temporary:
-        snapshot = Path(temporary)
-        signature_snapshot = snapshot / "approval.sig"
-        signers_snapshot = snapshot / "allowed_signers"
-        signature_snapshot.write_bytes(signature)
-        signers_snapshot.write_bytes(allowed_signers)
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(signers_snapshot),
-                    "-I",
-                    approved_by,
-                    "-n",
-                    SIGNATURE_NAMESPACE,
-                    "-s",
-                    str(signature_snapshot),
-                ],
-                input=approval_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CorpusAcceptanceError(f"approval signature verification failed: {exc}") from exc
-    if result.returncode != 0:
-        raise CorpusAcceptanceError("approval signature verification failed")
+    verified = _shared_verify_openssh_signature(
+        document_bytes=approval_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed_signers,
+        identity=approved_by,
+        namespace=SIGNATURE_NAMESPACE,
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-corpus-signature-",
+        error_cls=CorpusAcceptanceError,
+        label="approval signature",
+        require_fingerprint=False,
+    )
     return (
-        hashlib.sha256(approval_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        hashlib.sha256(allowed_signers).hexdigest(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.allowed_signers_sha256,
         approved_at,
     )
 

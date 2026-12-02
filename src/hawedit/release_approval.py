@@ -30,6 +30,9 @@ from typing import Final
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
 from hawedit.atomic_fs import (
     canonical_json_bytes as _canonical_json,
 )
@@ -648,12 +651,13 @@ def _attestations(
     return tuple(evidence)
 
 
-def _commands(revision: str, version: str, tag: str) -> tuple[str, ...]:
+def _commands(revision: str, version: str, tag: str, release_run_id: int) -> tuple[str, ...]:
     return (
         "git fetch origin main --tags",
         f'test "$(git rev-parse origin/main^{{commit}})" = "{revision}"',
         f'git tag -a {tag} {revision} -m "HawEdit {version} approved release"',
         f"git push origin refs/tags/{tag}",
+        f"gh run rerun {release_run_id}",
     )
 
 
@@ -689,9 +693,10 @@ def _approval_template(
     }
 
 
-def _tag_commands(candidate: _Candidate) -> bytes:
+def _tag_commands(candidate: _Candidate, release_run_id: int) -> bytes:
     return (
-        "\n".join(_commands(candidate.revision, candidate.version, candidate.tag)) + "\n"
+        "\n".join(_commands(candidate.revision, candidate.version, candidate.tag, release_run_id))
+        + "\n"
     ).encode("utf-8")
 
 
@@ -706,12 +711,13 @@ def _manifest(
         item.path.name: {"sha256": item.sha256, "size_bytes": item.size_bytes}
         for item in (candidate.wheel, candidate.sbom, candidate.provenance, candidate.checksums)
     }
+    run_id = _integer(release_run, "id", "release run")
     return {
         "acceptance_boundary": (
             "verified candidate evidence and commands only; no tag, push or release approval exists"
         ),
         "attestations": list(attestations),
-        "commands": list(_commands(candidate.revision, candidate.version, candidate.tag)),
+        "commands": list(_commands(candidate.revision, candidate.version, candidate.tag, run_id)),
         "gate": candidate.provenance_document["gate"],
         "payloads": payloads,
         "project": project,
@@ -814,7 +820,7 @@ def prepare_release_approval(
         "INSTRUCTIONS.txt": _instructions(),
         "owner-approval.template.json": _canonical_json(template),
         "release-approval.json": manifest_bytes,
-        "tag-commands.txt": _tag_commands(candidate),
+        "tag-commands.txt": _tag_commands(candidate, release_run_id),
     }
     directory = _publish(output_dir, payloads)
     return PreparedReleaseApproval(
@@ -850,66 +856,25 @@ def _verify_signature(
 ) -> tuple[str, str, str]:
     signature = _read_bound(signature_path, "release approval signature", max_bytes=1024 * 1024)
     allowed = _read_bound(allowed_signers_path, "release allowed signers", max_bytes=1024 * 1024)
-    try:
-        signature_text = signature.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ReleaseApprovalError(
-            "release approval signature is not canonical OpenSSH ASCII"
-        ) from exc
-    if (
-        re.fullmatch(
-            r"-----BEGIN SSH SIGNATURE-----\n(?:[A-Za-z0-9+/=]+\n)+"
-            r"-----END SSH SIGNATURE-----\n",
-            signature_text,
-        )
-        is None
-    ):
-        raise ReleaseApprovalError("release approval signature is not canonical OpenSSH armor")
-    with tempfile.TemporaryDirectory(prefix="hawedit-release-signature-") as temp_root:
-        private_signature = Path(temp_root) / "approval.sig"
-        private_allowed = Path(temp_root) / "allowed_signers"
-        _write(private_signature, signature)
-        _write(private_allowed, allowed)
-        try:
-            result = subprocess.run(
-                [
-                    ssh_keygen,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(private_allowed),
-                    "-I",
-                    principal,
-                    "-n",
-                    "hawedit-release-approval",
-                    "-s",
-                    str(private_signature),
-                ],
-                input=approval_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ReleaseApprovalError(
-                f"release approval signature verification failed: {exc}"
-            ) from exc
-        signature_after = _read_bound(
-            private_signature, "private release approval signature", max_bytes=1024 * 1024
-        )
-        allowed_after = _read_bound(
-            private_allowed, "private release allowed signers", max_bytes=1024 * 1024
-        )
-        if signature_after != signature or allowed_after != allowed:
-            raise ReleaseApprovalError(
-                "private release signature evidence changed during verification"
-            )
-    if result.returncode != 0:
-        raise ReleaseApprovalError("release approval signature verification failed")
+    verified = _shared_verify_openssh_signature(
+        document_bytes=approval_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed,
+        identity=principal,
+        namespace="hawedit-release-approval",
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-release-signature-",
+        error_cls=ReleaseApprovalError,
+        label="release approval signature",
+        resolve_which=False,
+        require_ascii_armor=True,
+        verify_temp_unchanged=True,
+        require_fingerprint=False,
+    )
     return (
-        hashlib.sha256(approval_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        hashlib.sha256(allowed).hexdigest(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.allowed_signers_sha256,
     )
 
 
@@ -971,7 +936,7 @@ def verify_release_approval(
     tag_commands = _read_bound(
         packet_root / "tag-commands.txt", "release tag commands", max_bytes=64 * 1024
     )
-    if tag_commands != _tag_commands(candidate):
+    if tag_commands != _tag_commands(candidate, release_run_id):
         raise ReleaseApprovalError("release approval packet tag commands changed")
     approval, approval_bytes = _json_file(approval_path, "release owner approval")
     if approval_bytes != _canonical_json(approval):
@@ -1022,7 +987,7 @@ def verify_release_approval(
         principal=principal,
         ssh_keygen=ssh_keygen,
     )
-    commands = list(_commands(candidate.revision, candidate.version, candidate.tag))
+    commands = list(_commands(candidate.revision, candidate.version, candidate.tag, release_run_id))
     return {
         "allowed_signers_sha256": allowed_sha,
         "approval_sha256": approval_sha,

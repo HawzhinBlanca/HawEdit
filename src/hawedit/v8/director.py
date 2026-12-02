@@ -45,7 +45,6 @@ from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
-    open_without_redirects,
 )
 from hawedit.sentences import Sentence
 from hawedit.silence import KURDISH_FILLER_TOKENS
@@ -568,39 +567,15 @@ def build_critique_preview(
 
 
 def _make_http_transport(timeout_s: float) -> Transport:
-    def _send(
-        url: str,
-        body: bytes | None,
-        headers: Mapping[str, str],
-    ) -> tuple[int, str]:
-        request_headers = dict(headers)
-        if body is not None:
-            request_headers.setdefault("Content-Type", "application/json")
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers=request_headers,
-            method="POST" if body is not None else "GET",
-        )
-        try:
-            with open_without_redirects(req, timeout=timeout_s) as resp:
-                raw = resp.read(MAX_DIRECTOR_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_DIRECTOR_RESPONSE_BYTES:
-                    raise DirectorUnavailable(
-                        f"Director response from {url} exceeded {MAX_DIRECTOR_RESPONSE_BYTES} bytes"
-                    )
-                return int(resp.status), raw.decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            try:
-                err_raw = exc.read(MAX_DIRECTOR_RESPONSE_BYTES + 1)
-                detail = err_raw[: _MAX_ERROR_CHARS * 4].decode("utf-8", errors="replace")
-            except OSError:
-                detail = ""
-            return int(exc.code), detail
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            return 0, str(exc)
+    from hawedit.v8._llm_http import make_text_http_transport
 
-    return _send
+    return make_text_http_transport(
+        timeout_s,
+        max_response_bytes=MAX_DIRECTOR_RESPONSE_BYTES,
+        error_cls=DirectorUnavailable,
+        label="Director",
+        max_error_bytes=_MAX_ERROR_CHARS * 4,
+    )
 
 
 def _strip_json_wrappers(raw_text: str) -> str:
@@ -2127,12 +2102,12 @@ class OfflineRestrainedDirector:
                         idx + 3 < len(repaired_words)
                         and repaired_words[idx + 2].w.strip(_PUNCT_STRIP)
                         in {"بۆ", "تا", "یان", "و"}
-                        and repaired_words[idx + 3].w.strip(_PUNCT_STRIP).isdigit()
+                        and repaired_words[idx + 3].w.strip(_PUNCT_STRIP).isdecimal()
                     ):
                         hi_num = repaired_words[idx + 3].w.strip(_PUNCT_STRIP)
                         stat_hero = f"{nxt}-{hi_num}%"
                         label_start = idx + 4
-            elif tok.isdigit() and (len(tok) >= 4 or int(tok) >= 10):
+            elif tok.isdecimal() and (len(tok) >= 4 or int(tok) >= 10):
                 prev_tok = repaired_words[idx - 1].w.strip(_PUNCT_STRIP) if idx > 0 else ""
                 if prev_tok == "سەتا":
                     continue  # Already handled at "سەتا"
@@ -2143,7 +2118,7 @@ class OfflineRestrainedDirector:
                 pw.w.strip(_PUNCT_STRIP)
                 for pw in repaired_words[label_start : min(len(repaired_words), label_start + 5)]
                 if len(pw.w.strip(_PUNCT_STRIP)) > 1
-                and not pw.w.strip(_PUNCT_STRIP).isdigit()
+                and not pw.w.strip(_PUNCT_STRIP).isdecimal()
                 and pw.w.strip(_PUNCT_STRIP) not in _KURDISH_STOP_WORDS
             ]
             if not ctx and idx > 0:

@@ -2491,9 +2491,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         $('optMusicMood').value = 'curious';
         $('optCondense').checked = true;
         $('optColdOpen').checked = true;
-        $('optStoryMode').value = 'semantic-multicut';
         if (state.localOmniReady) {
           $('optDirector').value = 'local-omni';
+          $('optStoryMode').value = 'semantic-multicut';
           if (state.localOmniModels.length && !$('optDirectorModel').value.trim()) {
             const firstModel = state.localOmniModels[0];
             $('optDirectorModel').value = firstModel;
@@ -2501,8 +2501,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               $('optLocalModality').value = 'text';
             }
           }
+        } else if ($('optDirector').value === 'gemini') {
+          $('optStoryMode').value = 'semantic-multicut';
         } else {
-          warnings.push('Local Omni ئامادە نییە');
+          $('optStoryMode').value = 'auto';
+          warnings.push('Local Omni ئامادە نییە (شێوازی ئۆتۆ هەڵبژێردرا)');
         }
         syncEngineVisibility();
         renderPresets();

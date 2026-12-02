@@ -373,14 +373,29 @@ def measure_audio_loudness(
     )
 
     has_assembly = assembly_spans is not None and len(assembly_spans) > 0
+    use_per_span_assembly = False
+    per_span_input_args: list[str] = []
     if has_assembly and assembly_spans is not None:
-        from hawedit.assembly import assembly_seek_args
-
-        input_cut_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
-        intervals_for_trim = tuple(
-            (sp.source_in_ms - assembly_offset_ms, sp.source_out_ms - assembly_offset_ms)
-            for sp in assembly_spans
+        from hawedit.assembly import (
+            _needs_per_span_inputs,
+            _per_span_input_args,
+            assembly_seek_args,
         )
+
+        use_per_span_assembly = _needs_per_span_inputs(assembly_spans)
+        if use_per_span_assembly:
+            per_span_input_args, span_offsets = _per_span_input_args(assembly_spans, source)
+            input_cut_args: list[str] = []
+            intervals_for_trim = tuple(
+                (sp.source_in_ms - off, sp.source_out_ms - off)
+                for sp, off in zip(assembly_spans, span_offsets, strict=True)
+            )
+        else:
+            input_cut_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
+            intervals_for_trim = tuple(
+                (sp.source_in_ms - assembly_offset_ms, sp.source_out_ms - assembly_offset_ms)
+                for sp in assembly_spans
+            )
     elif retained_intervals_ms and (
         len(retained_intervals_ms) > 1
         or retained_intervals_ms[0][0] > 0
@@ -406,11 +421,14 @@ def measure_audio_loudness(
             for idx, (s_ms, e_ms) in enumerate(intervals_for_trim):
                 s_sec = s_ms / 1000.0
                 e_sec = e_ms / 1000.0
+                src_idx = idx if use_per_span_assembly else 0
                 fades = audio_cut_fade_filters(
                     e_ms - s_ms, fade_in=(idx > 0), fade_out=(idx < n - 1)
                 )
                 a_seg = ",".join(["asetpts=PTS-STARTPTS", *fades])
-                atrim_parts.append(f"[0:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},{a_seg}[a{idx}]")
+                atrim_parts.append(
+                    f"[{src_idx}:a]atrim=start={s_sec:.3f}:end={e_sec:.3f},{a_seg}[a{idx}]"
+                )
                 concat_in.append(f"[a{idx}]")
             atrim_graph = (
                 f"{';'.join(atrim_parts)};"
@@ -421,15 +439,16 @@ def measure_audio_loudness(
     else:
         audio_stream_args = ["-af", af_chain]
 
+    source_args = (
+        per_span_input_args if use_per_span_assembly else [*input_cut_args, "-i", str(source)]
+    )
     cmd = [
         str(binary),
         "-hide_banner",
         "-loglevel",
         "info",
         "-nostats",
-        *input_cut_args,
-        "-i",
-        str(source),
+        *source_args,
         "-vn",
         "-sn",
         "-dn",
@@ -2471,10 +2490,17 @@ def render_clip(
             and effective_duration_ms >= 3_000
         )
         has_assembly = assembly_spans is not None and len(assembly_spans) > 0
+        use_per_span_assembly = False
+        if has_assembly and assembly_spans is not None:
+            from hawedit.assembly import _needs_per_span_inputs
+
+            use_per_span_assembly = _needs_per_span_inputs(assembly_spans)
         has_sub_overlay = burn_subtitles and subtitle_overlay_path is not None
         has_split_windows = len(split_screen_windows) > 0
 
-        current_input_idx = 1
+        current_input_idx = (
+            len(assembly_spans) if (use_per_span_assembly and assembly_spans is not None) else 1
+        )
         logo_input_idx: int | None = None
         if has_logo and brand_kit is not None and brand_kit.logo_path is not None:
             extra_inputs.extend(["-i", str(brand_kit.logo_path)])
@@ -2542,20 +2568,32 @@ def render_clip(
         ):
             framed_before_silence = False
             if has_assembly and assembly_spans is not None:
-                from hawedit.assembly import assembled_splice_filter, assembly_seek_args
+                from hawedit.assembly import (
+                    _per_span_input_args,
+                    assembled_splice_filter,
+                    assembly_seek_args,
+                )
 
-                assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
                 # Enforce >= 12 ms seam fade on multi-cut crossfades (0 uses 30 ms default).
                 effective_crossfade_ms = (
                     max(_MIN_ASSEMBLY_SEAM_FADE_MS, assembly_crossfade_ms)
                     if (len(assembly_spans) > 1 and assembly_crossfade_ms > 0)
                     else assembly_crossfade_ms
                 )
-                splice_str = assembled_splice_filter(
-                    assembly_spans,
-                    crossfade_ms=effective_crossfade_ms,
-                    input_offset_ms=assembly_offset_ms,
-                )
+                if use_per_span_assembly:
+                    assembly_input_args, span_offsets = _per_span_input_args(assembly_spans, source)
+                    splice_str = assembled_splice_filter(
+                        assembly_spans,
+                        crossfade_ms=effective_crossfade_ms,
+                        input_offsets_ms=span_offsets,
+                    )
+                else:
+                    assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
+                    splice_str = assembled_splice_filter(
+                        assembly_spans,
+                        crossfade_ms=effective_crossfade_ms,
+                        input_offset_ms=assembly_offset_ms,
+                    )
                 # Resample concatenated audio to DELIVERY_AUDIO_RATE before loudnorm so
                 # FFmpeg's loudnorm does not truncate non-48kHz spliced streams.
                 trim_prefix = (
@@ -2866,20 +2904,22 @@ def render_clip(
         if filter_script is not None and filter_script_content is not None:
             filter_script.write_text(filter_script_content, encoding="utf-8")
         try:
-            input_cut_args = (
-                assembly_input_args
-                if has_assembly
-                else ["-ss", f"{clip.in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
-            )
+            if use_per_span_assembly:
+                source_input_args = assembly_input_args
+            else:
+                input_cut_args = (
+                    assembly_input_args
+                    if has_assembly
+                    else ["-ss", f"{clip.in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
+                )
+                source_input_args = [*input_cut_args, "-i", str(source)]
             result = subprocess.run(
                 [
                     str(binary),
                     "-hide_banner",
                     *loglevel_args,
                     *decode_threads,
-                    *input_cut_args,
-                    "-i",
-                    str(source),
+                    *source_input_args,
                     *extra_inputs,
                     *stream_filter_args,
                     "-c:v",

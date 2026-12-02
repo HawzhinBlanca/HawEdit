@@ -1517,6 +1517,135 @@ def measure_rendered_caption_width(
     return width
 
 
+_REAL_MEASURE_RENDERED_CAPTION_WIDTH: Final = measure_rendered_caption_width
+
+
+def prewarm_caption_widths(
+    texts: Sequence[str],
+    *,
+    font_name: str = DEFAULT_CAPTION_FONT,
+    font_size: int = VIRAL_FONT_SIZE,
+    ffmpeg: Path | None = None,
+    fonts_dir: Path | None = None,
+    canvas_width: int = 1080,
+    canvas_height: int = 1920,
+) -> None:
+    """Batch-measure uncached caption strings in one multi-frame FFmpeg pass into `_WIDTH_CACHE`."""
+    # Respect test monkeypatches of `measure_rendered_caption_width`.
+    if measure_rendered_caption_width is not _REAL_MEASURE_RENDERED_CAPTION_WIDTH:
+        return
+    if (
+        not _is_valid_font_name(font_name)
+        or type(font_size) is not int
+        or not 1 <= font_size <= 512
+        or type(canvas_width) is not int
+        or not 1 <= canvas_width <= 8192
+        or type(canvas_height) is not int
+        or not 1 <= canvas_height <= 8192
+        or canvas_width * canvas_height > 8_388_608
+    ):
+        return
+    binary = ffmpeg or find_ffmpeg()
+    resolved_fonts = fonts_dir or _default_fonts_dir()
+    if not isinstance(binary, Path) or not isinstance(resolved_fonts, Path):
+        return
+    try:
+        binary, resolved_fonts, context = _measurement_context(binary, resolved_fonts)
+    except OSError:
+        return
+
+    uncached: list[str] = []
+    seen_local: set[str] = set()
+    with _WIDTH_LOCK:
+        for raw in texts:
+            if not isinstance(raw, str):
+                continue
+            cleaned = raw.strip()
+            if not cleaned or cleaned in seen_local or len(cleaned.encode("utf-8")) > 8192:
+                continue
+            key = (cleaned, font_name, font_size, canvas_width, canvas_height, context)
+            if key not in _WIDTH_CACHE:
+                seen_local.add(cleaned)
+                uncached.append(cleaned)
+    if len(uncached) < 2:
+        return
+
+    import subprocess
+    import tempfile
+
+    frame_bytes = canvas_width * canvas_height
+    batch_limit = 64
+    for offset in range(0, len(uncached), batch_limit):
+        batch = uncached[offset : offset + batch_limit]
+        n_frames = len(batch)
+        dialogues = [
+            f"Dialogue: 0,{_ass_time(idx * 1000)},{_ass_time((idx + 1) * 1000)},"
+            f"Default,,0,0,0,,{RTL_MARK}{_escape_ass_text(item)}"
+            for idx, item in enumerate(batch)
+        ]
+        ass_content = (
+            "[Script Info]\n"
+            "ScriptType: v4.00+\n"
+            f"PlayResX: {canvas_width}\n"
+            f"PlayResY: {canvas_height}\n"
+            "WrapStyle: 2\n\n"
+            "[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, "
+            "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+            "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: Default,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+            f"-1,0,0,0,100,100,0,0,1,2.0,0.0,2,0,0,0,{ASS_ENCODING_AUTO}\n\n"
+            "[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            + "\n".join(dialogues)
+            + "\n"
+        )
+        try:
+            assert_ass_fonts_cover_kurdish(ass_content, resolved_fonts)
+        except (OSError, FontCoverageError):
+            return
+        with tempfile.TemporaryDirectory() as td:
+            ass_path = Path(td) / "measure_batch.ass"
+            ass_path.write_text(ass_content, encoding="utf-8")
+            vf = subtitle_filter(ass_path, resolved_fonts)
+            cmd = [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=black:s={canvas_width}x{canvas_height}:r=1:d={n_frames}",
+                "-vf",
+                vf,
+                "-frames:v",
+                str(n_frames),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ]
+            try:
+                res = subprocess.run(cmd, check=True, capture_output=True, timeout=60.0)
+                if len(res.stdout) != n_frames * frame_bytes:
+                    return
+                if _measurement_context(binary, resolved_fonts)[2] != context:
+                    return
+            except (subprocess.SubprocessError, OSError):
+                return
+        with _WIDTH_LOCK:
+            for idx, item in enumerate(batch):
+                slice_buf = res.stdout[idx * frame_bytes : (idx + 1) * frame_bytes]
+                w_px = _decoded_ink_width(slice_buf, width=canvas_width, height=canvas_height)
+                if w_px > 0:
+                    key = (item, font_name, font_size, canvas_width, canvas_height, context)
+                    if len(_WIDTH_CACHE) >= _MAX_WIDTH_CACHE:
+                        _WIDTH_CACHE.pop(next(iter(_WIDTH_CACHE)))
+                    _WIDTH_CACHE[key] = w_px
+
+
 def wrap_caption_lines(
     words: Sequence[Word],
     max_chars: int = DEFAULT_MAX_CHARS_PER_LINE,
@@ -1594,6 +1723,7 @@ def chunk_caption_events(
     fonts_dir: Path | None = None,
     canvas_width: int = 1080,
     canvas_height: int = 1920,
+    ffmpeg: Path | None = None,
 ) -> tuple[tuple[Word, ...], ...]:
     """Split one sentence into popup-sized groups, each of which is its own caption event.
 
@@ -1622,6 +1752,22 @@ def chunk_caption_events(
     if max_gap_ms < 0:
         raise ValueError("max_gap_ms must be non-negative")
 
+    if max_width_px is not None and len(words) >= 2:
+        ngrams = [
+            " ".join(w.w for w in words[i : i + span])
+            for i in range(len(words))
+            for span in range(2, min(max_words, len(words) - i) + 1)
+        ]
+        prewarm_caption_widths(
+            ngrams,
+            font_name=font_name,
+            font_size=font_size,
+            ffmpeg=ffmpeg,
+            fonts_dir=fonts_dir,
+            canvas_width=canvas_width,
+            canvas_height=canvas_height,
+        )
+
     chunks: list[tuple[Word, ...]] = []
     current: list[Word] = []
     width = 0
@@ -1641,6 +1787,7 @@ def chunk_caption_events(
                         candidate_text,
                         font_name=font_name,
                         font_size=font_size,
+                        ffmpeg=ffmpeg,
                         fonts_dir=fonts_dir,
                         canvas_width=canvas_width,
                         canvas_height=canvas_height,
@@ -1980,6 +2127,7 @@ def _merge_short_orphan_chunks(
     fonts_dir: Path | None = None,
     canvas_width: int = 1080,
     canvas_height: int = 1920,
+    ffmpeg: Path | None = None,
 ) -> tuple[tuple[Word, ...], ...]:
     """Merge short 1-word orphan chunks into the preceding chunk when gap and width allow."""
     if len(chunks) < 2:
@@ -2002,6 +2150,7 @@ def _merge_short_orphan_chunks(
                     candidate_text,
                     font_name=font_name,
                     font_size=font_size,
+                    ffmpeg=ffmpeg,
                     fonts_dir=fonts_dir,
                     canvas_width=canvas_width,
                     canvas_height=canvas_height,
@@ -2033,6 +2182,7 @@ def _rebalance_kurdish_chunks(
     fonts_dir: Path | None = None,
     canvas_width: int = 1080,
     canvas_height: int = 1920,
+    ffmpeg: Path | None = None,
 ) -> tuple[tuple[Word, ...], ...]:
     """Eliminate dangling Kurdish prepositions and stranded 1-word popups (D-366).
 
@@ -2052,6 +2202,7 @@ def _rebalance_kurdish_chunks(
             candidate_text,
             font_name=font_name,
             font_size=font_size,
+            ffmpeg=ffmpeg,
             fonts_dir=fonts_dir,
             canvas_width=canvas_width,
             canvas_height=canvas_height,
@@ -2380,7 +2531,8 @@ def compute_rtl_word_positions(
     if len(words) == 1:
         return [(words[0], canvas_width // 2)]
 
-    full_text = " ".join(_escape_ass_text(w.w) for w in words)
+    # measure_rendered_caption_width already runs _escape_ass_text once; pass raw word surfaces.
+    full_text = " ".join(w.w for w in words)
     w_full = measure_rendered_caption_width(
         full_text,
         font_name=font_name,
@@ -2393,7 +2545,7 @@ def compute_rtl_word_positions(
 
     positions: list[tuple[Word, int]] = []
     for i, word in enumerate(words):
-        prefix_text = " ".join(_escape_ass_text(w.w) for w in words[: i + 1])
+        prefix_text = " ".join(w.w for w in words[: i + 1])
         w_prefix = measure_rendered_caption_width(
             prefix_text,
             font_name=font_name,
@@ -2404,7 +2556,7 @@ def compute_rtl_word_positions(
             canvas_height=canvas_height,
         )
         w_word = measure_rendered_caption_width(
-            _escape_ass_text(word.w),
+            word.w,
             font_name=font_name,
             font_size=font_size,
             ffmpeg=ffmpeg,
@@ -2446,6 +2598,7 @@ def build_ass(
     excited_intervals_ms: Sequence[tuple[int, int]] = (),
     callout_cards: Sequence[tuple[int, int, str]] = (),
     kinetic_entrance: bool = False,
+    ffmpeg: Path | None = None,
 ) -> str:
     """Generate an ASS subtitle file for a clip's sentences.
 
@@ -2841,6 +2994,7 @@ def build_ass(
             is_top=is_top,
             play_res_x=play_res_x,
             play_res_y=play_res_y,
+            ffmpeg=ffmpeg,
             fonts_dir=fonts_dir,
         )
         flat_words = [word for line in lines_words for word in line]
@@ -2889,6 +3043,7 @@ def build_ass(
             fonts_dir=fonts_dir,
             canvas_width=play_res_x,
             canvas_height=play_res_y,
+            ffmpeg=ffmpeg,
         )
         if merge_short_orphans:
             chunks = _merge_short_orphan_chunks(
@@ -2900,6 +3055,7 @@ def build_ass(
                 fonts_dir=fonts_dir,
                 canvas_width=play_res_x,
                 canvas_height=play_res_y,
+                ffmpeg=ffmpeg,
             )
             chunks = _rebalance_kurdish_chunks(
                 chunks,
@@ -2910,8 +3066,27 @@ def build_ass(
                 fonts_dir=fonts_dir,
                 canvas_width=play_res_x,
                 canvas_height=play_res_y,
+                ffmpeg=ffmpeg,
             )
         return chunks
+
+    if max_popup_width_px is not None:
+        max_w_hint = (max_words_per_event or POPUP_MAX_WORDS) + (1 if merge_short_orphans else 0)
+        all_candidates = [
+            " ".join(w.w for w in sent.words[i : i + span])
+            for sent in sentences
+            for i in range(len(sent.words))
+            for span in range(2, min(max_w_hint, len(sent.words) - i) + 1)
+        ]
+        prewarm_caption_widths(
+            all_candidates,
+            font_name=font_name,
+            font_size=font_size,
+            ffmpeg=ffmpeg,
+            fonts_dir=fonts_dir,
+            canvas_width=play_res_x,
+            canvas_height=play_res_y,
+        )
 
     events: list[str] = []
     if title_ckb:
@@ -3859,6 +4034,7 @@ def mobile_caption_layout(
     excited_intervals_ms: Sequence[tuple[int, int]] = (),
     callout_cards: Sequence[tuple[int, int, str]] = (),
     kinetic_entrance: bool = False,
+    ffmpeg: Path | None = None,
 ) -> str:
     """Generate and verify restrained, phone-optimized Kurdish captions (T12).
 

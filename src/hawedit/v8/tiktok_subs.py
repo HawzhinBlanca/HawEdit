@@ -663,61 +663,65 @@ class _ParsedInterruptCard:
 
 def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
     """Parse ``LIST:``, ``VS:``, ``HERO | LABEL``, or plain interrupt text cleanly."""
-    stripped = text_ckb.strip()
-    if stripped.startswith("LIST:"):
-        rest = stripped[5:]
-        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        title = " ".join(head.replace(";;", " ").split()) or "خاڵە گرنگەکان"
-        items = [it.strip() for it in body.split(";;") if it.strip()][:3]
-        if items:
+    from hawedit.v8._card_wire import parse_card_wire
+
+    card = parse_card_wire(text_ckb)
+    if card.kind == "checklist":
+        return _ParsedInterruptCard(
+            kind="checklist",
+            hero=card.title,
+            body_lines=tuple(f"• {it}" for it in card.items),
+        )
+    if card.kind == "vs":
+        return _ParsedInterruptCard(kind="vs", hero=card.title, body_lines=card.items)
+    if card.kind == "stat":
+        if len(card.items) > 1 or ";;" in text_ckb:
             return _ParsedInterruptCard(
-                kind="checklist",
-                hero=title,
-                body_lines=tuple(f"• {it}" for it in items),
+                kind="stat",
+                hero=card.title,
+                body_lines=tuple(f"• {p}" for p in card.items),
             )
-        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(title,))
-    if stripped.startswith("VS:"):
-        rest = stripped[3:]
-        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        title = " ".join(head.replace(";;", " ").split()) or "بەراورد"
-        items = [it.strip() for it in body.split(";;") if it.strip()][:2]
-        if items:
-            return _ParsedInterruptCard(
-                kind="vs",
-                hero=title,
-                body_lines=tuple(items),
-            )
-        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(title,))
-    if " | " in stripped:
-        hero_raw, label_raw = (part.strip() for part in stripped.split(" | ", 1))
-        hero_clean = " ".join(hero_raw.replace(";;", " ").split())
-        if hero_clean:
-            if ";;" in label_raw:
-                parts = [p.strip() for p in label_raw.split(";;") if p.strip()][:3]
-                if parts:
-                    return _ParsedInterruptCard(
-                        kind="stat",
-                        hero=hero_clean,
-                        body_lines=tuple(f"• {p}" for p in parts),
-                    )
-                return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(hero_clean,))
-            if label_raw:
-                return _ParsedInterruptCard(
-                    kind="stat",
-                    hero=hero_clean,
-                    body_lines=tuple(
-                        _balance_hook_lines(label_raw.split(), max_single_line_chars=24)
-                    ),
-                )
-            return _ParsedInterruptCard(kind="plain", hero=None, body_lines=(hero_clean,))
-    if ";;" in stripped:
-        parts = [p.strip() for p in stripped.split(";;") if p.strip()][:3]
-        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=tuple(parts))
+        return _ParsedInterruptCard(
+            kind="stat",
+            hero=card.title,
+            body_lines=tuple(_balance_hook_lines(card.items[0].split(), max_single_line_chars=24)),
+        )
+    if card.items:
+        return _ParsedInterruptCard(kind="plain", hero=None, body_lines=card.items)
     return _ParsedInterruptCard(
         kind="plain",
         hero=None,
-        body_lines=tuple(_balance_hook_lines(stripped.split(), max_single_line_chars=26)),
+        body_lines=(
+            tuple(_balance_hook_lines(card.title.split(), max_single_line_chars=26))
+            if card.title
+            else ()
+        ),
     )
+
+
+def _resolve_chunk_y_center(
+    chunk: ViralCaptionChunk,
+    *,
+    y_center_px: int,
+    height: int,
+    duration_ms: int | None,
+    has_end_card: bool,
+    split_screen_windows_ms: Sequence[tuple[int, int]],
+) -> int:
+    if split_screen_windows_ms:
+        mid = (chunk.start_ms + chunk.end_ms) // 2
+        in_end_card = (
+            has_end_card
+            and duration_ms is not None
+            and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
+        )
+        c_dur = max(1, chunk.end_ms - chunk.start_ms)
+        if not in_end_card and any(
+            s_ms <= mid < e_ms or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
+            for s_ms, e_ms in split_screen_windows_ms
+        ):
+            return height // 2
+    return y_center_px
 
 
 @dataclass(frozen=True, slots=True)
@@ -2095,31 +2099,6 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    def _resolve_chunk_y_center(
-        chunk: ViralCaptionChunk,
-        *,
-        y_center_px: int,
-        height: int,
-        duration_ms: int | None,
-        has_end_card: bool,
-        split_screen_windows_ms: Sequence[tuple[int, int]],
-    ) -> int:
-        if split_screen_windows_ms:
-            mid = (chunk.start_ms + chunk.end_ms) // 2
-            in_end_card = (
-                has_end_card
-                and duration_ms is not None
-                and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
-            )
-            c_dur = max(1, chunk.end_ms - chunk.start_ms)
-            if not in_end_card and any(
-                s_ms <= mid < e_ms
-                or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
-                for s_ms, e_ms in split_screen_windows_ms
-            ):
-                return height // 2
-        return y_center_px
-
     layouts = [
         shaper.layout_chunk(
             c,
@@ -2317,31 +2296,6 @@ def render_tiktok_overlay_video(
 
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
-
-    def _resolve_chunk_y_center(
-        chunk: ViralCaptionChunk,
-        *,
-        y_center_px: int,
-        height: int,
-        duration_ms: int | None,
-        has_end_card: bool,
-        split_screen_windows_ms: Sequence[tuple[int, int]],
-    ) -> int:
-        if split_screen_windows_ms:
-            mid = (chunk.start_ms + chunk.end_ms) // 2
-            in_end_card = (
-                has_end_card
-                and duration_ms is not None
-                and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
-            )
-            c_dur = max(1, chunk.end_ms - chunk.start_ms)
-            if not in_end_card and any(
-                s_ms <= mid < e_ms
-                or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
-                for s_ms, e_ms in split_screen_windows_ms
-            ):
-                return height // 2
-        return y_center_px
 
     layouts = [
         shaper.layout_chunk(

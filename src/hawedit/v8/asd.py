@@ -1050,49 +1050,90 @@ def detect_exact_assembled_cuts_ms(
         s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
         validated.append((s_in, s_out))
 
-    min_in = min(s_in for s_in, _ in validated)
-    max_out = max(s_out for _, s_out in validated)
-    if min_in >= 2_000:
-        seek_offset_ms = min_in - 1_000
-        seek_dur_ms = (max_out + 1_000) - seek_offset_ms
-        seek_args = [
-            "-ss",
-            f"{seek_offset_ms / 1000.0:.3f}",
-            "-t",
-            f"{seek_dur_ms / 1000.0:.3f}",
-        ]
-    else:
-        seek_offset_ms = 0
-        seek_args = []
+    n = len(validated)
+    from itertools import pairwise
 
-    cmd: list[str] = [str(binary), "-hide_banner", *seek_args, "-i", str(src)]
+    use_per_span = n > 1 and any(
+        curr_in < prev_out or (curr_in - prev_out) > 120_000
+        for (_, prev_out), (curr_in, _) in pairwise(validated)
+    )
     parts: list[str] = []
     concat_inputs: list[str] = []
-    n = len(validated)
-    # Downscale once before splitting so multi-span buffering holds tiny 320p frames, not 4K.
-    if n == 1:
-        parts.append("[0:v]scale=320:-2[vs0]")
-    else:
-        split_labels = "".join(f"[vs{i}]" for i in range(n))
-        parts.append(f"[0:v]scale=320:-2,split={n}{split_labels}")
-    if include_audio and n > 1:
-        asplit_labels = "".join(f"[as{i}]" for i in range(n))
-        parts.append(f"[0:a]asplit={n}{asplit_labels}")
-
     total_dur_s = 0.0
-    for idx, (s_in, s_out) in enumerate(validated):
-        in_s = (s_in - seek_offset_ms) / 1000.0
-        out_s = (s_out - seek_offset_ms) / 1000.0
-        total_dur_s += (s_out - s_in) / 1000.0
-        parts.append(f"[vs{idx}]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{idx}]")
-        if include_audio:
-            a_src = "[0:a]" if n == 1 else f"[as{idx}]"
-            parts.append(
-                f"{a_src}atrim=start={in_s:.3f}:end={out_s:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+
+    if use_per_span:
+        cmd = [str(binary), "-hide_banner"]
+        for idx, (s_in, s_out) in enumerate(validated):
+            seek_offset_ms = s_in - 1_000 if s_in >= 2_000 else 0
+            seek_dur_ms = (s_out + 1_000) - seek_offset_ms
+            cmd.extend(
+                [
+                    "-ss",
+                    f"{seek_offset_ms / 1000.0:.3f}",
+                    "-t",
+                    f"{seek_dur_ms / 1000.0:.3f}",
+                    "-i",
+                    str(src),
+                ]
             )
-            concat_inputs.append(f"[v{idx}][a{idx}]")
+            in_s = (s_in - seek_offset_ms) / 1000.0
+            out_s = (s_out - seek_offset_ms) / 1000.0
+            total_dur_s += (s_out - s_in) / 1000.0
+            parts.append(
+                f"[{idx}:v]scale=320:-2,trim=start={in_s:.3f}:end={out_s:.3f},"
+                f"setpts=PTS-STARTPTS[v{idx}]"
+            )
+            if include_audio:
+                parts.append(
+                    f"[{idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+                concat_inputs.append(f"[v{idx}][a{idx}]")
+            else:
+                concat_inputs.append(f"[v{idx}]")
+        span_window_s = total_dur_s + 2.0 * n
+    else:
+        min_in = min(s_in for s_in, _ in validated)
+        max_out = max(s_out for _, s_out in validated)
+        if min_in >= 2_000:
+            seek_offset_ms = min_in - 1_000
+            seek_dur_ms = (max_out + 1_000) - seek_offset_ms
+            seek_args = [
+                "-ss",
+                f"{seek_offset_ms / 1000.0:.3f}",
+                "-t",
+                f"{seek_dur_ms / 1000.0:.3f}",
+            ]
         else:
-            concat_inputs.append(f"[v{idx}]")
+            seek_offset_ms = 0
+            seek_args = []
+
+        cmd = [str(binary), "-hide_banner", *seek_args, "-i", str(src)]
+        # Downscale once before splitting so multi-span buffering holds tiny 320p frames, not 4K.
+        if n == 1:
+            parts.append("[0:v]scale=320:-2[vs0]")
+        else:
+            split_labels = "".join(f"[vs{i}]" for i in range(n))
+            parts.append(f"[0:v]scale=320:-2,split={n}{split_labels}")
+        if include_audio and n > 1:
+            asplit_labels = "".join(f"[as{i}]" for i in range(n))
+            parts.append(f"[0:a]asplit={n}{asplit_labels}")
+
+        for idx, (s_in, s_out) in enumerate(validated):
+            in_s = (s_in - seek_offset_ms) / 1000.0
+            out_s = (s_out - seek_offset_ms) / 1000.0
+            total_dur_s += (s_out - s_in) / 1000.0
+            parts.append(
+                f"[vs{idx}]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{idx}]"
+            )
+            if include_audio:
+                a_src = "[0:a]" if n == 1 else f"[as{idx}]"
+                parts.append(
+                    f"{a_src}atrim=start={in_s:.3f}:end={out_s:.3f},asetpts=PTS-STARTPTS[a{idx}]"
+                )
+                concat_inputs.append(f"[v{idx}][a{idx}]")
+            else:
+                concat_inputs.append(f"[v{idx}]")
+        span_window_s = (max_out - seek_offset_ms) / 1000.0
 
     if include_audio:
         concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vc][ac];[ac]anullsink"
@@ -1104,7 +1145,6 @@ def detect_exact_assembled_cuts_ms(
         f"[vc]fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo[vo]"
     )
     cmd.extend(["-filter_complex", fc, *map_args, "-f", "null", "-"])
-    span_window_s = (max_out - seek_offset_ms) / 1000.0
     proc = subprocess.run(
         cmd,
         capture_output=True,

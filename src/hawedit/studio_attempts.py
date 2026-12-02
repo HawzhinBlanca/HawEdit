@@ -7,10 +7,12 @@ supervisor must separately prove quiescence and reconcile effects before retry.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import sqlite3
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -31,6 +33,9 @@ _MAX_JOBS = 1024
 _MAX_EVENT_BYTES = 16 * 1024
 _MAX_RECORD_BYTES = 8 * 1024
 _MAX_STREAM_BYTES = 4 * 1024 * 1024
+_VERIFIED_EVENTS_MAX = 16_384
+_VERIFIED_EVENTS_LOCK = threading.Lock()
+_VERIFIED_EVENTS: set[tuple[str, str, int, str, str]] = set()
 _SCHEMA = {
     "attempts": "CREATE TABLE attempts (job_id TEXT PRIMARY KEY, state TEXT NOT NULL, "
     "record_json TEXT NOT NULL)",
@@ -296,18 +301,69 @@ class AttemptStore:
             raise StudioStorageError(f"Attempt events refused: {exc}") from exc
         return tuple(events)
 
+    def _verify_events_untampered(
+        self, connection: sqlite3.Connection, record: StoredAttempt
+    ) -> int:
+        """Verify event stream continuity/integrity without O(n^2) re-decoding of unchanged rows."""
+        count, size = connection.execute(
+            "SELECT count(*),coalesce(sum(length(CAST(event_json AS BLOB))),0) "
+            "FROM events WHERE job_id=?",
+            (record.job_id,),
+        ).fetchone()
+        if count != record.last_sequence or count > _MAX_EVENTS or size > _MAX_STREAM_BYTES:
+            raise StudioStorageError("Attempt event cursor or stream budget differs")
+        if count == 0:
+            return 0
+        rows = connection.execute(
+            "SELECT sequence,substr(event_json,1,16385),length(CAST(event_json AS BLOB)) "
+            "FROM events WHERE job_id=? ORDER BY sequence LIMIT 4097",
+            (record.job_id,),
+        ).fetchall()
+        db_key = str(self.path)
+        try:
+            for expected, (sequence, raw, length) in enumerate(rows, 1):
+                _integer(sequence, expected, expected)
+                if not isinstance(raw, str) or length > _MAX_EVENT_BYTES:
+                    raise ValueError("Attempt event bounded projection differs")
+                raw_bytes = raw.encode("utf-8")
+                if len(raw_bytes) != length:
+                    raise ValueError("Attempt event bounded projection differs")
+                cache_key = (
+                    db_key,
+                    record.job_id,
+                    expected,
+                    record.run_id,
+                    hashlib.sha256(raw_bytes).hexdigest(),
+                )
+                with _VERIFIED_EVENTS_LOCK:
+                    already_ok = cache_key in _VERIFIED_EVENTS
+                if not already_ok:
+                    event = _decode_event(raw)
+                    if event.sequence != expected or event.run_id != record.run_id:
+                        raise ValueError("Attempt event sequence or run identity differs")
+                    with _VERIFIED_EVENTS_LOCK:
+                        if len(_VERIFIED_EVENTS) >= _VERIFIED_EVENTS_MAX:
+                            _VERIFIED_EVENTS.clear()
+                        _VERIFIED_EVENTS.add(cache_key)
+        except (ValueError, TypeError, KeyError, OverflowError, RecursionError) as exc:
+            raise StudioStorageError(f"Attempt events refused: {exc}") from exc
+        return int(size)
+
     def begin(self, job_id: str, run_id: str) -> StoredAttempt:
         _job_id(job_id)
         _text(run_id, 128)
         job = self.submissions.get(job_id)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            ids = connection.execute(
-                "SELECT substr(job_id,1,72),length(CAST(job_id AS BLOB)) FROM attempts LIMIT 1025"
-            ).fetchall()
-            if len(ids) >= _MAX_JOBS:
+            total_retained = int(connection.execute("SELECT count(*) FROM attempts").fetchone()[0])
+            if total_retained >= _MAX_JOBS:
                 raise StudioStorageError("Attempt journal job budget reached; preserve history")
-            for retained_id, length in ids:
+            active_rows = connection.execute(
+                "SELECT substr(job_id,1,72),length(CAST(job_id AS BLOB)) "
+                "FROM attempts WHERE job_id=? OR state='running' LIMIT 1025",
+                (job_id,),
+            ).fetchall()
+            for retained_id, length in active_rows:
                 if not isinstance(retained_id, str) or length != 71:
                     raise StudioStorageError("Retained attempt job identity differs")
                 try:
@@ -315,7 +371,7 @@ class AttemptStore:
                 except ValueError as exc:
                     raise StudioStorageError("Retained attempt job identity differs") from exc
                 record = self._record(connection, retained_id)
-                self._events(connection, record)
+                self._verify_events_untampered(connection, record)
                 if retained_id == job_id:
                     raise AttemptConflict(
                         "Attempt retained; explicit supervisor reconciliation required"
@@ -359,27 +415,35 @@ class AttemptStore:
     def append(self, job_id: str, event: RunEvent) -> None:
         _job_id(job_id)
         raw = _validate_event(event)
+        raw_bytes = raw.encode("utf-8")
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             record = self._record(connection, job_id)
-            self._events(connection, record)
+            stream_bytes = self._verify_events_untampered(connection, record)
             if (
                 record.state != "running"
                 or event.run_id != record.run_id
                 or event.sequence != record.last_sequence + 1
             ):
                 raise AttemptConflict("Event does not continue the running bound attempt")
-            stream_bytes = connection.execute(
-                "SELECT coalesce(sum(length(CAST(event_json AS BLOB))),0) "
-                "FROM events WHERE job_id=?",
-                (job_id,),
-            ).fetchone()[0]
-            if stream_bytes + len(raw.encode("utf-8")) > _MAX_STREAM_BYTES:
+            if stream_bytes + len(raw_bytes) > _MAX_STREAM_BYTES:
                 raise StudioStorageError("Attempt event stream budget reached")
             connection.execute("INSERT INTO events VALUES (?,?,?)", (job_id, event.sequence, raw))
             updated = replace(record, last_sequence=event.sequence)
             connection.execute(
                 "UPDATE attempts SET record_json=? WHERE job_id=?", (_json(asdict(updated)), job_id)
+            )
+        with _VERIFIED_EVENTS_LOCK:
+            if len(_VERIFIED_EVENTS) >= _VERIFIED_EVENTS_MAX:
+                _VERIFIED_EVENTS.clear()
+            _VERIFIED_EVENTS.add(
+                (
+                    str(self.path),
+                    job_id,
+                    event.sequence,
+                    record.run_id,
+                    hashlib.sha256(raw_bytes).hexdigest(),
+                )
             )
 
     def finish(self, job_id: str, state: str, diagnostic: str) -> None:

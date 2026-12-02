@@ -52,6 +52,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
+from hawedit.atomic_fs import exclusive_file_lock
+from hawedit.events import _heal_incomplete_jsonl_tail
 from hawedit.judge import KURDISH_EDITORIAL_JUDGE, JudgeDecision, ShadowVerdict
 from hawedit.proposals import interactive_confirm
 
@@ -125,6 +127,7 @@ class PromotionRecord:
 
 def _append_json_line(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    _heal_incomplete_jsonl_tail(path)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
         handle.flush()
@@ -190,16 +193,23 @@ def promote_judge(
     if not confirm(prompt):
         raise PromotionRejected(f"{approved_by!r} declined the promotion")
 
-    records = _read_promotions(ledger_path)
-    record = PromotionRecord(
-        component="judge",
-        version=decision.challenger,
-        outcome=PromotionOutcome.PROMOTED,
-        approved_by=approved_by,
-        sequence=len(records) + 1,
-        reasons=decision.reasons,
-    )
-    _append_json_line(ledger_path, record.to_dict())
+    lock_path = ledger_path.with_name(f".{ledger_path.name}.lock")
+    with exclusive_file_lock(
+        lock_path,
+        label="promotion ledger lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        records = _read_promotions(ledger_path)
+        record = PromotionRecord(
+            component="judge",
+            version=decision.challenger,
+            outcome=PromotionOutcome.PROMOTED,
+            approved_by=approved_by,
+            sequence=len(records) + 1,
+            reasons=decision.reasons,
+        )
+        _append_json_line(ledger_path, record.to_dict())
     return ledger_path
 
 
@@ -226,14 +236,25 @@ def rollback_judge(
     if not confirm(prompt):
         raise PromotionRejected(f"{approved_by!r} declined the rollback")
 
-    record = PromotionRecord(
-        component="judge",
-        version=previous,
-        outcome=PromotionOutcome.ROLLED_BACK,
-        approved_by=approved_by,
-        sequence=len(records) + 1,
-    )
-    _append_json_line(ledger_path, record.to_dict())
+    lock_path = ledger_path.with_name(f".{ledger_path.name}.lock")
+    with exclusive_file_lock(
+        lock_path,
+        label="promotion ledger lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        records = _read_promotions(ledger_path)
+        if not records:
+            raise PromotionRejected("no promotion is recorded; there is nothing to roll back to.")
+        previous = records[-2].version if len(records) >= 2 else KURDISH_EDITORIAL_JUDGE
+        record = PromotionRecord(
+            component="judge",
+            version=previous,
+            outcome=PromotionOutcome.ROLLED_BACK,
+            approved_by=approved_by,
+            sequence=len(records) + 1,
+        )
+        _append_json_line(ledger_path, record.to_dict())
     return ledger_path
 
 

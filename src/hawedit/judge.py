@@ -461,10 +461,10 @@ class JudgeVerdict:
             clip_in_ms=fields["clip_in_ms"],
             clip_out_ms=fields["clip_out_ms"],
             sv6d=sv6d_from_json(fields.get("sv6d"), "persisted verdict.sv6d"),
-            hook_type=str(fields.get("hook_type", "claim")),
-            payoff_strength=float(fields.get("payoff_strength", 0.5)),
+            hook_type=fields.get("hook_type", "claim"),
+            payoff_strength=fields.get("payoff_strength", 0.5),
             ends_on_a_beat=strict_bool(fields.get("ends_on_a_beat", True), "ends_on_a_beat"),
-            reason_ckb=str(fields.get("reason_ckb", "پەسەندکراوە لەسەر بنەمای بەهێزی دەربڕین.")),
+            reason_ckb=fields.get("reason_ckb", "پەسەندکراوە لەسەر بنەمای بەهێزی دەربڕین."),
         )
 
     @staticmethod

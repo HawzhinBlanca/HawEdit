@@ -321,6 +321,11 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         raise ValueError(
             f"Unsupported story_mode {raw_story_mode!r}; choose one of {sorted(_V8_STORY_MODES)}"
         )
+    if director == "offline" and story_mode == "semantic-multicut":
+        raise ValueError(
+            "story_mode='semantic-multicut' requires director='local-omni' or 'gemini' "
+            "(cannot be combined with director='offline')"
+        )
 
     allow_web_stock = merged.get("allow_web_stock", False)
     if type(allow_web_stock) is not bool:
@@ -2747,6 +2752,20 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             live_rows = JOB_MANAGER.get_live_jobs()
             skip_ids = {str(row["job_id"]) for row in live_rows} | JOB_MANAGER.persisting_job_ids()
             history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=skip_ids)
+            # Re-check live/persisting IDs after scanning disk to drop TOCTOU 409 diagnostics
+            # for jobs whose folders were created concurrently while read_history ran.
+            post_live_rows = JOB_MANAGER.get_live_jobs()
+            post_skip_ids = (
+                skip_ids
+                | {str(row["job_id"]) for row in post_live_rows}
+                | JOB_MANAGER.persisting_job_ids()
+            )
+            if isinstance(history.get("diagnostics"), list):
+                history["diagnostics"] = [
+                    d
+                    for d in history["diagnostics"]
+                    if not (isinstance(d, dict) and d.get("job_id") in post_skip_ids)
+                ]
             if history["available"] and isinstance(history.get("jobs"), list):
                 merged: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -2754,7 +2773,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     jid = str(row["job_id"])
                     merged.append(JOB_MANAGER.get_live_job(jid) or row)
                     seen_ids.add(jid)
-                for live_row in live_rows:
+                for live_row in (*live_rows, *post_live_rows):
                     jid = str(live_row["job_id"])
                     if jid not in seen_ids:
                         merged.append(live_row)
@@ -2815,6 +2834,17 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 if row.get("status") in {"queued", "running"}
             } | JOB_MANAGER.persisting_job_ids()
             history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=in_flight_ids)
+            post_in_flight = (
+                in_flight_ids
+                | {str(row["job_id"]) for row in JOB_MANAGER.get_live_jobs()}
+                | JOB_MANAGER.persisting_job_ids()
+            )
+            if isinstance(history.get("diagnostics"), list):
+                history["diagnostics"] = [
+                    d
+                    for d in history["diagnostics"]
+                    if not (isinstance(d, dict) and d.get("job_id") in post_in_flight)
+                ]
             if protected_studio_enabled():
                 payload: dict[str, Any] = {
                     "status": "unavailable",

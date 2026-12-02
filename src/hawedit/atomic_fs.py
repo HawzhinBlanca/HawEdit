@@ -456,10 +456,28 @@ def exclusive_file_lock(
         else:
             fcntl = loader("fcntl")
             operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-            try:
-                fcntl.flock(stream.fileno(), operation)
-            except OSError as exc:
-                raise error_cls(f"cannot acquire {label} {resolved}: {exc}") from exc
+            nb_flag = getattr(fcntl, "LOCK_NB", 0)
+            posix_retry_errnos = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK)
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), operation | nb_flag)
+                    break
+                except BlockingIOError as exc:
+                    if time.monotonic() >= deadline:
+                        raise error_cls(
+                            timeout_message or f"timed out waiting for {label} {resolved}"
+                        ) from exc
+                    sleeper(retry_s)
+                except OSError as exc:
+                    if nb_flag and exc.errno in posix_retry_errnos:
+                        if time.monotonic() >= deadline:
+                            raise error_cls(
+                                timeout_message or f"timed out waiting for {label} {resolved}"
+                            ) from exc
+                        sleeper(retry_s)
+                        continue
+                    raise error_cls(f"cannot acquire {label} {resolved}: {exc}") from exc
             try:
                 _validate_lock_identity(stream, resolved, label=label, error_cls=error_cls)
                 yield

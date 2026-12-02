@@ -1318,8 +1318,16 @@ def test_delivery_pack_hard_breaks_multi_span_otio_rel_href_and_loudness_fail_st
     assert any("Hook" in n for n in span0_names)
     assert not any("Camera:" in n for n in span0_names)
     cam_m = next(m for m in span1_markers if m["name"].startswith("Camera:"))
-    # 5500ms global - 4000ms span0 = 1500ms relative -> 38 frames at 25 fps.
-    assert cam_m["marked_range"]["start_time"]["value"] == round(1.5 * 25.0)
+    # OTIO Clip.markers use source_range coordinates: span1 starts at 10_000 ms (250 frames) +
+    # 1500 ms relative (38 frames) = 288 frames at 25 fps.
+    span1_in_frame = video_items[1]["source_range"]["start_time"]["value"]
+    span1_dur_frame = video_items[1]["source_range"]["duration"]["value"]
+    assert cam_m["marked_range"]["start_time"]["value"] == span1_in_frame + round(1.5 * 25.0)
+    assert (
+        span1_in_frame
+        <= cam_m["marked_range"]["start_time"]["value"]
+        < (span1_in_frame + span1_dur_frame)
+    )
     assert any(m["name"].startswith("Callout") for m in span1_markers)
 
     # 3. _rel_href falls back to file:// URI on cross-drive ValueError.

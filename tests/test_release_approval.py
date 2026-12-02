@@ -465,7 +465,10 @@ def test_verify_requires_complete_signed_approval_and_revalidates_everything(
     assert authorization["tag"] == "v0.1.0"
     commands = authorization["commands"]
     assert isinstance(commands, list)
-    assert commands[-1] == "git push origin refs/tags/v0.1.0"
+    assert commands[-2:] == [
+        "git push origin refs/tags/v0.1.0",
+        f"gh run rerun {RELEASE_RUN_ID}",
+    ]
     assert _git(project, "tag", "--list") == ""
 
     incomplete, incomplete_signature, incomplete_allowed = _signed_approval(

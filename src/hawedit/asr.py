@@ -470,9 +470,76 @@ def discover_default_champion_checkpoint(
     return None
 
 
+# Stat identity -> measured LoRA adapter fingerprint for multi-MB safetensors bundles.
+_ADAPTER_FINGERPRINTS: dict[tuple[object, ...], str] = {}
+_ADAPTER_CACHE_MIN_WEIGHTS_BYTES: Final = 1024 * 1024
+
+
+def _adapter_stat_key(adapter_dir: Path) -> tuple[object, ...] | None:
+    """Build an lstat-verified cache key for large (>1 MiB) LoRA adapter bundles."""
+    root = adapter_dir.absolute()
+    try:
+        root_info = root.lstat()
+        reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+        def _is_plain(info: os.stat_result, *, directory: bool = False) -> bool:
+            regular = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+            return (
+                regular
+                and not (getattr(info, "st_file_attributes", 0) & reparse)
+                and (directory or info.st_nlink == 1)
+            )
+
+        if not _is_plain(root_info, directory=True):
+            return None
+        cfg_info = (root / "adapter_config.json").lstat()
+        wts_info = (root / "adapter_model.safetensors").lstat()
+        if not (_is_plain(cfg_info) and _is_plain(wts_info)):
+            return None
+        if wts_info.st_size <= _ADAPTER_CACHE_MIN_WEIGHTS_BYTES:
+            return None
+        tok_names: list[str] = []
+        for idx, p in enumerate(root.iterdir()):
+            if idx >= 4096:
+                return None
+            if p.match("*.model"):
+                tok_names.append(p.name)
+                if len(tok_names) > 1:
+                    return None
+        if len(tok_names) != 1:
+            return None
+        tok_info = (root / tok_names[0]).lstat()
+        if not _is_plain(tok_info):
+            return None
+    except OSError:
+        return None
+
+    def _id(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            info.st_nlink,
+        )
+
+    return (str(root), _id(root_info), _id(cfg_info), _id(wts_info), tok_names[0], _id(tok_info))
+
+
 def adapter_fingerprint(adapter_dir: Path) -> str:
     """Versioned config/weights/tokenizer identity, not licence or loader authorization."""
+    cache_key = _adapter_stat_key(adapter_dir)
+    if cache_key is not None:
+        cached = _ADAPTER_FINGERPRINTS.get(cache_key)
+        if cached is not None:
+            return cached
     with _open_adapter_bundle(adapter_dir) as (fingerprint, _streams):
+        if cache_key is not None and _adapter_stat_key(adapter_dir) == cache_key:
+            if len(_ADAPTER_FINGERPRINTS) >= 64:
+                _ADAPTER_FINGERPRINTS.clear()
+            _ADAPTER_FINGERPRINTS[cache_key] = fingerprint
         return fingerprint
 
 
@@ -1837,11 +1904,11 @@ def _clear_cuda_cache() -> None:
 def _cut_pcm_oom_halves(
     segment: _PreparedSpeechSegment,
 ) -> tuple[_PreparedSpeechSegment, ...]:
-    """Split an oversized (>20 s) segment into two contiguous halves for 24 GiB VRAM fit."""
-    if segment.end_ms - segment.start_ms <= 20_000:
-        return ()
+    """Split an OOM segment into constituent sub-segments or two contiguous halves."""
     if len(segment.sub_segments) >= 2:
         return _cut_pcm_subsegments(segment)
+    if segment.end_ms - segment.start_ms <= 20_000:
+        return ()
     dip_halves = _cut_pcm_dip_halves(segment)
     if dip_halves:
         return dip_halves

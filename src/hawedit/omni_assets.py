@@ -24,7 +24,7 @@ from typing import Any, BinaryIO, Final
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
-from hawedit.atomic_fs import exclusive_file_lock
+from hawedit.atomic_fs import exclusive_file_lock, rename_directory_noreplace
 
 __all__ = [
     "CANONICAL_CTC_CARD",
@@ -573,7 +573,7 @@ def _download_one(
             )
         candidate.chmod(0o444)
         try:
-            temporary.rename(target_dir)
+            rename_directory_noreplace(temporary, target_dir)
         except FileExistsError:
             _verify_asset(asset, cache_dir)
         if not target.is_file():
@@ -581,6 +581,11 @@ def _download_one(
         return _verify_asset(asset, cache_dir)
     finally:
         if temporary.exists():
+            from contextlib import suppress
+
+            for entry in temporary.rglob("*"):
+                with suppress(OSError):
+                    os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
             shutil.rmtree(temporary)
 
 

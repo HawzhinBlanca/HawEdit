@@ -329,13 +329,36 @@ def _https(
 
 def extract_response_text(body: str) -> str:
     """Extract the non-thought text payload from a Gemini generateContent response."""
-    parts = json.loads(body)["candidates"][0]["content"]["parts"]
+    decoded = json.loads(body)
+    if not isinstance(decoded, dict):
+        raise ValueError("Gemini response must be a JSON object")
+    candidates = decoded.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise ValueError("Gemini response lacks candidate completion")
+    candidate = candidates[0]
+    finish_reason = candidate.get("finishReason")
+    if finish_reason is not None and finish_reason != "STOP":
+        raise ValueError(
+            f"Gemini completion did not finish cleanly (finishReason={finish_reason!r})"
+        )
+    content = candidate.get("content")
+    if not isinstance(content, dict):
+        raise ValueError("Gemini completion lacks content object")
+    parts = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("Gemini completion lacks content parts")
+    texts: list[str] = []
     for part in parts:
-        if isinstance(part, dict) and not part.get("thought"):
-            text = part.get("text")
-            if isinstance(text, str):
-                return text
-    return str(parts[0]["text"])
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            texts.append(text)
+    if not texts:
+        raise ValueError("Gemini completion contained no non-thought text parts")
+    return "".join(texts)
 
 
 def _api_error(status: int, body: str) -> str:
@@ -651,7 +674,7 @@ class GeminiJudge:
                 clip_in_ms=request.clip_in_ms,
                 clip_out_ms=request.clip_out_ms,
                 hook_type=_strict_string(fields.get("hook_type", "claim"), "hook_type"),
-                payoff_strength=float(fields.get("payoff_strength", 0.5)),
+                payoff_strength=fields.get("payoff_strength", 0.5),
                 ends_on_a_beat=_strict_bool(fields.get("ends_on_a_beat", True), "ends_on_a_beat"),
                 reason_ckb=_strict_string(
                     fields.get("reason_ckb", "پەسەندکراوە لەسەر بنەمای بەهێزی دەربڕین."),

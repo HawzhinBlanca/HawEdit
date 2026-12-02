@@ -2168,34 +2168,81 @@ def _resolve_caption_avoidance_intervals(
     face_height: int | None,
     max_words_per_event: int | None,
     ffmpeg: Path | None,
+    assembly_spans: Sequence[AssemblySpan] | None = None,
 ) -> tuple[tuple[int, int, int, int], ...]:
     """Detect protected visual zones and plan non-bottom caption avoidance intervals."""
-    protected = detect_protected_visual_regions(
-        source,
-        clip.in_ms,
-        clip.out_ms,
-        source_dimensions=source_dimensions,
-        focus_points=focus_points,
-        per_shot_boxes=per_shot_boxes,
-        face_center_y=face_center_y,
-        face_height=face_height,
-    )
-    if silence_plan is not None and silence_plan.total_removed_ms > 0:
+    if assembly_spans:
+        remapped_protected = []
+        offset_ms = 0
+        for sp in assembly_spans:
+            span_end_out = offset_ms + sp.duration_ms
+            sp_focus = tuple(
+                replace(pt, at_ms=sp.source_in_ms + (pt.at_ms - offset_ms))
+                for pt in focus_points
+                if offset_ms <= pt.at_ms <= span_end_out
+            )
+            sp_boxes = tuple(
+                (
+                    sp.source_in_ms + max(0, bs - offset_ms),
+                    sp.source_in_ms + min(sp.duration_ms, be - offset_ms),
+                    fy,
+                    fh,
+                )
+                for bs, be, fy, fh in per_shot_boxes
+                if be > offset_ms and bs < span_end_out
+            )
+            sp_regions = detect_protected_visual_regions(
+                source,
+                sp.source_in_ms,
+                sp.source_out_ms,
+                source_dimensions=source_dimensions,
+                focus_points=sp_focus,
+                per_shot_boxes=sp_boxes,
+                face_center_y=face_center_y,
+                face_height=face_height,
+            )
+            for reg in sp_regions:
+                s_ms = (
+                    offset_ms + max(0, min(sp.duration_ms, reg.start_ms - sp.source_in_ms))
+                    if reg.start_ms is not None
+                    else offset_ms
+                )
+                e_ms = (
+                    offset_ms + max(0, min(sp.duration_ms, reg.end_ms - sp.source_in_ms))
+                    if reg.end_ms is not None
+                    else span_end_out
+                )
+                if e_ms > s_ms:
+                    remapped_protected.append(replace(reg, start_ms=s_ms, end_ms=e_ms))
+            offset_ms = span_end_out
+        protected = tuple(remapped_protected)
+    else:
+        protected = detect_protected_visual_regions(
+            source,
+            clip.in_ms,
+            clip.out_ms,
+            source_dimensions=source_dimensions,
+            focus_points=focus_points,
+            per_shot_boxes=per_shot_boxes,
+            face_center_y=face_center_y,
+            face_height=face_height,
+        )
+    if not assembly_spans and silence_plan is not None and silence_plan.total_removed_ms > 0:
         remapped = []
         for reg in protected:
-            s_ms = (
+            remapped_s = (
                 remap_timestamp(reg.start_ms, silence_plan) + clip.in_ms
                 if reg.start_ms is not None
                 else None
             )
-            e_ms = (
+            remapped_e = (
                 remap_timestamp(reg.end_ms, silence_plan) + clip.in_ms
                 if reg.end_ms is not None
                 else None
             )
-            if s_ms is not None and e_ms is not None and e_ms <= s_ms:
-                e_ms = s_ms + 100
-            remapped.append(replace(reg, start_ms=s_ms, end_ms=e_ms))
+            if remapped_s is not None and remapped_e is not None and remapped_e <= remapped_s:
+                remapped_e = remapped_s + 100
+            remapped.append(replace(reg, start_ms=remapped_s, end_ms=remapped_e))
         protected = tuple(remapped)
 
     words_all = tuple(w for s in render_selected for w in s.words)
@@ -2209,6 +2256,7 @@ def _resolve_caption_avoidance_intervals(
         max_chars_per_line=POPUP_MAX_CHARS,
         max_line_width_px=POPUP_MAX_WIDTH_PX,
         max_words_per_event=max_words_per_event,
+        ffmpeg=ffmpeg,
     )
     layout_avoidance = caption_layout_to_avoidance_intervals(layout_plan)
     src_w, src_h = source_dimensions
@@ -3308,7 +3356,9 @@ def _render_selected_clip(
         source,
         effective_clip if story_assembly is not None else clip,
         render_selected,
-        silence_plan=None if story_assembly is not None else silence_plan,
+        silence_plan=None
+        if (story_assembly is not None or effective_assembly_spans)
+        else silence_plan,
         source_dimensions=resolved_dims,
         focus_points=active_focus_points,
         per_shot_boxes=active_per_shot_boxes,
@@ -3316,10 +3366,44 @@ def _render_selected_clip(
         face_height=face_height,
         max_words_per_event=effective_max_words,
         ffmpeg=ffmpeg,
+        assembly_spans=effective_assembly_spans,
     )
 
     if story_assembly is not None:
         excited_intervals_ms = story_assembly.remapped_excited_ms
+    elif effective_assembly_spans:
+        span_src_words = tuple(
+            w for sp in effective_assembly_spans for s in sp.sentences for w in s.words
+        )
+        mapped_excited: list[tuple[int, int]] = []
+        if (
+            audio_wav_path is not None
+            and audio_wav_path.suffix.lower() == ".wav"
+            and audio_wav_path.is_file()
+            and len(span_src_words) >= _WORD_PEAK_MIN_WORDS
+        ):
+            try:
+                raw_peaks = analyze_word_energy_peaks(
+                    audio_wav_path,
+                    span_src_words,
+                    payoff_at_ms=None,
+                )
+            except (wave.Error, EOFError, ValueError, OSError):
+                raw_peaks = ()
+            offset_ms = 0
+            for sp in effective_assembly_spans:
+                for ps, pe in raw_peaks:
+                    ov_s = max(ps, sp.source_in_ms)
+                    ov_e = min(pe, sp.source_out_ms)
+                    if ov_e > ov_s:
+                        mapped_excited.append(
+                            (
+                                offset_ms + (ov_s - sp.source_in_ms),
+                                offset_ms + (ov_e - sp.source_in_ms),
+                            )
+                        )
+                offset_ms += sp.duration_ms
+        excited_intervals_ms = tuple(mapped_excited)
     else:
         excited_intervals_ms = _excited_caption_intervals_ms(
             sentences,
@@ -3344,6 +3428,21 @@ def _render_selected_clip(
         source_cuts = list(story_assembly.source_cuts_rel_ms)
         if story_assembly.jump_cuts_rel_ms:
             cut_pts = tuple(sorted(set(cut_pts + story_assembly.jump_cuts_rel_ms)))
+    elif effective_assembly_spans:
+        mapped_cuts: list[int] = []
+        splice_seams: list[int] = []
+        offset_ms = 0
+        for span_idx, sp in enumerate(effective_assembly_spans):
+            if span_idx > 0:
+                splice_seams.append(offset_ms)
+                mapped_cuts.append(offset_ms)
+            for cut_ms in all_shot_cuts_ms:
+                if sp.source_in_ms < cut_ms < sp.source_out_ms:
+                    mapped_cuts.append(offset_ms + (cut_ms - sp.source_in_ms))
+            offset_ms += sp.duration_ms
+        source_cuts = sorted(set(mapped_cuts))
+        if splice_seams:
+            cut_pts = tuple(sorted(set(cut_pts + tuple(splice_seams))))
     elif silence_plan is not None and silence_plan.total_removed_ms > 0:
         source_cuts = [
             remap_timestamp(cut_ms, silence_plan)
@@ -3413,6 +3512,7 @@ def _render_selected_clip(
             excited_intervals_ms=excited_intervals_ms,
             callout_cards=callout_cards,
             kinetic_entrance=(cinema_plan is not None),
+            ffmpeg=ffmpeg,
         ),
     )
     expected_caption_text = " ".join(s.text for s in render_selected)
@@ -3471,6 +3571,10 @@ def _render_selected_clip(
             for start, end in silence_plan.retained_intervals_ms
         )
         edl_retained_intervals = retained_intervals
+    elif effective_assembly_spans:
+        edl_retained_intervals = tuple(
+            (sp.source_in_ms, sp.source_out_ms) for sp in effective_assembly_spans
+        )
 
     brief = EditorialBrief(
         viewer_takeaway=(
@@ -3643,7 +3747,9 @@ def _render_selected_clip(
         bundle.write_text("measured.json", measurement.to_json())
         reconcile_source_cuts = build_effective_source_cuts(
             effective_clip.in_ms,
-            () if story_assembly is not None else ingested.shot_cuts_ms,
+            ()
+            if (story_assembly is not None or effective_assembly_spans)
+            else ingested.shot_cuts_ms,
             edit_plan_cuts=(
                 (*visual_edit_plan.shot_cuts_ms, *cinema_plan.jump_cuts_ms)
                 if cinema_plan is not None
@@ -5140,14 +5246,25 @@ def _run_pipeline_impl(
                 query, visual_query_source = query_with_source
                 _assert_source_unchanged(source, ingested.source_sha256, "Path B visual retrieval")
                 try:
-                    visual_result = visual_composer.discover(
-                        source,
-                        run.visual_windows,
-                        query,
-                        work_dir / "visual",
-                        media_id=identifier,
-                        ffmpeg=ffmpeg,
-                    )
+                    if isinstance(visual_composer, VisualComposer):
+                        visual_result = visual_composer.discover(
+                            source,
+                            run.visual_windows,
+                            query,
+                            work_dir / "visual",
+                            media_id=identifier,
+                            ffmpeg=ffmpeg,
+                            source_sha256=ingested.source_sha256,
+                        )
+                    else:
+                        visual_result = visual_composer.discover(
+                            source,
+                            run.visual_windows,
+                            query,
+                            work_dir / "visual",
+                            media_id=identifier,
+                            ffmpeg=ffmpeg,
+                        )
                 except VisualPipelineError as exc:
                     visual_skipped = StageSkipped(
                         stage="visual_index",
@@ -5191,6 +5308,12 @@ def _run_pipeline_impl(
         # `_candidate_priority` orders by discovery rank and knows nothing about editorial
         # quality, so nothing established rank #1 was the *best* candidate.
         if resolved_screener is not None:
+            judge_gov = getattr(judge, "_governance", None) or getattr(judge, "governance", None)
+            if judge_gov is not None and getattr(judge_gov, "confidential", False):
+                raise GeminiUnavailable(
+                    "Candidate screener cannot be used with confidential footage; only a "
+                    "zero-data-retention Vertex route is authorized for confidential transcripts"
+                )
             all_plans = _judgeable_plans(
                 merged, sentences, len(merged), min_clip_ms, allow_padding=allow_padding
             )
@@ -5200,6 +5323,9 @@ def _run_pipeline_impl(
                     for cand, _ in all_plans
                 ]
                 screened = resolved_screener.screen(candidate_pairs, top_k=judge_top_n)
+                screener_billed = getattr(resolved_screener, "last_billed_call", None)
+                if isinstance(screener_billed, BilledCall):
+                    billed_calls.append(screener_billed)
                 ordered_plans: list[tuple[MergedCandidate, tuple[int, ...]]] = []
                 for s in screened:
                     for cand, run_indices in all_plans:
@@ -7445,6 +7571,11 @@ def _build_and_run(
         args.gemini or args.vertex_project
     ):
         raise ValueError("governance flags apply only with a Gemini or Vertex route")
+    if getattr(args, "screener", "none") != "none" and args.confidential:
+        raise ValueError(
+            "--screener cannot be used with --confidential; neither the Gemini Developer API "
+            "nor TypeSafe is an authorized zero-data-retention Vertex endpoint"
+        )
 
     screener = (
         get_screener(getattr(args, "screener", None), transport=screener_transport)

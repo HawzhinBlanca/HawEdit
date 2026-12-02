@@ -31,7 +31,6 @@ from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
     is_transient_transport_error,
-    open_without_redirects,
 )
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_WEAK_EDGE_WORDS
@@ -331,31 +330,16 @@ def has_unclosed_sorani_ezafe(phrase: str) -> bool:
 
 
 def _default_transport(timeout_s: float) -> Transport:
-    def _send(url: str, body: bytes | None, headers: Mapping[str, str]) -> tuple[int, bytes]:
-        req_headers = {"Content-Type": "application/json"}
-        req_headers.update(headers)
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers=req_headers,
-            method="POST" if body is not None else "GET",
-        )
-        try:
-            with open_without_redirects(req, timeout=timeout_s) as resp:
-                raw = resp.read(MAX_POLISH_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_POLISH_RESPONSE_BYTES:
-                    raise EditorialPolishError(f"Polish response exceeded max bytes from {url}")
-                return int(resp.status), raw
-        except urllib.error.HTTPError as exc:
-            try:
-                err_raw = exc.read(65_536)
-            except OSError:
-                err_raw = b""
-            return int(exc.code), err_raw
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise EditorialPolishError(f"Transport error calling {url}: {exc}") from exc
+    from hawedit.v8._llm_http import make_bytes_http_transport
 
-    return _send
+    return make_bytes_http_transport(
+        timeout_s,
+        max_response_bytes=MAX_POLISH_RESPONSE_BYTES,
+        error_cls=EditorialPolishError,
+        label="Polish",
+        max_error_bytes=65_536,
+        raise_on_network_error=True,
+    )
 
 
 def _call_polish_llm(

@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
+from hawedit.atomic_fs import exclusive_file_lock
 from hawedit.captions import assert_font_covers_kurdish
 from hawedit.v8.styles import (
     ClientStylePreset,
@@ -197,70 +198,23 @@ def _detect_content_icon(text: str) -> str:
 
 def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     """Parse ``'HERO | LABEL'``, ``'LIST:TITLE | a ;; b'``, or ``'VS:TITLE | a ;; b'``."""
-    stripped = text_ckb.strip()
-    if stripped.startswith("LIST:"):
-        rest = stripped[5:]
-        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        hero = " ".join(head.replace(";;", " ").split()) or "خاڵە گرنگەکان"
-        items = [it.strip() for it in body.split(";;") if it.strip()][:3]
-        if items:
-            return {
-                "hero": hero,
-                "label": "",
-                "is_stat": False,
-                "is_pct": False,
-                "nums": [],
-                "bar_pct": None,
-                "card_kind": "checklist",
-                "items": items,
-                "icon_kind": "check",
-            }
+    from hawedit.v8._card_wire import parse_card_wire
+
+    card = parse_card_wire(text_ckb)
+    if card.kind in ("checklist", "vs"):
         return {
-            "hero": hero,
+            "hero": card.title,
             "label": "",
             "is_stat": False,
             "is_pct": False,
             "nums": [],
             "bar_pct": None,
-            "card_kind": "insight",
-            "items": [],
-            "icon_kind": _detect_content_icon(hero),
+            "card_kind": card.kind,
+            "items": list(card.items),
+            "icon_kind": "check" if card.kind == "checklist" else "chart",
         }
-    if stripped.startswith("VS:"):
-        rest = stripped[3:]
-        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        hero = " ".join(head.replace(";;", " ").split()) or "بەراورد"
-        items = [it.strip() for it in body.split(";;") if it.strip()][:2]
-        if items:
-            return {
-                "hero": hero,
-                "label": "",
-                "is_stat": False,
-                "is_pct": False,
-                "nums": [],
-                "bar_pct": None,
-                "card_kind": "vs",
-                "items": items,
-                "icon_kind": "chart",
-            }
-        return {
-            "hero": hero,
-            "label": "",
-            "is_stat": False,
-            "is_pct": False,
-            "nums": [],
-            "bar_pct": None,
-            "card_kind": "insight",
-            "items": [],
-            "icon_kind": _detect_content_icon(hero),
-        }
-    parts = [p.strip() for p in stripped.split("|", 1)]
-    hero_parts = [p.strip() for p in (parts[0] if parts else stripped).split(";;") if p.strip()]
-    label_parts = [p.strip() for p in (parts[1] if len(parts) > 1 else "").split(";;") if p.strip()]
-    hero = " · ".join(hero_parts)
-    label = " · ".join(label_parts)
-    if not hero and label:
-        hero, label = label, ""
+    hero = card.title or (" · ".join(card.items) if card.items else "")
+    label = " · ".join(card.items) if (card.title and card.items) else ""
     nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
     is_pct = "%" in hero or "٪" in hero
     target_val = nums[-1] if nums else None
@@ -284,7 +238,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         "bar_pct": bar_pct,
         "card_kind": card_kind,
         "items": [],
-        "icon_kind": _detect_content_icon(f"{hero} {label}".strip() or stripped),
+        "icon_kind": _detect_content_icon(f"{hero} {label}".strip() or text_ckb.strip()),
     }
 
 
@@ -2075,34 +2029,44 @@ def render_hyperframes_overlay_video(
             env = os.environ.copy()
             env.setdefault("HYPERFRAMES_TELEMETRY", "0")
             env.setdefault("DO_NOT_TRACK", "1")
-            for attempt in range(2):
-                try:
-                    proc = subprocess.run(
-                        cmd,
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=timeout_s,
-                        env=env,
-                        check=False,
-                    )
-                except subprocess.TimeoutExpired as exc:
-                    raise TikTokSubtitleError(
-                        f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
-                    ) from exc
-                except OSError as exc:
-                    raise TikTokSubtitleError(f"Failed to launch HyperFrames CLI: {exc}") from exc
+            hf_lock = Path(tempfile.gettempdir()) / "hawedit-hyperframes.lock"
+            with exclusive_file_lock(
+                hf_lock,
+                label="HyperFrames Chromium render lock",
+                error_cls=TikTokSubtitleError,
+                timeout_s=max(timeout_s, 300.0),
+                create_parent=True,
+            ):
+                for attempt in range(2):
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="replace",
+                            timeout=timeout_s,
+                            env=env,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise TikTokSubtitleError(
+                            f"HyperFrames overlay render timed out after {timeout_s:.0f}s"
+                        ) from exc
+                    except OSError as exc:
+                        raise TikTokSubtitleError(
+                            f"Failed to launch HyperFrames CLI: {exc}"
+                        ) from exc
 
-                if proc.returncode == 0:
-                    break
-                if attempt == 0 and proc.returncode in _TRANSIENT_CRASH_CODES:
-                    tmp_output.unlink(missing_ok=True)
-                    continue
-                detail = (proc.stderr or proc.stdout or "").strip()[-600:]
-                raise TikTokSubtitleError(
-                    f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
-                )
+                    if proc.returncode == 0:
+                        break
+                    if attempt == 0 and proc.returncode in _TRANSIENT_CRASH_CODES:
+                        tmp_output.unlink(missing_ok=True)
+                        continue
+                    detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+                    raise TikTokSubtitleError(
+                        f"HyperFrames overlay render failed (exit {proc.returncode}): {detail}"
+                    )
 
         if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
             raise TikTokSubtitleError(

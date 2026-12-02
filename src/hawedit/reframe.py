@@ -156,7 +156,15 @@ def _detect_yunet_faces(
         return []
     if y_faces is None:
         return []
-    return [(int(f[0]), int(f[1]), int(f[2]), int(f[3])) for f in y_faces]
+    clamped: list[tuple[int, int, int, int]] = []
+    for f in y_faces:
+        x0 = max(0, min(width, int(f[0])))
+        y0 = max(0, min(height, int(f[1])))
+        x1 = max(0, min(width, int(f[0]) + int(f[2])))
+        y1 = max(0, min(height, int(f[1]) + int(f[3])))
+        if x1 > x0 and y1 > y0:
+            clamped.append((x0, y0, x1 - x0, y1 - y0))
+    return clamped
 
 
 class SpeakerAssociationError(RuntimeError):
@@ -730,7 +738,9 @@ class OpenCvFaceTracker:
                         bx, by, bw, bh = (int(v) for v in bbox)
                         center = bx + bw // 2
                         if (
-                            bw > 0
+                            bx >= 0
+                            and by >= 0
+                            and bw > 0
                             and bh > 0
                             and bx + bw <= width
                             and by + bh <= height

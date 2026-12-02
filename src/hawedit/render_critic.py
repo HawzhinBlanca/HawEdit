@@ -546,89 +546,93 @@ def inspect_rendered_sequence(
             try:
                 import cv2
 
+                decoded_frames = 0
+                total_luminance = 0.0
                 cap = cv2.VideoCapture(str(render_file))
-                if not cap.isOpened():
-                    observed_media = False
-                    media_defects.append(
-                        RenderDefect(
-                            defect_id="def_unreadable_media",
-                            timestamp_ms=0,
-                            end_timestamp_ms=sequence.duration_ms,
-                            severity=DefectSeverity.CRITICAL,
-                            defect_kind=DefectKind.UNREADABLE_MEDIA,
-                            observation=(
-                                f"Render file could not be opened by decoder: {render_file}"
-                            ),
-                            source_reference="cv2_decoder",
-                            permitted_repair=PermittedRepair.NONE,
-                            confidence=1.0,
-                        )
-                    )
-                else:
-                    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-                    frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
-                    actual_duration_ms = int((frame_count / fps) * 1000) if fps > 0 else 0
-
-                    if (
-                        sequence.source_video_path
-                        and actual_duration_ms > 0
-                        and abs(actual_duration_ms - sequence.duration_ms) > 1000
-                    ):
+                try:
+                    if not cap.isOpened():
+                        observed_media = False
                         media_defects.append(
                             RenderDefect(
-                                defect_id="def_duration_mismatch",
-                                timestamp_ms=min(actual_duration_ms, sequence.duration_ms),
-                                end_timestamp_ms=max(actual_duration_ms, sequence.duration_ms),
+                                defect_id="def_unreadable_media",
+                                timestamp_ms=0,
+                                end_timestamp_ms=sequence.duration_ms,
                                 severity=DefectSeverity.CRITICAL,
-                                defect_kind=DefectKind.DURATION_MISMATCH,
+                                defect_kind=DefectKind.UNREADABLE_MEDIA,
                                 observation=(
-                                    f"Declared duration {sequence.duration_ms} ms differs "
-                                    f"materially from decoded physical duration "
-                                    f"{actual_duration_ms} ms"
+                                    f"Render file could not be opened by decoder: {render_file}"
                                 ),
-                                source_reference="duration_probe",
-                                permitted_repair=PermittedRepair.EXPAND_BOUNDARY,
+                                source_reference="cv2_decoder",
+                                permitted_repair=PermittedRepair.NONE,
                                 confidence=1.0,
                             )
                         )
+                    else:
+                        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+                        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0
+                        actual_duration_ms = int((frame_count / fps) * 1000) if fps > 0 else 0
 
-                    decoded_frames = 0
-                    total_luminance = 0.0
-                    frame_ms = 1000.0 / fps if fps > 0 else 40.0
-
-                    for w in critique_windows:
-                        if actual_duration_ms > 0 and w.start_ms >= actual_duration_ms:
-                            continue
-                        win_bound = actual_duration_ms if actual_duration_ms > 0 else w.end_ms
-                        win_end = min(w.end_ms, win_bound)
-                        win_span = win_end - w.start_ms
-                        if win_span <= 0:
-                            continue
-                        if win_span > frame_ms:
-                            sample_times: tuple[float, ...] = (
-                                w.start_ms + 0.25 * win_span,
-                                w.start_ms + 0.75 * win_span,
+                        if (
+                            sequence.source_video_path
+                            and actual_duration_ms > 0
+                            and abs(actual_duration_ms - sequence.duration_ms) > 1000
+                        ):
+                            media_defects.append(
+                                RenderDefect(
+                                    defect_id="def_duration_mismatch",
+                                    timestamp_ms=min(actual_duration_ms, sequence.duration_ms),
+                                    end_timestamp_ms=max(actual_duration_ms, sequence.duration_ms),
+                                    severity=DefectSeverity.CRITICAL,
+                                    defect_kind=DefectKind.DURATION_MISMATCH,
+                                    observation=(
+                                        f"Declared duration {sequence.duration_ms} ms differs "
+                                        f"materially from decoded physical duration "
+                                        f"{actual_duration_ms} ms"
+                                    ),
+                                    source_reference="duration_probe",
+                                    permitted_repair=PermittedRepair.EXPAND_BOUNDARY,
+                                    confidence=1.0,
+                                )
                             )
-                            needed_frames = 2
-                        else:
-                            sample_times = (w.start_ms + 0.5 * win_span,)
-                            needed_frames = 1
 
-                        decoded_positions: set[int] = set()
-                        for sample_ms in sample_times:
-                            cap.set(cv2.CAP_PROP_POS_MSEC, sample_ms)
-                            ret, frame = cap.read()
-                            if ret and frame is not None:
-                                decoded_frames += 1
-                                decoded_positions.add(int(cap.get(cv2.CAP_PROP_POS_FRAMES)))
-                                mean_lum = float(frame.mean())
-                                total_luminance += mean_lum
-                        observed_frame_counts[w.window_id] = len(decoded_positions)
-                        if len(decoded_positions) >= needed_frames:
-                            observed_window_ids.add(w.window_id)
+                        decoded_frames = 0
+                        total_luminance = 0.0
+                        frame_ms = 1000.0 / fps if fps > 0 else 40.0
 
+                        for w in critique_windows:
+                            if actual_duration_ms > 0 and w.start_ms >= actual_duration_ms:
+                                continue
+                            win_bound = actual_duration_ms if actual_duration_ms > 0 else w.end_ms
+                            win_end = min(w.end_ms, win_bound)
+                            win_span = win_end - w.start_ms
+                            if win_span <= 0:
+                                continue
+                            if win_span > frame_ms:
+                                sample_times: tuple[float, ...] = (
+                                    w.start_ms + 0.25 * win_span,
+                                    w.start_ms + 0.75 * win_span,
+                                )
+                                needed_frames = 2
+                            else:
+                                sample_times = (w.start_ms + 0.5 * win_span,)
+                                needed_frames = 1
+
+                            decoded_positions: set[int] = set()
+                            for sample_ms in sample_times:
+                                cap.set(cv2.CAP_PROP_POS_MSEC, sample_ms)
+                                ret, frame = cap.read()
+                                if ret and frame is not None:
+                                    decoded_frames += 1
+                                    decoded_positions.add(int(cap.get(cv2.CAP_PROP_POS_FRAMES)))
+                                    mean_lum = float(frame.mean())
+                                    total_luminance += mean_lum
+                            observed_frame_counts[w.window_id] = len(decoded_positions)
+                            if len(decoded_positions) >= needed_frames:
+                                observed_window_ids.add(w.window_id)
+                finally:
                     cap.release()
 
+                if observed_media:
                     if decoded_frames == 0:
                         observed_media = False
                         media_defects.append(

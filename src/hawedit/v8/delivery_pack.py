@@ -217,12 +217,14 @@ def build_v8_otio_timeline(
                 },
             )
         )
+    from hawedit.v8._card_wire import format_card_for_post
+
     for vi in result.script.visual_interrupts:
         raw_markers.append(
             (
                 vi.start_ms,
                 vi.end_ms,
-                f"Callout ({vi.position}): {vi.text_ckb}",
+                f"Callout ({vi.position}): {format_card_for_post(vi.text_ckb)}",
                 "BLUE",
                 {"type": "visual_interrupt", "position": vi.position, "text": vi.text_ckb},
             )
@@ -258,11 +260,12 @@ def build_v8_otio_timeline(
         out_s, _out_e, seg_dur = span_windows[target_idx]
         rel_start_ms = max(0, min(seg_dur - 1, m_start_ms - out_s))
         rel_dur_ms = max(1, min(seg_dur - rel_start_ms, clamped_end - max(out_s, m_start_ms)))
+        span_in_frame = _ms_to_frames(intervals[target_idx][0], fps)
         per_item_markers[target_idx].append(
             _marker(
                 name=name,
                 color=color,
-                start_frame=_ms_to_frames(rel_start_ms, fps),
+                start_frame=span_in_frame + _ms_to_frames(rel_start_ms, fps),
                 duration_frames=max(1, _ms_to_frames(rel_dur_ms, fps)),
                 rate=fps,
                 metadata=meta,
@@ -685,13 +688,11 @@ def write_client_delivery_pack(
     post_parts: list[str] = []
     if resolved_hook.strip():
         post_parts.append(resolved_hook.strip())
+    from hawedit.v8._card_wire import format_card_for_post
+
     highlights: list[str] = []
     for vi in result.script.visual_interrupts:
-        raw_t = vi.text_ckb.strip()
-        if " | " in raw_t:
-            left, right = (p.strip() for p in raw_t.split(" | ", 1))
-            raw_t = f"{left} — {right}" if any(ch.isdigit() for ch in left) and right else right
-        raw_t = raw_t.replace(" ;; ", " • ")
+        raw_t = format_card_for_post(vi.text_ckb)
         if raw_t and raw_t != resolved_hook.strip() and raw_t not in highlights:
             highlights.append(raw_t)
             if len(highlights) >= 2:
@@ -893,12 +894,10 @@ def write_client_review_html(
             if isinstance(d_raw, dict):
                 for vi in d_raw.get("visual_interrupts") or []:
                     if isinstance(vi, dict) and isinstance(vi.get("start_ms"), int | float):
+                        from hawedit.v8._card_wire import format_card_cue_label
+
                         t_s = max(0.0, float(vi["start_ms"]) / 1000.0)
-                        raw_txt = str(vi.get("text_ckb") or "Card")
-                        if raw_txt.startswith("LIST:") and "|" in raw_txt:
-                            raw_txt = "✓ " + raw_txt[5:].split("|", 1)[0].strip()
-                        elif raw_txt.startswith("VS:") and "|" in raw_txt:
-                            raw_txt = "VS · " + raw_txt[3:].split("|", 1)[0].strip()
+                        raw_txt = format_card_cue_label(str(vi.get("text_ckb") or "Card"))
                         lbl = html.escape(raw_txt[:36], quote=True)
                         cue_buttons.append(
                             f'<button type="button" class="cue-btn" data-seek="{t_s:.2f}">'

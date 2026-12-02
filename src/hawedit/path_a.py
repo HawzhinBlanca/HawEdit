@@ -227,7 +227,7 @@ class PathADiscovery:
         client: GeminiJudge | None = None,
         *,
         k: int = 5,
-        min_votes: int = 2,
+        min_votes: int | None = None,
         iou_threshold: float = 0.6,
         cache_dir: Path | None = None,
     ) -> None:
@@ -250,8 +250,15 @@ class PathADiscovery:
         self.model_id = self._judge.model_id
         self.last_billed_call: BilledCall | None = None
         self.billed_calls: list[BilledCall] = []
+        if type(k) is not int or k < 1:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
+        resolved_min_votes = min(2, k) if min_votes is None else min_votes
+        if type(resolved_min_votes) is not int or not (1 <= resolved_min_votes <= k):
+            raise ValueError(
+                f"min_votes must be an integer between 1 and k ({k}), got {resolved_min_votes!r}"
+            )
         self.k = k
-        self.min_votes = min_votes
+        self.min_votes = resolved_min_votes
         self.iou_threshold = iou_threshold
         self.cache_dir = cache_dir
 
@@ -335,7 +342,10 @@ class PathADiscovery:
 
         runs: list[tuple[Candidate, ...]] = []
         last_unusable: JudgeUnusable | None = None
-        for _ in range(effective_k):
+        for pass_idx in range(effective_k):
+            remaining = effective_k - pass_idx
+            if len(runs) + remaining < self.min_votes:
+                break
             try:
                 runs.append(
                     self._discover_single(
@@ -359,26 +369,26 @@ class PathADiscovery:
         )
 
         if self.cache_dir is not None and self.cache_dir.is_dir():
+            from hawedit.atomic_fs import write_bytes_atomic
+
             cache_file = self.cache_dir / f"path_a_{transcript_hash}_k{effective_k}.json"
-            with contextlib.suppress(Exception):
-                cache_file.write_text(
-                    json.dumps(
-                        [
-                            {
-                                "candidate_id": c.candidate_id,
-                                "media_id": c.media_id,
-                                "in_ms": c.in_ms,
-                                "out_ms": c.out_ms,
-                                "path": c.path.value,
-                                "rank": c.rank,
-                                "score": c.score,
-                            }
-                            for c in voted
-                        ],
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
+            payload_bytes = json.dumps(
+                [
+                    {
+                        "candidate_id": c.candidate_id,
+                        "media_id": c.media_id,
+                        "in_ms": c.in_ms,
+                        "out_ms": c.out_ms,
+                        "path": c.path.value,
+                        "rank": c.rank,
+                        "score": c.score,
+                    }
+                    for c in voted
+                ],
+                indent=2,
+            ).encode("utf-8")
+            with contextlib.suppress(OSError):
+                write_bytes_atomic(cache_file, payload_bytes)
 
         return voted
 
