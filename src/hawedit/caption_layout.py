@@ -515,30 +515,47 @@ def detect_protected_visual_regions(
             edges = cv2.Canny(gray, 50, 150)
             if not banner_detected:
                 # Color-agnostic rectangular lower-third chyron / slide bar detector (0 MiB VRAM):
-                # detects a sharp RGB border step spanning >=85% width + text-like edge band inside
-                # a clean solid-background bar (low row-to-row background variance).
-                y_start = int(0.68 * 960)
-                y_end = int(0.92 * 960)
+                # requires BOTH a sharp top border AND a bounded bottom border (rejecting full-
+                # bottom studio desks), calm solid-bar background rows, and text-like edge density
+                # spanning at least 3 of 5 horizontal column strips (rejecting a single mic/book).
+                y_start = int(0.66 * 960)
+                y_end = int(0.95 * 960)
                 roi_bgr = p9[y_start:y_end, 40:500].astype(np.float32)
                 row_bgr_means = roi_bgr.mean(axis=1)
                 row_bgr_stds = roi_bgr.std(axis=1).mean(axis=1)
-                row_edges = (edges[y_start:y_end, 40:500] > 0).mean(axis=1)
-                if row_bgr_means.shape[0] >= 44:
+                roi_edges = edges[y_start:y_end, 40:500] > 0
+                if row_bgr_means.shape[0] >= 50:
                     # 4-row stride stays sharp even when 360p/720p crops are upscaled to 960p.
                     bgr_steps = np.linalg.norm(row_bgr_means[4:] - row_bgr_means[:-4], axis=1)
                     step_rows = np.where(bgr_steps >= 40.0)[0]
                     if step_rows.size > 0:
                         top_idx = int(step_rows[0]) + 4
-                        bar_h = min(row_bgr_means.shape[0] - top_idx, 180)
-                        if bar_h >= 28:
-                            bar_edges = float(row_edges[top_idx : top_idx + bar_h].mean())
+                        # Look for a bounded bottom border 28..185 rows below top_idx.
+                        bot_lo = top_idx + 28
+                        bot_hi = min(bgr_steps.size, top_idx + 185)
+                        bot_rel = (
+                            np.where(bgr_steps[bot_lo:bot_hi] >= 30.0)[0]
+                            if bot_hi > bot_lo
+                            else np.empty(0, dtype=np.intp)
+                        )
+                        if bot_rel.size > 0:
+                            bot_idx = bot_lo + int(bot_rel[-1])
+                            bar_h = bot_idx - top_idx
+                            bar_edges_2d = roi_edges[top_idx:bot_idx, :]
+                            bar_edges = float(bar_edges_2d.mean())
                             # Solid banner bars have calm background rows around text (p25 std).
-                            calm_std = float(
-                                np.percentile(row_bgr_stds[top_idx : top_idx + bar_h], 25)
-                            )
-                            if calm_std <= 28.0 and 0.012 <= bar_edges <= 0.35:
+                            calm_std = float(np.percentile(row_bgr_stds[top_idx:bot_idx], 25))
+                            # Require text-like strokes across >= 3 of 5 horizontal strips.
+                            strips = np.array_split(bar_edges_2d, 5, axis=1)
+                            active_strips = sum(1 for st in strips if float(st.mean()) >= 0.012)
+                            if (
+                                bar_h >= 28
+                                and calm_std <= 28.0
+                                and 0.012 <= bar_edges <= 0.35
+                                and active_strips >= 3
+                            ):
                                 y0_n = max(0.66, (y_start + top_idx) / 960.0)
-                                y1_n = min(0.95, (y_start + top_idx + bar_h) / 960.0)
+                                y1_n = min(0.95, (y_start + bot_idx) / 960.0)
                                 teaser_samples.append(
                                     (t_ms, t_end, (0.05, y0_n, 0.95, max(y0_n + 0.03, y1_n)))
                                 )

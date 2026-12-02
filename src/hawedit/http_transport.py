@@ -55,15 +55,21 @@ def validate_local_endpoint_url(
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ValueError(f"{label} base_url must be a valid http(s) URL, got {raw_url!r}")
     cleaned = raw_url.strip()
-    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise ValueError(f"{label} base_url contains invalid whitespace or control chars")
+    if "#" in cleaned:
+        raise ValueError(f"{label} base_url must not contain a URL fragment: {raw_url!r}")
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"{label} base_url must be a valid http(s) URL, got {raw_url!r}")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} base_url has an invalid port: {raw_url!r}") from exc
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{label} base_url must not embed credentials: {raw_url!r}")
-    if parsed.fragment:
-        raise ValueError(f"{label} base_url must not contain a URL fragment: {raw_url!r}")
+    if parsed.query or parsed.params:
+        raise ValueError(f"{label} base_url must not contain query or path params: {raw_url!r}")
     loopback = is_loopback_host(parsed.hostname)
     if require_loopback and not loopback:
         raise ValueError(f"{label} requires a loopback endpoint for confidential footage")

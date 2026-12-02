@@ -32,7 +32,7 @@ def _run(cmd: list[str], cwd: Path, timeout: float = 15.0) -> tuple[int, str, st
             timeout=timeout,
             check=False,
         )
-        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        return proc.returncode, proc.stdout.rstrip("\r\n"), proc.stderr.strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         return -1, "", str(exc)
 
@@ -189,9 +189,24 @@ def _check_tests(root: Path, pytest_bin: Path | None, collect: bool) -> dict[str
     return result
 
 
+def _extract_touched_coverage_modules(dirty_files: list[str], cov_modules: list[str]) -> list[str]:
+    cov_set = set(cov_modules)
+    return sorted(
+        {
+            Path(line[3:].strip().split(" -> ")[-1]).name
+            for line in dirty_files
+            if len(line) > 3
+            and line[3:].strip().replace("\\", "/").startswith("src/hawedit/")
+            and Path(line[3:].strip().split(" -> ")[-1]).name in cov_set
+        }
+    )
+
+
 def build_report(root: Path, *, check_tests: bool) -> dict[str, Any]:
-    _, branch, _ = _run(["git", "branch", "--show-current"], cwd=root)
-    _, head, _ = _run(["git", "log", "-1", "--oneline"], cwd=root)
+    _, branch_raw, _ = _run(["git", "branch", "--show-current"], cwd=root)
+    _, head_raw, _ = _run(["git", "log", "-1", "--oneline"], cwd=root)
+    branch = branch_raw.strip()
+    head = head_raw.strip()
     _, status_raw, _ = _run(["git", "status", "--short"], cwd=root)
     dirty_files = [line for line in status_raw.splitlines() if line.strip()]
 
@@ -200,14 +215,8 @@ def build_report(root: Path, *, check_tests: bool) -> dict[str, Any]:
     mypy = _venv_bin(root, "mypy")
     pytest_bin = _venv_bin(root, "pytest")
     tests_info = _check_tests(root, pytest_bin, check_tests)
-    cov_set = set(tests_info["target_coverage_modules"])
-    touched_cov = sorted(
-        {
-            Path(line[3:].strip().split(" -> ")[-1]).name
-            for line in dirty_files
-            if line[3:].strip().replace("\\", "/").startswith("src/hawedit/")
-            and Path(line[3:].strip().split(" -> ")[-1]).name in cov_set
-        }
+    touched_cov = _extract_touched_coverage_modules(
+        dirty_files, tests_info["target_coverage_modules"]
     )
 
     return {
@@ -236,6 +245,9 @@ def _self_test() -> int:
     assert mods == ["captions.py", "reframe.py"], mods
     assert _parse_vex_expiry("2026-12-25", today=dt.date(2026, 12, 3)) == 22
     assert _parse_vex_expiry("not-a-date") is None
+    assert _extract_touched_coverage_modules(
+        [" M src/hawedit/captions.py", "?? src/hawedit/other.py"], ["captions.py", "reframe.py"]
+    ) == ["captions.py"]
     print("hawedit_preflight self-test OK")
     return 0
 

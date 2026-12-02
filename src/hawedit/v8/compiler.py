@@ -388,6 +388,7 @@ class V8CompileConfig:
             )
         if self.confidential:
             from hawedit.http_transport import validate_local_endpoint_url
+            from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
 
             if self.director_backend == "gemini":
                 raise V8CompileError(
@@ -399,10 +400,17 @@ class V8CompileConfig:
                     "V8 confidential mode refuses external web stock B-roll egress "
                     "(allow_web_stock=True)"
                 )
-            if self.omni_url is not None and self.omni_url.strip():
+            eff_omni = (
+                self.omni_url.strip()
+                if self.omni_url is not None and self.omni_url.strip()
+                else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
+            )
+            if self.director_backend == "local-omni" or (
+                self.omni_url is not None and self.omni_url.strip()
+            ):
                 try:
                     validate_local_endpoint_url(
-                        self.omni_url, label="V8CompileConfig.omni_url", require_loopback=True
+                        eff_omni, label="V8CompileConfig.omni_url", require_loopback=True
                     )
                 except ValueError as exc:
                     raise V8CompileError(str(exc)) from exc
@@ -3113,18 +3121,39 @@ def compile_v8_clip(
         raise V8CompileError(f"Invalid clip_id {clip_id!r}: {exc}") from exc
     if not source_mp4.is_file():
         raise V8CompileError(f"Missing source video: {source_mp4}")
-    if cfg.confidential and director is not None:
+    resolved_confidential_omni_url: str | None = cfg.omni_url
+    if cfg.confidential:
         from hawedit.http_transport import validate_local_endpoint_url
-        from hawedit.v8.director import GeminiVideoDirector, LocalOmniDirector
+        from hawedit.v8.director import (
+            DEFAULT_OMNI_URL,
+            OMNI_URL_ENV,
+            GeminiVideoDirector,
+            LocalOmniDirector,
+        )
 
-        if isinstance(director, GeminiVideoDirector):
-            raise V8CompileError(
-                "V8 confidential mode refuses GeminiVideoDirector (non-ZDR Developer API)"
+        if director is not None:
+            if isinstance(director, GeminiVideoDirector):
+                raise V8CompileError(
+                    "V8 confidential mode refuses GeminiVideoDirector (non-ZDR Developer API)"
+                )
+            if isinstance(director, LocalOmniDirector):
+                try:
+                    validate_local_endpoint_url(
+                        director.base_url, label="LocalOmniDirector", require_loopback=True
+                    )
+                except ValueError as exc:
+                    raise V8CompileError(str(exc)) from exc
+        if cfg.director_backend == "local-omni" or (
+            cfg.omni_url is not None and cfg.omni_url.strip()
+        ):
+            eff_omni = (
+                cfg.omni_url.strip()
+                if cfg.omni_url is not None and cfg.omni_url.strip()
+                else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
             )
-        if isinstance(director, LocalOmniDirector):
             try:
-                validate_local_endpoint_url(
-                    director.base_url, label="LocalOmniDirector", require_loopback=True
+                resolved_confidential_omni_url = validate_local_endpoint_url(
+                    eff_omni, label="V8CompileConfig.omni_url", require_loopback=True
                 )
             except ValueError as exc:
                 raise V8CompileError(str(exc)) from exc
@@ -3202,6 +3231,8 @@ def compile_v8_clip(
             else cfg.fps
         )
         active_cfg = replace(cfg, fps=effective_fps) if effective_fps != cfg.fps else cfg
+        if resolved_confidential_omni_url != active_cfg.omni_url:
+            active_cfg = replace(active_cfg, omni_url=resolved_confidential_omni_url)
         resolved_style = get_client_style_preset(
             active_cfg.style_preset, accent_hex_override=active_cfg.brand_accent_hex
         )
@@ -4103,14 +4134,15 @@ def compile_v8_clip(
                     is_closeup_face = (
                         cov.face_height_px > 0 and (cov.face_height_px / src_h_f) >= 0.22
                     )
-                    if new_pos == "top" and is_closeup_face:
-                        # Respect visual_aware shot profile: never slam a closeup card onto
+                    if is_closeup_face and new_pos in ("top", "chest"):
+                        # Respect visual_aware shot profile: never place/keep a closeup card on
                         # active gesturing hands when chest is unsafe (zone != 'chest').
                         if prof is not None and prof.safe_overlay_zone != "chest":
                             changed_vis = True
                             continue
-                        new_pos = "chest"
-                        changed_vis = True
+                        if new_pos == "top":
+                            new_pos = "chest"
+                            changed_vis = True
                     elif (
                         new_pos == "chest"
                         and not is_closeup_face
@@ -4438,6 +4470,7 @@ def compile_v8_clip(
                             and script.caption_beats == prev_script.caption_beats
                             and script.visual_interrupts == prev_script.visual_interrupts
                             and script.cuts == prev_script.cuts
+                            and script.cold_open_span_ms == prev_script.cold_open_span_ms
                         )
                         if use_real_media and rendered_mp4.is_file():
                             rendered_mp4.unlink()

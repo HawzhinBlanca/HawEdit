@@ -281,9 +281,9 @@ def _extract_lr_asd_crop(gray: NDArray[np.uint8], det: FaceDetectionFrame) -> ND
     my = det.cy + bsi
     mx = det.cx + bsi
     py0 = max(0, int(my - bs))
-    py1 = max(py0 + 1, min(pad_h, int(my + bs * (1.0 + 2.0 * cs))))
+    py1 = min(pad_h, max(py0 + 1, min(pad_h, int(my + bs * (1.0 + 2.0 * cs)))))
     px0 = max(0, int(mx - bs * (1.0 + cs)))
-    px1 = max(px0 + 1, min(pad_w, int(mx + bs * (1.0 + cs))))
+    px1 = min(pad_w, max(px0 + 1, min(pad_w, int(mx + bs * (1.0 + cs)))))
     crop_h = py1 - py0
     crop_w = px1 - px0
     if crop_h <= 0 or crop_w <= 0:

@@ -1320,6 +1320,9 @@ class OmniAsrBackend:
             text, retry_reason = text_future.result()
             log_probs, frame_count, ctc_text = emissions_future.result()
         if retry_reason:
+            # Move fp32 CTC logits off GPU before beam retry parks CTC (D-332 VRAM reclamation).
+            if hasattr(log_probs, "cpu"):
+                log_probs = log_probs.cpu()
             # After the join, so no CTC forward is running when the retry parks CTC (D-332).
             text = self._beam_retry(llm, ctc, audio_path, duration_s, retry_reason)
         words = self._align_emissions(ctc, log_probs, frame_count, text, duration_s)

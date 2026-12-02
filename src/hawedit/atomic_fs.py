@@ -579,15 +579,29 @@ def rmtree_readonly_safe(path: Path) -> None:
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
     for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
         root_path = Path(root)
+        safe_dirs: list[str] = []
         for name in dirs:
+            entry = root_path / name
+            try:
+                entry_stat = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat):
+                # Never traverse or chmod external symlink/NTFS-junction targets; remove link only.
+                with suppress(OSError):
+                    try:
+                        os.unlink(entry)
+                    except OSError:
+                        os.rmdir(entry)
+                continue
+            with suppress(OSError):
+                os.chmod(entry, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+            safe_dirs.append(name)
+        dirs[:] = safe_dirs
+        for name in files:
             entry = root_path / name
             with suppress(OSError):
                 entry_stat = os.lstat(entry)
                 if not (stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat)):
-                    os.chmod(entry, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
-        for name in files:
-            entry = root_path / name
-            with suppress(OSError):
-                if not stat.S_ISLNK(os.lstat(entry).st_mode):
                     os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
     shutil.rmtree(path)

@@ -1907,12 +1907,21 @@ def _resolve_camera(
                 face_ys.append(span_cam.face_center_y)
             if span_cam.face_height is not None:
                 face_hs.append(span_cam.face_height)
-            if remapped_focus and offset_ms > 0 and remapped_focus[-1].at_ms < offset_ms - 1:
-                remapped_focus.append(replace(remapped_focus[-1], at_ms=offset_ms - 1))
+            span_remapped: list[FocusPoint] = []
+            max_rel = max(0, span.duration_ms - 1)
             for pt in span_cam.focus_points:
-                remapped_focus.append(
-                    replace(pt, at_ms=offset_ms + max(0, pt.at_ms - span.source_in_ms))
-                )
+                rel_ms = min(max_rel, max(0, pt.at_ms - span.source_in_ms))
+                at_ms = offset_ms + rel_ms
+                if span_remapped and span_remapped[-1].at_ms == at_ms:
+                    span_remapped[-1] = replace(pt, at_ms=at_ms)
+                else:
+                    span_remapped.append(replace(pt, at_ms=at_ms))
+            if span_remapped:
+                if remapped_focus and offset_ms > 0 and remapped_focus[-1].at_ms < offset_ms - 1:
+                    remapped_focus.append(replace(remapped_focus[-1], at_ms=offset_ms - 1))
+                if span_remapped[0].at_ms > offset_ms:
+                    span_remapped.insert(0, replace(span_remapped[0], at_ms=offset_ms))
+                remapped_focus.extend(span_remapped)
             for b_start, b_end, fy, fh in span_cam.per_shot_boxes:
                 rs = offset_ms + max(0, b_start - span.source_in_ms)
                 re_ms = offset_ms + min(span.duration_ms, max(0, b_end - span.source_in_ms))
@@ -2404,6 +2413,7 @@ def _build_clip_punch_ins(
     clip_in_ms: int,
     clip_out_ms: int,
     payoff_at_ms: int | None,
+    payoff_is_relative: bool = False,
     silence_plan: SilencePlan | None = None,
 ) -> tuple[tuple[int, float], ...]:
     """Build punch-in / content-aware eased push keyframes for one clip timeline (D-363)."""
@@ -2438,6 +2448,8 @@ def _build_clip_punch_ins(
             has_trim = silence_plan is not None and silence_plan.total_removed_ms > 0
             if payoff_at_ms is None:
                 clip_rel_payoff_ms: int | None = None
+            elif payoff_is_relative:
+                clip_rel_payoff_ms = max(0, min(dur_ms, payoff_at_ms))
             elif has_trim and silence_plan is not None:
                 clip_rel_payoff_ms = remap_timestamp(payoff_at_ms, silence_plan)
             else:
@@ -2672,13 +2684,21 @@ def _remap_source_ms_to_spans(
     source_ms: int,
     spans: Sequence[AssemblySpan],
 ) -> int | None:
-    """Map one source-timeline timestamp onto the concatenated assembled output timeline."""
+    """Map one source-timeline timestamp onto the concatenated assembled output timeline.
+
+    Prefers ``role == 'body'`` spans when a cold-open span overlaps the body span.
+    """
+    fallback: int | None = None
     offset_ms = 0
     for sp in spans:
         if sp.source_in_ms <= source_ms <= sp.source_out_ms:
-            return offset_ms + (source_ms - sp.source_in_ms)
+            mapped = offset_ms + (source_ms - sp.source_in_ms)
+            if sp.role == "body":
+                return mapped
+            if fallback is None:
+                fallback = mapped
         offset_ms += sp.duration_ms
-    return None
+    return fallback
 
 
 def _remap_focus_points_to_spans(
@@ -3564,6 +3584,7 @@ def _render_selected_clip(
         fonts_dir=FONTS_DIR,
     )
 
+    payoff_is_rel = story_assembly is not None or bool(assembly_spans)
     planned_punch_ins = _build_clip_punch_ins(
         cut_pts,
         render_duration_ms,
@@ -3576,6 +3597,7 @@ def _render_selected_clip(
         clip_in_ms=clip.in_ms,
         clip_out_ms=clip.out_ms,
         payoff_at_ms=effective_payoff_ms,
+        payoff_is_relative=payoff_is_rel,
         silence_plan=silence_plan,
     )
     if silence_plan is not None and silence_plan.total_removed_ms > 0:
@@ -3595,6 +3617,7 @@ def _render_selected_clip(
             clip_in_ms=clip.in_ms,
             clip_out_ms=clip.out_ms,
             payoff_at_ms=effective_payoff_ms,
+            payoff_is_relative=payoff_is_rel,
             silence_plan=None,
         )
     else:
