@@ -3404,10 +3404,7 @@ def _render_selected_clip(
                     audio_path=None,
                     payoff_at_ms=None,
                 )
-                raw_peaks = (
-                    *raw_peaks,
-                    *((sp.source_in_ms + s, sp.source_in_ms + e) for s, e in sp_raw),
-                )
+                raw_peaks = (*raw_peaks, *sp_raw)
         offset_ms = 0
         for sp in effective_assembly_spans:
             for ps, pe in raw_peaks:
@@ -4894,8 +4891,13 @@ def _run_pipeline_impl(
             effective_governance = gov
             if getattr(gov, "confidential", False):
                 break
+    resolved_screener: CandidateScreener | None = (
+        get_screener(screener, governance=effective_governance)
+        if isinstance(screener, str)
+        else screener
+    )
     if (
-        screener is not None
+        resolved_screener is not None
         and effective_governance is not None
         and getattr(effective_governance, "confidential", False)
     ):
@@ -4903,11 +4905,6 @@ def _run_pipeline_impl(
             "Candidate screener cannot be used with confidential footage; only a "
             "zero-data-retention Vertex route is authorized for confidential transcripts"
         )
-    resolved_screener: CandidateScreener | None = (
-        get_screener(screener, governance=effective_governance)
-        if isinstance(screener, str)
-        else screener
-    )
 
     if profile == "production" and not assemble:
         assemble = True

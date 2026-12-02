@@ -165,6 +165,15 @@ def test_r5_01_cli_screener_refuses_confidential(
             discover=conf_disc.discover,
             screener="gemini-flash",
         )
+    # screener="none" (CLI default) MUST NOT fail confidential governance check; it proceeds past
+    # the guard and returns a PipelineRun (Stage 0 skips/fails on fake bytes, not GeminiUnavailable)
+    res_none = pipeline.run_pipeline(
+        video,
+        tmp_path / "work3",
+        discover=conf_disc.discover,
+        screener="none",
+    )
+    assert isinstance(res_none, pipeline.PipelineRun)
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +365,35 @@ def test_r5_04_caption_avoidance_remaps_multi_span_assembly(
     assert intervals
     assert any(0 <= s < e <= 10_000 for s, e, _y1, _y2 in intervals)
     assert any(10_000 <= s < e <= 25_000 for s, e, _y1, _y2 in intervals)
+
+    # Verify _excited_caption_intervals_ms returns source-clock intervals (so multi-span remap
+    # must NOT double-add sp.source_in_ms).
+    from hawedit.audio_signals import SentenceAudioMetrics
+
+    s_excited = Sentence(words=(Word("گرنگ", 102_000, 105_000, 0.95),), complete=True)
+    metrics = (
+        SentenceAudioMetrics(
+            sentence_index=0,
+            rms_db=-10.0,
+            rms_z=2.5,
+            peak_burst_count=3,
+            speech_rate_wps=3.0,
+            pause_before_ms=200,
+            excitement_score=0.95,
+            tags=("excited",),
+        ),
+    )
+    sp_raw = pipeline._excited_caption_intervals_ms(
+        (s_excited,),
+        metrics,
+        clip_in_ms=100_000,
+        clip_out_ms=110_000,
+        silence_plan=None,
+        selected_sentences=(s_excited,),
+        audio_path=None,
+        payoff_at_ms=None,
+    )
+    assert sp_raw == ((102_000, 105_000),)
 
 
 # ---------------------------------------------------------------------------
