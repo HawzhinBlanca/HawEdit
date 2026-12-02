@@ -526,21 +526,42 @@ def detect_protected_visual_regions(
                 roi_edges = edges[y_start:y_end, 40:500] > 0
                 if row_bgr_means.shape[0] >= 50:
                     # 4-row stride stays sharp even when 360p/720p crops are upscaled to 960p.
+                    per_col_steps = np.linalg.norm(roi_bgr[4:] - roi_bgr[:-4], axis=2)
+                    col_cov = (per_col_steps >= 30.0).mean(axis=1)
                     bgr_steps = np.linalg.norm(row_bgr_means[4:] - row_bgr_means[:-4], axis=1)
-                    step_rows = np.where(bgr_steps >= 40.0)[0]
+                    # Top border must span >= 65% of columns (rejects partial-width desk props).
+                    step_rows = np.where((bgr_steps >= 40.0) & (col_cov >= 0.65))[0]
                     if step_rows.size > 0:
                         top_idx = int(step_rows[0]) + 4
-                        # Look for a bounded bottom border 28..185 rows below top_idx.
+                        # Require a bounded bottom border 28..185 rows below spanning >= 65%.
                         bot_lo = top_idx + 28
                         bot_hi = min(bgr_steps.size, top_idx + 185)
                         bot_rel = (
-                            np.where(bgr_steps[bot_lo:bot_hi] >= 30.0)[0]
+                            np.where(
+                                (bgr_steps[bot_lo:bot_hi] >= 30.0)
+                                & (col_cov[bot_lo:bot_hi] >= 0.65)
+                            )[0]
                             if bot_hi > bot_lo
                             else np.empty(0, dtype=np.intp)
                         )
                         if bot_rel.size > 0:
                             bot_idx = bot_lo + int(bot_rel[-1])
                             bar_h = bot_idx - top_idx
+                            # Confirm the pixels below bot_idx actually exit the bar's interior
+                            # color (rejects thin lines/boxes drawn on a uniform full-bottom desk).
+                            bar_bg_bgr = np.median(roi_bgr[top_idx:bot_idx], axis=(0, 1))
+                            below_lo = min(roi_bgr.shape[0] - 1, bot_idx + 6)
+                            below_hi = min(roi_bgr.shape[0], bot_idx + 18)
+                            exits_bar = (
+                                below_hi > below_lo
+                                and float(
+                                    np.linalg.norm(
+                                        np.median(roi_bgr[below_lo:below_hi], axis=(0, 1))
+                                        - bar_bg_bgr
+                                    )
+                                )
+                                >= 25.0
+                            )
                             bar_edges_2d = roi_edges[top_idx:bot_idx, :]
                             bar_edges = float(bar_edges_2d.mean())
                             # Solid banner bars have calm background rows around text (p25 std).
@@ -549,7 +570,8 @@ def detect_protected_visual_regions(
                             strips = np.array_split(bar_edges_2d, 5, axis=1)
                             active_strips = sum(1 for st in strips if float(st.mean()) >= 0.012)
                             if (
-                                bar_h >= 28
+                                exits_bar
+                                and bar_h >= 28
                                 and calm_std <= 28.0
                                 and 0.012 <= bar_edges <= 0.35
                                 and active_strips >= 3

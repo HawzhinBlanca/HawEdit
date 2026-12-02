@@ -144,13 +144,13 @@ def test_remap_source_ms_to_spans_prefers_body_span_over_overlapping_cold_open()
 def test_color_agnostic_banner_detector_does_not_false_positive_on_studio_desk(
     tmp_path: Path,
 ) -> None:
-    # Plain studio desk: warm wall + dark full-bottom desk at y=72% + mic arm + one side notebook
+    # Plain studio desk: warm wall + dark full-bottom desk + centered mic arm & 70px notebook
     frames: list[np.ndarray[Any, Any]] = []
     for _ in range(10):
         frame = np.full((360, 640, 3), (140, 150, 160), dtype=np.uint8)
         frame[260:, :] = (35, 45, 60)
-        cv2.line(frame, (260, 120), (310, 290), (20, 20, 20), 3)
-        cv2.rectangle(frame, (240, 285), (285, 318), (220, 220, 220), 2)
+        cv2.line(frame, (260, 275), (360, 310), (180, 180, 180), 3)
+        cv2.rectangle(frame, (280, 290), (350, 330), (110, 110, 120), 2)
         frames.append(frame)
     vid = tmp_path / "plain_desk.mp4"
     writer = cv2.VideoWriter(str(vid), cv2.VideoWriter.fourcc(*"mp4v"), 10.0, (640, 360))
