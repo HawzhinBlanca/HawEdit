@@ -1136,3 +1136,68 @@ def test_c5_kurdish_proclitic_still_respects_long_pause_and_hard_breaks() -> Non
         _make_word("کوردستان", 850, 1_300),  # 350 ms pause, but hard break sits at 650 ms
     ]
     assert chunk_viral_kurdish_words(words_hard, hard_breaks_ms=[650])[0].text == "هەیە لە"
+
+
+def test_web_load_persisted_jobs_retries_transient_windows_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from hawedit import web as web_mod
+
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "job-win-race"
+    job_dir.mkdir(parents=True)
+    job_file = job_dir / "job.json"
+    job_info = web_mod.JobInfo(
+        job_id="job-win-race",
+        source=str(tmp_path / "video.mp4"),
+        status="running",
+        stage="stage1_asr",
+        stage_index=1,
+        progress_percent=25,
+        created_at=100.0,
+        updated_at=100.0,
+        headline="test",
+    )
+    job_file.write_text(json.dumps(job_info.to_dict()), encoding="utf-8")
+
+    real_read_text = Path.read_text
+    calls = 0
+    sleeps: list[float] = []
+
+    def flaky_read_text(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        nonlocal calls
+        if self == job_file:
+            calls += 1
+            if calls <= 2:
+                raise PermissionError(13, "sharing violation")
+        return real_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    jm = web_mod.JobManager(jobs_dir=jobs_dir)
+    recovered = jm.get_job("job-win-race")
+    assert recovered is not None
+    assert recovered["job_id"] == "job-win-race"
+    assert recovered["status"] == "interrupted"
+    assert calls == 3
+    assert sleeps == [0.01, 0.02]
+
+    # Persistent PermissionError stops cleanly after 5 attempts without crashing JobManager init.
+    calls = 0
+    sleeps.clear()
+
+    def always_locked(self: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        nonlocal calls
+        if self == job_file:
+            calls += 1
+            raise PermissionError(13, "still locked")
+        return real_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", always_locked)
+    jm_exhausted = web_mod.JobManager(jobs_dir=jobs_dir)
+    assert jm_exhausted.get_job("job-win-race") is None
+    assert calls == 5
+    assert sleeps == [0.01, 0.02, 0.04, 0.08]

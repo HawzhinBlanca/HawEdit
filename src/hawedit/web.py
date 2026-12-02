@@ -652,7 +652,19 @@ class JobManager:
     def _load_persisted_jobs(self) -> None:
         for job_file in self._jobs_dir.glob("*/job.json"):
             try:
-                data = json.loads(job_file.read_text(encoding="utf-8"))
+                raw_text = ""
+                for attempt in range(5):
+                    try:
+                        raw_text = job_file.read_text(encoding="utf-8")
+                        break
+                    except OSError as exc:
+                        is_win_transient = isinstance(exc, PermissionError) or (
+                            getattr(exc, "winerror", None) in (5, 32)
+                        )
+                        if attempt >= 4 or not is_win_transient:
+                            raise
+                        time.sleep(0.01 * (2**attempt))
+                data = json.loads(raw_text)
                 job = JobInfo(**data)
                 if job.status in {"queued", "running"}:
                     job.status = "interrupted"
