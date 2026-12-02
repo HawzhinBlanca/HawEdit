@@ -2275,7 +2275,11 @@ def plan_local_block_multicut_stories(
                     anchor_idx = sblk.start_word_idx
                     for wi in range(sblk.start_word_idx, sblk.end_word_idx + 1):
                         tok = words[wi].w.strip(_HOOK_EDGE)
-                        if tok in _DOM_STAT_MARKERS or "%" in tok or any(c.isdigit() for c in tok):
+                        if (
+                            tok in _DOM_STAT_MARKERS
+                            or "%" in tok
+                            or any(c.isdecimal() for c in tok)
+                        ):
                             anchor_idx = wi
                             break
                     stat_cues.append(
@@ -2518,7 +2522,7 @@ def _source_quote_hook(
                     3 <= len(tokens) <= max_words
                     and len(phrase) <= max_chars
                     and first not in edge_blocked
-                    and not first.isdigit()
+                    and not first.isdecimal()
                     and not (
                         seg_start > 0
                         and words[seg_start - 1].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
@@ -3562,7 +3566,7 @@ def synthesize_cold_open_span(
                 ):
                     continue
                 hit_score = sum(
-                    2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdigit()
+                    2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdecimal()
                 )
                 if 2_000 <= dur_ms <= 3_300:
                     hit_score += 1

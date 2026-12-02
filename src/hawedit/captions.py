@@ -3342,6 +3342,7 @@ def build_ass(
                     canvas_width=play_res_x,
                     fonts_dir=fonts_dir,
                     canvas_height=play_res_y,
+                    ffmpeg=ffmpeg,
                 )
 
                 for w_idx, active_word in enumerate(chunk):
@@ -3371,7 +3372,7 @@ def build_ass(
                             word_text = (
                                 f"{{{align_tag}\\pos({x_pos},{y_pos})"
                                 f"\\t(0,60,\\fscx118\\fscy118)\\t(60,130,\\fscx100\\fscy100)\\c{color_code}&}}"
-                                f"{escaped}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
+                                f"{escaped}"
                             )
                         else:
                             word_text = (
@@ -3436,6 +3437,7 @@ def build_ass(
                     canvas_width=play_res_x,
                     fonts_dir=fonts_dir,
                     canvas_height=play_res_y,
+                    ffmpeg=ffmpeg,
                 )
                 t_0 = chunk[0].start_ms
                 time_points = sorted(
@@ -3948,7 +3950,7 @@ def verify_caption_geometry(
                 margin_v_field = parts[7].strip()
                 margin_v = (
                     int(margin_v_field)
-                    if margin_v_field.isdigit() and int(margin_v_field) > 0
+                    if margin_v_field.isdecimal() and int(margin_v_field) > 0
                     else style.get("margin_v", 150)
                 )
                 text = parts[9].strip()

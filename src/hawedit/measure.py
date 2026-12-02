@@ -528,7 +528,7 @@ def probe_container(
         )
 
     nb_frames = video_stream.get("nb_frames")
-    if nb_frames is not None and str(nb_frames).isdigit():
+    if nb_frames is not None and str(nb_frames).isdecimal():
         frames_count = int(nb_frames)
     else:
         frames_count = int(round(duration_s * fps))

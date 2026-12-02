@@ -519,7 +519,7 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
         if orig.endswith(suf) and not rep.endswith(suf) and rep.startswith(orig[: -len(suf)]):
             return False
     # Never alter numeric tokens.
-    return any(ch.isdigit() for ch in orig) == any(ch.isdigit() for ch in rep)
+    return any(ch.isdecimal() for ch in orig) == any(ch.isdecimal() for ch in rep)
 
 
 def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:

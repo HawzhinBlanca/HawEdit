@@ -1907,6 +1907,8 @@ def _resolve_camera(
                 face_ys.append(span_cam.face_center_y)
             if span_cam.face_height is not None:
                 face_hs.append(span_cam.face_height)
+            if remapped_focus and offset_ms > 0 and remapped_focus[-1].at_ms < offset_ms - 1:
+                remapped_focus.append(replace(remapped_focus[-1], at_ms=offset_ms - 1))
             for pt in span_cam.focus_points:
                 remapped_focus.append(
                     replace(pt, at_ms=offset_ms + max(0, pt.at_ms - span.source_in_ms))
@@ -2664,6 +2666,19 @@ class _PreparedStoryAssembly:
     body_filler_edges_ms: tuple[int, ...]
     body_words: tuple[Word, ...]
     dropped_words: tuple[Word, ...]
+
+
+def _remap_source_ms_to_spans(
+    source_ms: int,
+    spans: Sequence[AssemblySpan],
+) -> int | None:
+    """Map one source-timeline timestamp onto the concatenated assembled output timeline."""
+    offset_ms = 0
+    for sp in spans:
+        if sp.source_in_ms <= source_ms <= sp.source_out_ms:
+            return offset_ms + (source_ms - sp.source_in_ms)
+        offset_ms += sp.duration_ms
+    return None
 
 
 def _remap_focus_points_to_spans(
@@ -3474,6 +3489,15 @@ def _render_selected_clip(
     else:
         source_cuts = raw_source_cuts
 
+    effective_payoff_ms: int | None = (
+        story_assembly.remapped_payoff_ms
+        if story_assembly is not None
+        else (
+            _remap_source_ms_to_spans(payoff_at_ms, assembly_spans)
+            if (payoff_at_ms is not None and assembly_spans)
+            else payoff_at_ms
+        )
+    )
     cinema_plan = _resolve_cinema_motion(
         eased_push=eased_push,
         profile=profile,
@@ -3484,9 +3508,7 @@ def _render_selected_clip(
         silence_plan=silence_plan,
         excited_intervals_ms=excited_intervals_ms,
         clip_in_ms=ass_clip_in_ms,
-        payoff_at_ms=(
-            story_assembly.remapped_payoff_ms if story_assembly is not None else payoff_at_ms
-        ),
+        payoff_at_ms=effective_payoff_ms,
         fps=resolved_fps,
         face_center_y=face_center_y,
         source_height=height,
@@ -3553,7 +3575,7 @@ def _render_selected_clip(
         audio_metrics=audio_metrics,
         clip_in_ms=clip.in_ms,
         clip_out_ms=clip.out_ms,
-        payoff_at_ms=payoff_at_ms,
+        payoff_at_ms=effective_payoff_ms,
         silence_plan=silence_plan,
     )
     if silence_plan is not None and silence_plan.total_removed_ms > 0:
@@ -3572,7 +3594,7 @@ def _render_selected_clip(
             audio_metrics=audio_metrics,
             clip_in_ms=clip.in_ms,
             clip_out_ms=clip.out_ms,
-            payoff_at_ms=payoff_at_ms,
+            payoff_at_ms=effective_payoff_ms,
             silence_plan=None,
         )
     else:
@@ -6774,7 +6796,7 @@ def assert_devices_available(assignments: Mapping[str, str]) -> None:
     requested = {
         role: device
         for role, device in assignments.items()
-        if device.startswith("cuda:") and device.split(":", 1)[1].isdigit()
+        if device.startswith("cuda:") and device.split(":", 1)[1].isdecimal()
     }
     if not requested:
         return

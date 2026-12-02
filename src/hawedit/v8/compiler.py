@@ -35,6 +35,7 @@ from hawedit.caption_polish import repair_kurdish_asr_orthography
 from hawedit.captions import find_ffmpeg
 from hawedit.clip import Clip, ClipTranscript, DiscoveryPath, Editorial, Output, Provenance, Qc
 from hawedit.ingest import probe_duration_ms, probe_stream
+from hawedit.normalize import normalize_sorani
 from hawedit.render import (
     BRollItem,
     Reframe,
@@ -1543,7 +1544,7 @@ class DefaultV8ClipRenderer:
             ),
             transcript=ClipTranscript(
                 raw_ckb=raw_text,
-                norm_ckb=raw_text,
+                norm_ckb=normalize_sorani(raw_text),
                 en_aux=None,
                 words=tuple(words),
                 asr=AsrProvenance(canonical="omniASR_LLM_7B_v2"),
@@ -4283,7 +4284,10 @@ def compile_v8_clip(
                         else frozenset()
                     )
                     sub_chunks = pace_viral_captions(
-                        cur_words, duration_ms=effective_duration_ms, power_word_indices=pwi
+                        cur_words,
+                        duration_ms=effective_duration_ms,
+                        power_word_indices=pwi,
+                        hard_breaks_ms=seam_cuts_ms,
                     )
                 report = grill_rendered_v8_video(
                     cur_mp4,

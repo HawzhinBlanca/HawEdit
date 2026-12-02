@@ -2514,8 +2514,12 @@ def _ass_ts(ms: int) -> str:
     return f"{hours}:{minutes:02d}:{sec:02d}.{cs:02d}"
 
 
+_ASS_ESCAPE_SEQ_RE: Final[re.Pattern[str]] = re.compile(r"\\[Nnh]")
+
+
 def _esc_ass(text: str) -> str:
-    return _ASS_BRACE_RE.sub("", text).replace("\n", " ").replace("\r", " ")
+    cleaned = _ASS_BRACE_RE.sub("", text).replace("\n", " ").replace("\r", " ")
+    return _ASS_ESCAPE_SEQ_RE.sub(" ", cleaned)
 
 
 def build_viral_tiktok_ass(

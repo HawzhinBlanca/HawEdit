@@ -523,7 +523,7 @@ def _parse_stat_num(raw: str) -> str | None:
     cleaned = raw.strip().strip(_STAT_STRIP).translate(_ARABIC_TO_ASCII_DIGITS)
     if not cleaned:
         return None
-    if cleaned.isdigit():
+    if cleaned.isdecimal():
         return cleaned
     return _SORANI_NUMBER_WORDS.get(cleaned)
 
@@ -566,7 +566,7 @@ def extract_kurdish_stat_interrupts(
         norm = tok.translate(_ARABIC_TO_ASCII_DIGITS)
 
         # 1. Explicit percentage token (e.g. '80%')
-        if norm.endswith("%") and norm[:-1].isdigit():
+        if norm.endswith("%") and norm[:-1].isdecimal():
             label = _stat_context_label(words, i, i)
             if label:
                 candidates.append((3, words[i].start_ms, f"{norm} | {label}"))
@@ -610,7 +610,7 @@ def extract_kurdish_stat_interrupts(
         num_val = _parse_stat_num(tok)
         if num_val is not None:
             int_v = int(num_val)
-            if 1900 <= int_v <= 2150 and norm.isdigit():
+            if 1900 <= int_v <= 2150 and norm.isdecimal():
                 label = _stat_context_label(words, i, i)
                 if label:
                     candidates.append((2, words[i].start_ms, f"{num_val} | {label}"))
@@ -717,7 +717,7 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             2 <= len(raw_toks) <= 4
             and raw_toks[0] != "پێویستە"
             and not ({"کە", "پێویستە"} <= set(raw_toks))
-            and not any(t.isdigit() for t in raw_toks)
+            and not any(t.isdecimal() for t in raw_toks)
             and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
         ):
             joined = " ".join(raw_toks)
@@ -768,7 +768,7 @@ def extract_kurdish_insight_callouts(
         if not tok:
             continue
         is_anchor = tok in _INSIGHT_ANCHOR_CKB
-        if not is_anchor and (tok in _INSIGHT_WEAK_EDGE_CKB or len(tok) < 5 or tok.isdigit()):
+        if not is_anchor and (tok in _INSIGHT_WEAK_EDGE_CKB or len(tok) < 5 or tok.isdecimal()):
             continue
         best_slice = _extract_clean_ckb_phrase(words, idx)
         if not best_slice:
