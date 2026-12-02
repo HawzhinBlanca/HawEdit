@@ -283,7 +283,7 @@ def plan_caption_layout(
 
         # All approved placement bands collide with essential content!
         # Do NOT silently cover the demonstration/face; escalate to review!
-        colliding_set = sorted(set(bottom_colliding + top_colliding))
+        colliding_set = sorted(set(bottom_colliding + top_colliding + mid_colliding))
         conflict_desc = f"{cue_id} conflicts with regions {colliding_set}"
         unresolvable_conflicts.append(conflict_desc)
         cue = CaptionLayoutCue(
@@ -294,7 +294,7 @@ def plan_caption_layout(
             text=cue_text,
             placement=CaptionPlacement.NEEDS_REVIEW,
             box=BOTTOM_BAND_BOX,
-            colliding_regions=tuple(sorted(set(bottom_colliding + top_colliding))),
+            colliding_regions=tuple(colliding_set),
         )
         planned_cues.append(cue)
 
@@ -490,13 +490,14 @@ def detect_protected_visual_regions(
             p9 = cv2.resize(crop, (540, 960), interpolation=cv2.INTER_AREA)
             t_end = min(clip_out_ms, t_ms + sample_step_ms)
 
-            # 1) Lower-third burned-in dark/saturated teaser banner detection
+            # 1) Lower-third burned-in teaser banner detection (blue + color-agnostic)
             b_ch = p9[..., 0].astype(np.int16)
             g_ch = p9[..., 1].astype(np.int16)
             r_ch = p9[..., 2].astype(np.int16)
             blue_mask = (b_ch > 95) & ((b_ch - r_ch) > 45) & ((b_ch - g_ch) > 30) & (r_ch < 75)
             low_blue = blue_mask[int(0.65 * 960) : int(0.92 * 960), :]
             up_blue = blue_mask[int(0.10 * 960) : int(0.50 * 960), :]
+            banner_detected = False
             if float(low_blue.mean()) >= 0.08 and float(up_blue.mean()) < 0.04:
                 by, bx = np.where(low_blue)
                 if bx.size > 50:
@@ -507,10 +508,40 @@ def detect_protected_visual_regions(
                         teaser_samples.append(
                             (t_ms, t_end, (0.05, y0_n, 0.95, max(y0_n + 0.02, y1_n)))
                         )
+                        banner_detected = True
 
-            # 2) Wide horizontal studio table/props foreground detection
+            # 2) Wide horizontal studio table/props foreground & color-agnostic lower-third bars
             gray = cv2.cvtColor(p9, cv2.COLOR_BGR2GRAY)
             edges = cv2.Canny(gray, 50, 150)
+            if not banner_detected:
+                # Color-agnostic rectangular lower-third chyron / slide bar detector (0 MiB VRAM):
+                # detects a sharp RGB border step spanning >=85% width + text-like edge band inside
+                # a clean solid-background bar (low row-to-row background variance).
+                y_start = int(0.68 * 960)
+                y_end = int(0.92 * 960)
+                roi_bgr = p9[y_start:y_end, 40:500].astype(np.float32)
+                row_bgr_means = roi_bgr.mean(axis=1)
+                row_bgr_stds = roi_bgr.std(axis=1).mean(axis=1)
+                row_edges = (edges[y_start:y_end, 40:500] > 0).mean(axis=1)
+                if row_bgr_means.shape[0] >= 44:
+                    # 4-row stride stays sharp even when 360p/720p crops are upscaled to 960p.
+                    bgr_steps = np.linalg.norm(row_bgr_means[4:] - row_bgr_means[:-4], axis=1)
+                    step_rows = np.where(bgr_steps >= 40.0)[0]
+                    if step_rows.size > 0:
+                        top_idx = int(step_rows[0]) + 4
+                        bar_h = min(row_bgr_means.shape[0] - top_idx, 180)
+                        if bar_h >= 28:
+                            bar_edges = float(row_edges[top_idx : top_idx + bar_h].mean())
+                            # Solid banner bars have calm background rows around text (p25 std).
+                            calm_std = float(
+                                np.percentile(row_bgr_stds[top_idx : top_idx + bar_h], 25)
+                            )
+                            if calm_std <= 28.0 and 0.012 <= bar_edges <= 0.35:
+                                y0_n = max(0.66, (y_start + top_idx) / 960.0)
+                                y1_n = min(0.95, (y_start + top_idx + bar_h) / 960.0)
+                                teaser_samples.append(
+                                    (t_ms, t_end, (0.05, y0_n, 0.95, max(y0_n + 0.03, y1_n)))
+                                )
             sobel_h = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
             band_e = edges[int(0.68 * 960) : int(0.88 * 960), int(0.08 * 540) : int(0.92 * 540)] > 0
             band_sh = (

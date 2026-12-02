@@ -84,6 +84,7 @@ __all__ = [
     "VisualCueLayout",
     "WordSpan",
     "compile_story_to_assembly_spans",
+    "compute_block_visual_motion",
     "format_episode_transcript_dom",
     "plan_episode_multicut_stories",
     "plan_local_block_multicut_stories",
@@ -1365,6 +1366,96 @@ _FINALIST_TOURNAMENT_SYSTEM_PROMPT: Final[str] = (
     "Differentiate scores sharply (do NOT give everyone 90+). Respond ONLY with JSON mapping "
     'each candidate key (e.g. "c1") to {"score": 0..100, "reason": "short Sorani note"}.'
 )
+
+
+def compute_block_visual_motion(
+    video_path: Path,
+    words: Sequence[Word],
+    *,
+    max_blocks_sampled: int = 160,
+) -> tuple[float, ...]:
+    """Compute zero-VRAM gesture/motion saliency [0.0, 1.0] per Transcript-as-DOM block.
+
+    Samples two downscaled (160x90) grayscale frames per block in strictly monotonic frame order
+    over the upper-torso/gesture crop so long Kurdish episodes activate ``[GESTURE:HIGH]`` DOM
+    tags and ``retention_loop.visual_motion`` without touching GPU VRAM.
+    """
+    if not words:
+        return ()
+    if not video_path.is_file():
+        raise StoryEditorError(f"Video file not found for visual motion saliency: {video_path}")
+    # Mirror format_episode_transcript_dom block partitioning exactly.
+    raw_spans: list[tuple[int, int]] = []
+    start = 0
+    n_words = len(words)
+    for idx, w in enumerate(words):
+        gap = (words[idx + 1].start_ms - w.end_ms) if idx + 1 < n_words else 9_999
+        span_len = idx - start + 1
+        end_here = (
+            idx == n_words - 1
+            or (span_len >= 8 and gap >= 420)
+            or (span_len >= 14 and _is_kurdish_clause_closer(w.w) and gap >= 160)
+            or span_len >= 32
+        )
+        if end_here:
+            raw_spans.append((start, idx))
+            start = idx + 1
+
+    import cv2
+    import numpy as np
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise StoryEditorError(f"Failed to open video for visual motion saliency: {video_path}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if fps <= 0.0 or total_frames <= 1:
+            raise StoryEditorError(
+                f"Invalid video metadata for visual motion saliency ({fps=}, {total_frames=})"
+            )
+        step = max(1, (len(raw_spans) + max_blocks_sampled - 1) // max(1, max_blocks_sampled))
+        raw_scores: list[float] = [0.0] * len(raw_spans)
+        sampled_indices = list(range(0, len(raw_spans), step))
+
+        def _read_gray(frame_idx: int) -> Any | None:
+            clamped = max(0, min(total_frames - 1, frame_idx))
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                return None
+            small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            # Focus on central speaker upper-torso + hand-gesture region [y: 18%..90%, x: 15%..85%]
+            return gray[16:81, 24:136].astype(np.float32)
+
+        for bid in sampled_indices:
+            s_idx, e_idx = raw_spans[bid]
+            s_ms = words[s_idx].start_ms
+            e_ms = max(s_ms + 300, words[e_idx].end_ms)
+            dur_ms = e_ms - s_ms
+            t0_ms = s_ms + int(dur_ms * 0.20)
+            t1_ms = s_ms + int(dur_ms * 0.50)
+            t2_ms = s_ms + int(dur_ms * 0.80)
+            f0 = _read_gray(int(round((t0_ms / 1000.0) * fps)))
+            f1 = _read_gray(int(round((t1_ms / 1000.0) * fps)))
+            f2 = _read_gray(int(round((t2_ms / 1000.0) * fps)))
+            diffs: list[float] = []
+            if f0 is not None and f1 is not None:
+                diffs.append(float(np.mean(np.abs(f1 - f0)) / 18.0))
+            if f1 is not None and f2 is not None:
+                diffs.append(float(np.mean(np.abs(f2 - f1)) / 18.0))
+            if diffs:
+                # 18.0 mean absolute luma diff corresponds to strong expressive hand/body motion.
+                raw_scores[bid] = round(max(0.0, min(1.0, max(diffs))), 4)
+
+        if step > 1:
+            for bid in range(len(raw_spans)):
+                if bid % step != 0:
+                    raw_scores[bid] = raw_scores[(bid // step) * step]
+        return tuple(raw_scores)
+    finally:
+        cap.release()
 
 
 def format_episode_transcript_dom(

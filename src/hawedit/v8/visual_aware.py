@@ -872,13 +872,25 @@ if vc_dir:
         f"and {duration_s:.1f}. Write the number alone, no unit. Put no other times in the "
         "description text. Output the six lines and nothing else."
     )
+    # Cap VideoChat3-4B at <= 8 frames (evidence/largest-window-a-3090ti-can-read.md:
+    # 8 frames fits at 21.57 GiB on 24 GiB RTX 3090 Ti; >= 9 frames OOMs).
+    if len(frames) > 8:
+        vc_idx = [int(round(i * (len(frames) - 1) / 7)) for i in range(8)]
+        vc_frames = [frames[i] for i in vc_idx]
+    else:
+        vc_frames = frames
+    vc_vmeta = [{
+        "fps": max(0.25, len(vc_frames) / duration_s),
+        "total_num_frames": len(vc_frames),
+        "frames_indices": list(range(len(vc_frames))),
+    }]
     msgs = [{"role": "user", "content": [
-        {"type": "video", "video": frames},
+        {"type": "video", "video": vc_frames},
         {"type": "text", "text": sv6d_prompt},
     ]}]
     batch = proc.apply_chat_template(
         msgs, tokenize=True, add_generation_prompt=True, return_dict=True,
-        return_tensors="pt", video_metadata=vmeta,
+        return_tensors="pt", video_metadata=vc_vmeta,
     )
     placed = {k: (v.to(device) if hasattr(v, "to") else v) for k, v in dict(batch).items()}
     for pk in ("pixel_values", "pixel_values_videos"):

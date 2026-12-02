@@ -54,6 +54,7 @@ from hawedit.v8.story_editor import (
     MultiCutStoryRecipe,
     StoryEditorError,
     compile_story_to_assembly_spans,
+    compute_block_visual_motion,
     plan_episode_multicut_stories,
     plan_local_block_multicut_stories,
     rank_local_source_spans,
@@ -1333,12 +1334,16 @@ def compile_v8_episode(
                         raise V8EpisodeError(
                             f"Invalid retention calibration profile: {exc}"
                         ) from exc
+                block_motion: tuple[float, ...] | None = None
+                if src_dur_ms is not None and src_dur_ms > 0:
+                    block_motion = compute_block_visual_motion(source, words)
                 recipes = plan_local_block_multicut_stories(
                     words,
                     max_stories=plan_count,
                     min_duration_ms=cfg.min_duration_ms,
                     max_duration_ms=cfg.max_duration_ms,
                     audio_wav=resolved_wav_path,
+                    visual_motion_by_block=block_motion,
                     model_id=cfg.director_model,
                     base_url=cfg.omni_url,
                     calibration_multipliers=cal_mults,

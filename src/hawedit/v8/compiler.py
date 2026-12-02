@@ -4091,18 +4091,34 @@ def compile_v8_clip(
                 changed_vis = False
                 for vi in effective_script.visual_interrupts:
                     new_pos = vi.position
-                    if new_pos == "top":
-                        cov = next(
-                            (
-                                c
-                                for c in effective_locked_crops
-                                if c.start_ms <= vi.start_ms < c.end_ms
-                            ),
-                            effective_locked_crops[0],
-                        )
-                        if cov.face_height_px > 0 and (cov.face_height_px / src_h_f) >= 0.22:
-                            new_pos = "chest"
+                    mid_ms = (vi.start_ms + vi.end_ms) // 2
+                    prof = next(
+                        (p for p in shot_profiles if p.start_ms <= mid_ms < p.end_ms),
+                        None,
+                    )
+                    cov = next(
+                        (c for c in effective_locked_crops if c.start_ms <= vi.start_ms < c.end_ms),
+                        effective_locked_crops[0],
+                    )
+                    is_closeup_face = (
+                        cov.face_height_px > 0 and (cov.face_height_px / src_h_f) >= 0.22
+                    )
+                    if new_pos == "top" and is_closeup_face:
+                        # Respect visual_aware shot profile: never slam a closeup card onto
+                        # active gesturing hands when chest is unsafe (zone != 'chest').
+                        if prof is not None and prof.safe_overlay_zone != "chest":
                             changed_vis = True
+                            continue
+                        new_pos = "chest"
+                        changed_vis = True
+                    elif (
+                        new_pos == "chest"
+                        and not is_closeup_face
+                        and prof is not None
+                        and prof.safe_overlay_zone == "top"
+                    ):
+                        new_pos = "top"
+                        changed_vis = True
                     placed_vis.append(
                         VisualInterrupt(
                             start_ms=vi.start_ms,

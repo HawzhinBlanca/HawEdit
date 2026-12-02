@@ -911,18 +911,28 @@ def _check_vram_headroom(
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
+    from hawedit.v8.visual_aware import MIN_LOCAL_VLM_FREE_VRAM_MIB
+
     primary = min(gpus, key=lambda g: int(g.get("index", 0)))
     primary_name = str(primary.get("name", "GPU 0"))
     primary_free_mib = int(primary.get("memory_free_mib", 0))
     primary_total_mib = int(primary.get("memory_total_mib", 0))
+    best = max(gpus, key=lambda g: (int(g.get("memory_free_mib", 0)), int(g.get("index", 0))))
+    best_name = str(best.get("name", primary_name))
+    best_free_mib = int(best.get("memory_free_mib", 0))
     combined_free_mib = sum(int(g.get("memory_free_mib", 0)) for g in gpus)
     combined_total_mib = sum(int(g.get("memory_total_mib", 0)) for g in gpus)
-    low_headroom = primary_free_mib < min_primary_free_mib
+    local_vlm_ready = best_free_mib >= MIN_LOCAL_VLM_FREE_VRAM_MIB
+    low_headroom = primary_free_mib < min_primary_free_mib or not local_vlm_ready
     details: dict[str, Any] = {
         "gpu_count": len(gpus),
         "primary_gpu": primary_name,
         "primary_free_mib": primary_free_mib,
         "primary_total_mib": primary_total_mib,
+        "best_gpu": best_name,
+        "best_free_mib": best_free_mib,
+        "min_local_vlm_free_mib": MIN_LOCAL_VLM_FREE_VRAM_MIB,
+        "local_vlm_ready": local_vlm_ready,
         "combined_free_mib": combined_free_mib,
         "combined_total_mib": combined_total_mib,
         "min_primary_free_mib": min_primary_free_mib,
@@ -934,10 +944,12 @@ def _check_vram_headroom(
             name="vram_headroom",
             status="warn",
             summary=(
-                f"Low primary GPU VRAM headroom: {primary_free_mib}/{primary_total_mib} MiB free "
-                f"on {primary_name} (combined {combined_free_mib}/{combined_total_mib} MiB free "
-                f"across {len(gpus)} GPU(s), < {min_primary_free_mib} MiB); pass --no-local-vlm "
-                "to prevent CPU-offload crawl"
+                f"Low GPU VRAM headroom: primary {primary_name} has "
+                f"{primary_free_mib}/{primary_total_mib} MiB free, best GPU {best_name} has "
+                f"{best_free_mib} MiB free (need >= {min_primary_free_mib} MiB primary and "
+                f">= {MIN_LOCAL_VLM_FREE_VRAM_MIB} MiB on best GPU for local 4B VLM; combined "
+                f"{combined_free_mib}/{combined_total_mib} MiB across {len(gpus)} GPU(s)); "
+                "pass --no-local-vlm to prevent CPU-offload crawl"
             ),
             details=details,
             elapsed_ms=elapsed,
