@@ -78,6 +78,8 @@ def test_r5_01_screener_governance_validation_and_billing() -> None:
         screener.JevScreener(api_key="k", api_url="http://169.254.169.254/latest/meta-data")
     with pytest.raises(ValueError, match="https://api.typesafe.ai"):
         screener.JevScreener(api_key="k", api_url="https://evil.example/v1/systemone")
+    with pytest.raises(ValueError, match="https://api.typesafe.ai"):
+        screener.JevScreener(api_key="k", api_url="https://api.typesafe.ai:8443/v1/systemone")
 
     def _fake_transport(_req: urllib.request.Request) -> bytes:
         body = {
@@ -130,21 +132,39 @@ def test_r5_01_screener_governance_validation_and_billing() -> None:
     assert sc.last_billed_call.stage == "screener"
 
 
-def test_r5_01_cli_screener_refuses_confidential(tmp_path: Path) -> None:
+def test_r5_01_cli_screener_refuses_confidential(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     video = tmp_path / "source.mp4"
     video.write_bytes(b"fake")
-    with pytest.raises(SystemExit) as excinfo:
-        pipeline.main(
-            [
-                str(video),
-                "--work-dir",
-                str(tmp_path / "work"),
-                "--confidential",
-                "--screener",
-                "gemini",
-            ]
+    rc = pipeline.main(
+        [
+            str(video),
+            "--work-dir",
+            str(tmp_path / "work"),
+            "--auto-select",
+            "--omni-asr",
+            "--vertex-project",
+            "demo-proj",
+            "--confidential",
+            "--zdr-confirmed-by",
+            "qa@example.com",
+            "--screener",
+            "gemini-flash",
+        ]
+    )
+    assert rc != 0
+    assert "confidential" in capsys.readouterr().err.lower()
+
+    # run_pipeline refuses confidential discover + screener BEFORE Stage 0 ingest probes `video`.
+    conf_disc = path_a.PathADiscovery(api_key="k", k=1, governance=Governance(confidential=True))
+    with pytest.raises(GeminiUnavailable, match="confidential"):
+        pipeline.run_pipeline(
+            video,
+            tmp_path / "work2",
+            discover=conf_disc.discover,
+            screener="gemini-flash",
         )
-    assert excinfo.value.code != 0
 
 
 # ---------------------------------------------------------------------------
@@ -537,23 +557,37 @@ def test_r5_10_gemini_extract_response_text_and_judge_strict_types() -> None:
     )
     assert gemini.extract_response_text(multi_part) == '{"a": 1}'
 
-    base: dict[str, Any] = {
-        "hook_strength": 0.8,
+    valid: dict[str, Any] = {
+        "candidate_id": "cand-1",
+        "hook_score": 0.85,
+        "self_contained": True,
+        "payoff_at_ms": 15_000,
+        "meaning_fidelity": 0.9,
+        "misleading_edit_risk": 0.05,
+        "cultural_landing": 0.85,
+        "narrative_role": "payoff",
+        "title_ckb": "ناونیشانی باش",
+        "description_ckb": "وەسفی تەواوی ڤیدیۆکە.",
+        "hashtags_ckb": ["#کوردی", "#پۆدکاست"],
+        "judge": "gemini-4-carbon",
+        "clip_in_ms": 0,
+        "clip_out_ms": 20_000,
         "hook_type": "question",
-        "narrative_completeness": 0.8,
-        "payoff_strength": True,
-        "editing_cleanliness": 0.8,
-        "standalone_clarity": 0.8,
-        "misleading_edit": False,
+        "payoff_strength": 0.8,
+        "ends_on_a_beat": True,
         "reason_ckb": "باشە",
     }
-    with pytest.raises(ValueError):
-        JudgeVerdict.from_dict(base)
+    assert JudgeVerdict.from_dict(valid).reason_ckb == "باشە"
 
-    base["payoff_strength"] = 0.8
-    base["reason_ckb"] = ["not", "a", "string"]
-    with pytest.raises(ValueError):
-        JudgeVerdict.from_dict(base)
+    for field, bad_val in (
+        ("payoff_strength", True),
+        ("reason_ckb", ["not", "a", "string"]),
+        ("reason_ckb", 123),
+        ("hook_type", ["question"]),
+    ):
+        bad = {**valid, field: bad_val}
+        with pytest.raises(ValueError):
+            JudgeVerdict.from_dict(bad)
 
 
 # ---------------------------------------------------------------------------
@@ -662,6 +696,7 @@ def test_r5_13_yunet_clamping_and_isdecimal_superscripts() -> None:
     dir_src = Path(director.__file__).read_text(encoding="utf-8")
     assert ".isdecimal()" in se_src
     assert ".isdecimal()" in dir_src
+    assert ".isdigit()" not in dir_src
     assert "²".isdigit() and not "²".isdecimal()
 
 
@@ -839,8 +874,12 @@ def test_r5_17_asr_adapter_fingerprint_caches_large_bundle_and_detects_edit(
 def test_r5_18_captions_single_escape_prewarm_and_hyperframes_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # When measure_rendered_caption_width is monkeypatched, prewarm_caption_widths skips FFmpeg.
-    def _fake_measure(text: str, **_kwargs: Any) -> int:
+    # When measure_rendered_caption_width is monkeypatched, prewarm_caption_widths skips FFmpeg,
+    # and wrap_caption_lines forwards the explicit ffmpeg path cleanly.
+    seen_ffmpeg: list[Path | None] = []
+
+    def _fake_measure(text: str, *, ffmpeg: Path | None = None, **_kwargs: Any) -> int:
+        seen_ffmpeg.append(ffmpeg)
         return len(text) * 20
 
     def _forbid_ffmpeg(*_args: Any, **_kwargs: Any) -> Any:
@@ -848,7 +887,16 @@ def test_r5_18_captions_single_escape_prewarm_and_hyperframes_lock(
 
     monkeypatch.setattr(captions, "measure_rendered_caption_width", _fake_measure)
     monkeypatch.setattr(subprocess, "run", _forbid_ffmpeg)
-    captions.prewarm_caption_widths(["سڵاو", "کوردستان"], font_name="Vazirmatn", font_size=64)
+    custom_ff = Path("/custom/ffmpeg")
+    captions.prewarm_caption_widths(
+        ["سڵاو", "کوردستان"], font_name="Vazirmatn", font_size=64, ffmpeg=custom_ff
+    )
+    captions.wrap_caption_lines(
+        (Word("سڵاو", 0, 500, 0.95), Word("کوردستان", 500, 1_000, 0.95)),
+        max_width_px=900,
+        ffmpeg=custom_ff,
+    )
+    assert seen_ffmpeg == [custom_ff]
 
     cap_src = Path(captions.__file__).read_text(encoding="utf-8")
     assert "def prewarm_caption_widths(" in cap_src
@@ -928,6 +976,26 @@ def test_r5_19_promotion_heals_torn_tail_and_attempt_store_catches_tamper(tmp_pa
             job.job_id,
             RunEvent(run_id="run-1", sequence=3, at_ms=300, stage="render", state=RunState.STARTED),
         )
+
+    # Tampering SQL attempts.state to 'failed' while record_json remains 'running' must still
+    # be caught by begin() when starting a second job.
+    req2 = GenerationRequest.from_payload(
+        {
+            "schema": 1,
+            "source_id": src_obj["source_id"],
+            "client_token": "r5-attempt-token-5678",
+            "options": {},
+        }
+    )
+    prepared2 = prepare_generation(
+        req2, uploads, private_root / "unused", ProducerSelection("gemini")
+    )
+    job2 = subs.reserve(prepared2, "c" * 64, "hawedit.studio.producer")
+    with sqlite3.connect(private_root / "attempts.sqlite") as conn:
+        conn.execute("UPDATE attempts SET state = 'failed' WHERE job_id = ?", (job.job_id,))
+        conn.commit()
+    with pytest.raises(StudioStorageError):
+        store.begin(job2.job_id, "run-2")
 
 
 # ---------------------------------------------------------------------------

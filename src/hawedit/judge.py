@@ -250,8 +250,10 @@ class JudgeVerdict:
         for field in (
             "candidate_id",
             "narrative_role",
+            "hook_type",
             "title_ckb",
             "description_ckb",
+            "reason_ckb",
             "judge",
         ):
             value = getattr(self, field)

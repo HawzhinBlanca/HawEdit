@@ -355,15 +355,12 @@ class AttemptStore:
         job = self.submissions.get(job_id)
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            total_retained = int(connection.execute("SELECT count(*) FROM attempts").fetchone()[0])
-            if total_retained >= _MAX_JOBS:
-                raise StudioStorageError("Attempt journal job budget reached; preserve history")
-            active_rows = connection.execute(
-                "SELECT substr(job_id,1,72),length(CAST(job_id AS BLOB)) "
-                "FROM attempts WHERE job_id=? OR state='running' LIMIT 1025",
-                (job_id,),
+            retained_rows = connection.execute(
+                "SELECT substr(job_id,1,72),length(CAST(job_id AS BLOB)) FROM attempts LIMIT 1025",
             ).fetchall()
-            for retained_id, length in active_rows:
+            if len(retained_rows) >= _MAX_JOBS:
+                raise StudioStorageError("Attempt journal job budget reached; preserve history")
+            for retained_id, length in retained_rows:
                 if not isinstance(retained_id, str) or length != 71:
                     raise StudioStorageError("Retained attempt job identity differs")
                 try:

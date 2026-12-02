@@ -1656,6 +1656,7 @@ def wrap_caption_lines(
     fonts_dir: Path | None = None,
     canvas_width: int = 1080,
     canvas_height: int = 1920,
+    ffmpeg: Path | None = None,
 ) -> tuple[tuple[Word, ...], ...]:
     """Break a caption into lines at word boundaries from the alignment.
 
@@ -1681,6 +1682,7 @@ def wrap_caption_lines(
                 candidate_text,
                 font_name=font_name,
                 font_size=font_size,
+                ffmpeg=ffmpeg,
                 fonts_dir=fonts_dir,
                 canvas_width=canvas_width,
                 canvas_height=canvas_height,
@@ -3473,6 +3475,7 @@ def build_ass(
                 fonts_dir=fonts_dir,
                 canvas_width=play_res_x,
                 canvas_height=play_res_y,
+                ffmpeg=ffmpeg,
             )
             if style is CaptionStyle.WORD_HIGHLIGHT:
                 emit_word_highlight_events(sentence.start_ms, sentence.end_ms, lines)
@@ -4077,6 +4080,7 @@ def mobile_caption_layout(
         excited_intervals_ms=excited_intervals_ms,
         callout_cards=callout_cards,
         kinetic_entrance=kinetic_entrance,
+        ffmpeg=ffmpeg,
     )
 
     expected_words: Sequence[str] | None = (

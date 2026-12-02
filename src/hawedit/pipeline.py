@@ -3376,6 +3376,7 @@ def _render_selected_clip(
             w for sp in effective_assembly_spans for s in sp.sentences for w in s.words
         )
         mapped_excited: list[tuple[int, int]] = []
+        raw_peaks: Sequence[tuple[int, int]] = ()
         if (
             audio_wav_path is not None
             and audio_wav_path.suffix.lower() == ".wav"
@@ -3390,19 +3391,36 @@ def _render_selected_clip(
                 )
             except (wave.Error, EOFError, ValueError, OSError):
                 raw_peaks = ()
-            offset_ms = 0
+        if not raw_peaks and audio_metrics is not None:
+            # Fall back to sentence-level energy peaks mapped from source clock to output clock.
             for sp in effective_assembly_spans:
-                for ps, pe in raw_peaks:
-                    ov_s = max(ps, sp.source_in_ms)
-                    ov_e = min(pe, sp.source_out_ms)
-                    if ov_e > ov_s:
-                        mapped_excited.append(
-                            (
-                                offset_ms + (ov_s - sp.source_in_ms),
-                                offset_ms + (ov_e - sp.source_in_ms),
-                            )
+                sp_raw = _excited_caption_intervals_ms(
+                    sentences,
+                    audio_metrics,
+                    clip_in_ms=sp.source_in_ms,
+                    clip_out_ms=sp.source_out_ms,
+                    silence_plan=None,
+                    selected_sentences=sp.sentences,
+                    audio_path=None,
+                    payoff_at_ms=None,
+                )
+                raw_peaks = (
+                    *raw_peaks,
+                    *((sp.source_in_ms + s, sp.source_in_ms + e) for s, e in sp_raw),
+                )
+        offset_ms = 0
+        for sp in effective_assembly_spans:
+            for ps, pe in raw_peaks:
+                ov_s = max(ps, sp.source_in_ms)
+                ov_e = min(pe, sp.source_out_ms)
+                if ov_e > ov_s:
+                    mapped_excited.append(
+                        (
+                            offset_ms + (ov_s - sp.source_in_ms),
+                            offset_ms + (ov_e - sp.source_in_ms),
                         )
-                offset_ms += sp.duration_ms
+                    )
+            offset_ms += sp.duration_ms
         excited_intervals_ms = tuple(mapped_excited)
     else:
         excited_intervals_ms = _excited_caption_intervals_ms(
@@ -3436,10 +3454,15 @@ def _render_selected_clip(
             if span_idx > 0:
                 splice_seams.append(offset_ms)
                 mapped_cuts.append(offset_ms)
-            for cut_ms in all_shot_cuts_ms:
+            # Only map source-clock cuts; camera.intra_shot_switches_ms is already in output time.
+            for cut_ms in ingested.shot_cuts_ms:
                 if sp.source_in_ms < cut_ms < sp.source_out_ms:
                     mapped_cuts.append(offset_ms + (cut_ms - sp.source_in_ms))
             offset_ms += sp.duration_ms
+        if camera.intra_shot_switches_ms:
+            mapped_cuts.extend(
+                sw_ms for sw_ms in camera.intra_shot_switches_ms if 0 < sw_ms < offset_ms
+            )
         source_cuts = sorted(set(mapped_cuts))
         if splice_seams:
             cut_pts = tuple(sorted(set(cut_pts + tuple(splice_seams))))
@@ -4853,8 +4876,37 @@ def _run_pipeline_impl(
     if hook_banner is None:
         hook_banner = config.hook_banner
 
+    discover_owner = getattr(discover, "__self__", None)
+    effective_governance: Any = None
+    for candidate_obj in (
+        judge,
+        discover,
+        discover_owner,
+        getattr(discover_owner, "_judge", None),
+        getattr(discover, "_judge", None),
+    ):
+        if candidate_obj is None:
+            continue
+        gov = getattr(candidate_obj, "governance", None) or getattr(
+            candidate_obj, "_governance", None
+        )
+        if gov is not None:
+            effective_governance = gov
+            if getattr(gov, "confidential", False):
+                break
+    if (
+        screener is not None
+        and effective_governance is not None
+        and getattr(effective_governance, "confidential", False)
+    ):
+        raise GeminiUnavailable(
+            "Candidate screener cannot be used with confidential footage; only a "
+            "zero-data-retention Vertex route is authorized for confidential transcripts"
+        )
     resolved_screener: CandidateScreener | None = (
-        get_screener(screener) if isinstance(screener, str) else screener
+        get_screener(screener, governance=effective_governance)
+        if isinstance(screener, str)
+        else screener
     )
 
     if profile == "production" and not assemble:

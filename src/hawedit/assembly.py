@@ -501,6 +501,7 @@ def render_assembled_reel(
         clip_duration_ms=reel.total_duration_ms,
         title_ckb=title_ckb,
         fonts_dir=resolved_fonts,
+        ffmpeg=binary,
     )
     ass_path.write_text(ass_content, encoding="utf-8")
 

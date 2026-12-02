@@ -2094,7 +2094,7 @@ class OfflineRestrainedDirector:
                 if nxt in _spoken_pct:
                     stat_hero = _spoken_pct[nxt]
                     label_start = idx + 2
-                elif nxt.isdigit():
+                elif nxt.isdecimal():
                     stat_hero = f"{nxt}%"
                     label_start = idx + 2
                     # Coalesce spoken ranges like "سەتا 15 بۆ 20" -> "15-20%"
@@ -2126,7 +2126,7 @@ class OfflineRestrainedDirector:
                     pw.w.strip(_PUNCT_STRIP)
                     for pw in repaired_words[max(0, idx - 3) : idx]
                     if len(pw.w.strip(_PUNCT_STRIP)) > 1
-                    and not pw.w.strip(_PUNCT_STRIP).isdigit()
+                    and not pw.w.strip(_PUNCT_STRIP).isdecimal()
                     and pw.w.strip(_PUNCT_STRIP) not in _KURDISH_STOP_WORDS
                 ]
             if not ctx:

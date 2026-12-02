@@ -272,7 +272,12 @@ def record_shadow_verdict(work_dir: Path, shadow: ShadowVerdict) -> Path:
     cannot be reconstructed from later — this is what makes that tally possible at all.
     """
     path = work_dir / "shadow_verdicts.jsonl"
-    _append_json_line(path, shadow.to_dict())
+    with exclusive_file_lock(
+        path.with_suffix(".jsonl.lock"),
+        label="shadow verdicts lock",
+        create_parent=True,
+    ):
+        _append_json_line(path, shadow.to_dict())
     return path
 
 

@@ -413,6 +413,7 @@ class JevScreener:
         if (
             parsed_url.scheme != "https"
             or (parsed_url.hostname or "").lower() != "api.typesafe.ai"
+            or parsed_url.port not in (None, 443)
             or parsed_url.username is not None
             or parsed_url.password is not None
             or parsed_url.fragment
@@ -436,6 +437,7 @@ class JevScreener:
             )
         self.api_key = resolved_key
         self._transport = self._default_transport if transport is None else transport
+        self.last_billed_call: BilledCall | None = None
 
     @property
     def name(self) -> str:
@@ -542,6 +544,7 @@ class JevScreener:
         *,
         top_k: int = 5,
     ) -> tuple[ScreenedCandidate, ...]:
+        self.last_billed_call = None
         _inputs(candidates, top_k)
         if not candidates:
             return ()
@@ -551,6 +554,14 @@ class JevScreener:
             screened = self.screen_one(candidate.candidate_id, transcript)
             results.append(screened)
 
+        from hawedit.judge import BilledCall
+
+        self.last_billed_call = BilledCall(
+            model=self.name,
+            tokens=0,
+            cost_usd_estimate=0.0,
+            stage="screener",
+        )
         results.sort(key=lambda s: (s.composite_score, s.hook_score), reverse=True)
         return tuple(results[:top_k])
 
