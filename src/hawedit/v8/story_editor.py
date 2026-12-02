@@ -4422,8 +4422,9 @@ def compile_story_to_assembly_spans(
                     all_protected.append((r_sp.start_ms, r_sp.end_ms))
         if auto_prune_fillers and max_internal_pause_ms > 0:
             for lo, hi in ordered_slices:
+                hes_hi = min(len(eff_src_words), hi + 1)
                 for h_sp in detect_voiced_hesitation_spans(
-                    audio_wav, eff_src_words[lo:hi], protected_spans=all_protected
+                    audio_wav, eff_src_words[lo:hes_hi], protected_spans=all_protected
                 ):
                     hesitation_spans.append((h_sp.start_ms, h_sp.end_ms))
 
@@ -4634,6 +4635,14 @@ def compile_story_to_assembly_spans(
             if last_idx + 1 < len(eff_src_words)
             else max_source_ms
         )
+        hes_after = (
+            min(
+                (hs for hs, he in hesitation_spans if hs >= last_w.end_ms and he <= next_src_start),
+                default=None,
+            )
+            if hesitation_spans and last_idx + 1 < len(eff_src_words)
+            else None
+        )
         if run_pos == len(raw_runs) - 1:
             # Final word of the reel: let the real PCM syllable finish completely (+140ms decay),
             # never bleeding into the next unspoken source word — even on fast 0-80ms transitions.
@@ -4643,6 +4652,8 @@ def compile_story_to_assembly_spans(
                     end_cap = min(end_cap, next_src_start - 35)
                 else:
                     end_cap = min(end_cap, max(last_w.end_ms + 25, next_src_start))
+            if hes_after is not None:
+                end_cap = min(end_cap, hes_after)
             if pcm is not None:
                 rel_out = _extend_end_to_pcm_release(
                     pcm[0],
@@ -4666,6 +4677,8 @@ def compile_story_to_assembly_spans(
                 safe_tail = max(0, gap_after - 35)
                 if pcm is not None and safe_tail > 0:
                     end_cap = min(max_source_ms, last_w.end_ms + min(240, safe_tail))
+                    if hes_after is not None:
+                        end_cap = min(end_cap, hes_after)
                     rel_out = _extend_end_to_pcm_release(
                         pcm[0],
                         pcm[1],
@@ -4687,18 +4700,6 @@ def compile_story_to_assembly_spans(
                         last_w.end_ms + tail,
                     )
             else:
-                hes_after = (
-                    min(
-                        (
-                            hs
-                            for hs, he in hesitation_spans
-                            if hs >= last_w.end_ms and he <= next_src_start
-                        ),
-                        default=None,
-                    )
-                    if hesitation_spans
-                    else None
-                )
                 if pcm is not None and gap_after > 40:
                     end_cap = min(
                         max_source_ms, last_w.end_ms + min(240, max(half_pause_pad, gap_after - 40))
@@ -4725,10 +4726,10 @@ def compile_story_to_assembly_spans(
                         next_src_start,
                         last_w.end_ms + min(half_pause_pad, gap_after),
                     )
-                if hes_after is not None:
-                    raw_out = min(raw_out, hes_after)
-                    max_out = min(max_out, hes_after)
-                    min_out = min(min_out, max_out)
+        if hes_after is not None:
+            raw_out = min(raw_out, hes_after)
+            max_out = min(max_out, hes_after)
+            min_out = min(min_out, max_out)
 
         if pcm is not None:
             samples, sr, pcm_offset_ms = pcm

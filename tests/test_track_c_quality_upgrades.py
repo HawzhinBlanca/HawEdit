@@ -426,6 +426,67 @@ def test_c2_story_editor_splits_hesitation_gap_and_respects_protected(tmp_path: 
     assert len(compiled_prot.assembly_spans) == 1
 
 
+def test_c2_story_editor_clamps_hesitation_before_dropped_filler_and_final_run(
+    tmp_path: Path,
+) -> None:
+    sr = 16_000
+    samples = [0.0002] * (sr * 5)
+    # Speech energy in all 7 words (words 0..5 kept, word 2 auto-pruned "ئێ", word 6 unspoken).
+    word_bounds = (
+        (100, 400),
+        (450, 700),
+        (1_050, 1_350),
+        (1_400, 1_900),
+        (1_950, 2_400),
+        (2_450, 3_200),
+        (3_600, 3_900),
+    )
+    for s_ms, e_ms in word_bounds:
+        for i in range(int(s_ms * sr / 1000), int(e_ms * sr / 1000)):
+            samples[i] = 0.25 * math.sin(2.0 * math.pi * 260.0 * (i / sr))
+    # 350 ms voiced hesitation drone [700..1050] before auto-pruned filler "ئێ" -> (745, 1005).
+    for i in range(int(0.70 * sr), int(1.05 * sr)):
+        samples[i] = 0.14 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+    # 400 ms trailing voiced hesitation drone [3200..3600] after final kept word -> (3245, 3555).
+    for i in range(int(3.20 * sr), int(3.60 * sr)):
+        samples[i] = 0.14 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+
+    wav = _write_pcm16_wav(tmp_path / "story_dropped_and_final_hes.wav", samples, sr=sr)
+    words = (
+        _make_word("ئەمڕۆ", 100, 400),
+        _make_word("باسی", 450, 700),
+        _make_word("ئێ", 1_050, 1_350),
+        _make_word("زانست", 1_400, 1_900),
+        _make_word("لە", 1_950, 2_400),
+        _make_word("دونیا.", 2_450, 3_200),
+        _make_word("ئێ", 3_600, 3_900),
+    )
+    detected = detect_voiced_hesitation_spans(wav, words)
+    assert [(h.start_ms, h.end_ms) for h in detected] == [(745, 1_005), (3_245, 3_555)]
+
+    recipe = MultiCutStoryRecipe(
+        story_id="s-dropped-final",
+        hook_title_ckb="باسی زانست",
+        keep_spans=(WordSpan(0, 5, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="تاقیکردنەوە",
+        viral_score=0.9,
+    )
+    compiled = compile_story_to_assembly_spans(
+        words,
+        recipe,
+        audio_wav=wav,
+        source_duration_ms=4_500,
+        auto_prune_fillers=True,
+        max_internal_pause_ms=700,
+    )
+    assert all(w.w != "ئێ" for w in compiled.remapped_words)
+    assert len(compiled.assembly_spans) == 2
+    assert compiled.assembly_spans[0].source_out_ms <= 745
+    assert compiled.assembly_spans[-1].source_out_ms <= 3_245
+
+
 # ---------------------------------------------------------------------------
 # C3a: ASD minimum shot-occupancy guard & temporal rolling-mean smoothing
 # ---------------------------------------------------------------------------

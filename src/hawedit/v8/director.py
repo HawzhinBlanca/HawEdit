@@ -1313,7 +1313,6 @@ class LocalOmniDirector:
                 f"non-loopback host: {raw_url!r}"
             )
         self._ffmpeg: Path | None = ffmpeg
-        self._injected_transport: bool = transport is not None
         self._transport: Transport = transport or _make_http_transport(self.timeout_s)
 
     def _headers(self, *, json_body: bool) -> dict[str, str]:
