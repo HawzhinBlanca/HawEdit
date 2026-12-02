@@ -62,11 +62,11 @@ Windows PowerShell 5.1 (`;` instead of `&&`; `.venv\Scripts\...`):
 - `BLUEPRINT.md`: frozen § specs. Divergences require an ADR in `DECISIONS.md`.
 - `DECISIONS.md`: append `## D-NNN` for architectural changes, new runtime deps (with license audit), or remediation waves. Always grep, never read whole.
 - `BLOCKED.md`: cite numbered blockers rather than inventing silent workarounds.
-- `evidence/*.md`: measured `HAWAPC01` (NVIDIA GeForce RTX 3090 Ti, 23.99 GiB) baselines — always read directly instead of guessing:
-  - `evidence/m5-2-embedder.md:52`: `Qwen3-VL-Embedding-2B` peak VRAM `7.94 GiB`.
-  - `evidence/m5-2-reranker.md:40`: `Qwen3-VL-Embedding-2B + Reranker-2B` resident peak VRAM `8.17 GiB`.
-  - `evidence/m6-3-grounding.md:14,47`: `TimeLens2-4B` peak VRAM `8.53 GiB`.
-  - `evidence/largest-window-a-3090ti-can-read.md:15-29`: `VideoChat3-4B` weights `8.68 GiB`, peak `21.57 GiB` @ 8 frames (`4000 ms`, OK), OOM at `>= 9` frames (`196.44 GiB` requested @ 48f).
+- `evidence/*.md`: measured `HAWAPC01` (NVIDIA GeForce RTX 3090 Ti, 23.99 GiB) baselines — run `hawedit_audit_scan.py --include-evidence` or read directly instead of guessing:
+  - `evidence/m5-2-embedder.md`: `Qwen3-VL-Embedding-2B` peak VRAM `7.94 GiB`.
+  - `evidence/m5-2-reranker.md`: `Qwen3-VL-Embedding-2B + Reranker-2B` resident peak VRAM `8.17 GiB`.
+  - `evidence/m6-3-grounding.md`: `TimeLens2-4B` peak VRAM `8.53 GiB`.
+  - `evidence/largest-window-a-3090ti-can-read.md`: `VideoChat3-4B` weights `8.68 GiB`, peak `21.57 GiB` @ 8 frames (`4000 ms`, `640x360`, OK), OOM at `>= 9` frames (`196.44 GiB` requested @ 48f).
 - `scripts/test-count.floor` & `scripts/coverage.floor`: ratcheted automatically by `bash scripts/verify.sh` (`TARGET_COVERAGE_MODULES` in `src/hawedit/gate.py`). Always `unset HAWEDIT_MEDIA_ROOT` before running `verify.sh` so real-media tests do not inflate `test-count.floor` and break CI.
 - Release & dependency locks: `pyproject.toml` `[project.scripts]` stays synced with `.github/workflows/release.yml` smoke checks; host dependency lock changes use `scripts/lock_host_dependencies.py`; WSL ASR changes require refreshing the self-hosted GPU runner snapshot (`scripts/setup-wsl-asr.ps1`).
 - Never edit `.gate/**`, `scripts/test-count.floor`, `scripts/coverage.floor`, `.env*`, `secrets/**`, `.venv/**`, `.ffmpeg/**`, or `models/**` (except `sources.json` and `revisions.json`).

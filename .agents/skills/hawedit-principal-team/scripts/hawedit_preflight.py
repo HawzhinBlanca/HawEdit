@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Deterministic read-only health snapshot for HawEdit engineering sessions.
 
-Checks checkout identity, cleanliness, WSL-ASR VEX digest parity, test-count floor,
-static-gate binaries, and optional GPU VRAM headroom in one fast command.
+Checks checkout identity, cleanliness, WSL-ASR VEX digest parity + expiry,
+test-count and coverage floors (plus dirty overlap with TARGET_COVERAGE_MODULES),
+static-gate binaries, and live GPU VRAM headroom in one fast command.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
+import datetime as dt
 import json
 import re
 import shutil
@@ -51,6 +54,39 @@ def _venv_bin(root: Path, name: str) -> Path | None:
     return Path(found) if found else None
 
 
+def _parse_target_coverage_modules(gate_source: str) -> list[str]:
+    tree = ast.parse(gate_source)
+    for node in tree.body:
+        target_name: str | None = None
+        value: ast.expr | None = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+            t = node.targets[0]
+            if isinstance(t, ast.Name):
+                target_name = t.id
+                value = node.value
+        if target_name == "TARGET_COVERAGE_MODULES" and isinstance(value, ast.Tuple | ast.List):
+            return [
+                elt.value
+                for elt in value.elts
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+            ]
+    return []
+
+
+def _parse_vex_expiry(expires: str, today: dt.date | None = None) -> int | None:
+    if not expires:
+        return None
+    try:
+        exp_date = dt.date.fromisoformat(expires)
+    except ValueError:
+        return None
+    ref = today or dt.datetime.now(dt.UTC).date()
+    return (exp_date - ref).days
+
+
 def _check_vex(root: Path, py: Path | None) -> dict[str, Any]:
     vex_path = root / "security" / "wsl-asr-vex.json"
     test_vex_path = root / "tests" / "test_vex.py"
@@ -60,6 +96,8 @@ def _check_vex(root: Path, py: Path | None) -> dict[str, Any]:
 
     vex_doc = json.loads(vex_path.read_text(encoding="utf-8"))
     policy_sha = str(vex_doc.get("applicability", {}).get("source_sha256", ""))
+    reviewed = str(vex_doc.get("reviewed", ""))
+    expires = str(vex_doc.get("expires", ""))
     test_text = test_vex_path.read_text(encoding="utf-8")
     m = re.search(r"REVIEWED_VEX_SOURCE.*?\"([0-9a-f]{64})\"", test_text, re.DOTALL)
     test_sha = m.group(1) if m else ""
@@ -87,6 +125,9 @@ def _check_vex(root: Path, py: Path | None) -> dict[str, Any]:
             "policy_sha256": policy_sha,
             "test_vex_sha256": test_sha,
             "in_sync": bool(live_sha) and live_sha == policy_sha == test_sha,
+            "reviewed": reviewed,
+            "expires": expires,
+            "days_until_expiry": _parse_vex_expiry(expires),
         }
     )
     return info
@@ -95,14 +136,14 @@ def _check_vex(root: Path, py: Path | None) -> dict[str, Any]:
 def _check_gpu_vram(root: Path) -> dict[str, Any]:
     smi = shutil.which("nvidia-smi")
     if not smi:
-        return {"available": False, "gpus_free_mib": {}}
+        return {"available": False, "gpus": {}}
     rc, out, err = _run(
         [smi, "--query-gpu=index,memory.free,memory.total", "--format=csv,noheader,nounits"],
         cwd=root,
         timeout=10.0,
     )
     if rc != 0:
-        return {"available": False, "error": err, "gpus_free_mib": {}}
+        return {"available": False, "error": err, "gpus": {}}
     free_map: dict[int, dict[str, int]] = {}
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -119,15 +160,22 @@ def _check_gpu_vram(root: Path) -> dict[str, Any]:
 def _check_tests(root: Path, pytest_bin: Path | None, collect: bool) -> dict[str, Any]:
     floor_path = root / "scripts" / "test-count.floor"
     cov_floor_path = root / "scripts" / "coverage.floor"
+    gate_path = root / "src" / "hawedit" / "gate.py"
     floor = int(floor_path.read_text(encoding="utf-8").strip()) if floor_path.is_file() else None
     cov_floor = (
         int(cov_floor_path.read_text(encoding="utf-8").strip())
         if cov_floor_path.is_file()
         else None
     )
+    cov_modules = (
+        _parse_target_coverage_modules(gate_path.read_text(encoding="utf-8"))
+        if gate_path.is_file()
+        else []
+    )
     result: dict[str, Any] = {
         "floor": floor,
         "coverage_floor": cov_floor,
+        "target_coverage_modules": cov_modules,
         "collected": None,
         "above_floor": None,
     }
@@ -151,6 +199,16 @@ def build_report(root: Path, *, check_tests: bool) -> dict[str, Any]:
     ruff = _venv_bin(root, "ruff")
     mypy = _venv_bin(root, "mypy")
     pytest_bin = _venv_bin(root, "pytest")
+    tests_info = _check_tests(root, pytest_bin, check_tests)
+    cov_set = set(tests_info["target_coverage_modules"])
+    touched_cov = sorted(
+        {
+            Path(line[3:].strip().split(" -> ")[-1]).name
+            for line in dirty_files
+            if line[3:].strip().replace("\\", "/").startswith("src/hawedit/")
+            and Path(line[3:].strip().split(" -> ")[-1]).name in cov_set
+        }
+    )
 
     return {
         "repo_root": str(root),
@@ -158,6 +216,7 @@ def build_report(root: Path, *, check_tests: bool) -> dict[str, Any]:
         "head": head,
         "clean_working_tree": len(dirty_files) == 0,
         "dirty_count": len(dirty_files),
+        "touched_coverage_modules": touched_cov,
         "tools": {
             "python": str(py) if py else None,
             "ruff": str(ruff) if ruff else None,
@@ -165,9 +224,20 @@ def build_report(root: Path, *, check_tests: bool) -> dict[str, Any]:
             "pytest": str(pytest_bin) if pytest_bin else None,
         },
         "vex": _check_vex(root, py),
-        "tests": _check_tests(root, pytest_bin, check_tests),
+        "tests": tests_info,
         "gpu": _check_gpu_vram(root),
     }
+
+
+def _self_test() -> int:
+    mods = _parse_target_coverage_modules(
+        'TARGET_COVERAGE_MODULES: Final[tuple[str, ...]] = ("captions.py", "reframe.py")\n'
+    )
+    assert mods == ["captions.py", "reframe.py"], mods
+    assert _parse_vex_expiry("2026-12-25", today=dt.date(2026, 12, 3)) == 22
+    assert _parse_vex_expiry("not-a-date") is None
+    print("hawedit_preflight self-test OK")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -177,7 +247,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--check-tests", action="store_true", help="Run pytest --collect-only vs test-count.floor"
     )
+    parser.add_argument("--self-test", action="store_true", help="Run internal smoke assertions")
     args = parser.parse_args(argv)
+
+    if args.self_test:
+        return _self_test()
 
     root = _find_repo_root(args.repo)
     report = build_report(root, check_tests=args.check_tests)
@@ -194,15 +268,22 @@ def main(argv: list[str] | None = None) -> int:
             "CLEAN" if report["clean_working_tree"] else f"DIRTY ({report['dirty_count']} entries)"
         )
         print(f"Tree:   {tree_state}")
+        exp_str = (
+            f" expires={vex.get('expires')} ({vex.get('days_until_expiry')}d)"
+            if vex.get("expires")
+            else ""
+        )
         print(
             f"VEX:    {'IN SYNC' if vex.get('in_sync') else 'OUT OF SYNC'} "
             f"(live={vex.get('live_sha256', '')[:12]} policy={vex.get('policy_sha256', '')[:12]} "
-            f"test={vex.get('test_vex_sha256', '')[:12]})"
+            f"test={vex.get('test_vex_sha256', '')[:12]}{exp_str})"
         )
         print(
             f"Tests:  floor={tests['floor']}, coverage_floor={tests['coverage_floor']}"
             + (f", collected={tests['collected']}" if tests["collected"] is not None else "")
         )
+        if report["touched_coverage_modules"]:
+            print(f"CovHit: {', '.join(report['touched_coverage_modules'])}")
         if gpu.get("available"):
             gpu_summary = ", ".join(
                 f"GPU{idx}:{d['free_mib']}/{d['total_mib']}MiB"

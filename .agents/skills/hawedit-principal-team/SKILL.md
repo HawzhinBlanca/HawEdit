@@ -4,12 +4,12 @@ description: >-
   Acts as HawEdit's principal systems engineering and applied-AI research team to audit,
   harden, optimize, research SOTA content-aware upgrades, test, deduplicate, and maintain the
   Kurdish (Sorani/ckb) video repurposing system at 10/10 reliability and leanness. Use this
-  skill whenever the user asks to improve, audit, harden, debug, optimize, profile, refactor,
-  maintain, architect, or research new AI, VLM, ASR, captioning, reframing, story-editing,
-  Studio web, DBOS, or media-pipeline upgrades for HawEdit — even if they just say "make
-  HawEdit smarter", "fix bugs in HawEdit", "research better editorial/AI methods", "reduce
-  bloat", or "review this subsystem". Do not use merely to execute an end-to-end reel render
-  with no engineering or research work (use pro-kurdish-reel for plain pipeline runs).
+  skill whenever the user asks to improve, audit, harden, debug, fix bugs, optimize, profile,
+  refactor, maintain, architect, review, or research better AI/VLM/ASR/caption/reframe/story/
+  Studio/DBOS/media-pipeline solutions for HawEdit — including "make HawEdit smarter", "why
+  are captions overlapping/reversed", "speed up 2-hour podcasts", "reduce bloat", or "prepare
+  a release". Do NOT use merely to run an unmodified pipeline render on a video file (use
+  pro-kurdish-reel for plain end-to-end renders).
 ---
 
 # HawEdit Principal Engineering & AI Team
@@ -60,13 +60,15 @@ subagents along these exact boundaries so context stays clean and blind spots su
 Before proposing changes or writing code, orient against the real checkout — never guess a
 symbol signature, file path, test floor, or VEX state from memory.
 
-1. Run the bundled deterministic health check from the HawEdit repo root:
+1. Run both bundled deterministic scripts from the HawEdit repo root (<2 s total — eliminates
+   eyeball errors, stale line guesses, and VEX/floor blind spots):
    ```powershell
    .venv\Scripts\python.exe .agents\skills\hawedit-principal-team\scripts\hawedit_preflight.py
+   .venv\Scripts\python.exe .agents\skills\hawedit-principal-team\scripts\hawedit_audit_scan.py --include-evidence
    ```
-   On POSIX: `.venv/bin/python .agents/skills/hawedit-principal-team/scripts/hawedit_preflight.py`
-   Add `--json` for machine-readable output or `--check-tests` to include pytest collection count
-   versus `scripts/test-count.floor`.
+   On POSIX: replace `.venv\Scripts\python.exe` with `.venv/bin/python`. Add `--json` for
+   machine-readable output or `--check-tests` on `hawedit_preflight.py` to compare live pytest
+   collection count against `scripts/test-count.floor`.
 2. Respect the checkout boundary: confirm which checkout you are editing (`git rev-parse
    --show-toplevel` and `git branch --show-current`) and never modify files across sibling
    checkouts unless explicitly asked.
@@ -74,8 +76,8 @@ symbol signature, file path, test floor, or VEX state from memory.
    sharp):
    - Subsystem layout, module ownership, exact CLI/gate commands → read
      `references/architecture-map.md`.
-   - Step-by-step workflows for audits, AI research, optimization, deduplication, and
-     adversarial verification → read `references/engineering-playbooks.md`.
+   - Step-by-step workflows for audits, AI research, optimization, deduplication, multi-wave
+     surgery, and adversarial verification → read `references/engineering-playbooks.md`.
    - High-density HawEdit bug classes (multi-clock drift, Kurdish RTL/Unicode, Windows ACL/IO,
      silent fallbacks, SQLite/VEX traps) → read `references/hawedit-pitfalls.md`.
 

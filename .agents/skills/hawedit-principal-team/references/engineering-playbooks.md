@@ -125,30 +125,30 @@ Use when speeding up ingest, ASR, captions, rendering, V8 compilation, or Studio
      `open_preview()`/`HEAD`, `font_bytes()`, `wsl_setup.package_digest()`, `studio_history.py`,
      or `studio_host.py:verify_checkpoint()` on `(dev, ino, size, mtime_ns, ctime_ns)`. On
      Windows NTFS, same-size in-place overwrites within one ~15.6 ms mtime tick leave the stat
-     tuple unchanged (`tests/test_studio_artifacts.py:307-352`, `test_studio_history.py:354-385`).
-     Safe alternative: verify bytes in a streaming pass without spooling a temp file
-     (`spool=False` on `HEAD`), hash-while-copying in one pass, or key parsed derivations by
-     freshly computed content SHA-256.
+     tuple unchanged (`tests/test_studio_artifacts.py::test_studio_preview_snapshot_survives_source_change`,
+     `tests/test_studio_history.py`). Safe alternative: verify bytes in a streaming pass without
+     spooling a temp file (`spool=False` on `HEAD`), hash-while-copying in one pass, or key
+     parsed derivations by freshly computed content SHA-256.
    - **RED-LINE 2 — No `PRAGMA data_version` on fresh connections & no long-lived Windows DB
      handles**: `AttemptStore._connection()` and `GuardedGeminiTransport` open fresh per-call
      connections where `PRAGMA data_version` resets to `1` (missing external DB tampering and
      cross-DB checks like `submissions.sqlite`). Holding a persistent open `sqlite3.Connection`
      across calls on Windows breaks `os.replace(clone, path)` and `path.parent.rename(retained)`
-     security tests (`tests/test_studio_billing.py:671,694`) with `PermissionError`.
+     security tests (`tests/test_studio_billing.py`) with `PermissionError`.
    - **RED-LINE 3 — Never skip `_OwnedEngine._inspect()` via `sqlite3.Connection.total_changes`**:
      `sqlite3_total_changes()` counts only DML (`INSERT`/`UPDATE`/`DELETE`), silently ignoring
      DDL (`CREATE`/`DROP`/`ALTER`) and `PRAGMA` mutations against `sqlite_schema`
-     (`studio_admission.py:223-229`) and missing external mutations to `outbox.sqlite`
-     (`studio_admission.py:287`).
+     (`studio_admission.py::_raw`) and missing external mutations to `outbox.sqlite`.
    - **RED-LINE 4 — Never weaken security-envelope invariants (`studio_*.py`, `path_a.py`)**:
      Read the matching `tests/test_studio_*.py` negative-security tests before proposing ANY
      change inside `studio_*.py` or `path_a.py`, and NEVER:
      - short-circuit deliberate empty/`WHERE 0` storage verification (`recovery_snapshot([])` ->
-       `tests/test_studio_intake.py:262-266`),
+       `tests/test_studio_intake.py::test_empty_recovery_snapshot_does_not_hide_lost_storage`),
      - replace canonical finite-number validation with `json.loads(..., parse_constant=...)`
        alone (float overflow `1e999 -> inf` bypasses `parse_constant`) or move a post-call
-       tamper verify across an exception-reclassification boundary (`studio_billing.py:688`
-       `StudioStorageError -> ExternalReconciliationError`, `tests/test_studio_billing.py:675,1052`),
+       tamper verify across an exception-reclassification boundary (`studio_billing.py`
+       `StudioStorageError -> ExternalReconciliationError`,
+       `tests/test_studio_billing.py::test_studio_billing_database_replacement_during_count_refuses_generation`),
      - hoist per-unlink/per-call ACL verification (`remove_owned`, `PrivateDirectory`) outside
        a loop or skip it on an LRU hit, or memoize OpenSSH `ssh-keygen -Y verify` when
        `allowed_signers` can carry time-dependent `valid-before`/`valid-after` options,
@@ -217,3 +217,28 @@ Run before declaring any multi-file, security, or core-pipeline task complete.
    If anything comes back `PARTIAL` or `NOT SOLVED`, fix it cleanly, add a regression test for
    the exact repro, re-pin VEX if `src/hawedit/**` changed, re-run static gates + `test_build.py`,
    and re-verify with the verifier until **100% SOLVED**.
+
+---
+
+## Playbook F — Multi-Wave Live Code Surgery & Coverage-Floor Discipline
+
+Use when executing multi-file or overnight engineering improvements directly against the repo.
+
+1. **Pre-Wave Scan & Wave Isolation**:
+   Run `hawedit_preflight.py` + `hawedit_audit_scan.py` first. Partition changes into cohesive
+   subsystem waves (e.g., Security/Governance -> Kurdish RTL & Clocks -> Content-Aware AI ->
+   Performance -> Lean Dedup). Keep edits to `TARGET_COVERAGE_MODULES` (`gate.py`) in an
+   explicit wave so statement coverage is measured cleanly.
+2. **Test-First Implementation & Coverage Check**:
+   Write failing real-behavior regression tests for every bug or feature in the wave, apply the
+   smallest complete fix, run `ruff format`, `ruff check`, `mypy --strict`, and all affected
+   pytest suites. Whenever `hawedit_preflight.py` reports `CovHit:` (a touched
+   `TARGET_COVERAGE_MODULES` file), run `pytest --cov=hawedit.<mod>` to confirm covered
+   statement count stayed >= baseline before committing.
+3. **Clean Per-Wave Commits + Final VEX / ADR / Build Closeout**:
+   Commit each green wave cleanly without `--no-verify`. After the final `src/hawedit/**` wave,
+   run `ruff format src tests scripts`, recompute `package_digest(Path("src/hawedit"))`, update
+   `security/wsl-asr-vex.json` + `tests/test_vex.py` (`REVIEWED_VEX_SOURCE`) + `DECISIONS.md`
+   (`D-NNN`), run `hawedit_audit_scan.py` (confirm targeted hazards dropped to 0), run
+   `pytest -q tests/test_vex.py tests/test_build.py` on the clean committed tree, and finish
+   with Playbook E Step 3 (independent read-only adversarial verifier across `base..HEAD`).

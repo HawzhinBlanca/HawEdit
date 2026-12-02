@@ -30,10 +30,10 @@ comes from real bugs caught and fixed across HawEdit's production history.
 - **Never use `\kf` or multi-word inline `{\c...}` overrides in `libass`**: `libass` issue #406
   renders inline override runs LTR, reversing Kurdish word order (`D-269`). Use single unbroken
   RTL popup strings (`VIRAL_POPUP`) or HarfBuzz-measured `\pos(x,y)` (`RTL_WORD_HIGHLIGHT`).
-  Note: `DEFAULT_CONTENT_TYPE` is `ContentType.PODCAST` (`CaptionStyle.WORD_HIGHLIGHT`,
-  `content_type.py:61,96`); `RTL_WORD_HIGHLIGHT` at `content_type.py:351` applies to
-  `preset="viral"`. Also watch `_esc_ass` in `v8/tiktok_subs.py` for unescaped backslashes
-  (`\N`/`\n`/`\h`).
+  Note: `DEFAULT_CONTENT_TYPE` is `ContentType.PODCAST` (`CaptionStyle.WORD_HIGHLIGHT` in
+  `content_type.py`); `RTL_WORD_HIGHLIGHT` applies to `preset="viral"`. Also watch `_esc_ass`
+  in `v8/tiktok_subs.py` for unescaped backslashes (`\N`/`\n`/`\h`) and `BROADCAST_STUDIO`
+  in `captions.py` for inline `{\c...}{\r}`. Run `hawedit_audit_scan.py` to detect them live.
 - **Always thread `ffmpeg` through caption measurement**: `mobile_caption_layout` →
   `build_ass` → `wrap_caption_lines` / `chunk_caption_events` / `plan_caption_layout` /
   `compute_rtl_word_positions` → `measure_rendered_caption_width` / `prewarm_caption_widths`
@@ -92,22 +92,24 @@ comes from real bugs caught and fixed across HawEdit's production history.
   - **No stat-tuple-only caching `(dev, ino, size, mtime_ns, ctime_ns)` on tamper boundaries**:
     NEVER on `open_preview`/`HEAD`, `font_bytes`, `wsl_setup.package_digest`,
     `studio_history`, or `studio_host.verify_checkpoint` — Windows NTFS same-size in-place
-    overwrites within one ~15.6 ms tick defeat it (`tests/test_studio_artifacts.py:307-352`,
-    `tests/test_studio_history.py:354-385`).
+    overwrites within one ~15.6 ms tick defeat it
+    (`tests/test_studio_artifacts.py::test_studio_preview_snapshot_survives_source_change`,
+    `tests/test_studio_history.py`).
   - **No `PRAGMA data_version` on fresh connections & no held Windows SQLite handles**: fresh
     `sqlite3.connect()` calls reset `data_version` to `1`, and persistent open SQLite handles
     across calls break Windows `os.replace()`/`rename()` security tests
-    (`tests/test_studio_billing.py:671,694`) with `PermissionError`.
+    (`tests/test_studio_billing.py`) with `PermissionError`.
   - **No `sqlite3.Connection.total_changes` to skip `_OwnedEngine._inspect()`**: `total_changes`
     counts only DML (`INSERT`/`UPDATE`/`DELETE`), silently missing DDL/`PRAGMA` mutations to
-    `sqlite_schema` (`studio_admission.py:223-229`) and external mutations to `outbox.sqlite`.
+    `sqlite_schema` (`studio_admission.py::_raw`) and external mutations to `outbox.sqlite`.
   - **No security-envelope shortcuts**: never short-circuit `recovery_snapshot([])`'s `"WHERE 0"`
-    storage check (`tests/test_studio_intake.py:262-266`); never rely on `parse_constant=` alone
-    to reject `1e999 -> float('inf')` or move `studio_billing.py:688` across its
-    `ExternalReconciliationError` fence (`tests/test_studio_billing.py:675,1052`); never hoist
-    per-unlink `remove_owned()` / `PrivateDirectory` ACL checks outside loops or memoize
-    OpenSSH `allowed_signers` checks that may carry `valid-before`/`valid-after`; never wire an
-    unverified `path_a` `cache_dir` ahead of `self._judge` governance/billing gates.
+    storage check (`tests/test_studio_intake.py::test_empty_recovery_snapshot_does_not_hide_lost_storage`);
+    never rely on `parse_constant=` alone to reject `1e999 -> float('inf')` or move
+    `studio_billing.py`'s post-count check across its `ExternalReconciliationError` fence
+    (`tests/test_studio_billing.py`); never hoist per-unlink `remove_owned()` /
+    `PrivateDirectory` ACL checks outside loops or memoize OpenSSH `allowed_signers` checks
+    that may carry `valid-before`/`valid-after`; never wire an unverified `path_a` `cache_dir`
+    ahead of `self._judge` governance/billing gates.
 - **Studio DBOS & Web lifecycle**: on startup rollback (`_state == "starting"`), skip active-only
   owner assertions while keeping foreign-instance checks, and always clear owned queues even
   when `self._instance is None`. In Studio HTTP endpoints, re-check `get_live_jobs()` and
@@ -125,10 +127,10 @@ comes from real bugs caught and fixed across HawEdit's production history.
   `TARGET_COVERAGE_MODULES` in `gate.py`). Always `unset HAWEDIT_MEDIA_ROOT` before running
   `verify.sh` so real-media tests do not inflate `test-count.floor` and break CI; isolate edits
   to `TARGET_COVERAGE_MODULES` so coverage never regresses.
-- **Media provenance vs §7 model integrity**: `render.assert_asset_provenance()`
-  (`render.py:1677`) validates `.provenance.json` media sidecars, whereas `models/integrity.json`
-  is auto-managed by `models.py` for HF Hub §7 checkpoints (`AGENTS.md` forbids hand-editing
-  `models/**` except `sources.json` and `revisions.json`). Do not conflate them.
+- **Media provenance vs §7 model integrity**: `render.assert_asset_provenance()` validates
+  `.provenance.json` media sidecars, whereas `models/integrity.json` is auto-managed by
+  `models.py` for HF Hub §7 checkpoints (`AGENTS.md` forbids hand-editing `models/**` except
+  `sources.json` and `revisions.json`). Do not conflate them.
 - **Local VLM VRAM floor**: `compile_v8_clip()` defaults to local VLM preflight requiring
   `>= 9000 MiB` free CUDA VRAM (`visual_aware.py`). On hosts with busy GPUs, `test_v8_schema_compiler.py`'s
   corrupt-media test can hit `VisualAwareError` before media probe; check `hawedit_preflight.py`
