@@ -3718,6 +3718,8 @@ def verify_caption_glyphs(
         if (
             0x0600 <= cp <= 0x06FF
             or 0x0750 <= cp <= 0x077F
+            or 0x08A0 <= cp <= 0x08FF
+            or cp in (0x200C, 0x200D, 0x200E, 0x200F)
             or cp < 128
             or unicodedata.category(ch).startswith("P")
         ):

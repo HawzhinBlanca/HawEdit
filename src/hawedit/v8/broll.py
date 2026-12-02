@@ -848,14 +848,21 @@ def search_local_broll(
         staged = target_cache / f"{best_path.stem}_{digest}{best_path.suffix.lower()}"
         staged_prov = staged.with_name(f"{staged.name}.provenance.json")
         if not staged.is_file() or not staged_prov.is_file():
-            _stage_file_atomic(best_path, staged)
-            write_asset_provenance(
-                staged,
-                provider="local_broll_dir",
-                license_name="local_studio_commercial",
-                query_en=query_en,
-                similarity=best_score,
-            )
+            with exclusive_file_lock(
+                target_cache / f".{staged.name}.lock",
+                label="local broll cache lock",
+                create_parent=True,
+                timeout_s=30.0,
+            ):
+                if not staged.is_file() or not staged_prov.is_file():
+                    _stage_file_atomic(best_path, staged)
+                    write_asset_provenance(
+                        staged,
+                        provider="local_broll_dir",
+                        license_name="local_studio_commercial",
+                        query_en=query_en,
+                        similarity=best_score,
+                    )
         asset_path = staged
     return BRollAsset(
         path=asset_path,
@@ -1028,8 +1035,8 @@ def _search_wikimedia_candidates(
         mime = str(info.get("mime", "")).lower()
         if mime not in ("image/jpeg", "image/png"):
             continue
-        width = int(info.get("width", 0) or 0)
-        height = int(info.get("height", 0) or 0)
+        width = _safe_nonneg_int(info.get("width"))
+        height = _safe_nonneg_int(info.get("height"))
         if width < 800 or height < 540:
             continue
         aspect = width / float(height)
@@ -1056,20 +1063,39 @@ def _search_wikimedia_candidates(
             continue
         ext = _sniff_image_ext(img_bytes, mime)
         cand_root = staging_dir if staging_dir is not None else cache_dir
-        slot_path = (
-            cache_dir / f"wm_{key}{ext}"
-            if (promote_first and not found)
-            else cand_root / f"wm_{key}_cand_{len(found)}{ext}"
-        )
-        _write_bytes_atomic(slot_path, img_bytes)
-        write_asset_provenance(
-            slot_path,
-            provider="wikimedia_commons",
-            license_name=lic_short or "CC-BY",
-            query_en=query_en,
-            source_url=img_url,
-            similarity=0.5,
-        )
+        is_direct_promote = promote_first and not found
+        if is_direct_promote:
+            with exclusive_file_lock(
+                cache_dir / f".wm_{key}.lock",
+                label="wikimedia broll cache lock",
+                create_parent=True,
+                timeout_s=30.0,
+            ):
+                existing_wm = _find_cached_wikimedia(cache_dir, key)
+                if existing_wm is not None:
+                    slot_path = existing_wm
+                else:
+                    slot_path = cache_dir / f"wm_{key}{ext}"
+                    _write_bytes_atomic(slot_path, img_bytes)
+                    write_asset_provenance(
+                        slot_path,
+                        provider="wikimedia_commons",
+                        license_name=lic_short or "CC-BY",
+                        query_en=query_en,
+                        source_url=img_url,
+                        similarity=0.5,
+                    )
+        else:
+            slot_path = cand_root / f"wm_{key}_cand_{len(found)}{ext}"
+            _write_bytes_atomic(slot_path, img_bytes)
+            write_asset_provenance(
+                slot_path,
+                provider="wikimedia_commons",
+                license_name=lic_short or "CC-BY",
+                query_en=query_en,
+                source_url=img_url,
+                similarity=0.5,
+            )
         found.append(
             BRollAsset(
                 path=slot_path,
@@ -1102,12 +1128,78 @@ def search_wikimedia_broll(
     return cands[0] if cands else None
 
 
+def _safe_nonneg_int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            parsed = int(value)
+        except ValueError:
+            return 0
+        return max(0, parsed)
+    return 0
+
+
+def _promote_verified_pexels_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    """Atomically promote a verified Pexels MP4 into permanent ``cache_dir`` under a lock."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                source_url = str(doc.get("source_url") or "")
+        except (OSError, ValueError):
+            pass
+    promoted = cache_dir / f"px_{key}.mp4"
+    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
+    if asset.path == promoted and promoted_prov.is_file():
+        return asset
+    with exclusive_file_lock(
+        cache_dir / f".px_{key}.lock",
+        label="pexels broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        if not (promoted.is_file() and promoted_prov.is_file()):
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                source_url=source_url,
+                similarity=asset.similarity,
+            )
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=True,
+    )
+
+
 def search_pexels_broll(
     query_en: str,
     cache_dir: Path,
     *,
     layout: str = "broll_fullscreen",
     api_key: str | None = None,
+    staging_dir: Path | None = None,
     transport: Transport | None = None,
 ) -> BRollAsset | None:
     """Fetch a commercial-safe HD vertical MP4 clip from Pexels when ``PEXELS_API_KEY`` is set."""
@@ -1151,9 +1243,9 @@ def search_pexels_broll(
                 for f in files
                 if isinstance(f, Mapping)
                 and str(f.get("file_type", "")).lower() == "video/mp4"
-                and 720 <= int(f.get("width", 0) or 0) <= 1920
+                and 720 <= _safe_nonneg_int(f.get("width")) <= 1920
             ),
-            key=lambda f: (int(f.get("width", 0) or 0), int(f.get("size", 0) or 0)),
+            key=lambda f: (_safe_nonneg_int(f.get("width")), _safe_nonneg_int(f.get("size"))),
         )
         if not hd:
             continue
@@ -1167,17 +1259,41 @@ def search_pexels_broll(
                 continue
             if v_status != 200 or len(v_bytes) < 16_384:
                 continue
-            _write_bytes_atomic(cached_mp4, v_bytes)
-            write_asset_provenance(
-                cached_mp4,
-                provider="pexels",
-                license_name="Pexels Commercial License",
-                query_en=query_en,
-                source_url=link,
-                similarity=0.6,
-            )
+            if staging_dir is not None:
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                target_mp4 = staging_dir / f"px_{ck}.mp4"
+                _write_bytes_atomic(target_mp4, v_bytes)
+                write_asset_provenance(
+                    target_mp4,
+                    provider="pexels",
+                    license_name="Pexels Commercial License",
+                    query_en=query_en,
+                    source_url=link,
+                    similarity=0.6,
+                )
+            else:
+                target_mp4 = cached_mp4
+                with exclusive_file_lock(
+                    cache_dir / f".px_{ck}.lock",
+                    label="pexels broll cache lock",
+                    create_parent=True,
+                    timeout_s=30.0,
+                ):
+                    if not (
+                        target_mp4.is_file()
+                        and target_mp4.with_name(f"{target_mp4.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(target_mp4, v_bytes)
+                        write_asset_provenance(
+                            target_mp4,
+                            provider="pexels",
+                            license_name="Pexels Commercial License",
+                            query_en=query_en,
+                            source_url=link,
+                            similarity=0.6,
+                        )
             return BRollAsset(
-                path=cached_mp4,
+                path=target_mp4,
                 provider="pexels",
                 license_name="Pexels Commercial License",
                 query_en=query_en,
@@ -1240,14 +1356,24 @@ def generate_bespoke_broll_image(
             inline = part.get("inlineData") if isinstance(part, Mapping) else None
             if isinstance(inline, Mapping) and inline.get("data"):
                 img_bytes = base64.b64decode(str(inline["data"]))
-                _write_bytes_atomic(cached_png, img_bytes)
-                write_asset_provenance(
-                    cached_png,
-                    provider=model_id,
-                    license_name="Google Gemini Generated Commercial",
-                    query_en=query_en,
-                    similarity=0.95,
-                )
+                with exclusive_file_lock(
+                    cache_dir / f".nb_{ck}.lock",
+                    label="gemini broll cache lock",
+                    create_parent=True,
+                    timeout_s=60.0,
+                ):
+                    if not (
+                        cached_png.is_file()
+                        and cached_png.with_name(f"{cached_png.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(cached_png, img_bytes)
+                        write_asset_provenance(
+                            cached_png,
+                            provider=model_id,
+                            license_name="Google Gemini Generated Commercial",
+                            query_en=query_en,
+                            similarity=0.95,
+                        )
                 return BRollAsset(
                     path=cached_png,
                     provider=model_id,
@@ -1375,11 +1501,23 @@ def resolve_visual_cues_to_broll(
             if local_cand is not None:
                 asset = _verify_candidate(local_cand, cue.query_en)
         if asset is None and enable_web_stock:
-            px = search_pexels_broll(
-                cue.query_en, cache_dir, layout=cue.layout, transport=transport
-            )
-            if px is not None:
-                asset = _verify_candidate(px, cue.query_en)
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            px_key = _cache_key("pexels", cue.query_en, cue.layout)
+            # Stage unverified Pexels downloads in a temp dir so rejected clips never poison cache.
+            with tempfile.TemporaryDirectory(dir=cache_dir, prefix=f".px-{px_key}-") as px_tmp_str:
+                px = search_pexels_broll(
+                    cue.query_en,
+                    cache_dir,
+                    layout=cue.layout,
+                    staging_dir=Path(px_tmp_str),
+                    transport=transport,
+                )
+                if px is not None:
+                    verified_px = _verify_candidate(px, cue.query_en)
+                    if verified_px is not None:
+                        asset = _promote_verified_pexels_candidate(
+                            verified_px, cache_dir=cache_dir, key=px_key
+                        )
             if asset is None and (verify_with_gemini or verify_with_local_vision):
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)

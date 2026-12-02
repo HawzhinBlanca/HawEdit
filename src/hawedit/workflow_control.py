@@ -369,6 +369,18 @@ def _resolve_system_db_path() -> tuple[Path | None, Any]:
     return db_path, instance
 
 
+def _resolve_system_db_url(db_path: Path | None, instance: Any) -> str | None:
+    if instance is not None:
+        sys_db = getattr(instance, "_sys_db", None)
+        engine_url = getattr(getattr(sys_db, "engine", None), "url", None)
+        render_as_string = getattr(engine_url, "render_as_string", None)
+        if callable(render_as_string):
+            rendered = str(render_as_string(hide_password=False))
+            if rendered:
+                return rendered
+    return f"sqlite:///{db_path}" if db_path is not None else None
+
+
 def _read_workflow_status(run_id: str) -> str | None:
     """Read DBOS workflow status strictly read-only without launching DBOS or recovery threads."""
     db_path, instance = _resolve_system_db_path()
@@ -528,12 +540,13 @@ def commit_cancel_run(
     else:
         # Cancel via DBOSClient rather than DBOS.launch(), so a second process never triggers
         # crash recovery and double-executes another terminal's live PENDING workflow.
-        if db_path is None or not db_path.is_file():
+        sys_url = _resolve_system_db_url(db_path, instance)
+        if sys_url is None or (db_path is not None and not db_path.is_file()):
             raise WorkflowRejected(f"no DBOS system database found for {proposal.run_id}")
         from dbos import DBOSClient, DBOSPortableJSONSerializer
 
         client = DBOSClient(
-            system_database_url=f"sqlite:///{db_path}",
+            system_database_url=sys_url,
             serializer=DBOSPortableJSONSerializer(),
         )
         try:
@@ -684,13 +697,43 @@ def commit_resume_run(
         approved_by=approved_by,
     )
 
-    from dbos import DBOS
+    db_path, instance = _resolve_system_db_path()
+    if instance is not None and getattr(instance, "_launched", False):
+        from dbos import DBOS
 
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
+        handle = DBOS.resume_workflow(proposal.run_id)
+        result: dict[str, Any] = handle.get_result()
+        return result
+
+    from hawedit.durable_workflow import (  # deferred: needs dbos (D-A2/D-A3)
+        configure_dbos,
+        is_dbos_locked_by_other_process,
+    )
+
+    if db_path is not None and is_dbos_locked_by_other_process(db_path):
+        # Another live worker owns the DBOS system DB; delegate resume via DBOSClient so we
+        # never launch a competing recovery pass over its live PENDING workflows.
+        sys_url = _resolve_system_db_url(db_path, instance)
+        if sys_url is None:
+            raise WorkflowRejected(f"no DBOS system database found for {proposal.run_id}")
+        from dbos import DBOSClient, DBOSPortableJSONSerializer
+
+        client = DBOSClient(
+            system_database_url=sys_url,
+            serializer=DBOSPortableJSONSerializer(),
+        )
+        try:
+            resumed = client.resume_workflow(proposal.run_id)
+            client_result: dict[str, Any] = resumed.get_result()
+            return client_result
+        finally:
+            client.destroy()
+
+    from dbos import DBOS
 
     configure_dbos()
     handle = DBOS.resume_workflow(proposal.run_id)
-    result: dict[str, Any] = handle.get_result()
+    result = handle.get_result()
     return result
 
 

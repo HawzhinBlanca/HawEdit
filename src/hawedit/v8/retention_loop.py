@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.atomic_fs import exclusive_file_lock, write_text_atomic
+from hawedit.events import _heal_incomplete_jsonl_tail
 
 __all__ = [
     "CALIBRATION_MAX_MULT",
@@ -282,18 +283,17 @@ def append_outcome_records(ledger_path: Path, records: Sequence[RetentionOutcome
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
     payload = "".join(json.dumps(rec.to_dict(), ensure_ascii=False) + "\n" for rec in records)
-    with (
-        exclusive_file_lock(
-            lock_path,
-            label="retention outcome ledger lock",
-            error_cls=RetentionLoopError,
-            create_parent=True,
-        ),
-        ledger_path.open("a", encoding="utf-8") as fh,
+    with exclusive_file_lock(
+        lock_path,
+        label="retention outcome ledger lock",
+        error_cls=RetentionLoopError,
+        create_parent=True,
     ):
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
+        _heal_incomplete_jsonl_tail(ledger_path)
+        with ledger_path.open("a", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
     return len(records)
 
 
@@ -301,10 +301,17 @@ def load_outcome_ledger(ledger_path: Path) -> tuple[RetentionOutcomeRecord, ...]
     """Load and validate all rows from an outcome JSONL ledger."""
     if not ledger_path.is_file():
         raise RetentionLoopError(f"Outcome ledger not found: {ledger_path}")
-    records: list[RetentionOutcomeRecord] = []
-    for line_no, raw_line in enumerate(
-        ledger_path.read_text(encoding="utf-8").splitlines(), start=1
+    lock_path = ledger_path.with_name(f"{ledger_path.name}.lock")
+    with exclusive_file_lock(
+        lock_path,
+        label="retention outcome ledger lock",
+        error_cls=RetentionLoopError,
+        create_parent=True,
+        exclusive=False,
     ):
+        raw_text = ledger_path.read_text(encoding="utf-8")
+    records: list[RetentionOutcomeRecord] = []
+    for line_no, raw_line in enumerate(raw_text.splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             continue
@@ -344,9 +351,10 @@ def extract_manifest_features(manifest_paths: Sequence[Path]) -> dict[str, dict[
                 or (pack.get("mp4_path") if isinstance(pack, Mapping) else None)
             )
             if not sha and isinstance(mp4_raw, str) and mp4_raw.strip():
-                cand = Path(mp4_raw)
-                if not cand.is_file() and not cand.is_absolute():
-                    cand = mp.parent / cand
+                raw_path = Path(mp4_raw)
+                cand = raw_path if raw_path.is_absolute() else (mp.parent / raw_path)
+                if not cand.is_file() and not raw_path.is_absolute():
+                    cand = raw_path
                 if cand.is_file():
                     with cand.open("rb") as fh:
                         sha = hashlib.file_digest(fh, "sha256").hexdigest()

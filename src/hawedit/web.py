@@ -84,6 +84,7 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "end_card_handle",
         "use_omni_asr",
         "music_mood",
+        "enable_local_vlm",
     }
 )
 _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
@@ -325,6 +326,13 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
     if type(allow_web_stock) is not bool:
         raise ValueError("allow_web_stock must be a boolean")
 
+    enable_local_vlm_opt: bool | None = None
+    if "enable_local_vlm" in merged:
+        raw_vlm = merged["enable_local_vlm"]
+        if type(raw_vlm) is not bool:
+            raise ValueError("enable_local_vlm must be a boolean")
+        enable_local_vlm_opt = raw_vlm
+
     normalized: dict[str, Any] = {
         "engine": "v8",
         "style_preset": style_preset,
@@ -349,6 +357,8 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         normalized["story_mode"] = story_mode
     if allow_web_stock:
         normalized["allow_web_stock"] = True
+    if enable_local_vlm_opt is not None:
+        normalized["enable_local_vlm"] = enable_local_vlm_opt
     corrections = merged.get("transcript_corrections", [])
     if not isinstance(corrections, list) or len(corrections) > 32:
         raise ValueError("Expected at most 32 transcript corrections")
@@ -523,6 +533,8 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "progress_bar": bool(opts.get("progress_bar", False)),
         "show_hook_banner": bool(opts.get("show_hook_banner", False)),
         "show_cards": bool(opts.get("show_cards", False)),
+        # Studio Web defaults local 4B CUDA VLMs off so CPU/Gemini hosts do not fail preflight.
+        "enable_local_vlm": bool(opts.get("enable_local_vlm", False)),
     }
     if opts.get("director") == "local-omni":
         from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
@@ -634,6 +646,7 @@ class JobManager:
         self._exec_lock = threading.Lock()
         self._save_locks_guard = threading.Lock()
         self._save_locks: dict[str, threading.Lock] = {}
+        self._persisting_counts: dict[str, int] = {}
         self._persist_seq: dict[str, int] = {}
         self._persisted_seq: dict[str, int] = {}
         self._jobs: dict[str, JobInfo] = {}
@@ -693,19 +706,33 @@ class JobManager:
         self._persist_seq[job.job_id] = seq
         return job.job_id, json.dumps(job.to_dict(), indent=2, allow_nan=False), seq
 
+    def persisting_job_ids(self) -> set[str]:
+        with self._save_locks_guard:
+            return {jid for jid, count in self._persisting_counts.items() if count > 0}
+
     def _persist_job_snapshot(self, job_id: str, payload: str, seq: int | None = None) -> None:
-        with self._job_save_lock(job_id):
-            if seq is not None:
-                with self._save_locks_guard:
-                    if seq <= self._persisted_seq.get(job_id, 0):
-                        return
-            job_folder = self._jobs_dir / job_id
-            job_folder.mkdir(parents=True, exist_ok=True)
-            target_file = job_folder / "job.json"
-            write_text_atomic(target_file, payload)
-            if seq is not None:
-                with self._save_locks_guard:
-                    self._persisted_seq[job_id] = seq
+        with self._save_locks_guard:
+            self._persisting_counts[job_id] = self._persisting_counts.get(job_id, 0) + 1
+        try:
+            with self._job_save_lock(job_id):
+                if seq is not None:
+                    with self._save_locks_guard:
+                        if seq <= self._persisted_seq.get(job_id, 0):
+                            return
+                job_folder = self._jobs_dir / job_id
+                job_folder.mkdir(parents=True, exist_ok=True)
+                target_file = job_folder / "job.json"
+                write_text_atomic(target_file, payload)
+                if seq is not None:
+                    with self._save_locks_guard:
+                        self._persisted_seq[job_id] = seq
+        finally:
+            with self._save_locks_guard:
+                remaining = self._persisting_counts.get(job_id, 1) - 1
+                if remaining <= 0:
+                    self._persisting_counts.pop(job_id, None)
+                else:
+                    self._persisting_counts[job_id] = remaining
 
     def _save_job(self, job: JobInfo) -> None:
         job_id, payload, seq = self._snapshot_job_locked(job)
@@ -1015,6 +1042,10 @@ class JobManager:
         try:
             self._persist_job_snapshot(*snap)
         except BaseException:
+            # Clean up an empty job directory BEFORE leaving live_ids so concurrent GET /api/jobs
+            # never observes a half-created empty directory (409).
+            with suppress(OSError):
+                (self._jobs_dir / job_id).rmdir()
             with self._lock:
                 self._remove_job_locked(job_id)
             raise
@@ -2714,12 +2745,8 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
         if path in {"/api/jobs", "/api/history"}:
             live_rows = JOB_MANAGER.get_live_jobs()
-            in_flight_ids = {
-                str(row["job_id"])
-                for row in live_rows
-                if row.get("status") in {"queued", "running"}
-            }
-            history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=in_flight_ids)
+            skip_ids = {str(row["job_id"]) for row in live_rows} | JOB_MANAGER.persisting_job_ids()
+            history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=skip_ids)
             if history["available"] and isinstance(history.get("jobs"), list):
                 merged: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -2786,7 +2813,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 str(row["job_id"])
                 for row in JOB_MANAGER.get_live_jobs()
                 if row.get("status") in {"queued", "running"}
-            }
+            } | JOB_MANAGER.persisting_job_ids()
             history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=in_flight_ids)
             if protected_studio_enabled():
                 payload: dict[str, Any] = {

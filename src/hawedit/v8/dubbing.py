@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
-from hawedit.atomic_fs import sha256_file
+from hawedit.atomic_fs import exclusive_file_lock, sha256_file
 from hawedit.captions import find_ffmpeg
 from hawedit.delivery import parse_srt_times
 from hawedit.ingest import probe_duration_ms
@@ -118,11 +118,20 @@ def dub_reel(
             ),
             encoding="utf-8",
         )
-        subprocess.run(
-            [str(worker), "-I", str(Path(__file__).with_name("voice_worker.py")), str(request)],
-            check=True,
-            timeout=300 + 180 * len(phrases),
-        )
+        dub_timeout = 300 + 180 * len(phrases)
+        gpu_lock = Path(tempfile.gettempdir()) / "hawedit-gpu-locks" / "gpu-worker.lock"
+        with exclusive_file_lock(
+            gpu_lock,
+            label="local GPU worker lock (worker)",
+            error_cls=ValueError,
+            timeout_s=float(dub_timeout),
+            create_parent=True,
+        ):
+            subprocess.run(
+                [str(worker), "-I", str(Path(__file__).with_name("voice_worker.py")), str(request)],
+                check=True,
+                timeout=dub_timeout,
+            )
         cmd = [str(binary), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(movie)]
         filters = []
         labels = []

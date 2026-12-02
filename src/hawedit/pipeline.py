@@ -40,7 +40,6 @@ adds none of its own and weakens none.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -65,7 +64,7 @@ from hawedit.asr import (
     select_contextual_regions_for_spans,
 )
 from hawedit.assembly import AssemblySpan, assemble_spans, plan_viral_story_cut
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import cached_file_sha256, write_text_atomic
 from hawedit.audio_signals import (
     SentenceAudioMetrics,
     analyze_sentence_audio,
@@ -964,22 +963,16 @@ def _nothing_fits_a_candidate(
 
 
 def _file_digest(path: Path) -> str:
-    """SHA-256 of a file, streamed. Measured in D-132: 0.1 s for the real 82 MB source.
-
-    Restored across the readiness merge: it was deleted there with the flat delivery
-    writer, but Stage 1's reuse key is a second, unrelated caller and it survived.
-    """
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    """SHA-256 of a file, reusing cached multi-MB digests when stat + sampled edges match."""
+    return cached_file_sha256(path)
 
 
-def _assert_source_unchanged(source: Path, expected_sha256: str, boundary: str) -> None:
+def _assert_source_unchanged(
+    source: Path, expected_sha256: str, boundary: str, *, force_full: bool = False
+) -> None:
     """Refuse when a later pixel consumer would reopen different source bytes."""
     try:
-        actual = _file_digest(source)
+        actual = cached_file_sha256(source, force_full=force_full)
     except OSError as exc:
         raise ValueError(f"cannot verify source media before {boundary}: {exc}") from exc
     if actual != expected_sha256:
@@ -1841,6 +1834,17 @@ def _accepts_shot_cuts(method: Callable[..., object]) -> bool:
     )
 
 
+def _merged_source_intervals(spans: Sequence[AssemblySpan]) -> tuple[tuple[int, int], ...]:
+    ordered = sorted((sp.source_in_ms, sp.source_out_ms) for sp in spans)
+    merged: list[tuple[int, int]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
 def _resolve_camera(
     source: Path,
     ingested: IngestResult,
@@ -1852,10 +1856,109 @@ def _resolve_camera(
     profile: str,
     ffmpeg: Path | None,
     non_face_layout: str = "fail",
+    assembly_spans: Sequence[AssemblySpan] | None = None,
 ) -> _CameraResolution | StageSkipped:
     if non_face_layout not in ("fail", "blurred_fill"):
         raise ValueError(
             f"invalid non_face_layout {non_face_layout!r}; expected 'fail' or 'blurred_fill'"
+        )
+    if assembly_spans:
+        # Track each source span on its real source clock, then project onto assembled 0..total ms.
+        remapped_focus: list[FocusPoint] = []
+        remapped_boxes: list[tuple[int, int, int | None, int | None]] = []
+        remapped_turns: list[Segment] = []
+        remapped_switches: list[int] = []
+        span_modes: list[Reframe] = []
+        chosen_dims: tuple[int, int] | None = None
+        chosen_split: tuple[tuple[int, int, int, int], tuple[int, int, int, int]] | None = None
+        face_ys: list[int] = []
+        face_hs: list[int] = []
+        offset_ms = 0
+        for span in assembly_spans:
+            span_boundary = Boundary(
+                anchor_in_ms=span.source_in_ms,
+                anchor_out_ms=span.source_out_ms,
+                final_in_ms=span.source_in_ms,
+                final_out_ms=span.source_out_ms,
+                in_extended_by=None,
+                out_extended_by=None,
+                sentence_complete=True,
+            )
+            span_cam = _resolve_camera(
+                source,
+                ingested,
+                span_boundary,
+                speaker_tracker=speaker_tracker,
+                subject_tracker=subject_tracker,
+                two_person_split=two_person_split,
+                profile=profile,
+                ffmpeg=ffmpeg,
+                non_face_layout=non_face_layout,
+                assembly_spans=None,
+            )
+            if isinstance(span_cam, StageSkipped):
+                return span_cam
+            span_modes.append(span_cam.mode)
+            if chosen_dims is None and span_cam.source_dimensions is not None:
+                chosen_dims = span_cam.source_dimensions
+            if chosen_split is None and span_cam.split_crops is not None:
+                chosen_split = span_cam.split_crops
+            if span_cam.face_center_y is not None:
+                face_ys.append(span_cam.face_center_y)
+            if span_cam.face_height is not None:
+                face_hs.append(span_cam.face_height)
+            for pt in span_cam.focus_points:
+                remapped_focus.append(
+                    replace(pt, at_ms=offset_ms + max(0, pt.at_ms - span.source_in_ms))
+                )
+            for b_start, b_end, fy, fh in span_cam.per_shot_boxes:
+                rs = offset_ms + max(0, b_start - span.source_in_ms)
+                re_ms = offset_ms + min(span.duration_ms, max(0, b_end - span.source_in_ms))
+                if re_ms > rs:
+                    remapped_boxes.append((rs, re_ms, fy, fh))
+            for turn in span_cam.speaker_turns:
+                ts = offset_ms + max(0, turn.start_ms - span.source_in_ms)
+                te = offset_ms + min(span.duration_ms, max(0, turn.end_ms - span.source_in_ms))
+                if te > ts:
+                    remapped_turns.append(replace(turn, start_ms=ts, end_ms=te))
+            for sw in span_cam.intra_shot_switches_ms:
+                remapped_switches.append(offset_ms + max(0, sw - span.source_in_ms))
+            offset_ms += span.duration_ms
+        # Reconcile mixed per-span camera modes so render_clip invariants always hold.
+        dynamic_modes = [
+            mode
+            for mode in span_modes
+            if mode not in (Reframe.STATIC_CENTRE, Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT)
+        ]
+        if dynamic_modes and remapped_focus:
+            chosen_mode = (
+                Reframe.SPEAKER_TRACKED
+                if Reframe.SPEAKER_TRACKED in dynamic_modes
+                else dynamic_modes[0]
+            )
+            chosen_split = None
+        elif Reframe.TWO_PERSON_SPLIT in span_modes and chosen_split is not None:
+            chosen_mode = Reframe.TWO_PERSON_SPLIT
+            remapped_focus = []
+            remapped_boxes = []
+        elif Reframe.BLURRED_FILL in span_modes:
+            chosen_mode = Reframe.BLURRED_FILL
+            remapped_focus = []
+            chosen_split = None
+        else:
+            chosen_mode = Reframe.STATIC_CENTRE
+            remapped_focus = []
+            chosen_split = None
+        return _CameraResolution(
+            mode=chosen_mode,
+            focus_points=tuple(remapped_focus),
+            source_dimensions=chosen_dims,
+            face_center_y=face_ys[len(face_ys) // 2] if face_ys else None,
+            face_height=face_hs[len(face_hs) // 2] if face_hs else None,
+            per_shot_boxes=tuple(remapped_boxes),
+            speaker_turns=tuple(remapped_turns),
+            split_crops=chosen_split,
+            intra_shot_switches_ms=tuple(sorted(set(remapped_switches))),
         )
     turns = tuple(
         turn
@@ -3133,7 +3236,7 @@ def _render_selected_clip(
                 else None
             ),
         )
-    elif use_silence_trim:
+    elif use_silence_trim and assembly_spans is None:
         effective_threshold = (
             silence_threshold_ms if silence_threshold_ms > 0 else DEFAULT_SILENCE_THRESHOLD_MS
         )
@@ -3400,6 +3503,13 @@ def _render_selected_clip(
             clip_out_ms=clip.out_ms,
             retained_intervals_ms=retained_intervals,
         )
+    elif effective_assembly_spans:
+        merged_spans = _merged_source_intervals(effective_assembly_spans)
+        time_mapping = SourceTimeMapping(
+            clip_in_ms=merged_spans[0][0],
+            clip_out_ms=merged_spans[-1][1],
+            retained_intervals_ms=merged_spans,
+        )
     else:
         time_mapping = SourceTimeMapping.continuous(clip.in_ms, clip.out_ms)
 
@@ -3430,6 +3540,14 @@ def _render_selected_clip(
         edl_check_outside = edl_outside_words + story_assembly.dropped_words
         if render_duration_ms >= edl_min_dur:
             edl_min_dur = min(edl_min_dur, time_mapping.output_duration_ms)
+    elif effective_assembly_spans:
+        edl_check_words = tuple(
+            w for sp in effective_assembly_spans for s in sp.sentences for w in s.words
+        )
+        edl_in_set = set(edl_check_words)
+        edl_check_outside = tuple(w for w in transcript.words if w not in edl_in_set)
+        # Word-anchored AssemblySpans cut directly on sentence word edges.
+        edl_min_pad = 0
     else:
         edl_check_words = edl_clip_words
         edl_check_outside = edl_outside_words
@@ -3705,27 +3823,44 @@ def _render_episode_single_clip(
 
         first_frame_validator = _validate_first_frame
 
-    boundary = fuse_boundary(
-        BoundaryInputs(
-            anchor_in_ms=anchor_in,
+    if assembly_spans is not None:
+        if first_frame_validator is not None and not first_frame_validator(
+            assembly_spans[0].source_in_ms, None
+        ):
+            raise FirstFrameLacksSubject(
+                f"first-frame gate refused assembled opening at {assembly_spans[0].source_in_ms} ms"
+            )
+        boundary = Boundary(
+            anchor_in_ms=0,
             anchor_out_ms=anchor_out,
+            final_in_ms=0,
+            final_out_ms=anchor_out,
+            in_extended_by=None,
+            out_extended_by=None,
             sentence_complete=True,
-            shot_cuts_ms=ingested.shot_cuts_ms,
-            vad_onset_ms=_vad_onset_for_anchor(ingested, anchor_in, anchor_out),
-            natural_silence_ms=_natural_silence_for_anchor(ingested, anchor_out),
-            speaker_turn_start_ms=speaker_turn_start,
-            speaker_turn_end_ms=speaker_turn_end,
-            timelens_interval_start_ms=(
-                timelens_interval.start_ms if timelens_interval is not None else None
-            ),
-            timelens_interval_end_ms=(
-                timelens_interval.end_ms if timelens_interval is not None else None
-            ),
-            media_duration_ms=ingested.duration_ms,
-            first_frame_validator=first_frame_validator,
         )
-    )
-    boundary = _trim_trailing_flash_cut(boundary, ingested.shot_cuts_ms)
+    else:
+        boundary = fuse_boundary(
+            BoundaryInputs(
+                anchor_in_ms=anchor_in,
+                anchor_out_ms=anchor_out,
+                sentence_complete=True,
+                shot_cuts_ms=ingested.shot_cuts_ms,
+                vad_onset_ms=_vad_onset_for_anchor(ingested, anchor_in, anchor_out),
+                natural_silence_ms=_natural_silence_for_anchor(ingested, anchor_out),
+                speaker_turn_start_ms=speaker_turn_start,
+                speaker_turn_end_ms=speaker_turn_end,
+                timelens_interval_start_ms=(
+                    timelens_interval.start_ms if timelens_interval is not None else None
+                ),
+                timelens_interval_end_ms=(
+                    timelens_interval.end_ms if timelens_interval is not None else None
+                ),
+                media_duration_ms=ingested.duration_ms,
+                first_frame_validator=first_frame_validator,
+            )
+        )
+        boundary = _trim_trailing_flash_cut(boundary, ingested.shot_cuts_ms)
 
     clip_words = tuple(word for sentence in selected for word in sentence.words)
     raw_clip_text = _raw_text_for_words(transcript, clip_words)
@@ -3739,6 +3874,7 @@ def _render_episode_single_clip(
         profile=profile,
         ffmpeg=ffmpeg,
         non_face_layout=non_face_layout,
+        assembly_spans=assembly_spans,
     )
     if isinstance(camera, StageSkipped):
         raise RenderError(camera.reason)
@@ -5644,39 +5780,49 @@ def _run_pipeline_impl(
         first_frame_validator = _validate_first_frame
 
     try:
-        boundary = fuse_boundary(
-            BoundaryInputs(
-                anchor_in_ms=anchor_in,
+        if assembly_spans is not None:
+            if first_frame_validator is not None and not first_frame_validator(
+                assembly_spans[0].source_in_ms, None
+            ):
+                raise FirstFrameLacksSubject(
+                    f"first-frame gate refused assembled opening at "
+                    f"{assembly_spans[0].source_in_ms} ms"
+                )
+            boundary = Boundary(
+                anchor_in_ms=0,
                 anchor_out_ms=anchor_out,
+                final_in_ms=0,
+                final_out_ms=anchor_out,
+                in_extended_by=None,
+                out_extended_by=None,
                 sentence_complete=True,
-                # The join this runner exists to make: the shot cuts and speech regions below were
-                # measured on *this* video by Stage 0 a few lines above, not supplied as fixtures.
-                shot_cuts_ms=ingested.shot_cuts_ms,
-                vad_onset_ms=_vad_onset_for_anchor(ingested, anchor_in, anchor_out),
-                # §3 Stage 5 takes the latest of five out-point signals. This runner computed the
-                # VAD silences a few hundred lines above (`_pauses_between`), spent them on §4.2's
-                # sentence segmentation and then never handed Stage 5 its own — so `fuse_boundary`
-                # had a `natural_silence` branch no caller could reach. Speaker-turn signals now
-                # come only from an enabled, validated exclusive diarizer; an absent producer stays
-                # an explicit StageSkipped rather than an invented boundary. D-070.
-                natural_silence_ms=_natural_silence_for_anchor(ingested, anchor_out),
-                speaker_turn_start_ms=speaker_turn_start,
-                speaker_turn_end_ms=speaker_turn_end,
-                timelens_interval_start_ms=(
-                    timelens_interval.start_ms if timelens_interval is not None else None
-                ),
-                timelens_interval_end_ms=(
-                    timelens_interval.end_ms if timelens_interval is not None else None
-                ),
-                # Stage 0 probed this file's length, so Stage 5 can be told where it stops. Without
-                # it the 200 ms tail alone runs past the end of a short source — which is what this
-                # runner had been doing, shipping a clip 138 ms shorter than the boundary it
-                # recorded, until `render_clip` started measuring the artifact.
-                media_duration_ms=ingested.duration_ms,
-                first_frame_validator=first_frame_validator,
             )
-        )
-        boundary = _trim_trailing_flash_cut(boundary, ingested.shot_cuts_ms)
+        else:
+            boundary = fuse_boundary(
+                BoundaryInputs(
+                    anchor_in_ms=anchor_in,
+                    anchor_out_ms=anchor_out,
+                    sentence_complete=True,
+                    # Join real Stage 0 shot cuts and speech regions measured on *this* video.
+                    shot_cuts_ms=ingested.shot_cuts_ms,
+                    vad_onset_ms=_vad_onset_for_anchor(ingested, anchor_in, anchor_out),
+                    # §3 Stage 5 takes the latest of five out-point signals including Stage 0
+                    # VAD silences and validated exclusive diarizer turns (D-070).
+                    natural_silence_ms=_natural_silence_for_anchor(ingested, anchor_out),
+                    speaker_turn_start_ms=speaker_turn_start,
+                    speaker_turn_end_ms=speaker_turn_end,
+                    timelens_interval_start_ms=(
+                        timelens_interval.start_ms if timelens_interval is not None else None
+                    ),
+                    timelens_interval_end_ms=(
+                        timelens_interval.end_ms if timelens_interval is not None else None
+                    ),
+                    # Stage 0 probed this file's length so the 200 ms tail never runs past EOF.
+                    media_duration_ms=ingested.duration_ms,
+                    first_frame_validator=first_frame_validator,
+                )
+            )
+            boundary = _trim_trailing_flash_cut(boundary, ingested.shot_cuts_ms)
     except FirstFrameLacksSubject as exc:
         skipped = StageSkipped(
             stage="boundary",
@@ -5688,11 +5834,12 @@ def _run_pipeline_impl(
 
     selected_words = {word for sentence in selected for word in sentence.words}
     if assembly_spans is not None:
+        source_selected_words = {word for idx in select_sentences for word in sentences[idx].words}
         uncaptioned = [
             word
             for sentence in sentences
             for word in sentence.words
-            if word not in selected_words
+            if word not in source_selected_words
             and any(
                 span.source_in_ms < word.end_ms and word.start_ms < span.source_out_ms
                 for span in assembly_spans
@@ -5707,7 +5854,7 @@ def _run_pipeline_impl(
             and word.start_ms < boundary.final_out_ms
             and word.end_ms > boundary.final_in_ms
         ]
-    if uncaptioned:
+    if uncaptioned and assembly_spans is None:
         # Task T4.8: Boundary extension that completes a sentence.
         # If the unselected speech belongs to complete sentences fully enclosed within
         # the fused boundary, absorb those sentences into selected rather than skipping.
@@ -5765,6 +5912,7 @@ def _run_pipeline_impl(
         profile=profile,
         ffmpeg=ffmpeg,
         non_face_layout=non_face_layout,
+        assembly_spans=assembly_spans,
     )
     if isinstance(camera, StageSkipped):
         return replace(run, boundary=boundary, render=camera)
@@ -6056,7 +6204,9 @@ def _run_pipeline_impl(
                 )
 
     def _before_publish() -> None:
-        _assert_source_unchanged(source, ingested.source_sha256, "delivery publication")
+        _assert_source_unchanged(
+            source, ingested.source_sha256, "delivery publication", force_full=True
+        )
         if current_render_request() != render_request_sha256:
             raise DeliveryError("render request changed before private candidate freeze")
 

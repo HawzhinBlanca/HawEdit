@@ -170,13 +170,18 @@ def read_studio_record(jobs_root: Path, job_id: str, kind: str) -> RecordSnapsho
         validate_media_id(job_id)
         if kind not in {"job", "report"}:
             raise ArtifactError("Unsupported studio record kind")
-        attempts = 5 if os.name == "nt" else 1
+        attempts = 5
         for attempt in range(attempts):
             try:
                 record, _, _ = _record_snapshot(jobs_root, (job_id, f"{kind}.json"))
                 return record
             except PermissionError:
-                if attempt + 1 >= attempts:
+                if os.name != "nt" or attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+            except ArtifactError as exc:
+                # Concurrent atomic os.replace() can swap the inode mid-read; retry boundedly.
+                if "changed while" not in str(exc) or attempt + 1 >= attempts:
                     raise
                 time.sleep(0.02 * (attempt + 1))
         raise AssertionError("unreachable")  # pragma: no cover

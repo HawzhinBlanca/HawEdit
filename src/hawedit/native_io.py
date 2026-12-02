@@ -325,11 +325,12 @@ class _NativePipe:
         if self.pending:
             return self._finish()
         _check(self.k.ResetEvent(self.event), "Native IO event reset")
-        count = w.DWORD()
+        # Win32 overlapped I/O requires lpNumberOfBytes*=NULL so async completion never writes
+        # into a freed stack-local DWORD; read synchronous counts via GetOverlappedResult.
         if data is None:
             self.submitted = _CHUNK
             result = self.k.ReadFile(
-                self.handle, self.buffer, _CHUNK, ctypes.byref(count), ctypes.byref(self.overlap)
+                self.handle, self.buffer, _CHUNK, None, ctypes.byref(self.overlap)
             )
         else:
             if type(data) is not bytes or not 0 < len(data) <= _CHUNK:
@@ -337,13 +338,20 @@ class _NativePipe:
             ctypes.memmove(self.buffer, data, len(data))
             self.submitted = len(data)
             result = self.k.WriteFile(
-                self.handle, self.buffer, len(data), ctypes.byref(count), ctypes.byref(self.overlap)
+                self.handle, self.buffer, len(data), None, ctypes.byref(self.overlap)
             )
         code = 0 if result else _last_error()
         if code == 997:
             self.pending = True
             return None
-        return int(count.value), code
+        if code != 0:
+            return 0, code
+        count = w.DWORD()
+        if not self.k.GetOverlappedResult(
+            self.handle, ctypes.byref(self.overlap), ctypes.byref(count), False
+        ):
+            return 0, _last_error()
+        return int(count.value), 0
 
     def read(self) -> bytes | None:
         self._owned()

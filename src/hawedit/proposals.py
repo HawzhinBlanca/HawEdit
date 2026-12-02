@@ -584,6 +584,11 @@ def render_boundary_revision(
         qc=Qc(auto_pass=False, flags=(), human_reviewed=False),
     )
 
+    caption_style = (
+        CaptionStyle(revised_clip.output.caption_style)
+        if revised_clip.output is not None
+        else CaptionStyle.WORD_HIGHLIGHT
+    )
     revisions_dir = work_dir / "revisions"
     ass_path = revisions_dir / f"{revision_id}.ass"
     render_path = revisions_dir / f"{revision_id}.mp4"
@@ -595,7 +600,7 @@ def render_boundary_revision(
 
     ass_text = build_ass(
         selected,
-        style=CaptionStyle.WORD_HIGHLIGHT,
+        style=caption_style,
         clip_in_ms=revised_clip.in_ms,
         clip_duration_ms=clip_duration_ms,
     )

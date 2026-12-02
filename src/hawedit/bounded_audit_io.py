@@ -8,6 +8,7 @@ import selectors
 import shutil
 import stat
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from hawedit.native_io import NativeIOError, NativeIOResult, run_native
 _MAX_OUTPUT = 16 * 1024**2
 _CLEANUP_SECONDS = 5
 _UNCERTAIN: list[object] = []
+_WINDOWS_CAPTURE_LOCK = threading.Lock()
 
 
 class AuditCaptureError(RuntimeError):
@@ -23,7 +25,12 @@ class AuditCaptureError(RuntimeError):
 
 
 def _windows_capture(
-    command: list[str], deadline: float, stdout_limit: int, stderr_limit: int
+    command: list[str],
+    deadline: float,
+    stdout_limit: int,
+    stderr_limit: int,
+    *,
+    allow_when_uncertain: bool = False,
 ) -> NativeIOResult:
     selected = shutil.which(command[0])
     if selected is None:
@@ -51,7 +58,18 @@ def _windows_capture(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise AuditCaptureError("WSL audit process deadline expired before launch")
+    # Serialize concurrent Windows audit captures up to deadline so operators do not collide on
+    # native_io's single-scope lock.
+    if not _WINDOWS_CAPTURE_LOCK.acquire(timeout=remaining):
+        raise AuditCaptureError("WSL audit process deadline expired waiting for audit lock")
     try:
+        if _UNCERTAIN and not allow_when_uncertain:
+            raise AuditCaptureError(
+                "audit execution uncertain; reconcile before further owner launches"
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AuditCaptureError("WSL audit process deadline expired before launch")
         return run_native(
             [str(executable), *command[1:]],
             cwd=Path.cwd(),
@@ -64,10 +82,15 @@ def _windows_capture(
             stderr_limit_bytes=stderr_limit,
         )
     except NativeIOError as exc:
-        if executable.name.lower() == "wsl.exe":
+        msg = str(exc)
+        if executable.name.lower() == "wsl.exe" and not any(
+            marker in msg for marker in ("already owns", "before launching")
+        ):
             # A stopped original Windows Job does not prove Linux effect completion.
             _UNCERTAIN.append((executable, tuple(command), exc))
         raise AuditCaptureError(f"WSL audit process refused: {exc}") from exc
+    finally:
+        _WINDOWS_CAPTURE_LOCK.release()
 
 
 def _posix_capture(
@@ -173,7 +196,13 @@ def capture_bounded(
     deadline = time.monotonic() + timeout_seconds
     try:
         if os.name == "nt":
-            return _windows_capture(command, deadline, stdout_limit, stderr_limit)
+            return _windows_capture(
+                command,
+                deadline,
+                stdout_limit,
+                stderr_limit,
+                allow_when_uncertain=allow_when_uncertain,
+            )
         if os.name == "posix":
             return _posix_capture(command, deadline, stdout_limit, stderr_limit)
         raise AuditCaptureError("bounded audit capture is unavailable on this platform")

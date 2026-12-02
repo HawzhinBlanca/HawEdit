@@ -18,8 +18,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
-from collections.abc import Mapping, Sequence
+import tempfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final, Literal
@@ -27,6 +30,7 @@ from typing import Final, Literal
 import cv2
 import numpy as np
 
+from hawedit.atomic_fs import exclusive_file_lock
 from hawedit.v8.asd import ActiveSpeakerScore, FaceDetectionFrame, LockedCropLike
 from hawedit.v8.story_editor import VisualCue
 
@@ -47,6 +51,7 @@ __all__ = [
     "choreograph_cut_covers",
     "compute_two_person_split_crops",
     "format_visual_groundings_for_director",
+    "local_gpu_lock",
     "measure_hand_motion_saliency",
     "preflight_local_video_awareness",
     "protect_visual_gestures_in_cuts",
@@ -626,6 +631,26 @@ def query_cuda_free_vram_mib(*, timeout_s: float = 5.0) -> dict[int, int]:
     return result
 
 
+@contextmanager
+def local_gpu_lock(
+    device_label: str = "worker",
+    *,
+    timeout_s: float = 300.0,
+    error_cls: type[Exception] = VisualAwareError,
+) -> Iterator[None]:
+    """Serialize heavy local GPU workers across concurrent operators to prevent CUDA OOM."""
+    safe = re.sub(r"[^a-zA-Z0-9_.-]+", "_", device_label.strip().lower() or "worker")
+    lock_path = Path(tempfile.gettempdir()) / "hawedit-gpu-locks" / f"gpu-{safe}.lock"
+    with exclusive_file_lock(
+        lock_path,
+        label=f"local GPU worker lock ({safe})",
+        error_cls=error_cls,
+        timeout_s=timeout_s,
+        create_parent=True,
+    ):
+        yield
+
+
 def select_local_vlm_device(
     device: str = "auto",
     *,
@@ -736,8 +761,9 @@ out = {
     "models_used": [],
 }
 if len(frames) < 4:
-    print(json.dumps(out))
-    raise SystemExit(0)
+    raise RuntimeError(
+        f"Decoded only {len(frames)} frame(s) from {video_path}; need >= 4 frames for local VLM"
+    )
 
 if not torch.cuda.is_available():
     raise RuntimeError("CUDA is unavailable in GPU visual grounding worker")
@@ -906,38 +932,38 @@ def run_local_video_awareness(
         return None
 
     try:
-        chosen_device = select_local_vlm_device(
-            device, min_free_mib=min_free_vram_mib, free_vram_by_gpu=free_vram_by_gpu
-        )
+        # Use one shared machine-wide GPU worker lock so "auto", "cuda:0", and dubbing serialize.
+        with local_gpu_lock("worker", timeout_s=max(60.0, timeout_s)):
+            chosen_device = select_local_vlm_device(
+                device, min_free_mib=min_free_vram_mib, free_vram_by_gpu=free_vram_by_gpu
+            )
+            req_payload = json.dumps(
+                {
+                    "video_mp4": str(video_mp4),
+                    "duration_ms": duration_ms,
+                    "device": chosen_device,
+                    "videochat3_dir": str(vc_ok) if vc_ok is not None else None,
+                    "timelens2_dir": str(tl_ok) if tl_ok is not None else None,
+                    "gesture_query": query,
+                    "reaction_query": reaction_query,
+                },
+                ensure_ascii=False,
+            )
+            proc = subprocess.run(
+                [str(py_ok), "-c", _LOCAL_GPU_GROUNDING_WORKER],
+                input=req_payload,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                check=False,
+                timeout=timeout_s,
+            )
     except VisualAwareError:
         if strict:
             raise
         return None
-
-    req_payload = json.dumps(
-        {
-            "video_mp4": str(video_mp4),
-            "duration_ms": duration_ms,
-            "device": chosen_device,
-            "videochat3_dir": str(vc_ok) if vc_ok is not None else None,
-            "timelens2_dir": str(tl_ok) if tl_ok is not None else None,
-            "gesture_query": query,
-            "reaction_query": reaction_query,
-        },
-        ensure_ascii=False,
-    )
-    try:
-        proc = subprocess.run(
-            [str(py_ok), "-c", _LOCAL_GPU_GROUNDING_WORKER],
-            input=req_payload,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
-            check=False,
-            timeout=timeout_s,
-        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         if strict:
             raise VisualAwareError(f"Local VideoChat3/TimeLens2 worker failed: {exc}") from exc
@@ -960,19 +986,44 @@ def run_local_video_awareness(
                 f"Malformed JSON from VideoChat3/TimeLens2 worker: {exc}"
             ) from exc
         return None
+    if not isinstance(parsed, dict):
+        if strict:
+            raise VisualAwareError(
+                "Malformed JSON from VideoChat3/TimeLens2 worker: expected JSON object"
+            )
+        return None
+
+    def _parse_intervals(raw_items: object) -> tuple[tuple[int, int, str], ...]:
+        if not isinstance(raw_items, list):
+            return ()
+        parsed_rows: list[tuple[int, int, str]] = []
+        for item in raw_items:
+            if not isinstance(item, list) or len(item) != 3:
+                continue
+            s_raw, e_raw, label = item
+            if isinstance(s_raw, bool) or isinstance(e_raw, bool):
+                continue
+            if (isinstance(s_raw, float) and not math.isfinite(s_raw)) or (
+                isinstance(e_raw, float) and not math.isfinite(e_raw)
+            ):
+                continue
+            try:
+                s_ms = int(s_raw)
+                e_ms = int(e_raw)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if e_ms > s_ms:
+                parsed_rows.append((s_ms, e_ms, str(label)))
+        return tuple(parsed_rows)
 
     sv6d = tuple(str(x) for x in parsed.get("sv6d_lines", ()) if isinstance(x, str))
-    gestures = tuple(
-        (int(item[0]), int(item[1]), str(item[2]))
-        for item in parsed.get("gesture_intervals_ms", ())
-        if isinstance(item, list) and len(item) == 3 and int(item[1]) > int(item[0])
-    )
-    reactions = tuple(
-        (int(item[0]), int(item[1]), str(item[2]))
-        for item in parsed.get("reaction_intervals_ms", ())
-        if isinstance(item, list) and len(item) == 3 and int(item[1]) > int(item[0])
-    )
+    gestures = _parse_intervals(parsed.get("gesture_intervals_ms", ()))
+    reactions = _parse_intervals(parsed.get("reaction_intervals_ms", ()))
     models_used = tuple(str(x) for x in parsed.get("models_used", ()) if isinstance(x, str))
+    if strict and not models_used:
+        raise VisualAwareError(
+            "Local VideoChat3/TimeLens2 worker exited 0 but reported no executed models"
+        )
     return VisualGroundings(
         sv6d_lines=sv6d,
         gesture_intervals_ms=gestures,

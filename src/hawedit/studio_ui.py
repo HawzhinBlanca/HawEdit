@@ -922,7 +922,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <option value="">بەپێی شێواز</option>
                   <option value="kinetic_pop">جووڵەی وشەکان</option>
                   <option value="viral_popup">دەرکەوتنی وشە</option>
-                  <option value="rtl_highlight">دیاریکردنی وشە</option>
+                  <option value="rtl_word_highlight">دیاریکردنی وشە</option>
                   <option value="broadcast_studio">تەواوی دێڕ</option>
                 </select>
               </div>
@@ -1568,7 +1568,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           typeof value.hook_banner === 'boolean' &&
           typeof value.silence_tightening === 'boolean' &&
           (value.caption_style === undefined ||
-            ['kinetic_pop', 'viral_popup', 'rtl_highlight',
+            ['kinetic_pop', 'viral_popup', 'rtl_word_highlight',
               'broadcast_studio'].includes(value.caption_style));
       }
       function applyOptions(value) {

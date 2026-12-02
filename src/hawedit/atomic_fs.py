@@ -15,14 +15,17 @@ import importlib
 import json
 import os
 import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, BinaryIO, Final
 
 __all__ = [
+    "cached_file_sha256",
     "canonical_json_bytes",
     "exclusive_file_lock",
     "file_identity",
@@ -30,6 +33,7 @@ __all__ = [
     "read_bound_file",
     "reject_duplicate_json_keys",
     "rename_directory_noreplace",
+    "replace_atomic",
     "sha256_bound_file",
     "sha256_file",
     "stream_bound_file",
@@ -39,6 +43,11 @@ __all__ = [
 ]
 
 _DEFAULT_WINDOWS_LOCK_RETRY_ERRNOS: Final[tuple[int, ...]] = (errno.EACCES, 36)
+_FAST_DIGEST_THRESHOLD_BYTES: Final = 16 * 1024 * 1024
+_EDGE_SAMPLE_BYTES: Final = 64 * 1024
+_DIGEST_CACHE_MAX: Final = 256
+_DIGEST_CACHE_LOCK = threading.Lock()
+_DIGEST_CACHE: OrderedDict[tuple[str, int, int, int, int, int, bytes], str] = OrderedDict()
 
 
 def canonical_json_bytes(document: Mapping[str, Any], *, compact: bool = False) -> bytes:
@@ -85,6 +94,65 @@ def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
         while chunk := stream.read(chunk_size):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def cached_file_sha256(path: Path, *, force_full: bool = False) -> str:
+    """Return SHA-256 of ``path``, caching multi-MB files by stat + head/mid/tail bytes."""
+    resolved = path.resolve()
+    info = os.lstat(resolved)
+    if info.st_size <= _FAST_DIGEST_THRESHOLD_BYTES:
+        return sha256_file(resolved)
+    with resolved.open("rb") as stream:
+        head = stream.read(_EDGE_SAMPLE_BYTES)
+        mid_off = max(0, (info.st_size - _EDGE_SAMPLE_BYTES) // 2)
+        stream.seek(mid_off)
+        mid = stream.read(_EDGE_SAMPLE_BYTES)
+        tail_off = max(0, info.st_size - _EDGE_SAMPLE_BYTES)
+        stream.seek(tail_off)
+        tail = stream.read(_EDGE_SAMPLE_BYTES)
+    edge = head + mid + tail
+    key = (
+        str(resolved),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        edge,
+    )
+    if not force_full:
+        with _DIGEST_CACHE_LOCK:
+            cached = _DIGEST_CACHE.get(key)
+            if cached is not None:
+                _DIGEST_CACHE.move_to_end(key)
+                return cached
+    digest = sha256_file(resolved)
+    after = os.lstat(resolved)
+    if (
+        after.st_dev == info.st_dev
+        and after.st_ino == info.st_ino
+        and after.st_size == info.st_size
+        and after.st_mtime_ns == info.st_mtime_ns
+        and after.st_ctime_ns == info.st_ctime_ns
+    ):
+        with _DIGEST_CACHE_LOCK:
+            _DIGEST_CACHE[key] = digest
+            _DIGEST_CACHE.move_to_end(key)
+            while len(_DIGEST_CACHE) > _DIGEST_CACHE_MAX:
+                _DIGEST_CACHE.popitem(last=False)
+    return digest
+
+
+def replace_atomic(staging: Path, destination: Path) -> None:
+    """Atomically replace ``destination`` with ``staging``, retrying Windows sharing conflicts."""
+    for attempt in range(8):
+        try:
+            os.replace(staging, destination)
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 7:
+                raise
+            time.sleep(0.005 * (attempt + 1))
 
 
 def is_reparse_point(info: os.stat_result) -> bool:
@@ -211,14 +279,7 @@ def write_bytes_atomic(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(8):
-            try:
-                os.replace(staging, path)
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 7:
-                    raise
-                time.sleep(0.005 * (attempt + 1))
+        replace_atomic(staging, path)
     except BaseException:
         staging.unlink(missing_ok=True)
         raise
@@ -251,8 +312,9 @@ def _validate_lock_identity(
         or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
     ):
         raise error_cls(
-            f"{label} must be one regular link (one unlinked regular file) without symlinks "
-            f"or reparse points and remain bound to its opened descriptor: {path}"
+            f"{label} must be one regular link (one unlinked regular file; one regular private "
+            f"link) without symlinks or reparse points and remain bound to its opened descriptor: "
+            f"{path}"
         )
 
 
@@ -270,8 +332,8 @@ def _open_exclusive_lock_file(
         raise error_cls(f"cannot inspect {label} {path}: {exc}") from exc
     if checked is not None and _invalid_lock_metadata(checked):
         raise error_cls(
-            f"{label} must be one regular link (one unlinked regular file) without symlinks "
-            f"or reparse points: {path}"
+            f"{label} must be one regular link (one unlinked regular file; one regular private "
+            f"link) without symlinks or reparse points: {path}"
         )
 
     flags = os.O_RDWR | os.O_CREAT
@@ -283,7 +345,7 @@ def _open_exclusive_lock_file(
         raise error_cls(f"cannot safely open {label} {path}: {exc}") from exc
     stream: BinaryIO | None = None
     try:
-        stream = os.fdopen(descriptor, "r+b")
+        stream = os.fdopen(descriptor, "r+b", buffering=0)
         descriptor = -1
         _validate_lock_identity(stream, path, label=label, error_cls=error_cls)
         opened = os.fstat(stream.fileno())
@@ -293,9 +355,16 @@ def _open_exclusive_lock_file(
         ):
             raise error_cls(f"{label} was replaced before open: {path}")
         if stream.seek(0, os.SEEK_END) == 0:
-            stream.write(b"\0")
-            stream.flush()
-            os.fsync(stream.fileno())
+            try:
+                os.write(stream.fileno(), b"\0")
+                os.fsync(stream.fileno())
+            except PermissionError as exc:
+                # On Windows, ERROR_LOCK_VIOLATION/EACCES on byte 0 proves a peer already
+                # initialized and locked byte 0; proceed to the locking wait loop.
+                if os.name != "nt" or (
+                    exc.errno != errno.EACCES and getattr(exc, "winerror", None) not in (5, 32, 33)
+                ):
+                    raise
             _validate_lock_identity(stream, path, label=label, error_cls=error_cls)
         stream.seek(0)
         return stream
@@ -424,15 +493,8 @@ def write_text_atomic(path: Path, text: str) -> None:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
-        for attempt in range(8):
-            try:
-                staging.replace(path)
-                break
-            except PermissionError:
-                if os.name != "nt" or attempt == 7:
-                    raise
-                time.sleep(0.005 * (attempt + 1))
-    except OSError:
+        replace_atomic(staging, path)
+    except BaseException:
         # Otherwise a failed write leaves a dotfile that looks exactly like the partial state
         # this function exists to prevent.
         staging.unlink(missing_ok=True)

@@ -59,12 +59,20 @@ def _worker_name(workflow: StudioWorkflow) -> str:
     return name
 
 
+_TERMINAL_UNQUEUED_STATUSES = frozenset({"CANCELLED", "MAX_RECOVERY_ATTEMPTS_EXCEEDED"})
+
+
 def _validate_status(status: WorkflowStatus | None, job: StoredSubmission) -> None:
+    # DBOS clears queue_name when a workflow enters CANCELLED or MAX_RECOVERY_ATTEMPTS_EXCEEDED.
+    queue_ok = status is not None and (
+        status.queue_name == STUDIO_QUEUE_NAME
+        or (status.queue_name is None and status.status in _TERMINAL_UNQUEUED_STATUSES)
+    )
     if (
         status is None
         or status.workflow_id != job.job_id
         or status.name != job.workflow_name
-        or status.queue_name != STUDIO_QUEUE_NAME
+        or not queue_ok
         or status.input is None
         or tuple(status.input["args"]) != (job.job_id,)
         or status.input["kwargs"] != {}

@@ -418,9 +418,11 @@ def fuse_boundary(inputs: BoundaryInputs, confidence: float | None = None) -> Bo
         in_candidates.append((min(preceding_cuts), "shot_cut"))
 
     if inputs.first_frame_validator is not None:
-        # Task T2.3: Order candidates from earliest outward expansion to latest inward anchor.
-        # Pick the earliest candidate whose first frame passes validation.
-        ordered_candidates = sorted(in_candidates, key=lambda candidate: candidate[0])
+        # Task T2.3: Order outward/anchor candidates only; never let a soft candidate pull inward.
+        ordered_candidates = sorted(
+            (c for c in in_candidates if c[0] <= inputs.anchor_in_ms),
+            key=lambda candidate: candidate[0],
+        )
         passed_candidate = None
         for cand_ms, reason in ordered_candidates:
             effective_ms = max(0, cand_ms)

@@ -32,25 +32,25 @@ from __future__ import annotations
 
 import functools
 import gc
-import hashlib
-import importlib
 import json
 import math
 import os
-import stat
 import struct
 import subprocess
 import tempfile
 import threading
-import time
 import wave
-from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO, Final, Protocol, runtime_checkable
+from typing import Any, Final, Protocol, runtime_checkable
 
-from hawedit.atomic_fs import write_bytes_atomic
+from hawedit.atomic_fs import (
+    cached_file_sha256,
+    exclusive_file_lock,
+    replace_atomic,
+    write_bytes_atomic,
+)
 from hawedit.captions import ffprobe_for, find_ffmpeg
 from hawedit.diarization import OverlappingSegments, Segment, assert_exclusive
 
@@ -91,10 +91,8 @@ MAX_SPEECH_DURATION_S: Final = 38.0
 
 # §3 Stage 1's interface limit. VAD's 38 s leaves the margin §3 Stage 0 describes.
 OMNIASR_CEILING_S: Final = 40.0
-_EXTRACT_LOCK_TIMEOUT_S: Final = 60.0
+_EXTRACT_LOCK_TIMEOUT_S: Final = 300.0
 _EXTRACT_LOCK_RETRY_S: Final = 0.05
-_EXTRACT_LOCKS_GUARD = threading.Lock()
-_EXTRACT_LOCKS: dict[Path, threading.Lock] = {}
 
 
 class IngestError(RuntimeError):
@@ -225,138 +223,11 @@ def probe_duration_ms(source: Path, ffmpeg: Path | None = None) -> int:
     return duration_ms
 
 
-def _invalid_lock(metadata: os.stat_result) -> bool:
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_nlink != 1
-        or bool(getattr(metadata, "st_file_attributes", 0) & reparse)
-    )
-
-
-def _open_extract_lock(path: Path) -> BinaryIO:
+def _source_digest(source: Path, *, force_full: bool = False) -> str:
     try:
-        before = os.lstat(path)
-    except FileNotFoundError:
-        before = None
-    except OSError as exc:
-        raise IngestError(f"cannot inspect Stage 0 extraction lock {path}: {exc}") from exc
-    if before is not None and _invalid_lock(before):
-        raise IngestError(f"Stage 0 extraction lock is not one regular private link: {path}")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags, 0o600)
-        opened = os.fstat(descriptor)
-        current = os.lstat(path)
-        if _invalid_lock(opened) or _invalid_lock(current):
-            raise IngestError(f"Stage 0 extraction lock is not one regular private link: {path}")
-        if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
-            raise IngestError(f"Stage 0 extraction lock changed while opening: {path}")
-        if before is not None and (before.st_dev, before.st_ino) != (
-            opened.st_dev,
-            opened.st_ino,
-        ):
-            raise IngestError(f"Stage 0 extraction lock was replaced before opening: {path}")
-        return os.fdopen(descriptor, "r+b")
-    except BaseException:
-        with suppress(UnboundLocalError, OSError):
-            os.close(descriptor)
-        raise
-
-
-def _assert_extract_lock(path: Path, stream: BinaryIO) -> None:
-    try:
-        opened = os.fstat(stream.fileno())
-        current = os.lstat(path)
-    except OSError as exc:
-        raise IngestError(f"cannot revalidate Stage 0 extraction lock {path}: {exc}") from exc
-    if (
-        _invalid_lock(opened)
-        or _invalid_lock(current)
-        or (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)
-    ):
-        raise IngestError(f"Stage 0 extraction lock changed while waiting: {path}")
-
-
-@contextmanager
-def _exclusive_extract_lock(path: Path) -> Iterator[None]:
-    """Serialize one artifact across threads and processes without trusting a linked lock."""
-    resolved = path.parent.resolve() / path.name
-    with _EXTRACT_LOCKS_GUARD:
-        local = _EXTRACT_LOCKS.setdefault(resolved, threading.Lock())
-    with local, _open_extract_lock(resolved) as stream:
-        try:
-            if stream.seek(0, os.SEEK_END) == 0:
-                stream.write(b"\0")
-                stream.flush()
-                os.fsync(stream.fileno())
-            stream.seek(0)
-        except OSError as exc:
-            raise IngestError(
-                f"cannot initialize Stage 0 extraction lock {resolved}: {exc}"
-            ) from exc
-        if os.name == "nt":
-            msvcrt = importlib.import_module("msvcrt")
-            deadline = time.monotonic() + _EXTRACT_LOCK_TIMEOUT_S
-            while True:
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise IngestError(
-                            f"timed out waiting for Stage 0 extraction lock {resolved}"
-                        ) from exc
-                    time.sleep(_EXTRACT_LOCK_RETRY_S)
-            try:
-                _assert_extract_lock(resolved, stream)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                raise
-            else:
-                try:
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError as exc:
-                    raise IngestError(
-                        f"cannot release Stage 0 extraction lock {resolved}: {exc}"
-                    ) from exc
-        else:
-            fcntl = importlib.import_module("fcntl")
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            except OSError as exc:
-                raise IngestError(
-                    f"cannot acquire Stage 0 extraction lock {resolved}: {exc}"
-                ) from exc
-            try:
-                _assert_extract_lock(resolved, stream)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                raise
-            else:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                except OSError as exc:
-                    raise IngestError(
-                        f"cannot release Stage 0 extraction lock {resolved}: {exc}"
-                    ) from exc
-
-
-def _source_digest(source: Path) -> str:
-    digest = hashlib.sha256()
-    try:
-        with source.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
+        return cached_file_sha256(source, force_full=force_full)
     except OSError as exc:
         raise IngestError(f"cannot hash Stage 0 source {source}: {exc}") from exc
-    return digest.hexdigest()
 
 
 def _atomic_json(path: Path, document: dict[str, object]) -> None:
@@ -377,7 +248,13 @@ def _extract_once(
     dest.parent.mkdir(parents=True, exist_ok=True)
     sidecar = dest.with_suffix(dest.suffix + ".provenance.json")
     lock = dest.with_suffix(dest.suffix + ".lock")
-    with _exclusive_extract_lock(lock):
+    with exclusive_file_lock(
+        lock,
+        label="Stage 0 extraction lock",
+        error_cls=IngestError,
+        timeout_s=_EXTRACT_LOCK_TIMEOUT_S,
+        retry_s=_EXTRACT_LOCK_RETRY_S,
+    ):
         digest = _source_digest(source)
         command_key = [part for part in command if part != str(dest)]
         if dest.is_file() and sidecar.is_file():
@@ -420,8 +297,8 @@ def _extract_once(
             if _source_digest(source) != digest:
                 raise IngestError(f"Stage 0 source changed while extracting {dest.name}")
             output_bytes = staging.stat().st_size
-            output_sha256 = _source_digest(staging)
-            os.replace(staging, dest)
+            output_sha256 = _source_digest(staging, force_full=True)
+            replace_atomic(staging, dest)
             staging = None
             _atomic_json(
                 sidecar,
@@ -870,7 +747,7 @@ def ingest(
     binary = _ffmpeg(ffmpeg)
     work_dir.mkdir(parents=True, exist_ok=True)
     identifier = media_id or source.stem
-    source_sha256 = _source_digest(source)
+    source_sha256 = _source_digest(source, force_full=True)
 
     audio = extract_audio(source, work_dir / "audio.wav", ffmpeg=binary, threads=effective_threads)
     proxy = extract_proxy(source, work_dir / "proxy.mp4", ffmpeg=binary, threads=effective_threads)

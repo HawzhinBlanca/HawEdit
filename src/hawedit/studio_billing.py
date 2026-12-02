@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -163,6 +164,26 @@ def _validate_usage(body: str, tokens: int, policy: BillingPolicy) -> None:
         or usage.get("toolUsePromptTokenCount", 0) != 0
     ):
         raise ValueError("Provider usage does not reconcile")
+
+
+_VALIDATED_USAGE_LOCK = threading.Lock()
+_VALIDATED_USAGE_CACHE: OrderedDict[tuple[str, int, int, int], None] = OrderedDict()
+_VALIDATED_USAGE_CACHE_MAX = 4096
+
+
+def _validate_usage_for_digest(body: str, digest: str, tokens: int, policy: BillingPolicy) -> None:
+    """Validate response usage JSON, caching verified SHA-256 digests across journal scans."""
+    key = (digest, tokens, policy.max_output_tokens, policy.max_billed_thinking_tokens)
+    with _VALIDATED_USAGE_LOCK:
+        if key in _VALIDATED_USAGE_CACHE:
+            _VALIDATED_USAGE_CACHE.move_to_end(key)
+            return
+    _validate_usage(body, tokens, policy)
+    with _VALIDATED_USAGE_LOCK:
+        _VALIDATED_USAGE_CACHE[key] = None
+        _VALIDATED_USAGE_CACHE.move_to_end(key)
+        while len(_VALIDATED_USAGE_CACHE) > _VALIDATED_USAGE_CACHE_MAX:
+            _VALIDATED_USAGE_CACHE.popitem(last=False)
 
 
 @dataclass(slots=True)
@@ -389,7 +410,7 @@ def _inspect_journal(
                 or _digest(body) != digest
             ):
                 raise StudioStorageError("Billed response evidence changed or missing")
-            _validate_usage(body, tokens, owner)
+            _validate_usage_for_digest(body, digest, tokens, owner)
         else:
             raise StudioStorageError("Billed call state evidence changed")
         if pool == policy.authorization_sha256:
@@ -549,7 +570,7 @@ class GuardedGeminiTransport:
         db: sqlite3.Connection | None = None
         try:
             self._storage.verify()
-            db = sqlite3.connect(self.path, timeout=5.0)
+            db = sqlite3.connect(self.path, timeout=15.0)
             self._storage.verify()
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("PRAGMA trusted_schema=OFF")
@@ -590,16 +611,20 @@ class GuardedGeminiTransport:
         headers: Mapping[str, str],
         *,
         intent_id: str | None = None,
+        pre_check: bool = True,
+        post_check: bool = True,
     ) -> tuple[int, str]:
-        with self._connection() as db:
-            self._inspect(db, admission=True, intent_id=intent_id)
+        if pre_check:
+            with self._connection() as db:
+                self._inspect(db, admission=True, intent_id=intent_id)
         if time.time() >= self.policy.expires_at:
             raise ExternalReconciliationError(
                 "Spending policy expired before egress; no request sent"
             )
         result = self.upstream(url, payload, headers)
-        with self._connection() as db:
-            self._inspect(db, admission=True, intent_id=intent_id)
+        if post_check:
+            with self._connection() as db:
+                self._inspect(db, admission=True, intent_id=intent_id)
         return result
 
     def _call(self, url: str, payload: bytes | None, headers: Mapping[str, str]) -> tuple[int, str]:
@@ -665,7 +690,10 @@ class GuardedGeminiTransport:
         )
         try:
             status, count_body = self._send(
-                base + ":countTokens", _canonical(count_document).encode("utf-8"), headers
+                base + ":countTokens",
+                _canonical(count_document).encode("utf-8"),
+                headers,
+                pre_check=False,
             )
         except ExternalReconciliationError:
             raise
@@ -697,11 +725,12 @@ class GuardedGeminiTransport:
         )
         with self._connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            confirmed = self._existing(db, request_hash, occurrence)
-            if confirmed is not None:
+            snapshot = self._inspect(db, admission=True)
+            existing_call = snapshot.calls.get((request_hash, occurrence))
+            if existing_call is not None and existing_call.response is not None:
                 self._occurrences[request_hash] = occurrence + 1
-                return 200, confirmed
-            used = self._pool_used(db)
+                return 200, existing_call.response
+            used = snapshot.used.get(self.policy.authorization_sha256, 0)
             if (
                 not _integer(used, 0, self.policy.pool_microusd)
                 or used + reservation > self.policy.pool_microusd
@@ -731,7 +760,14 @@ class GuardedGeminiTransport:
         try:
             if time.time() >= self.policy.expires_at:
                 raise ValueError("Policy expired after intent commit")
-            status, body = self._send(url, effective.encode("utf-8"), headers, intent_id=call_id)
+            status, body = self._send(
+                url,
+                effective.encode("utf-8"),
+                headers,
+                intent_id=call_id,
+                pre_check=False,
+                post_check=False,
+            )
             if status != 200:
                 raise ValueError("Unconfirmed provider outcome")
             self._validate_response(body, counted)
@@ -745,7 +781,6 @@ class GuardedGeminiTransport:
                 )
                 if result.rowcount != 1:
                     raise StudioStorageError("Billed intent disappeared or changed")
-                self._inspect(db, admission=True)
         except Exception as exc:
             raise ExternalReconciliationError(
                 "Billed outcome uncertain; response not durably confirmed; "
