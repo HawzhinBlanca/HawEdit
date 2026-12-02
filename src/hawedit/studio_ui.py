@@ -1620,6 +1620,10 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         message('sourceError', '');
         if (!state.request) {
           const opts = options();
+          if (!validOptions(opts)) {
+            message('sourceError', 'ڕەنگی براند دەبێت بە شێوەی #RRGGBB بێت (بۆ نموونە #FF2E63).');
+            return;
+          }
           const token = crypto.randomUUID();
           if (opts.engine === 'v8' && opts.director === 'gemini') {
             if (!window.confirm('ڕەزامەندیت بۆ ناردنی ڤیدیۆ و دەق بۆ Gemini بۆ ئەم کارە؟')) return;
@@ -1653,7 +1657,12 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           state.requestUncertain = false;
           await refreshHistory(job.job_id);
         } catch (error) {
-          if (error.status === 400 || error.code === 'studio_runner_unavailable') {
+          if (
+            error.status === 400 ||
+            error.code === 'studio_runner_unavailable' ||
+            (error.status === 409 &&
+              (error.code === 'studio_busy' || error.code === 'client_token_conflict'))
+          ) {
             if (save('request', null)) {
               state.request = null;
               state.requestUncertain = false;
@@ -2304,7 +2313,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             if (state.busy || state.requestUncertain) return;
             state.stylePreset = name;
             renderPresets();
-            save('options', options());
+            saveValidOptions();
             controls();
           });
           grid.append(btn);
@@ -2497,7 +2506,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
         syncEngineVisibility();
         renderPresets();
-        save('options', options());
+        saveValidOptions();
         const hintEl = $('proPresetHint');
         hintEl.className = warnings.length ? 'warning' : 'muted';
         message(
@@ -2528,25 +2537,28 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           player.currentTime = Math.min(dur, (player.currentTime || 0) + 5);
         }
       });
+      function saveValidOptions() {
+        if (validOptions(options())) {
+          message('sourceError', '');
+          save('options', options());
+          return true;
+        }
+        message('sourceError', 'ڕەنگی براند دەبێت بە شێوەی #RRGGBB بێت (بۆ نموونە #FF2E63).');
+        return false;
+      }
       $('uploadBtn').addEventListener('click', upload);
       $('recoverUploadBtn').addEventListener('click', recoverUpload);
       $('startBtn').addEventListener('click', generate);
       $('settingsFields').addEventListener('change', () => {
-        save('options', options()); controls();
+        saveValidOptions(); controls();
       });
       $('optEngine').addEventListener('change', () => {
         syncEngineVisibility();
-        save('options', options());
+        saveValidOptions();
         controls();
       });
       $('v8Controls').addEventListener('change', () => {
-        const opts = options();
-        if (validOptions(opts)) {
-          message('sourceError', '');
-          save('options', opts);
-        } else {
-          message('sourceError', 'ڕەنگی براند دەبێت بە شێوەی #RRGGBB بێت (بۆ نموونە #FF2E63).');
-        }
+        saveValidOptions();
         controls();
       });
       $('historySearch').addEventListener('input', () => renderHistory());

@@ -170,8 +170,16 @@ def read_studio_record(jobs_root: Path, job_id: str, kind: str) -> RecordSnapsho
         validate_media_id(job_id)
         if kind not in {"job", "report"}:
             raise ArtifactError("Unsupported studio record kind")
-        record, _, _ = _record_snapshot(jobs_root, (job_id, f"{kind}.json"))
-        return record
+        attempts = 5 if os.name == "nt" else 1
+        for attempt in range(attempts):
+            try:
+                record, _, _ = _record_snapshot(jobs_root, (job_id, f"{kind}.json"))
+                return record
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+        raise AssertionError("unreachable")  # pragma: no cover
     except FileNotFoundError as exc:
         raise ArtifactError("Studio record is missing", status=404) from exc
     except OSError as exc:

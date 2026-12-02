@@ -46,6 +46,7 @@ observed — see the `ponytail:` note on `RunEventLog`.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -276,6 +277,39 @@ class RunEventLog:
         return event
 
 
+def _heal_incomplete_jsonl_tail(path: Path) -> None:
+    """Discard a crash-cut trailing JSON line before appending, or add a missing newline."""
+    if not path.is_file():
+        return
+    with path.open("r+b") as handle:
+        handle.seek(0, os.SEEK_END)
+        size = handle.tell()
+        if size == 0:
+            return
+        handle.seek(size - 1)
+        if handle.read(1) == b"\n":
+            return
+        handle.seek(0)
+        raw = handle.read()
+        last_nl = raw.rfind(b"\n")
+        tail = raw[last_nl + 1 :]
+        if not tail.strip():
+            handle.truncate(last_nl + 1)
+        else:
+            try:
+                parsed = json.loads(tail.decode("utf-8"))
+            except (UnicodeError, ValueError):
+                handle.truncate(last_nl + 1)
+            else:
+                if isinstance(parsed, dict):
+                    handle.seek(size)
+                    handle.write(b"\n")
+                else:
+                    handle.truncate(last_nl + 1)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 class JsonlEventSink:
     """Appends every `RunEvent` to one file, flushed immediately.
 
@@ -287,6 +321,7 @@ class JsonlEventSink:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        _heal_incomplete_jsonl_tail(path)
         self._handle = path.open("a", encoding="utf-8")
 
     def __call__(self, event: RunEvent) -> None:

@@ -898,7 +898,7 @@ def test_read_history_newest_first_truncation_and_web_merges_live_jobs(
     monkeypatch.setattr(
         web,
         "read_history",
-        lambda _root: {
+        lambda _root, **_kw: {
             "available": True,
             "truncated": True,
             "jobs": [

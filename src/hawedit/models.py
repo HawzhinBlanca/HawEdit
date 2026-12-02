@@ -29,21 +29,23 @@ from __future__ import annotations
 
 import errno
 import hashlib
-import importlib
 import importlib.metadata
 import json
 import os
 import re
 import stat
 import sys
-import time
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Final, cast
 
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    exclusive_file_lock,
+    rename_directory_noreplace,
+    stream_bound_file,
+)
 from hawedit.environment import EnvironmentAuditError, resolve_installed_hawedit_data
 from hawedit.registry import REGISTRY, ModelEntry, Provisioning
 from hawedit.wsl_setup import WSL_MODEL_METADATA_DIRECTORY, probe_wsl_runtime
@@ -1214,182 +1216,36 @@ def _checkpoint_digest(path: Path, algorithm: str, size: int) -> str:
         raise CheckpointIntegrityError(
             f"unsupported checkpoint digest algorithm {algorithm!r} for {path}"
         )
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise CheckpointIntegrityError(f"cannot safely open checkpoint file {path}: {exc}") from exc
-    try:
-        before = os.fstat(descriptor)
-        named = os.lstat(path)
-        if (
-            not stat.S_ISREG(before.st_mode)
-            or not stat.S_ISREG(named.st_mode)
-            or before.st_nlink != 1
-            or named.st_nlink != 1
-            or _path_is_reparse(path)
-            or (before.st_dev, before.st_ino) != (named.st_dev, named.st_ino)
-        ):
-            raise CheckpointIntegrityError(
-                f"checkpoint file must be one unlinked regular file: {path}"
-            )
-        with os.fdopen(descriptor, "rb") as stream:
-            descriptor = -1
-            while chunk := stream.read(8 * 1024 * 1024):
-                digest.update(chunk)
-            after = os.fstat(stream.fileno())
-        current = os.lstat(path)
-        descriptor_before = (
-            before.st_dev,
-            before.st_ino,
-            before.st_size,
-            before.st_mtime_ns,
-            before.st_ctime_ns,
-            before.st_nlink,
-        )
-        descriptor_after = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-            after.st_nlink,
-        )
-        path_before = (
-            named.st_dev,
-            named.st_ino,
-            named.st_size,
-            named.st_mtime_ns,
-            named.st_ctime_ns,
-            named.st_nlink,
-        )
-        path_after = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_ctime_ns,
-            current.st_nlink,
-        )
-        # Windows gives descriptor ``ctime`` the meaning/value of mtime while pathname stat
-        # reports the filesystem creation/change time. Preserve ctime race detection within
-        # each API, and bind the descriptor to the pathname using cross-platform fields.
-        descriptor_binding = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_nlink,
-        )
-        path_binding = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_nlink,
-        )
-        if (
-            descriptor_before != descriptor_after
-            or path_before != path_after
-            or descriptor_binding != path_binding
-        ):
-            raise CheckpointIntegrityError(f"checkpoint file changed while hashing: {path}")
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+    stream_bound_file(
+        path,
+        "checkpoint file",
+        digest.update,
+        max_bytes=None,
+        error_cls=CheckpointIntegrityError,
+        chunk_size=8 * 1024 * 1024,
+    )
     return digest.hexdigest()
 
 
 @contextmanager
 def _checkpoint_lock_stream(model_dir: Path, *, exclusive: bool) -> Iterator[None]:
     lock_path = model_dir.parent / f".{model_dir.name}.hawedit.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-    flags |= getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise CheckpointIntegrityError(
-            f"cannot safely open checkpoint lock {lock_path}: {exc}"
-        ) from exc
-    try:
-        opened = os.fstat(descriptor)
-        named = os.lstat(lock_path)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or not stat.S_ISREG(named.st_mode)
-            or opened.st_nlink != 1
-            or named.st_nlink != 1
-            or _path_is_reparse(lock_path)
-            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+        with exclusive_file_lock(
+            lock_path,
+            label="checkpoint lock",
+            error_cls=CheckpointIntegrityError,
+            timeout_s=6 * 60 * 60,
+            create_parent=True,
+            exclusive=exclusive,
         ):
+            yield
+    except CheckpointIntegrityError as exc:
+        if "one unlinked regular file" in str(exc):
             raise CheckpointIntegrityError(
                 f"checkpoint lock must be one unlinked regular file: {lock_path}"
-            )
-        with os.fdopen(descriptor, "r+b") as stream:
-            descriptor = -1
-            if stream.seek(0, os.SEEK_END) == 0:
-                stream.write(b"\0")
-                stream.flush()
-                os.fsync(stream.fileno())
-            stream.seek(0)
-            if os.name == "nt":
-                msvcrt = importlib.import_module("msvcrt")
-                mode = (
-                    msvcrt.LK_NBLCK if exclusive else getattr(msvcrt, "LK_NBRLCK", msvcrt.LK_NBLCK)
-                )
-                deadline = time.monotonic() + 6 * 60 * 60
-                while True:
-                    stream.seek(0)
-                    try:
-                        msvcrt.locking(stream.fileno(), mode, 1)
-                        break
-                    except OSError as exc:
-                        if time.monotonic() >= deadline:
-                            raise CheckpointIntegrityError(
-                                f"timed out waiting for checkpoint lock {lock_path}"
-                            ) from exc
-                        time.sleep(0.25)
-                try:
-                    yield
-                except BaseException:
-                    with suppress(OSError):
-                        stream.seek(0)
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                    raise
-                else:
-                    try:
-                        stream.seek(0)
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                    except OSError as exc:
-                        raise CheckpointIntegrityError(
-                            f"cannot release checkpoint lock {lock_path}: {exc}"
-                        ) from exc
-            else:
-                fcntl = importlib.import_module("fcntl")
-                operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-                try:
-                    fcntl.flock(stream.fileno(), operation)
-                except OSError as exc:
-                    raise CheckpointIntegrityError(
-                        f"cannot acquire checkpoint lock {lock_path}: {exc}"
-                    ) from exc
-                try:
-                    yield
-                except BaseException:
-                    with suppress(OSError):
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                    raise
-                else:
-                    try:
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                    except OSError as exc:
-                        raise CheckpointIntegrityError(
-                            f"cannot release checkpoint lock {lock_path}: {exc}"
-                        ) from exc
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+            ) from exc
+        raise
 
 
 @contextmanager

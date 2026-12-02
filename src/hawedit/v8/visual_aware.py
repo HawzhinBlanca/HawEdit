@@ -48,6 +48,7 @@ __all__ = [
     "compute_two_person_split_crops",
     "format_visual_groundings_for_director",
     "measure_hand_motion_saliency",
+    "preflight_local_video_awareness",
     "protect_visual_gestures_in_cuts",
     "query_cuda_free_vram_mib",
     "resolve_local_visual_models",
@@ -530,15 +531,69 @@ def resolve_local_visual_models(
     vc_env = os.environ.get("HAWEDIT_VIDEOCHAT3_DIR", "").strip()
     tl_env = os.environ.get("HAWEDIT_TIMELENS2_DIR", "").strip()
     py_env = os.environ.get("HAWEDIT_GPU_PYTHON", "").strip()
+    repo_root = Path(__file__).resolve().parents[3]
 
-    vc_cand = videochat3_dir or (Path(vc_env) if vc_env else DEFAULT_VIDEOCHAT3_DIR)
-    tl_cand = timelens2_dir or (Path(tl_env) if tl_env else DEFAULT_TIMELENS2_DIR)
-    py_cand = gpu_python or (Path(py_env) if py_env else DEFAULT_GPU_VISUAL_PYTHON)
+    def _pick_model_dir(
+        explicit: Path | None, env_val: str, name: str, fallback: Path
+    ) -> Path | None:
+        if explicit is not None:
+            ok = explicit.is_dir() and (explicit / "config.json").is_file()
+            return explicit if ok else None
+        if env_val:
+            cand = Path(env_val)
+            return cand if (cand.is_dir() and (cand / "config.json").is_file()) else None
+        for cand in (repo_root / "models" / name, Path.cwd() / "models" / name, fallback):
+            if cand.is_dir() and (cand / "config.json").is_file():
+                return cand
+        return None
 
-    vc_ok = vc_cand if (vc_cand.is_dir() and (vc_cand / "config.json").is_file()) else None
-    tl_ok = tl_cand if (tl_cand.is_dir() and (tl_cand / "config.json").is_file()) else None
-    py_ok = py_cand if py_cand.is_file() else None
+    def _pick_gpu_python(explicit: Path | None, env_val: str, fallback: Path) -> Path | None:
+        if explicit is not None:
+            return explicit if explicit.is_file() else None
+        if env_val:
+            cand = Path(env_val)
+            return cand if cand.is_file() else None
+        rel = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
+        candidates = (
+            repo_root / ".gpu-visual-venv" / rel,
+            Path.cwd() / ".gpu-visual-venv" / rel,
+            fallback,
+        )
+        for cand in candidates:
+            if cand.is_file():
+                return cand
+        return None
+
+    vc_ok = _pick_model_dir(
+        videochat3_dir, vc_env, "MCG-NJU__VideoChat3-4B", DEFAULT_VIDEOCHAT3_DIR
+    )
+    tl_ok = _pick_model_dir(timelens2_dir, tl_env, "MCG-NJU__TimeLens2-4B", DEFAULT_TIMELENS2_DIR)
+    py_ok = _pick_gpu_python(gpu_python, py_env, DEFAULT_GPU_VISUAL_PYTHON)
     return vc_ok, tl_ok, py_ok
+
+
+def preflight_local_video_awareness(
+    *,
+    videochat3_dir: Path | None = None,
+    timelens2_dir: Path | None = None,
+    gpu_python: Path | None = None,
+    device: str = "auto",
+    min_free_vram_mib: int = MIN_LOCAL_VLM_FREE_VRAM_MIB,
+    free_vram_by_gpu: Mapping[int, int] | None = None,
+) -> tuple[Path | None, Path | None, Path, str]:
+    """Fail fast before ASR/LLM work if local §7 VLM checkpoints or VRAM are missing."""
+    vc_ok, tl_ok, py_ok = resolve_local_visual_models(
+        videochat3_dir=videochat3_dir, timelens2_dir=timelens2_dir, gpu_python=gpu_python
+    )
+    if py_ok is None or (vc_ok is None and tl_ok is None):
+        raise VisualAwareError(
+            "Local §7 visual awareness requested but checkpoints/CUDA worker missing "
+            f"(videochat3={vc_ok}, timelens2={tl_ok}, gpu_python={py_ok})"
+        )
+    chosen_device = select_local_vlm_device(
+        device, min_free_mib=min_free_vram_mib, free_vram_by_gpu=free_vram_by_gpu
+    )
+    return vc_ok, tl_ok, py_ok, chosen_device
 
 
 def query_cuda_free_vram_mib(*, timeout_s: float = 5.0) -> dict[int, int]:

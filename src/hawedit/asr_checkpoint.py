@@ -26,6 +26,8 @@ RESULT_LIMIT = 16 * 1024 * 1024
 RESULT_CHUNK = 32 * 1024
 _HASH = re.compile(r"[a-f0-9]{64}")
 _AUDIO_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
+_SPLIT_AUDIO_ID = re.compile(r"(.+)-(sub|dip|oom)-(\d+)")
+_SPLIT_WAV_NAME = re.compile(r"(.+)-(sub|dip|oom)-(\d+)\.wav")
 
 
 def _digest(value: bytes) -> str:
@@ -293,7 +295,15 @@ class CheckpointHost:
                 if self._result_size is not None:
                     raise RuntimeError("ASR checkpoint operations cannot follow result start")
                 operation = _operation(value["operation"])
-                path = self._audio.get(operation["audio_id"])
+                audio_id = str(operation["audio_id"])
+                path = self._audio.get(audio_id)
+                if path is None:
+                    split_match = _SPLIT_AUDIO_ID.fullmatch(audio_id)
+                    if split_match is not None:
+                        parent_path = self._audio.get(split_match.group(1))
+                        if parent_path is not None:
+                            kind, idx_str = split_match.group(2), split_match.group(3)
+                            path = parent_path.with_name(f"{parent_path.stem}-{kind}-{idx_str}.wav")
                 if path is None:
                     raise RuntimeError("ASR checkpoint audio ID is not bound")
                 host_operation = self._journal.operation(
@@ -353,6 +363,12 @@ class CheckpointJournal:
         try:
             resolved = path.resolve()
             name = self._audio.get(resolved)
+            if name is None:
+                split_match = _SPLIT_WAV_NAME.fullmatch(resolved.name)
+                if split_match is not None:
+                    parent_name = self._audio.get(resolved.with_name(f"{split_match.group(1)}.wav"))
+                    if parent_name is not None:
+                        name = f"{parent_name}-{split_match.group(2)}-{split_match.group(3)}"
             with resolved.open("rb") as stream:
                 audio_hash = hashlib.file_digest(stream, "sha256").hexdigest()
             operation = _operation(

@@ -355,19 +355,20 @@ def extract_manifest_features(manifest_paths: Sequence[Path]) -> dict[str, dict[
             clean_sha = _validate_sha256(sha)
             merged_raw: dict[str, Any] = {}
             research = entry.get("research_metrics")
-            rubric = research.get("retention_rubric") if isinstance(research, Mapping) else None
-            if isinstance(rubric, Mapping):
-                for k, v in rubric.items():
-                    merged_raw[str(k)] = v
-            elif isinstance(rubric, Sequence) and not isinstance(rubric, str | bytes):
-                for pair in rubric:
-                    if (
-                        isinstance(pair, Sequence)
-                        and not isinstance(pair, str | bytes)
-                        and len(pair) == 2
-                        and isinstance(pair[0], str)
-                    ):
-                        merged_raw[pair[0]] = pair[1]
+            for rubric_key in ("retention_rubric", "calibration_features"):
+                rubric = research.get(rubric_key) if isinstance(research, Mapping) else None
+                if isinstance(rubric, Mapping):
+                    for k, v in rubric.items():
+                        merged_raw[str(k)] = v
+                elif isinstance(rubric, Sequence) and not isinstance(rubric, str | bytes):
+                    for pair in rubric:
+                        if (
+                            isinstance(pair, Sequence)
+                            and not isinstance(pair, str | bytes)
+                            and len(pair) == 2
+                            and isinstance(pair[0], str)
+                        ):
+                            merged_raw[pair[0]] = pair[1]
             raw_feats_obj = entry.get("features")
             if isinstance(raw_feats_obj, Mapping):
                 for k, v in raw_feats_obj.items():

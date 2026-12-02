@@ -329,6 +329,14 @@ def publish_approved(
                     )
                 if status == "FINISHED":
                     break
+                if status in {"ERROR", "EXPIRED"}:
+                    db.execute(
+                        "DELETE FROM instagram WHERE bundle=? AND account=? "
+                        "AND container=? AND phase!='published'",
+                        (bundle, account, container),
+                    )
+                    db.commit()
+                    raise InstagramError(f"Instagram container {container} has status {status!r}")
                 if status != "IN_PROGRESS" or attempt == 5:
                     raise ValueError(f"Instagram container {container} has status {status!r}")
                 time.sleep(10)

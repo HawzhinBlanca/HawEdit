@@ -33,7 +33,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.atomic_fs import sha256_file, write_bytes_atomic, write_text_atomic
+from hawedit.atomic_fs import (
+    exclusive_file_lock,
+    sha256_file,
+    write_bytes_atomic,
+    write_text_atomic,
+)
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
@@ -121,6 +126,10 @@ class BRollError(RuntimeError):
     """Raised when B-roll retrieval, provenance writing, or semantic verification fails."""
 
 
+class _BRollSizeLimitError(BRollError):
+    """Raised when a single stock candidate download exceeds MAX_BROLL_DOWNLOAD_BYTES."""
+
+
 @dataclass(frozen=True, slots=True)
 class BRollAsset:
     """A locally cached, provenance-verified B-roll image or video asset."""
@@ -150,7 +159,7 @@ def _default_binary_transport(timeout_s: float = 30.0) -> Transport:
             with open_without_redirects(req, timeout=timeout_s) as resp:
                 raw = resp.read(max_bytes + 1)
                 if len(raw) > max_bytes:
-                    raise BRollError(f"Response from {url} exceeded {max_bytes} bytes")
+                    raise _BRollSizeLimitError(f"Response from {url} exceeded {max_bytes} bytes")
                 return int(resp.status), raw
         except urllib.error.HTTPError as exc:
             try:
@@ -906,22 +915,39 @@ def _promote_verified_wikimedia_candidate(
         except (OSError, ValueError):
             source_url = ""
     ext = asset.path.suffix.lower() if asset.path.suffix.lower() in _IMAGE_EXTS else ".jpg"
-    promoted = cache_dir / f"wm_{key}{ext}"
-    _stage_file_atomic(asset.path, promoted)
-    write_asset_provenance(
-        promoted,
-        provider=asset.provider,
-        license_name=asset.license_name,
-        query_en=asset.query_en,
-        source_url=source_url,
-        similarity=asset.similarity,
-    )
-    for other_ext in (".jpg", ".png", ".webp"):
-        if other_ext == ext:
-            continue
-        stale = cache_dir / f"wm_{key}{other_ext}"
-        stale.unlink(missing_ok=True)
-        stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
+    lock_path = cache_dir / f".wm_{key}.lock"
+    with exclusive_file_lock(
+        lock_path,
+        label="wikimedia broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        existing = _find_cached_wikimedia(cache_dir, key)
+        if existing is not None:
+            return BRollAsset(
+                path=existing,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                similarity=asset.similarity,
+                is_video=asset.is_video,
+            )
+        promoted = cache_dir / f"wm_{key}{ext}"
+        _stage_file_atomic(asset.path, promoted)
+        write_asset_provenance(
+            promoted,
+            provider=asset.provider,
+            license_name=asset.license_name,
+            query_en=asset.query_en,
+            source_url=source_url,
+            similarity=asset.similarity,
+        )
+        for other_ext in (".jpg", ".png", ".webp"):
+            if other_ext == ext:
+                continue
+            stale = cache_dir / f"wm_{key}{other_ext}"
+            stale.unlink(missing_ok=True)
+            stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
     return BRollAsset(
         path=promoted,
         provider=asset.provider,
@@ -939,6 +965,7 @@ def _search_wikimedia_candidates(
     layout: str = "broll_pip",
     max_candidates: int = 3,
     promote_first: bool = False,
+    staging_dir: Path | None = None,
     transport: Transport | None = None,
 ) -> list[BRollAsset]:
     """Fetch up to ``max_candidates`` commercial-safe, clutter-filtered Wikimedia Commons photos."""
@@ -1021,14 +1048,18 @@ def _search_wikimedia_candidates(
         img_url = str(info.get("thumburl") or info.get("url") or "").strip()
         if not _is_allowed_https_url(img_url, exact=_WIKIMEDIA_ALLOWED_HOSTS):
             continue
-        img_status, img_bytes = tx(img_url, None, {})
+        try:
+            img_status, img_bytes = tx(img_url, None, {})
+        except _BRollSizeLimitError:
+            continue
         if img_status != 200 or len(img_bytes) < 4096:
             continue
         ext = _sniff_image_ext(img_bytes, mime)
+        cand_root = staging_dir if staging_dir is not None else cache_dir
         slot_path = (
             cache_dir / f"wm_{key}{ext}"
             if (promote_first and not found)
-            else cache_dir / f"wm_{key}_cand_{len(found)}{ext}"
+            else cand_root / f"wm_{key}_cand_{len(found)}{ext}"
         )
         _write_bytes_atomic(slot_path, img_bytes)
         write_asset_provenance(
@@ -1114,38 +1145,45 @@ def search_pexels_broll(
         return None
     for vid in videos:
         files = vid.get("video_files", []) if isinstance(vid, Mapping) else []
-        hd = [
-            f
-            for f in files
-            if isinstance(f, Mapping)
-            and str(f.get("file_type", "")).lower() == "video/mp4"
-            and 720 <= int(f.get("width", 0) or 0) <= 1920
-        ]
+        hd = sorted(
+            (
+                f
+                for f in files
+                if isinstance(f, Mapping)
+                and str(f.get("file_type", "")).lower() == "video/mp4"
+                and 720 <= int(f.get("width", 0) or 0) <= 1920
+            ),
+            key=lambda f: (int(f.get("width", 0) or 0), int(f.get("size", 0) or 0)),
+        )
         if not hd:
             continue
-        link = str(hd[0].get("link", "")).strip()
-        if not _is_allowed_https_url(link, suffixes=_PEXELS_ALLOWED_HOST_SUFFIXES):
-            continue
-        v_status, v_bytes = tx(link, None, {})
-        if v_status != 200 or len(v_bytes) < 16_384:
-            continue
-        _write_bytes_atomic(cached_mp4, v_bytes)
-        write_asset_provenance(
-            cached_mp4,
-            provider="pexels",
-            license_name="Pexels Commercial License",
-            query_en=query_en,
-            source_url=link,
-            similarity=0.6,
-        )
-        return BRollAsset(
-            path=cached_mp4,
-            provider="pexels",
-            license_name="Pexels Commercial License",
-            query_en=query_en,
-            similarity=0.6,
-            is_video=True,
-        )
+        for candidate_file in hd:
+            link = str(candidate_file.get("link", "")).strip()
+            if not _is_allowed_https_url(link, suffixes=_PEXELS_ALLOWED_HOST_SUFFIXES):
+                continue
+            try:
+                v_status, v_bytes = tx(link, None, {})
+            except _BRollSizeLimitError:
+                continue
+            if v_status != 200 or len(v_bytes) < 16_384:
+                continue
+            _write_bytes_atomic(cached_mp4, v_bytes)
+            write_asset_provenance(
+                cached_mp4,
+                provider="pexels",
+                license_name="Pexels Commercial License",
+                query_en=query_en,
+                source_url=link,
+                similarity=0.6,
+            )
+            return BRollAsset(
+                path=cached_mp4,
+                provider="pexels",
+                license_name="Pexels Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
     return None
 
 
@@ -1343,16 +1381,22 @@ def resolve_visual_cues_to_broll(
             if px is not None:
                 asset = _verify_candidate(px, cue.query_en)
             if asset is None and (verify_with_gemini or verify_with_local_vision):
+                cache_dir.mkdir(parents=True, exist_ok=True)
                 wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
-                wm_cands = _search_wikimedia_candidates(
-                    cue.query_en,
-                    cache_dir,
-                    layout=cue.layout,
-                    max_candidates=3,
-                    promote_first=False,
-                    transport=transport,
-                )
-                try:
+                # Isolate unverified candidates in a per-call temp dir so concurrent jobs never
+                # unlink each other's shared Wikimedia candidates mid-verification.
+                with tempfile.TemporaryDirectory(
+                    dir=cache_dir, prefix=f".wm-{wm_key}-"
+                ) as wm_tmp_str:
+                    wm_cands = _search_wikimedia_candidates(
+                        cue.query_en,
+                        cache_dir,
+                        layout=cue.layout,
+                        max_candidates=3,
+                        promote_first=False,
+                        staging_dir=Path(wm_tmp_str),
+                        transport=transport,
+                    )
                     for wm in wm_cands:
                         verified = _verify_candidate(wm, cue.query_en)
                         if verified is not None:
@@ -1360,13 +1404,6 @@ def resolve_visual_cues_to_broll(
                                 verified, cache_dir=cache_dir, key=wm_key
                             )
                             break
-                finally:
-                    for wm in wm_cands:
-                        if wm.path.stem.startswith(f"wm_{wm_key}_cand_"):
-                            wm.path.unlink(missing_ok=True)
-                            wm.path.with_name(f"{wm.path.name}.provenance.json").unlink(
-                                missing_ok=True
-                            )
 
         if asset is None and enable_ai_images and ai_generated < max_ai_images:
             asset = generate_bespoke_broll_image(

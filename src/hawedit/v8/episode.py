@@ -61,6 +61,7 @@ from hawedit.v8.story_editor import (
     synthesize_cold_open_span,
     verify_story_meaning_preservation,
 )
+from hawedit.v8.visual_aware import preflight_local_video_awareness
 
 __all__ = [
     "V8EpisodeClipItem",
@@ -415,6 +416,11 @@ def _extract_research_metrics(
     rubric = getattr(verified_recipe, "retention_rubric", ()) if verified_recipe is not None else ()
     if rubric:
         metrics["retention_rubric"] = _json_safe_metric(rubric)
+    cal_feats = (
+        getattr(verified_recipe, "calibration_features", ()) if verified_recipe is not None else ()
+    )
+    if cal_feats:
+        metrics["calibration_features"] = _json_safe_metric(cal_feats)
     return metrics
 
 
@@ -1226,6 +1232,8 @@ def compile_v8_episode(
                 preflight_asd_onnx(resolved_onnx, use_gpu=False)
             except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
                 raise V8EpisodeError(f"Active speaker ONNX preflight failed: {exc}") from exc
+    if clip_compiler is None and cfg.enable_local_vlm:
+        preflight_local_video_awareness(device="auto")
 
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / ".work"

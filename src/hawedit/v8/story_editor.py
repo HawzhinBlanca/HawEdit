@@ -250,6 +250,7 @@ class MultiCutStoryRecipe:
     viral_score: float
     cold_open_span: WordSpan | None = None
     retention_rubric: tuple[tuple[str, float], ...] = ()
+    calibration_features: tuple[tuple[str, float], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.story_id, str) or not self.story_id.strip():
@@ -279,6 +280,10 @@ class MultiCutStoryRecipe:
             out["cold_open_span"] = self.cold_open_span.to_dict()
         if self.retention_rubric:
             out["retention_rubric"] = {k: round(float(v), 4) for k, v in self.retention_rubric}
+        if self.calibration_features:
+            out["calibration_features"] = {
+                k: round(float(v), 4) for k, v in self.calibration_features
+            }
         return out
 
 
@@ -2251,12 +2256,22 @@ def plan_local_block_multicut_stories(
                 0.30 * hook_clarity + 0.25 * acoustic_arc + 0.25 * closure_clean + 0.20 * meta_free,
             ),
         )
+        laugh_blks = sum(1 for b in sel_blks if b.has_laugh)
+        laugh_score = min(1.0, laugh_blks / max(1, min(2, len(sel_blks))))
+        motion_score = max(0.0, min(1.0, mean_motion))
         retention_rubric: tuple[tuple[str, float], ...] = (
             ("hook_clarity", round(hook_clarity, 4)),
             ("acoustic_arc", round(acoustic_arc, 4)),
             ("closure_clean", round(closure_clean, 4)),
             ("meta_free", round(meta_free, 4)),
             ("composite", round(rubric_composite, 4)),
+        )
+        calibration_features: tuple[tuple[str, float], ...] = (
+            ("hook_clarity", round(hook_clarity, 4)),
+            ("acoustic_arc", round(acoustic_arc, 4)),
+            ("closure_clean", round(closure_clean, 4)),
+            ("laughter_payoff", round(laugh_score, 4)),
+            ("visual_motion", round(motion_score, 4)),
         )
 
         stat_cues: list[VisualCue] = []
@@ -2306,6 +2321,7 @@ def plan_local_block_multicut_stories(
                 viral_score=round(ranked_score, 4),
                 cold_open_span=co_span,
                 retention_rubric=retention_rubric,
+                calibration_features=calibration_features,
             )
         )
     if not parsed:

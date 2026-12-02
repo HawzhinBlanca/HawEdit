@@ -29,7 +29,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, cast
 
-from hawedit.atomic_fs import canonical_json_bytes, exclusive_file_lock, write_bytes_atomic
+from hawedit.atomic_fs import (
+    canonical_json_bytes,
+    exclusive_file_lock,
+    read_bound_file,
+    write_bytes_atomic,
+)
 from hawedit.cli import program_name, use_utf8_streams
 from hawedit.wsl_asr_locks import (
     BUILD_LOCK_SHA256,
@@ -180,87 +185,13 @@ def _package_files(package_dir: Path, *, reject_bytecode_cache: bool) -> list[Pa
 
 def _read_bound_regular_file(path: Path, label: str, *, require_single_link: bool) -> bytes:
     """Read one immutable input without following a link or accepting a raced pathname."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise RuntimeError(f"cannot safely open {label} {path}: {exc}") from exc
-    try:
-        opened = os.fstat(descriptor)
-        named = os.lstat(path)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or not stat.S_ISREG(named.st_mode)
-            or (require_single_link and opened.st_nlink != 1)
-            or (require_single_link and named.st_nlink != 1)
-            or _is_reparse_or_symlink(path)
-            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
-        ):
-            raise RuntimeError(f"{label} must be one unlinked regular file: {path}")
-        with os.fdopen(descriptor, "rb") as stream:
-            descriptor = -1
-            payload = stream.read()
-            after = os.fstat(stream.fileno())
-        current = os.lstat(path)
-        descriptor_before = (
-            opened.st_dev,
-            opened.st_ino,
-            opened.st_size,
-            opened.st_mtime_ns,
-            opened.st_ctime_ns,
-            opened.st_nlink,
-        )
-        descriptor_after = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-            after.st_nlink,
-        )
-        path_before = (
-            named.st_dev,
-            named.st_ino,
-            named.st_size,
-            named.st_mtime_ns,
-            named.st_ctime_ns,
-            named.st_nlink,
-        )
-        path_after = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_ctime_ns,
-            current.st_nlink,
-        )
-        # Windows' CRT descriptor stat reports ``ctime`` as mtime while pathname stat reports
-        # the filesystem creation/change time. Compare ctime only within the same API; the
-        # cross-API binding deliberately uses fields whose meaning is consistent on Windows.
-        descriptor_binding = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_nlink,
-        )
-        path_binding = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_nlink,
-        )
-        if (
-            descriptor_before != descriptor_after
-            or path_before != path_after
-            or descriptor_binding != path_binding
-        ):
-            raise RuntimeError(f"{label} changed while it was read: {path}")
-        return payload
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+    return read_bound_file(
+        path,
+        label,
+        max_bytes=None,
+        error_cls=RuntimeError,
+        require_single_link=require_single_link,
+    )
 
 
 def _trusted_model_metadata_root(package_dir: Path) -> tuple[Path, bool]:

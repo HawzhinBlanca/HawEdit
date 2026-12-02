@@ -191,7 +191,7 @@ class OperationJournal:
         duration_s: float,
         audio_inputs: list[Mapping[str, Any]],
     ) -> None:
-        match = re.fullmatch(r"(.+)-(sub|dip)-(\d+)\.wav", path.name)
+        match = re.fullmatch(r"(.+)-(sub|dip|oom)-(\d+)\.wav", path.name)
         if match is None:
             raise RuntimeError(
                 "ASR checkpoint bound audio changed; recovery reconciliation required"
@@ -214,13 +214,25 @@ class OperationJournal:
             raise RuntimeError(
                 "ASR checkpoint bound audio changed; recovery reconciliation required"
             )
-        split_ms = silence_dip_split_ms(parent_path) if kind == "dip" else None
+        split_ms = silence_dip_split_ms(parent_path) if kind in ("dip", "oom") else None
         if kind == "dip" and (
             split_ms is None or parent.get("sub_segments") or sub_idx not in (0, 1)
         ):
             raise RuntimeError(
                 "ASR checkpoint bound audio changed; recovery reconciliation required"
             )
+        if kind == "oom":
+            parent_dur_ms = int(parent["end_ms"]) - int(parent["start_ms"])
+            if (
+                parent_dur_ms <= 20_000
+                or parent.get("sub_segments")
+                or split_ms is not None
+                or sub_idx not in (0, 1)
+            ):
+                raise RuntimeError(
+                    "ASR checkpoint bound audio changed; recovery reconciliation required"
+                )
+            split_ms = parent_dur_ms // 2
         with wave.open(str(parent_path), "rb") as parent_wav, wave.open(str(path), "rb") as sub_wav:
             params = (
                 parent_wav.getnchannels(),

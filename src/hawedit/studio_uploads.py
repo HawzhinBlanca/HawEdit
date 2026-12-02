@@ -252,7 +252,7 @@ class UploadStore:
                 raise UploadError("Invalid upload record JSON") from exc
             if not isinstance(record, dict) or record.get("upload_id") != upload_id:
                 raise UploadError("Invalid upload record")
-            if type(record.get("size")) is not int or not 0 < record["size"] <= self.max_bytes:
+            if type(record.get("size")) is not int or record["size"] <= 0:
                 raise UploadError("Invalid upload size record")
             try:
                 suffix = _filename_suffix(record.get("filename"))
@@ -490,6 +490,8 @@ class UploadStore:
                 raise UploadError("Upload reservation expired; request a new upload ID")
             if type(content_length) is not int or content_length != record["size"]:
                 raise UploadError("Content length does not match the declared upload size")
+            if content_length > self.max_bytes:
+                raise UploadError(f"Declared size must be between 1 and {self.max_bytes} bytes")
             if content_length + self.reserve_bytes > shutil.disk_usage(self.root).free:
                 raise UploadError("Insufficient free storage space for this upload")
             record["state"] = "receiving"
@@ -584,6 +586,8 @@ class UploadStore:
 
     def status(self, upload_id: str) -> dict[str, Any]:
         """Recover an uncertain response, verifying committed bytes before acknowledgement."""
+        committed_to_verify: dict[str, Any] | None = None
+        record_needs_ready_write = False
         with self._lock:
             record = self._record(upload_id)
             result: dict[str, Any] = {
@@ -606,29 +610,40 @@ class UploadStore:
                 for key in ("source_id", "sha256", "width", "height", "duration_ms"):
                     if key in record and record[key] != committed[key]:
                         raise UploadError("Committed source evidence changed after upload")
-                self._validated_source(committed)
-                if record["state"] != "ready":
-                    self._write(committed)
-                return {**result, "state": "ready", "source": self.describe(upload_id)}
-            if record["state"] == "receiving":
+                committed_to_verify = committed
+                record_needs_ready_write = record["state"] != "ready"
+            elif record["state"] == "receiving":
                 return {
                     **result,
                     "state": "interrupted",
                     "error": "Upload interrupted; request a new upload ID and upload again",
                 }
-            if record["state"] == "failed":
+            elif record["state"] == "failed":
                 return {
                     **result,
                     "state": "failed",
                     "error": "Upload failed; request a new upload ID and upload again",
                 }
-            if record["expires_at"] <= time.time():
+            elif record["expires_at"] <= time.time():
                 return {
                     **result,
                     "state": "expired",
                     "error": "Upload reservation expired; request a new upload ID",
                 }
-            return {**result, "state": "reserved"}
+            else:
+                return {**result, "state": "reserved"}
+
+        # Hash/verify committed bytes outside self._lock so multi-GB recovery does not block
+        # concurrent uploads for other studio operators.
+        if committed_to_verify is None:
+            raise UploadError("Committed source is not finalized")
+        self._validated_source(committed_to_verify, allow_fast_large_check=True)
+        with self._lock:
+            if upload_id in self._active:
+                return {**result, "state": "receiving"}
+            if record_needs_ready_write:
+                self._write(committed_to_verify)
+            return {**result, "state": "ready", "source": self.describe(upload_id)}
 
     def _ready_record(self, source_id: str) -> dict[str, Any]:
         # After an old ready ticket is pruned, fall back to the committed manifest in sources/.

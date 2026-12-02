@@ -1475,7 +1475,7 @@ def stabilize(
     prev_point = points[0]
 
     for point in points[1:]:
-        recent_cuts = [c for c in cuts if keyframes[-1].at_ms < c <= point.at_ms]
+        recent_cuts = [c for c in cuts if prev_point.at_ms < c <= point.at_ms]
         is_explicit_step = (
             1 <= point.at_ms - prev_point.at_ms <= 2
             and abs(prev_point.center_x - held) <= dead_zone_px

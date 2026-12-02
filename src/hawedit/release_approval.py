@@ -34,9 +34,15 @@ from hawedit.atomic_fs import (
     canonical_json_bytes as _canonical_json,
 )
 from hawedit.atomic_fs import (
+    is_reparse_point as _is_reparse,
+)
+from hawedit.atomic_fs import (
+    read_bound_file as _shared_read_bound_file,
+)
+from hawedit.atomic_fs import (
     reject_duplicate_json_keys as _shared_reject_duplicate_keys,
 )
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import rename_directory_noreplace, stream_bound_file
 from hawedit.atomic_fs import (
     strict_json_object as _shared_strict_object,
 )
@@ -198,93 +204,16 @@ def _integer(document: Mapping[str, object], key: str, label: str, *, minimum: i
     return value
 
 
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
-
-
-def _is_reparse(info: os.stat_result) -> bool:
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return bool(getattr(info, "st_file_attributes", 0) & reparse)
-
-
-def _regular_file(path: Path, label: str) -> os.stat_result:
-    try:
-        info = os.lstat(path)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot inspect {label} {path}: {exc}") from exc
-    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        raise ReleaseApprovalError(f"{label} must be one real regular file: {path}")
-    if info.st_nlink != 1:
-        raise ReleaseApprovalError(f"{label} must not be hardlinked: {path}")
-    return info
-
-
 def _read_bound(path: Path, label: str, *, max_bytes: int) -> bytes:
-    before_path = _regular_file(path, label)
-    if before_path.st_size > max_bytes:
-        raise ReleaseApprovalError(f"{label} exceeds the {max_bytes}-byte limit")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise ReleaseApprovalError(f"{label} changed while opening: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total)):
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > max_bytes:
-                raise ReleaseApprovalError(f"{label} exceeds the {max_bytes}-byte limit")
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise ReleaseApprovalError(f"{label} changed while reading: {path}")
-    finally:
-        os.close(descriptor)
-    after_path = _regular_file(path, label)
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise ReleaseApprovalError(f"{label} path changed while reading: {path}")
-    return b"".join(chunks)
+    return _shared_read_bound_file(path, label, max_bytes=max_bytes, error_cls=ReleaseApprovalError)
 
 
 def _digest(path: Path, label: str) -> _FileEvidence:
-    before_path = _regular_file(path, label)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot open {label} {path}: {exc}") from exc
     digest = hashlib.sha256()
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise ReleaseApprovalError(f"{label} changed while opening: {path}")
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise ReleaseApprovalError(f"{label} changed while hashing: {path}")
-    finally:
-        os.close(descriptor)
-    after_path = _regular_file(path, label)
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise ReleaseApprovalError(f"{label} path changed while hashing: {path}")
-    return _FileEvidence(path=path, sha256=digest.hexdigest(), size_bytes=before_path.st_size)
+    size_bytes = stream_bound_file(
+        path, label, digest.update, max_bytes=None, error_cls=ReleaseApprovalError
+    )
+    return _FileEvidence(path=path, sha256=digest.hexdigest(), size_bytes=size_bytes)
 
 
 def _json_file(path: Path, label: str) -> tuple[dict[str, object], bytes]:

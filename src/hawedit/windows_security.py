@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from contextlib import suppress
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
@@ -215,7 +216,10 @@ def create_private_directory(path: Path) -> None:
     """Create ``path`` once with an atomically applied protected owner-only DACL."""
     advapi32, kernel32 = _windows_libraries()
     current_sid = _current_user_sid()
+    # Set O:{current_sid} explicitly so elevated Administrator tokens do not default ownership
+    # to BUILTIN\Administrators and immediately trip assert_private_windows_path.
     sddl = (
+        f"O:{current_sid}"
         "D:P"
         f"(A;OICI;FA;;;{current_sid})"
         f"(A;OICI;FA;;;{_SYSTEM_SID})"
@@ -233,7 +237,12 @@ def create_private_directory(path: Path) -> None:
             raise _win_error(f"CreateDirectoryW({path})")
     finally:
         kernel32.LocalFree(descriptor)
-    assert_private_windows_path(path, require_protected=True)
+    try:
+        assert_private_windows_path(path, require_protected=True)
+    except BaseException:
+        with suppress(OSError):
+            path.rmdir()
+        raise
 
 
 def assert_private_windows_path(path: Path, *, require_protected: bool) -> None:

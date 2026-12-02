@@ -814,12 +814,16 @@ def _tighten_words_with_survivors(
         ):
             continue
         new_start = remap_timestamp(w.start_ms, plan) + clip_in_ms
-        dur = w.end_ms - w.start_ms
+        new_end = remap_timestamp(w.end_ms, plan) + clip_in_ms
+        if new_end <= new_start:
+            if is_filler[i]:
+                continue
+            new_end = new_start + 1
         tightened.append(
             Word(
                 w=w.w,
                 start_ms=new_start,
-                end_ms=new_start + dur,
+                end_ms=new_end,
                 conf=w.conf,
             )
         )

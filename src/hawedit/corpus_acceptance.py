@@ -40,7 +40,7 @@ from hawedit.atomic_fs import (
 from hawedit.atomic_fs import (
     reject_duplicate_json_keys as _shared_reject_duplicate_keys,
 )
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import rename_directory_noreplace, sha256_bound_file
 from hawedit.atomic_fs import (
     strict_json_object as _shared_strict_object,
 )
@@ -130,46 +130,7 @@ def _read_bound_file(path: Path, label: str, *, max_bytes: int | None) -> bytes:
 
 
 def _stable_digest(path: Path, label: str) -> str:
-    digest = hashlib.sha256()
-    try:
-        before_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot inspect {label} {path}: {exc}") from exc
-    if stat.S_ISLNK(before_path.st_mode) or _is_reparse(before_path):
-        raise CorpusAcceptanceError(f"{label} must not be a symlink or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode):
-        raise CorpusAcceptanceError(f"{label} must be a regular file: {path}")
-    if before_path.st_nlink != 1:
-        raise CorpusAcceptanceError(f"{label} must not be a hardlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise CorpusAcceptanceError(f"{label} changed while it was being opened: {path}")
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise CorpusAcceptanceError(f"{label} changed while it was being hashed: {path}")
-    finally:
-        os.close(descriptor)
-    try:
-        after_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot re-inspect {label} {path}: {exc}") from exc
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise CorpusAcceptanceError(f"{label} path changed while it was being hashed: {path}")
-    return digest.hexdigest()
+    return sha256_bound_file(path, label, error_cls=CorpusAcceptanceError)
 
 
 def _load_json_bytes(path: Path, label: str) -> tuple[dict[str, Any], bytes]:

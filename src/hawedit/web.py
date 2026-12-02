@@ -2713,7 +2713,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path in {"/api/jobs", "/api/history"}:
-            history = read_history(JOB_MANAGER._jobs_dir)
+            live_rows = JOB_MANAGER.get_live_jobs()
+            in_flight_ids = {
+                str(row["job_id"])
+                for row in live_rows
+                if row.get("status") in {"queued", "running"}
+            }
+            history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=in_flight_ids)
             if history["available"] and isinstance(history.get("jobs"), list):
                 merged: list[dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -2721,7 +2727,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     jid = str(row["job_id"])
                     merged.append(JOB_MANAGER.get_live_job(jid) or row)
                     seen_ids.add(jid)
-                for live_row in JOB_MANAGER.get_live_jobs():
+                for live_row in live_rows:
                     jid = str(live_row["job_id"])
                     if jid not in seen_ids:
                         merged.append(live_row)
@@ -2776,7 +2782,12 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/status":
-            history = read_history(JOB_MANAGER._jobs_dir)
+            in_flight_ids = {
+                str(row["job_id"])
+                for row in JOB_MANAGER.get_live_jobs()
+                if row.get("status") in {"queued", "running"}
+            }
+            history = read_history(JOB_MANAGER._jobs_dir, skip_job_ids=in_flight_ids)
             if protected_studio_enabled():
                 payload: dict[str, Any] = {
                     "status": "unavailable",

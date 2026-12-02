@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Final
 
 from hawedit.atomic_fs import exclusive_file_lock
+from hawedit.events import _heal_incomplete_jsonl_tail
 
 __all__ = [
     "DecisionDelta",
@@ -177,6 +178,7 @@ class JsonlDecisionSink:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        _heal_incomplete_jsonl_tail(path)
         self._handle = path.open("a", encoding="utf-8")
 
     def __call__(self, delta: DecisionDelta) -> None:
@@ -200,7 +202,7 @@ def read_decision_deltas(path: Path) -> tuple[DecisionDelta, ...]:
                 continue
             try:
                 deltas.append(DecisionDelta.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, KeyError, ValueError):
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                 # A torn last line, the same tolerance `events.py`'s read_events applies: every
                 # earlier line already parsed and is kept.
                 break

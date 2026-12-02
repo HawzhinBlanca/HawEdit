@@ -20,7 +20,7 @@ import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Final
 
 __all__ = [
     "canonical_json_bytes",
@@ -32,10 +32,13 @@ __all__ = [
     "rename_directory_noreplace",
     "sha256_bound_file",
     "sha256_file",
+    "stream_bound_file",
     "strict_json_object",
     "write_bytes_atomic",
     "write_text_atomic",
 ]
+
+_DEFAULT_WINDOWS_LOCK_RETRY_ERRNOS: Final[tuple[int, ...]] = (errno.EACCES, 36)
 
 
 def canonical_json_bytes(document: Mapping[str, Any], *, compact: bool = False) -> bytes:
@@ -95,7 +98,7 @@ def file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
 
 
-def _stream_bound_file(
+def stream_bound_file(
     path: Path,
     label: str,
     consume: Callable[[bytes], None],
@@ -103,14 +106,16 @@ def _stream_bound_file(
     max_bytes: int | None,
     error_cls: type[Exception] = OSError,
     chunk_size: int = 1024 * 1024,
-) -> None:
+    require_single_link: bool = True,
+) -> int:
+    """Stream one regular, non-symlink file into ``consume`` verifying identity before & after."""
     try:
         before_path = os.lstat(path)
     except OSError as exc:
         raise error_cls(f"cannot inspect {label} {path}: {exc}") from exc
     if stat.S_ISLNK(before_path.st_mode) or is_reparse_point(before_path):
         raise error_cls(f"{label} must not be a symlink or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode) or before_path.st_nlink != 1:
+    if not stat.S_ISREG(before_path.st_mode) or (require_single_link and before_path.st_nlink != 1):
         raise error_cls(f"{label} must be one regular, non-hardlinked file: {path}")
     if max_bytes is not None and before_path.st_size > max_bytes:
         raise error_cls(f"{label} exceeds its {max_bytes}-byte limit: {path}")
@@ -136,6 +141,10 @@ def _stream_bound_file(
             or after_fd.st_ctime_ns != before_fd.st_ctime_ns
         ):
             raise error_cls(f"{label} changed while being read: {path}")
+    except error_cls:
+        raise
+    except OSError as exc:
+        raise error_cls(f"cannot read {label} {path}: {exc}") from exc
     finally:
         os.close(descriptor)
     try:
@@ -147,6 +156,7 @@ def _stream_bound_file(
         or after_path.st_ctime_ns != before_path.st_ctime_ns
     ):
         raise error_cls(f"{label} path changed while being read: {path}")
+    return before_path.st_size
 
 
 def read_bound_file(
@@ -155,10 +165,18 @@ def read_bound_file(
     *,
     max_bytes: int | None,
     error_cls: type[Exception] = OSError,
+    require_single_link: bool = True,
 ) -> bytes:
-    """Read one regular, single-link, non-symlink file verifying identity before & after read."""
+    """Read one regular, non-symlink file verifying identity before & after read."""
     chunks: list[bytes] = []
-    _stream_bound_file(path, label, chunks.append, max_bytes=max_bytes, error_cls=error_cls)
+    stream_bound_file(
+        path,
+        label,
+        chunks.append,
+        max_bytes=max_bytes,
+        error_cls=error_cls,
+        require_single_link=require_single_link,
+    )
     return b"".join(chunks)
 
 
@@ -168,16 +186,18 @@ def sha256_bound_file(
     *,
     error_cls: type[Exception] = OSError,
     chunk_size: int = 1024 * 1024,
+    require_single_link: bool = True,
 ) -> str:
-    """Stream-hash one regular, single-link, non-symlink file verifying identity before & after."""
+    """Stream-hash one regular, non-symlink file verifying identity before & after."""
     digest = hashlib.sha256()
-    _stream_bound_file(
+    stream_bound_file(
         path,
         label,
         digest.update,
         max_bytes=None,
         error_cls=error_cls,
         chunk_size=chunk_size,
+        require_single_link=require_single_link,
     )
     return digest.hexdigest()
 
@@ -306,8 +326,9 @@ def exclusive_file_lock(
     timeout_message: str | None = None,
     import_module: Callable[[str], Any] | None = None,
     sleep: Callable[[float], None] | None = None,
+    exclusive: bool = True,
 ) -> Iterator[None]:
-    """Serialize across processes using an O_NOFOLLOW, inode-verified exclusive file lock."""
+    """Serialize across processes using an O_NOFOLLOW, inode-verified file lock."""
     try:
         if create_parent:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,9 +338,11 @@ def exclusive_file_lock(
     is_windows = (os.name == "nt") if windows_host is None else windows_host
     loader = importlib.import_module if import_module is None else import_module
     sleeper = time.sleep if sleep is None else sleep
+    allowed_errnos = _DEFAULT_WINDOWS_LOCK_RETRY_ERRNOS if retry_errnos is None else retry_errnos
     with _open_exclusive_lock_file(resolved, label=label, error_cls=error_cls) as stream:
         if is_windows:
             msvcrt = loader("msvcrt")
+            mode = msvcrt.LK_NBLCK if exclusive else getattr(msvcrt, "LK_NBRLCK", msvcrt.LK_NBLCK)
             deadline = time.monotonic() + timeout_s
             while True:
                 try:
@@ -327,10 +350,17 @@ def exclusive_file_lock(
                 except OSError as exc:
                     raise error_cls(f"cannot position {label} {resolved}: {exc}") from exc
                 try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    msvcrt.locking(stream.fileno(), mode, 1)
                     break
                 except OSError as exc:
-                    if retry_errnos is not None and exc.errno not in retry_errnos:
+                    # Fail fast on non-contention OS errors (EINVAL/ENOSYS/EBADF) instead of
+                    # sleeping to timeout_s; allow errno=None only when retry_errnos was omitted.
+                    is_permanent = (
+                        exc.errno not in allowed_errnos
+                        if retry_errnos is not None
+                        else (exc.errno is not None and exc.errno not in allowed_errnos)
+                    )
+                    if is_permanent:
                         raise error_cls(
                             f"cannot acquire {label} {resolved}: {exc}; "
                             "choose a local runtime directory supporting file locks"
@@ -356,8 +386,9 @@ def exclusive_file_lock(
                     raise error_cls(f"cannot release {label} {resolved}: {exc}") from exc
         else:
             fcntl = loader("fcntl")
+            operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
             try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                fcntl.flock(stream.fileno(), operation)
             except OSError as exc:
                 raise error_cls(f"cannot acquire {label} {resolved}: {exc}") from exc
             try:

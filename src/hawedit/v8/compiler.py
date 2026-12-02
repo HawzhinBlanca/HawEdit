@@ -115,6 +115,7 @@ from hawedit.v8.visual_aware import (
     apply_visual_groundings_to_profiles,
     choreograph_cut_covers,
     format_visual_groundings_for_director,
+    preflight_local_video_awareness,
     protect_visual_gestures_in_cuts,
     run_local_video_awareness,
 )
@@ -3090,6 +3091,8 @@ def compile_v8_clip(
                 preflight_asd_onnx(resolved_onnx, use_gpu=False)
             except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
                 raise V8CompileError(f"Active speaker ONNX preflight failed: {exc}") from exc
+    if use_real_media and cfg.enable_local_vlm:
+        preflight_local_video_awareness(device="auto")
     with tempfile.TemporaryDirectory(prefix=f"hawedit-v8-{clip_id[:16]}-") as work_str:
         work_dir = Path(work_str)
         prepared: _PreparedTimeline | None = None

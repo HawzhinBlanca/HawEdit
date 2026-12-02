@@ -397,8 +397,8 @@ def _call_polish_llm(
             "responseMimeType": "application/json",
             "responseSchema": schema,
         }
-        if max_tokens < 1600:
-            gen_cfg["maxOutputTokens"] = max_tokens
+        # Do not clamp Gemini maxOutputTokens: thinking models spend that budget on internal
+        # reasoning tokens first and truncate JSON mid-object at 512 tokens.
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
         if audio_b64 is not None:
             parts.append({"inlineData": {"mimeType": "audio/wav", "data": audio_b64}})

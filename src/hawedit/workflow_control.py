@@ -346,8 +346,8 @@ class CancelRunProposal:
         }
 
 
-def _read_workflow_status(run_id: str) -> str | None:
-    """Read DBOS workflow status strictly read-only without launching DBOS or recovery threads."""
+def _resolve_system_db_path() -> tuple[Path | None, Any]:
+    """Locate the active DBOS SQLite path and any already-launched in-process DBOS instance."""
     db_path: Path | None = None
     dbos_mod = sys.modules.get("dbos._dbos")
     instance = getattr(dbos_mod, "_dbos_global_instance", None) if dbos_mod is not None else None
@@ -362,16 +362,32 @@ def _read_workflow_status(run_id: str) -> str | None:
             and database not in ("", ":memory:")
         ):
             db_path = Path(database)
-        elif sys_db is not None and getattr(instance, "_launched", False):
-            status_row = sys_db.get_workflow_status(run_id)
-            if isinstance(status_row, dict) and status_row.get("status"):
-                return str(status_row["status"])
-            return None
     if db_path is None:
         durable_mod = sys.modules.get("hawedit.durable_workflow")
         default_db = getattr(durable_mod, "_DEFAULT_SYSTEM_DB", Path(".dbos") / "hawedit.sqlite")
         db_path = Path(default_db)
-    if not db_path.is_file():
+    return db_path, instance
+
+
+def _read_workflow_status(run_id: str) -> str | None:
+    """Read DBOS workflow status strictly read-only without launching DBOS or recovery threads."""
+    db_path, instance = _resolve_system_db_path()
+    if instance is not None:
+        sys_db = getattr(instance, "_sys_db", None)
+        engine_url = getattr(getattr(sys_db, "engine", None), "url", None)
+        drivername = str(getattr(engine_url, "drivername", "") or "")
+        database = getattr(engine_url, "database", None)
+        is_file_sqlite = (
+            drivername.startswith("sqlite")
+            and isinstance(database, str)
+            and database not in ("", ":memory:")
+        )
+        if not is_file_sqlite and sys_db is not None and getattr(instance, "_launched", False):
+            status_row = sys_db.get_workflow_status(run_id)
+            if isinstance(status_row, dict) and status_row.get("status"):
+                return str(status_row["status"])
+            return None
+    if db_path is None or not db_path.is_file():
         return None
     uri = f"{db_path.resolve().as_uri()}?mode=ro"
     with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
@@ -501,17 +517,34 @@ def commit_cancel_run(
         approved_by=approved_by,
     )
 
-    from dbos import DBOS
+    db_path, instance = _resolve_system_db_path()
+    after_status: str | None
+    if instance is not None and getattr(instance, "_launched", False):
+        from dbos import DBOS
 
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
+        DBOS.cancel_workflow(proposal.run_id, cancel_children=False)
+        after = DBOS.get_workflow_status(proposal.run_id)
+        after_status = after.status if after else None
+    else:
+        # Cancel via DBOSClient rather than DBOS.launch(), so a second process never triggers
+        # crash recovery and double-executes another terminal's live PENDING workflow.
+        if db_path is None or not db_path.is_file():
+            raise WorkflowRejected(f"no DBOS system database found for {proposal.run_id}")
+        from dbos import DBOSClient, DBOSPortableJSONSerializer
 
-    configure_dbos()
-    DBOS.cancel_workflow(proposal.run_id, cancel_children=False)
-    after = DBOS.get_workflow_status(proposal.run_id)
+        client = DBOSClient(
+            system_database_url=f"sqlite:///{db_path}",
+            serializer=DBOSPortableJSONSerializer(),
+        )
+        try:
+            client.cancel_workflow(proposal.run_id, cancel_children=False)
+        finally:
+            client.destroy()
+        after_status = _read_workflow_status(proposal.run_id)
     return {
         "run_id": proposal.run_id,
         "previous_status": proposal.current_status,
-        "status": after.status if after else None,
+        "status": after_status,
     }
 
 

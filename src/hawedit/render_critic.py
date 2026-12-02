@@ -411,12 +411,17 @@ def _observe_source_context(sequence: RenderedSequenceContext) -> tuple[bool, st
                         cursor = shot.output_out_ms
                     if abs(cursor - sequence.duration_ms) > tolerance:
                         return False, "source map does not cover the measured output clock"
-            if (
-                sequence.edit_plan is not None
-                and abs(sequence.edit_plan.time_mapping.output_duration_ms - sequence.duration_ms)
-                > tolerance
-            ):
-                return False, "edit mapping does not match the measured output clock"
+            if sequence.edit_plan is not None:
+                cold_open_ms = sum(
+                    span.source_out_ms - span.source_in_ms
+                    for span in (sequence.assembly_spans or ())
+                    if getattr(span, "role", "") == "cold_open"
+                )
+                expected_output_ms = (
+                    sequence.edit_plan.time_mapping.output_duration_ms + cold_open_ms
+                )
+                if abs(expected_output_ms - sequence.duration_ms) > tolerance:
+                    return False, "edit mapping does not match the measured output clock"
             for start, end in intervals:
                 if not (0 <= start < end <= duration + tolerance):
                     return False, "source interval exceeds the observed source clock"

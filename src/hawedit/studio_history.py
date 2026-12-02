@@ -9,6 +9,7 @@ import re
 import stat
 import sys
 import time
+from collections.abc import Collection
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 from urllib.parse import quote
@@ -426,10 +427,16 @@ def _entry_sort_key(entry: os.DirEntry[str]) -> tuple[int, int, str]:
     return (0, 0, entry.name)
 
 
-def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
+def read_history(
+    jobs_root: Path,
+    *,
+    max_entries: int = 1000,
+    skip_job_ids: Collection[str] = (),
+) -> dict[str, Any]:
     """Bound enumeration and expose refused entries; never rewrite or re-enqueue originals."""
     if type(max_entries) is not int or not 1 <= max_entries <= 1000:
         raise ValueError("History entry limit must be an integer from 1 to 1000")
+    skip_set = frozenset(skip_job_ids)
     jobs: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
     result = {
@@ -444,8 +451,11 @@ def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
         _root(jobs_root)
         with os.scandir(jobs_root) as entries:
             ordered = sorted(entries, key=_entry_sort_key, reverse=True)
-        for index, entry in enumerate(ordered):
-            if index >= max_entries or read_bytes >= 8 * 1024**2 or time.monotonic() > deadline:
+        scanned = 0
+        for entry in ordered:
+            if entry.name in skip_set:
+                continue
+            if scanned >= max_entries or read_bytes >= 8 * 1024**2 or time.monotonic() > deadline:
                 result["truncated"] = True
                 diagnostics.append(
                     _diagnostic(
@@ -455,6 +465,7 @@ def read_history(jobs_root: Path, *, max_entries: int = 1000) -> dict[str, Any]:
                     )
                 )
                 break
+            scanned += 1
             job_id: str | None = None
             try:
                 validate_media_id(entry.name)

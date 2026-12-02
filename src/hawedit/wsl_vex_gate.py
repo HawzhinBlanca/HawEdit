@@ -22,6 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Final
 
+from hawedit.atomic_fs import read_bound_file as _shared_read_bound_file
 from hawedit.bounded_audit_io import AuditCaptureError, capture_bounded
 from hawedit.cli import program_name, use_utf8_streams
 from hawedit.omni_assets import OMNI_ASSETS
@@ -434,42 +435,13 @@ def _execute_hash_locked_scanner(
 
 
 def _read_bound(path: Path, *, limit: int, label: str) -> bytes:
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise LiveVexGateError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before = os.fstat(descriptor)
-        if not stat.S_ISREG(before.st_mode):
-            raise LiveVexGateError(f"{label} must be a regular file: {path}")
-        if before.st_size > limit:
-            raise LiveVexGateError(f"{label} exceeds the {limit}-byte limit")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(descriptor, min(65_536, limit + 1 - total))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise LiveVexGateError(f"{label} exceeds the {limit}-byte limit")
-            chunks.append(chunk)
-        after = os.fstat(descriptor)
-    except OSError as exc:
-        raise LiveVexGateError(f"cannot read {label} {path}: {exc}") from exc
-    finally:
-        os.close(descriptor)
-    identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-    if identity != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
-        raise LiveVexGateError(f"{label} changed while it was read")
-    try:
-        pathname = os.stat(path, follow_symlinks=False)
-    except OSError as exc:
-        raise LiveVexGateError(f"cannot revalidate {label} {path}: {exc}") from exc
-    if (pathname.st_dev, pathname.st_ino) != (after.st_dev, after.st_ino):
-        raise LiveVexGateError(f"{label} pathname changed while it was read")
-    return b"".join(chunks)
+    return _shared_read_bound_file(
+        path,
+        label,
+        max_bytes=limit,
+        error_cls=LiveVexGateError,
+        require_single_link=False,
+    )
 
 
 def _runtime_identity(receipt: WslRuntimeReceipt) -> RuntimeIdentity:
