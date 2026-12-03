@@ -272,10 +272,15 @@ def sha256_bound_file(
     return digest.hexdigest()
 
 
+def _atomic_staging_path(path: Path) -> Path:
+    """Return a compact sibling staging path safe under Windows MAX_PATH (260 chars)."""
+    return path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
+
+
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     """Atomically write raw bytes through a sibling staging file and fsync+replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    staging = _atomic_staging_path(path)
     try:
         with staging.open("wb") as stream:
             stream.write(data)
@@ -507,7 +512,7 @@ def write_text_atomic(path: Path, text: str) -> None:
     shaped, while `proposals.py`'s revision records and `durable_workflow.py`'s `report.json`
     are single files. Two different primitives, and this module already owns the other. D-A26.
     """
-    staging = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    staging = _atomic_staging_path(path)
     try:
         with staging.open("w", encoding="utf-8") as stream:
             stream.write(text)

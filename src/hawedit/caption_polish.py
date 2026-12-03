@@ -164,6 +164,71 @@ _SORANI_DOUBLE_YAA_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?P<stem>.{2,}[^اەۆێویئؤةه\s])ی(?P<suf>ەکە(?:ی|م|ت|مان|تان|یان)?|ەکان(?:ی|م|ت|مان|تان|یان)?)$"
 )
 
+# D-381 / D-400: Spoken Sorani numeral collocates where ASR emits bare '1' / '2' for
+# spoken 'یەک' / 'دوو' before a Kurdish measure, scale, or count noun (never mutating
+# multi-digit numbers like 10/100/2025, decimals like 1.5, or isolated numeric badges).
+_SORANI_ONE_COLLOCATES: Final[tuple[str, ...]] = (
+    "شت",
+    "شتی",
+    "شتە",
+    "کاتە",
+    "کۆمێنتم",
+    "جار",
+    "دانە",
+    "کەس",
+    "کەسێک",
+    "جۆر",
+    "بەش",
+    "دەقە",
+    "پارچە",
+    "پارچەی",
+    "دۆلار",
+    "سەد",
+    "هەزار",
+    "ملیۆن",
+    "ملیار",
+    "ساڵ",
+    "مانگ",
+    "هەفتە",
+    "ڕۆژ",
+    "کاتژمێر",
+    "خولەک",
+    "چرکە",
+    "مەتر",
+    "کیلۆ",
+    "کێشە",
+    "ڕێگە",
+    "خاڵ",
+)
+_SORANI_TWO_COLLOCATES: Final[tuple[str, ...]] = (
+    "سەد",
+    "هەزار",
+    "ملیۆن",
+    "ملیار",
+    "دۆلار",
+    "پارچە",
+    "پارچەی",
+    "جار",
+    "ساڵ",
+    "مانگ",
+    "هەفتە",
+    "ڕۆژ",
+    "کاتژمێر",
+    "خولەک",
+    "چرکە",
+    "دەقە",
+    "دانە",
+    "مەتر",
+    "کیلۆ",
+    "کەس",
+    "شت",
+    "جۆر",
+    "بەش",
+    "کێشە",
+    "ڕێگە",
+    "خاڵ",
+)
+
 # D-381: Context-aware 2-word phonetic/boundary ASR repairs preserving strict 1-to-1 token
 # count and exact per-word CTC timestamps. Never invents words.
 KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
@@ -186,18 +251,9 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     # D-400: Real-audio-verified Sorani context homophone repair ('plain language', not 'legal').
     ("زمانی", "یاسای"): ("زمانی", "ئاسایی"),
     ("زمانی", "ئاسای"): ("زمانی", "ئاسایی"),
-    # D-400: Restore spoken Kurdish 'یەک' when OmniASR v12 normalizes indefinite '1 <noun>'.
-    ("1", "شت"): ("یەک", "شت"),
-    ("1", "شتی"): ("یەک", "شتی"),
-    ("1", "شتە"): ("یەک", "شتە"),
-    ("1", "کاتە"): ("یەک", "کاتە"),
-    ("1", "کۆمێنتم"): ("یەک", "کۆمێنتم"),
-    ("1", "جار"): ("یەک", "جار"),
-    ("1", "دانە"): ("یەک", "دانە"),
-    ("1", "کەس"): ("یەک", "کەس"),
-    ("1", "جۆر"): ("یەک", "جۆر"),
-    ("1", "بەش"): ("یەک", "بەش"),
-    ("1", "دەقە"): ("یەک", "دەقە"),
+    # D-381 / D-400: Restore spoken Kurdish 'یەک' / 'دوو' before measure/scale/noun collocates.
+    **{(d, noun): ("یەک", noun) for d in ("1", "١", "۱") for noun in _SORANI_ONE_COLLOCATES},
+    **{(d, noun): ("دوو", noun) for d in ("2", "٢", "۲") for noun in _SORANI_TWO_COLLOCATES},
 }
 
 # D-399: Context-aware 3-word tech brand ASR repairs preserving strict 1-to-1 token count.

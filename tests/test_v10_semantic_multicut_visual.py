@@ -172,8 +172,28 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
     assert len(rec.drop_ranges) == 3
 
     long_words = _make_words(["وشە"] * 2250, step_ms=520, gap_ms=80)
-    whole_episode = plan_episode_multicut_stories(
+    gemini_calls = 0
+
+    def _counting_plan_tx(url: str, body: bytes | None, headers: Any) -> tuple[int, str]:
+        nonlocal gemini_calls
+        gemini_calls += 1
+        return _plan_tx(url, body, headers)
+
+    single_win_episode = plan_episode_multicut_stories(
         long_words,
+        backend="gemini",
+        max_stories=3,
+        min_duration_ms=15_000,
+        max_duration_ms=55_000,
+        api_key="test-key",
+        transport=_counting_plan_tx,
+    )
+    assert gemini_calls == 1
+    assert [story.keep_spans[0].start_word_idx for story in single_win_episode] == [0]
+
+    very_long_words = _make_words(["وشە"] * 22_500, step_ms=520, gap_ms=80)
+    whole_episode = plan_episode_multicut_stories(
+        very_long_words,
         backend="gemini",
         max_stories=3,
         min_duration_ms=15_000,
@@ -181,9 +201,9 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
         api_key="test-key",
         transport=_plan_tx,
     )
-    assert [story.keep_spans[0].start_word_idx for story in whole_episode] == [0, 1000, 2000]
-    assert whole_episode[-1].visual_cues[0].anchor_word_idx == 2028
-    assert whole_episode[-1].drop_ranges[0].start_word_idx == 2003
+    assert [story.keep_spans[0].start_word_idx for story in whole_episode] == [0, 10_000, 20_000]
+    assert whole_episode[-1].visual_cues[0].anchor_word_idx == 20_028
+    assert whole_episode[-1].drop_ranges[0].start_word_idx == 20_003
 
     requests = []
 
@@ -1827,3 +1847,405 @@ def test_acoustic_filler_island_self_correction_and_subject_guards(tmp_path: Pat
         [Sentence(words=_make_words(["نخوبەکە", "فیزیایەکان", "دڵخۆشیە"]), complete=True)]
     )
     assert [w.w for w in repaired_s[0].words] == ["نوخبەکە", "فیزیاییەکان", "دڵخۆشییە"]
+
+
+def test_r2_cold_open_subject_closure_hook_alignment_and_trailing_orphan_trim() -> None:
+    """R2-4: cold-open rejects null-subject/anaphoric fragments and trims stray stubs."""
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _cold_open_subject_closure_ok,
+        _extract_story_subject_stems,
+        _trim_cold_open_trailing_orphan,
+        synthesize_cold_open_span,
+    )
+
+    words: list[Word] = []
+    # Index 0: CTC-smeared stray leading interjection stub at start of beat 0.
+    words.append(Word(w="سەیرە", start_ms=1_000, end_ms=2_350, conf=0.92))
+    t = 2_430
+    body_intro = [
+        "ئەگەر",
+        "تۆ",
+        "لە",
+        "بازاڕ",
+        "ئامێرێک",
+        "بکڕیت",
+        "ئێستا",
+        "هەموو",
+        "شتێک",
+        "گۆڕاوە",
+        "بەڕاستی",
+    ]
+    for tok in body_intro:
+        words.append(Word(w=tok, start_ms=t, end_ms=t + 360, conf=0.95))
+        t += 420
+
+    # Beat 1: null-subject 3sg '-ەوە' light-verb fragment (indices 12..19).
+    t += 850
+    null_subj_1_start = len(words)
+    for tok in ["تەنک", "ئەبێتەوە", "تا", "وای", "لێت", "ئەبێت", "لە", "بەردەست"]:
+        words.append(Word(w=tok, start_ms=t, end_ms=t + 360, conf=0.95))
+        t += 420
+    null_subj_1_end = len(words) - 1
+
+    # Null-subject 3sg light-verb + unresolved anaphoric clitic (exact R2 bug, indices 20..26).
+    t += 900
+    null_subj_2_start = len(words)
+    for tok in ["پەیوەندی", "ئەکا", "بە", "کڵاودەوە", "پێویستە", "پێوەی", "نییە"]:
+        words.append(Word(w=tok, start_ms=t, end_ms=t + 360, conf=0.95))
+        t += 420
+    null_subj_2_end = len(words) - 1
+
+    # Self-contained hook sentence with definite subject, internal stutter, and ASR-split verb.
+    t += 850
+    hook_sent_start = len(words)
+    for tok in ["کۆمپیوتەرەکە", "پارچەی", "کاغەزە", "وەکو", "پارچەی", "کاغەزە", "ئەی", "کڕیت"]:
+        words.append(Word(w=tok, start_ms=t, end_ms=t + 360, conf=0.95))
+        t += 420
+    hook_sent_end = len(words) - 1
+
+    # Trailing pause-isolated orphan interjection (indices 35..36).
+    t += 520
+    words.append(Word(w="سەیرە", start_ms=t, end_ms=t + 400, conf=0.95))
+    trailing_orphan_idx = len(words) - 1
+
+    # Unresolved leading demonstrative referent sentence for direct closure check.
+    t += 700
+    ref_start = len(words)
+    for tok in ["ئەوە", "زۆر", "باشە", "بۆ", "هەمووان", "دەبێت"]:
+        words.append(Word(w=tok, start_ms=t, end_ms=t + 360, conf=0.95))
+        t += 420
+    ref_end = len(words) - 1
+
+    recipe = MultiCutStoryRecipe(
+        story_id="r2-paper-pc",
+        hook_title_ckb="کۆمپیوتەری وەک پارچە کاغەز!",
+        keep_spans=(
+            WordSpan(0, 11, "hook"),
+            WordSpan(null_subj_1_start, trailing_orphan_idx, "payoff"),
+        ),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.94,
+    )
+    hook_stems, body_stems = _extract_story_subject_stems(
+        recipe.hook_title_ckb, words, recipe.keep_spans
+    )
+
+    ok_null1, _ = _cold_open_subject_closure_ok(
+        words, null_subj_1_start, null_subj_1_end, hook_stems, body_stems
+    )
+    ok_null2, _ = _cold_open_subject_closure_ok(
+        words, null_subj_2_start, null_subj_2_end, hook_stems, body_stems
+    )
+    ok_ref, _ = _cold_open_subject_closure_ok(words, ref_start, ref_end, hook_stems, body_stems)
+    ok_good, bonus_good = _cold_open_subject_closure_ok(
+        words, hook_sent_start, hook_sent_end, hook_stems, body_stems
+    )
+    assert ok_null1 is False
+    assert ok_null2 is False
+    assert ok_ref is False
+    assert ok_good is True
+    assert bonus_good > 0
+
+    assert (
+        _trim_cold_open_trailing_orphan(words, hook_sent_start, trailing_orphan_idx)
+        == hook_sent_end
+    )
+
+    best_co = synthesize_cold_open_span(words, recipe)
+    assert best_co is not None
+    assert best_co.start_word_idx == hook_sent_start
+    assert best_co.end_word_idx == hook_sent_end
+
+    recipe_with_co = MultiCutStoryRecipe(
+        story_id=recipe.story_id,
+        hook_title_ckb=recipe.hook_title_ckb,
+        keep_spans=recipe.keep_spans,
+        drop_ranges=recipe.drop_ranges,
+        visual_cues=recipe.visual_cues,
+        rationale_ckb=recipe.rationale_ckb,
+        viral_score=recipe.viral_score,
+        cold_open_span=best_co,
+    )
+    comp = compile_story_to_assembly_spans(words, recipe_with_co, auto_prune_fillers=True)
+    remapped_tokens = [w.w for w in comp.remapped_words]
+    # Cold open splits cleanly around the internal stutter ("پارچەی کاغەزە وەکو") with synced subs.
+    assert remapped_tokens[:5] == ["کۆمپیوتەرەکە", "پارچەی", "کاغەزە", "ئەی", "کڕیت"]
+    # Stray leading "سەیرە" stub at beat 0 must not leak immediately after the cold open.
+    assert remapped_tokens[5] == "ئەگەر"
+    assert "سەیرە" not in remapped_tokens[:7]
+
+
+def test_r2_refine_and_compile_protect_visual_cue_stat_anchor_clause() -> None:
+    """R2-4: Pass-2 refinement and auto-filler pruning preserve nominated visual_cues clauses."""
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        refine_story_pruning,
+    )
+
+    tokens = [
+        "کۆمپیوتەری",
+        "داهاتوو",
+        "زۆر",
+        "جیاوازە",
+        "لە",
+        "ئەمڕۆ",
+        "یەعنی",
+        "خەڵک",
+        "بە",
+        "ئاسانی",
+        "ئەتوانن",
+        "هەموو",
+        "کارەکانیان",
+        "بە",
+        "کڵاود",
+        "بکەن",
+        "پەیوەندی",
+        "ئەکا",
+        "بە",
+        "کڵاودەوە",
+        "پێویستە",
+        "پێوەی",
+        "نییە",
+        "لەوانەیە",
+        "بۆ",
+        "بڵێم",
+        "بە",
+        "1",
+        "دۆلار",
+        "دوانی",
+        "بە",
+        "2",
+        "سەو",
+        "پەنجا",
+        "دوانی",
+        "کۆمپیوتەرێک",
+        "ئەکڕیت",
+        "لە",
+        "بازاڕدا",
+    ]
+    words = _make_words(tokens, step_ms=340, gap_ms=60)
+    idx_filler = tokens.index("یەعنی")
+    idx_null_start = tokens.index("پەیوەندی")
+    idx_null_end = tokens.index("نییە")
+    idx_stat = tokens.index("1")
+
+    stat_cue = VisualCue(
+        anchor_word_idx=idx_stat,
+        duration_ms=2_800,
+        layout="stat_card",
+        query_en="one dollar microchip price tag",
+        stat_hero="$1",
+        label_ckb="نرخی کۆمپیوتەر",
+    )
+    recipe = MultiCutStoryRecipe(
+        story_id="r2-stat-protect",
+        hook_title_ckb="کۆمپیوتەر بە یەک دۆلار!",
+        keep_spans=(WordSpan(0, len(words) - 1, "setup"),),
+        drop_ranges=(),
+        visual_cues=(stat_cue,),
+        rationale_ckb="test",
+        viral_score=0.92,
+    )
+
+    captured_prompts: list[str] = []
+
+    def _fake_gemini_transport(
+        _url: str, body: bytes | None, _headers: dict[str, str] | Any
+    ) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        captured_prompts.append(str(req["contents"][0]["parts"][0]["text"]))
+        resp = {
+            "drop_ranges": [
+                {
+                    "start_word_idx": idx_filler,
+                    "end_word_idx": idx_filler,
+                    "kind": "filler",
+                    "reason": "verbal crutch",
+                },
+                {
+                    "start_word_idx": idx_stat - 3,
+                    "end_word_idx": idx_stat + 2,
+                    "kind": "redundant_clause",
+                    "reason": "false-start near $1 stat",
+                },
+            ],
+            "visual_cues": [
+                {
+                    "anchor_word_idx": 14,
+                    "duration_ms": 2_600,
+                    "layout": "broll_pip",
+                    "query_en": "cloud data center servers",
+                    "stat_hero": "",
+                    "label_ckb": "کڵاود",
+                }
+            ],
+            "hook_title_ckb": "کۆمپیوتەر بە یەک دۆلار!",
+            "cold_open_start_word_idx": idx_null_start,
+            "cold_open_end_word_idx": idx_null_end,
+        }
+        return (
+            200,
+            json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(resp)}]}}]},
+                ensure_ascii=False,
+            ),
+        )
+
+    refined = refine_story_pruning(
+        words,
+        recipe,
+        backend="gemini",
+        api_key="test-key",
+        transport=_fake_gemini_transport,
+    )
+
+    assert len(captured_prompts) == 1
+    assert "Protected Pass-1 visual_cues anchors" in captured_prompts[0]
+    assert f"anchor {idx_stat}" in captured_prompts[0]
+    assert "$1" in captured_prompts[0]
+
+    # Destructive drop overlapping the $1 stat anchor was rejected; filler drop was accepted.
+    assert any(
+        dr.start_word_idx == idx_filler and dr.end_word_idx == idx_filler
+        for dr in refined.drop_ranges
+    )
+    assert all(not (dr.start_word_idx <= idx_stat <= dr.end_word_idx) for dr in refined.drop_ranges)
+    # Pass-1 stat_card survived refinement alongside the Pass-2 broll_pip cue.
+    assert any(
+        vc.layout == "stat_card" and vc.anchor_word_idx == idx_stat and vc.stat_hero == "$1"
+        for vc in refined.visual_cues
+    )
+    # Subject-less Pass-2 cold-open candidate was rejected.
+    assert refined.cold_open_span is None
+
+    # Compiling with auto_prune_fillers=True must NOT wipe "بە 1 دۆلار" via false-start matching.
+    comp = compile_story_to_assembly_spans(words, refined, auto_prune_fillers=True)
+    assert idx_stat in comp.original_to_output_word_idx
+    out_idx = comp.original_to_output_word_idx[idx_stat]
+    assert comp.remapped_words[out_idx].w == "1"
+    window_toks = [w.w for w in comp.remapped_words[max(0, out_idx - 1) : out_idx + 2]]
+    assert window_toks == ["بە", "1", "دۆلار"]
+
+
+def test_r3_story_context_graph_fresh_subprocess_import_no_circular_import() -> None:
+    """R3-1: importing hawedit.story_context_graph in a fresh Python process must succeed."""
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, "-c", "import hawedit.story_context_graph"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Circular import regression:\n{proc.stderr}"
+
+
+def test_d414_cold_open_excludes_internal_dropped_fillers() -> None:
+    """D-414 #334 Bug 3: internal dropped fillers ('یانی') must not mask subject-less 3sg verbs."""
+    from hawedit.v8.story_editor import (
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        _cold_open_subject_closure_ok,
+        _extract_story_subject_stems,
+        _trim_cold_open_trailing_orphan,
+        refine_story_pruning,
+        synthesize_cold_open_span,
+    )
+
+    words = [
+        Word("ئەگەر", 1_000, 1_350, 0.95),
+        Word("سەیری", 1_380, 1_750, 0.95),
+        Word("تەکنەلۆژیا", 1_780, 2_250, 0.95),
+        Word("بکەین.", 2_280, 2_750, 0.95),
+        Word("پەیوەندی", 10_000, 10_500, 0.95),
+        Word("یانی", 10_520, 10_800, 0.95),
+        Word("ئەکا", 10_820, 11_250, 0.95),
+        Word("بە", 11_270, 11_450, 0.95),
+        Word("کڵاودەوە", 11_470, 12_050, 0.95),
+        Word("ڕاستەوخۆ", 12_070, 12_600, 0.95),
+        Word("دەگەڕێتەوە.", 12_620, 13_150, 0.95),
+        Word("یانی", 13_170, 13_420, 0.95),
+        Word("سەیرە", 13_440, 13_800, 0.95),
+    ]
+    recipe = MultiCutStoryRecipe(
+        story_id="d414-repro3",
+        hook_title_ckb="کۆمپیوتەر بە یەک دۆلار!",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 10, "payoff")),
+        drop_ranges=(DropRange(5, 5, "filler", "crutch"),),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.92,
+    )
+    hook_stems, body_stems = _extract_story_subject_stems(
+        recipe.hook_title_ckb, words, recipe.keep_spans
+    )
+    ok, _ = _cold_open_subject_closure_ok(
+        words, 4, 10, hook_stems, body_stems, dropped=frozenset({5})
+    )
+    assert ok is False
+    assert synthesize_cold_open_span(words, recipe) is None
+
+    # Trailing tacked-on interjection after a dropped filler is trimmed cleanly back to closer.
+    assert _trim_cold_open_trailing_orphan(words, 4, 12, dropped=frozenset({5, 11})) == 10
+
+    # refine_story_pruning also rejects both existing and newly proposed cold_open_span when
+    # internal dropped filler 'یانی' exposes subject-less 'پەیوەندی ئەکا ...'.
+    long_filler = [Word(f"شتێک{i}", 20_000 + i * 400, 20_350 + i * 400, 0.95) for i in range(12)]
+    full_words = [*words, *long_filler]
+    rec_with_co = MultiCutStoryRecipe(
+        story_id="d414-repro3-ref",
+        hook_title_ckb="کۆمپیوتەر بە یەک دۆلار!",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 10, "payoff"), WordSpan(13, 24, "payoff")),
+        drop_ranges=(DropRange(5, 5, "filler", "crutch"),),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.92,
+        cold_open_span=WordSpan(4, 10, "cold_open"),
+    )
+    fake_resp = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "drop_ranges": [
+                                            {
+                                                "start_word_idx": 5,
+                                                "end_word_idx": 5,
+                                                "kind": "filler",
+                                                "reason": "crutch",
+                                            }
+                                        ],
+                                        "visual_cues": [],
+                                        "hook_title_ckb": "کۆمپیوتەر بە یەک دۆلار!",
+                                        "cold_open_start_word_idx": 4,
+                                        "cold_open_end_word_idx": 10,
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        },
+        ensure_ascii=False,
+    )
+    refined = refine_story_pruning(
+        full_words,
+        rec_with_co,
+        backend="gemini",
+        api_key="test-key",
+        transport=lambda *_a, **_k: (200, fake_resp),
+    )
+    assert refined.cold_open_span is None

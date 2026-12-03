@@ -1419,3 +1419,36 @@ full `scripts/verify.sh` and required clean-runner CI checks pass):
   (`source_sha256=ec01c0d222827bb5644a378c6541bcb29cbc3edbed7ba1f9590711367f99e5ff`, reviewed
   `2026-11-25`, expires `2026-12-25`); 21-suite pre-commit regression sweep passed `851/851`
   (`0` failed); `7,654` tests collected across `307` files against floor `7,395` (`+259`).
+
+
+# D-414 — Live 4K ZARPODCAST 4-Round Stress-Test Hardening (WIP, 2026-12-03)
+
+Branch `antigravity/overnight-perfection` (`D-414`; local full-suite `scripts/verify.sh` and required
+clean-runner CI checks remain required before marking CI-done):
+
+- **R1–R3 Closed-Loop Real-Media Defect Closures (`atomic_fs.py`, `caption_polish.py`, `visual_saliency.py`, `v8/director.py`, `v8/story_editor.py`, `v8/editorial_polish.py`, `v8/compiler.py`, `v8/tiktok_subs.py`, `hawedit_stress_monitor.py`):**
+  Bounded Gemini `thinkingConfig.thinkingBudget` (`1024`/`2048`), holistic 12,000-word Gemini episode
+  discovery (`49 s` in R2 / `44 s` in R4 vs R1 6-window stall) with atomic SHA-256 nomination
+  checkpoints, adaptive `30–180 s` story budgeting, compact `.{12hex}.tmp` + `.rmx_` staging fixing
+  deep-path Windows `MAX_PATH` (`294 > 260` chars) in `remux-subs`, zero-flash micro-chunk merging +
+  scaled pill glide + real `.v8.srt` Grill/Bit-9 enforcement, expanded `D-381` Sorani spoken numeral
+  collocates, explicit-subject cold-open closure excluding internal dropped fillers + `±3`-word
+  `visual_cues` anchor protection + lazy `detect_discourse_cues` import (eliminating the R3
+  `story_context_graph` circular import), and `split_screen_windows_ms` `hard_breaks_ms` + zero-dead-zone
+  `height // 2` (`960 px`) split-screen Y snapping + grounded solo-shot `skia` insight card fallback.
+- **Live 4K ZARPODCAST R4 `gemini-4-carbon` Telemetry (2026-12-03, `zar-ai-half-episode-lamo-2026-07-08__RO1PmSoqmCM.mp4`, `3840x2160` VP9/Opus, `2391.694 s`, `5,951` words):**
+  Compiled cleanly from scratch in `552.95 s` (`75 s` Stage 0 WAV, `44 s` holistic `gemini-4-carbon`
+  discovery + `7.9 KB` checkpoint, selected `story_3_why_ai_is_restricted` score `96`, `88.56 s`
+  adaptive 5-beat / 33-span reel with `2,831 ms` explicit-subject cold open); passed **14/14**
+  `hawedit_stress_monitor.py --require-client-pack` bits on both primary output and deep-path
+  `remux-subs` (`--fix "16=مۆدێلێک"` in `56.3 s`, chained `v8_director -> remux_subs` `TokenRevision`,
+  `srt_min_cue_ms=260 ms` / `200 ms` post-remux, `srt_max_cps=33.33`, `max_seam_click_db=39.45`,
+  `eyeline_violations=0`, `0.000` sample OTIO roundtrip error) and **11/11** full-res pixel inspections
+  (including all 4 `+200 ms` `50/50` split-screen boundaries centered on `y=960 px` with `0` eye/face
+  overlap).
+- **Adversarial Verification & VEX Sync (2026-12-03, Win11 `.venv`, Python 3.12.10, ruff 0.9.6, mypy 1.15.0, pytest 9.1.1):**
+  Independent `d414-verifier` passed `503/503` tests across 26 suites + `20,000` Sorani caption/split-screen
+  fuzz trials (`0` flash cues, `0` split-screen solo-Y leaks); `ruff format --check`, `ruff check`, and
+  `mypy --strict` pass on all `524` files across `src tests scripts .agents`; 4/4 SHA-256 skill parity
+  verified; VEX re-pinned and in sync (`source_sha256=105f514caa2625b015c756eccbb92cdf1a563f73d839659d637f78f5090d6359`,
+  reviewed `2026-11-25`, expires `2026-12-25`).

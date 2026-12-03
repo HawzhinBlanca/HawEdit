@@ -38,11 +38,13 @@ from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_WEAK_EDGE_WORDS
 from hawedit.v8.director import (
     DEFAULT_GEMINI_DIRECTOR_MODEL,
+    DEFAULT_GEMINI_THINKING_BUDGET,
     DEFAULT_GEMINI_TIMEOUT_S,
     DEFAULT_OMNI_TIMEOUT_S,
     DEFAULT_OMNI_URL,
     OMNI_MODEL_ENV,
     OMNI_URL_ENV,
+    _gemini_thinking_config,
     _openai_strict_schema,
     _strip_json_wrappers,
     select_local_chat_model,
@@ -386,6 +388,9 @@ def _call_polish_llm(
             "responseMimeType": "application/json",
             "responseSchema": schema,
         }
+        thinking_cfg = _gemini_thinking_config(mid, DEFAULT_GEMINI_THINKING_BUDGET)
+        if thinking_cfg is not None:
+            gen_cfg["thinkingConfig"] = thinking_cfg
         # Do not clamp Gemini maxOutputTokens: thinking models spend that budget on internal
         # reasoning tokens first and truncate JSON mid-object at 512 tokens.
         parts: list[dict[str, Any]] = [{"text": user_prompt}]
@@ -614,7 +619,7 @@ def polish_clip_editorial_ckb(
     )
 
     # 1. Validate conservative 1:1 ASR word repairs first so hook/cards never copy garbled tokens.
-    max_repairs = 8 if clean_mode else 6
+    max_repairs = max(8 if clean_mode else 6, min(20, len(words) // 25))
     repairs: list[WordRepair] = []
     seen_indices: set[int] = set()
     raw_repairs = payload.get("word_repairs")

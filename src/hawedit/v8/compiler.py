@@ -108,6 +108,7 @@ from hawedit.v8.tiktok_subs import (
     END_CARD_DURATION_MS,
     VISUAL_INTERRUPT_MIN_START_MS,
     TikTokSubtitleError,
+    ViralCaptionChunk,
     build_viral_tiktok_ass,
     pace_viral_captions,
     render_tiktok_overlay_video,
@@ -215,6 +216,8 @@ _GRILL_CUT_MAD_THRESHOLD: Final[float] = 18.0
 _GRILL_TRAILING_WINDOW_S: Final[float] = 0.80
 _GRILL_SCAN_W: Final[int] = 135
 _GRILL_SCAN_H: Final[int] = 240
+_GRILL_MIN_SUBTITLE_CUE_MS: Final[int] = 160
+_GRILL_MAX_SUBTITLE_CPS: Final[float] = 45.0
 _DEFAULT_PROGRESS_BAR_COLOR: Final[str] = "#FFD700"
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _DEFAULT_FONTS_DIR: Final[Path] = _REPO_ROOT / "assets" / "fonts"
@@ -294,6 +297,7 @@ class SubtitleArtifact:
     ass_path: Path | None = None
     overlay_path: Path | None = None
     chunk_count: int = 0
+    chunks: tuple[ViralCaptionChunk, ...] = ()
 
     def __post_init__(self) -> None:
         if self.engine not in _SUBTITLE_ENGINES:
@@ -489,6 +493,7 @@ class VideoGrillReport:
     eye_line_y_ratio: float | None = None
     subtitle_p95_cps: float | None = None
     subtitle_max_cps: float | None = None
+    subtitle_min_cue_ms: int | None = None
     vmaf_score: float | None = None
     audio_true_peak_dbtp: float | None = None
 
@@ -512,6 +517,7 @@ class VideoGrillReport:
             "eye_line_y_ratio": self.eye_line_y_ratio,
             "subtitle_p95_cps": self.subtitle_p95_cps,
             "subtitle_max_cps": self.subtitle_max_cps,
+            "subtitle_min_cue_ms": self.subtitle_min_cue_ms,
             "vmaf_score": self.vmaf_score,
             "audio_true_peak_dbtp": self.audio_true_peak_dbtp,
         }
@@ -1223,6 +1229,21 @@ def _validate_grounded_cards(
     return tuple(validated)
 
 
+def _merge_split_hard_breaks(
+    breaks_ms: Sequence[int],
+    split_windows_ms: Sequence[tuple[int, int]],
+    duration_ms: int,
+) -> tuple[int, ...]:
+    """Merge interior 50/50 split-screen window boundaries into caption ``hard_breaks_ms``."""
+    merged: set[int] = {int(b) for b in breaks_ms if 0 < int(b) < duration_ms}
+    for s_ms, e_ms in split_windows_ms:
+        if 0 < int(s_ms) < duration_ms:
+            merged.add(int(s_ms))
+        if 0 < int(e_ms) < duration_ms:
+            merged.add(int(e_ms))
+    return tuple(sorted(merged))
+
+
 class DefaultV8SubtitleRenderer:
     """Default V8 subtitle renderer wired to ``hawedit.v8.tiktok_subs`` (D-383)."""
 
@@ -1270,6 +1291,7 @@ class DefaultV8SubtitleRenderer:
         self._progress_bar = progress_bar
         self._show_hook_banner = show_hook_banner
         self._show_cards = show_cards
+        self._stage_stem: str | None = None
 
     def set_platform_profile(self, platform_profile: PlatformProfile) -> None:
         """Update target platform safe-zone profile and refresh default caption Y center."""
@@ -1423,18 +1445,26 @@ class DefaultV8SubtitleRenderer:
         except (TikTokSubtitleError, ValueError) as exc:
             raise V8CompileError(f"Viral subtitle chunking/ASS build failed: {exc}") from exc
 
-        ass_path = out_dir / f"{script.clip_id}.v8.ass"
+        ass_path = out_dir / (
+            f"{self._stage_stem}.ass" if self._stage_stem else f"{script.clip_id}.v8.ass"
+        )
         write_text_atomic(ass_path, ass_text)
 
         if engine == "libass":
             return SubtitleArtifact(
-                engine="libass", ass_path=ass_path, overlay_path=None, chunk_count=len(chunks)
+                engine="libass",
+                ass_path=ass_path,
+                overlay_path=None,
+                chunk_count=len(chunks),
+                chunks=chunks,
             )
 
         font_path = fonts_dir / "Vazirmatn.ttf"
         if not font_path.is_file():
             raise V8CompileError(f"Missing required Sorani font for overlay: {font_path}")
-        overlay_path = out_dir / f"{script.clip_id}.v8.overlay.mov"
+        overlay_path = out_dir / (
+            f"{self._stage_stem}.mov" if self._stage_stem else f"{script.clip_id}.v8.overlay.mov"
+        )
         if engine == "hyperframes":
             try:
                 render_hyperframes_overlay_video(
@@ -1466,6 +1496,7 @@ class DefaultV8SubtitleRenderer:
                 ass_path=ass_path,
                 overlay_path=overlay_path,
                 chunk_count=len(chunks),
+                chunks=chunks,
             )
         try:
             render_tiktok_overlay_video(
@@ -1493,7 +1524,11 @@ class DefaultV8SubtitleRenderer:
             raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
 
         return SubtitleArtifact(
-            engine="skia", ass_path=ass_path, overlay_path=overlay_path, chunk_count=len(chunks)
+            engine="skia",
+            ass_path=ass_path,
+            overlay_path=overlay_path,
+            chunk_count=len(chunks),
+            chunks=chunks,
         )
 
 
@@ -2115,6 +2150,7 @@ def _build_spliced_director_proxy(
             source_args = [*seek_args, "-i", str(source_mp4)]
             splice = assembled_splice_filter(assembly_spans, input_offset_ms=seek_offset)
         fc = f"{splice};[v_concat]fps=1,scale=-2:360[v_out];[a_concat]aresample=16000[a_out]"
+        proxy_dur_s = sum(sp.duration_ms for sp in assembly_spans) / 1000.0
         cmd = [
             str(ffmpeg),
             "-hide_banner",
@@ -2157,6 +2193,7 @@ def _build_spliced_director_proxy(
                 "but produced an empty trim filter"
             )
         dur_s = clip_dur_ms / 1000.0
+        proxy_dur_s = dur_s
         fc = f"{stf};[v_tightened]fps=1,scale=-2:360[v_out];[a_tightened]aresample=16000[a_out]"
         cmd = [
             str(ffmpeg),
@@ -2202,7 +2239,7 @@ def _build_spliced_director_proxy(
         encoding="utf-8",
         errors="replace",
         check=False,
-        timeout=180.0,
+        timeout=max(180.0, proxy_dur_s * 3.0),
     )
     if proc.returncode != 0 or not out_mp4.is_file() or out_mp4.stat().st_size == 0:
         raise V8CompileError(f"Failed to build spliced director proxy: {proc.stderr.strip()[:400]}")
@@ -2989,27 +3026,14 @@ def measure_audio_seam_clicks_db(
     return (round(max_click_db, 2) if max_click_db is not None else None), tuple(defects)
 
 
-def measure_subtitle_cps(
+def _inspect_subtitle_pacing(
     *,
     subtitle_chunks: Sequence[Any] = (),
     srt_path: Path | None = None,
-) -> tuple[float | None, float | None]:
-    """Compute ``(p95_cps, max_cps)`` from subtitle chunks or an SRT file (D-399)."""
-    cps_values: list[float] = []
-    if subtitle_chunks:
-        for chunk in subtitle_chunks:
-            start_ms = int(getattr(chunk, "start_ms", 0))
-            end_ms = int(getattr(chunk, "end_ms", 0))
-            raw_text = str(getattr(chunk, "text", ""))
-            if not raw_text and hasattr(chunk, "words"):
-                raw_text = " ".join(
-                    str(getattr(w, "text", getattr(w, "w", ""))) for w in chunk.words
-                )
-            clean = " ".join(_SUB_MARKUP_RE.sub("", raw_text).split())
-            dur_s = (end_ms - start_ms) / 1000.0
-            if dur_s > 0.0 and clean:
-                cps_values.append(len(clean) / dur_s)
-    elif srt_path is not None and srt_path.is_file():
+) -> tuple[float | None, float | None, int | None, tuple[tuple[int, int, str], ...]]:
+    """Measure ``(p95_cps, max_cps, min_cue_ms, flash_cues)`` from SRT or rendered chunks."""
+    cues: list[tuple[int, int, str]] = []
+    if srt_path is not None and srt_path.is_file():
         raw_srt = srt_path.read_text(encoding="utf-8", errors="replace")
         for block in re.split(r"\r?\n\r?\n+", raw_srt.strip()):
             lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -3026,18 +3050,55 @@ def measure_subtitle_cps(
             start_ms = ((h1 * 60 + m1) * 60 + s1) * 1000 + ms1
             end_ms = ((h2 * 60 + m2) * 60 + s2) * 1000 + ms2
             clean = " ".join(_SUB_MARKUP_RE.sub("", " ".join(lines[tc_idx + 1 :])).split())
-            dur_s = (end_ms - start_ms) / 1000.0
-            if dur_s > 0.0 and clean:
-                cps_values.append(len(clean) / dur_s)
+            if clean:
+                cues.append((start_ms, end_ms - start_ms, clean))
+    elif subtitle_chunks:
+        for chunk in subtitle_chunks:
+            start_ms = int(getattr(chunk, "start_ms", 0))
+            end_ms = int(getattr(chunk, "end_ms", 0))
+            raw_text = str(getattr(chunk, "text", ""))
+            if not raw_text and hasattr(chunk, "words"):
+                raw_text = " ".join(
+                    str(getattr(w, "text", getattr(w, "w", ""))) for w in chunk.words
+                )
+            clean = " ".join(_SUB_MARKUP_RE.sub("", raw_text).split())
+            if clean:
+                cues.append((start_ms, end_ms - start_ms, clean))
+
+    if not cues:
+        return None, None, None, ()
+
+    cps_values: list[float] = []
+    min_cue_ms: int | None = None
+    flash_cues: list[tuple[int, int, str]] = []
+    for start_ms, dur_ms, clean in cues:
+        if min_cue_ms is None or dur_ms < min_cue_ms:
+            min_cue_ms = dur_ms
+        if dur_ms < _GRILL_MIN_SUBTITLE_CUE_MS:
+            flash_cues.append((start_ms, dur_ms, clean))
+        if dur_ms > 0:
+            cps_values.append(len(clean) / (dur_ms / 1000.0))
 
     if not cps_values:
-        return None, None
+        return None, None, min_cue_ms, tuple(flash_cues)
     vals = sorted(cps_values)
     pos = 0.95 * (len(vals) - 1)
     lo = int(math.floor(pos))
     hi = min(len(vals) - 1, lo + 1)
     p95 = vals[lo] + (pos - lo) * (vals[hi] - vals[lo])
-    return round(p95, 2), round(vals[-1], 2)
+    return round(p95, 2), round(vals[-1], 2), min_cue_ms, tuple(flash_cues)
+
+
+def measure_subtitle_cps(
+    *,
+    subtitle_chunks: Sequence[Any] = (),
+    srt_path: Path | None = None,
+) -> tuple[float | None, float | None]:
+    """Compute ``(p95_cps, max_cps)`` from subtitle chunks or an SRT file (D-399)."""
+    p95, max_cps, _min_cue_ms, _flash = _inspect_subtitle_pacing(
+        subtitle_chunks=subtitle_chunks, srt_path=srt_path
+    )
+    return p95, max_cps
 
 
 def measure_clip_vmaf(
@@ -3245,8 +3306,8 @@ def grill_rendered_v8_video(
         sibling_srt = mp4_path.with_suffix(".srt")
         if sibling_srt.is_file():
             eff_srt = sibling_srt
-    subtitle_p95_cps, subtitle_max_cps = measure_subtitle_cps(
-        subtitle_chunks=subtitle_chunks, srt_path=eff_srt
+    subtitle_p95_cps, subtitle_max_cps, subtitle_min_cue_ms, subtitle_flash_cues = (
+        _inspect_subtitle_pacing(subtitle_chunks=subtitle_chunks, srt_path=eff_srt)
     )
     vmaf_score = (
         measure_clip_vmaf(mp4_path, reference_mp4, binary) if reference_mp4 is not None else None
@@ -3275,6 +3336,18 @@ def grill_rendered_v8_video(
         defects.append(f"audio_clipping: Flat factor {audio_flat_factor:.6f} > 0.0")
     if seam_click_defects:
         defects.extend(seam_click_defects)
+    if subtitle_flash_cues:
+        flashes = ", ".join(
+            f"{s / 1000.0:.2f}s ({d}ms '{txt[:16]}')" for s, d, txt in subtitle_flash_cues[:4]
+        )
+        defects.append(
+            f"subtitle_flash_cue: {len(subtitle_flash_cues)} cue(s) < "
+            f"{_GRILL_MIN_SUBTITLE_CUE_MS} ms ({flashes})"
+        )
+    if subtitle_max_cps is not None and subtitle_max_cps > _GRILL_MAX_SUBTITLE_CPS:
+        defects.append(
+            f"subtitle_extreme_cps: max_cps={subtitle_max_cps:.2f} > {_GRILL_MAX_SUBTITLE_CPS:.1f}"
+        )
     if expected_duration_ms is not None:
         tol_ms = max(500, int(round(expected_duration_ms * 0.05)))
         if abs(duration_ms - expected_duration_ms) > tol_ms:
@@ -3302,6 +3375,7 @@ def grill_rendered_v8_video(
         eye_line_y_ratio=eye_line_y_ratio,
         subtitle_p95_cps=subtitle_p95_cps,
         subtitle_max_cps=subtitle_max_cps,
+        subtitle_min_cue_ms=subtitle_min_cue_ms,
         vmaf_score=vmaf_score,
         audio_true_peak_dbtp=audio_true_peak_dbtp,
     )
@@ -5068,6 +5142,12 @@ def compile_v8_clip(
                     )
                 )
             active_sub.set_split_screen_windows(split_timings)
+            if split_timings:
+                active_sub.set_hard_breaks_ms(
+                    _merge_split_hard_breaks(
+                        active_sub._hard_breaks_ms, split_timings, effective_duration_ms
+                    )
+                )
             if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
                 raw_hook_y = 76.0
             elif (
@@ -5116,15 +5196,17 @@ def compile_v8_clip(
             "shot_cuts_ms": effective_shot_cuts,
             "jump_cuts_ms": effective_jump_cuts,
         }
-        if director_visual_context:
-            try:
-                sig = inspect.signature(active_dir.direct_clip)
-                if "visual_context" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    dir_kwargs["visual_context"] = director_visual_context
-            except (TypeError, ValueError):
-                pass
+        try:
+            sig = inspect.signature(active_dir.direct_clip)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if director_visual_context and ("visual_context" in sig.parameters or has_varkw):
+                dir_kwargs["visual_context"] = director_visual_context
+            if "show_cards" in sig.parameters or has_varkw:
+                dir_kwargs["show_cards"] = active_cfg.show_cards
+        except (TypeError, ValueError):
+            pass
 
         try:
             script = active_dir.direct_clip(**dir_kwargs)
@@ -5208,7 +5290,7 @@ def compile_v8_clip(
                     routed_stats.append(svi)
             auto_stat_interrupts = (*polish_interrupts, *routed_stats)
             if (
-                active_cfg.sub_engine == "hyperframes"
+                active_cfg.sub_engine in ("hyperframes", "skia")
                 and effective_duration_ms >= 22_000
                 and len(script.visual_interrupts)
                 + len(cue_stat_interrupts)
@@ -5226,11 +5308,16 @@ def compile_v8_clip(
                     occupied_broll_ms=tuple(
                         (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
                     ),
-                    max_cards=1,
-                    min_spacing_ms=9_500,
+                    max_cards=4,
+                    min_spacing_ms=6_000,
                 )
-                if raw_insights:
-                    auto_stat_interrupts = (*auto_stat_interrupts, *raw_insights)
+                solo_insights = tuple(
+                    vi
+                    for vi in raw_insights
+                    if not any(s < vi.end_ms and e > vi.start_ms for s, e, _, _ in split_windows)
+                )[:1]
+                if solo_insights:
+                    auto_stat_interrupts = (*auto_stat_interrupts, *solo_insights)
 
         all_extra_stats = (
             tuple(sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms))
@@ -5240,9 +5327,10 @@ def compile_v8_clip(
         if not active_cfg.show_cards and use_real_media and script.visual_interrupts:
             script = replace(script, visual_interrupts=())
         if all_extra_stats:
+            max_vis_cards = max(3, min(6, effective_duration_ms // 35_000))
             merged_vis = sorted(script.visual_interrupts, key=lambda v: v.start_ms)
             for cvi in all_extra_stats:
-                if len(merged_vis) >= 3:
+                if len(merged_vis) >= max_vis_cards:
                     break
                 # Rapidly paired contrasting stats (e.g. "15-20%" then "80%") may start slightly
                 # before the first card's tail finishes; trim the prior card cleanly 180 ms early
@@ -5547,6 +5635,78 @@ def compile_v8_clip(
                 )
                 if grounded_vis != effective_script.visual_interrupts:
                     effective_script = replace(effective_script, visual_interrupts=grounded_vis)
+            if (
+                use_real_media
+                and director is None
+                and prepared is not None
+                and active_cfg.show_cards
+                and not effective_script.visual_interrupts
+                and effective_duration_ms >= 22_000
+                and active_cfg.sub_engine in ("hyperframes", "skia")
+                and repaired
+            ):
+                from hawedit.visual_saliency import solve_overlay_card_placements
+
+                fb_raw = extract_kurdish_insight_callouts(
+                    repaired,
+                    duration_ms=effective_duration_ms,
+                    occupied_broll_ms=tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
+                    ),
+                    max_cards=4,
+                    min_spacing_ms=5_000,
+                )
+                fb_solo = tuple(
+                    vi
+                    for vi in fb_raw
+                    if not any(s < vi.end_ms and e > vi.start_ms for s, e, _, _ in split_windows)
+                )
+                if fb_solo:
+                    co_fb = (
+                        active_sub._cold_open_end_ms
+                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                        else co_end_ms
+                    )
+                    hook_end_fb = (
+                        min(effective_duration_ms, max(2_800, int(co_fb) + 1_100))
+                        if co_fb and 0 < int(co_fb) < effective_duration_ms
+                        else min(effective_duration_ms, 3_000)
+                    )
+                    hook_win_fb = (
+                        (0, hook_end_fb)
+                        if (active_cfg.show_hook_banner and effective_script.hook_title_ckb)
+                        else None
+                    )
+                    has_ec_fb = isinstance(active_sub, DefaultV8SubtitleRenderer) and (
+                        active_sub._end_card is not None
+                        or active_sub._hyperframes_end_card is not None
+                    )
+                    ec_start_fb = (
+                        max(0, effective_duration_ms - END_CARD_DURATION_MS) if has_ec_fb else None
+                    )
+                    fb_placed, _ = solve_overlay_card_placements(
+                        fb_solo,
+                        saliency_timeline.protected_regions
+                        if saliency_timeline is not None
+                        else (),
+                        shot_profiles=shot_profiles,
+                        locked_crops=effective_locked_crops,
+                        source_height=prepared.source_height,
+                        source_width=prepared.source_width,
+                        canvas_width=active_cfg.width,
+                        canvas_height=active_cfg.height,
+                        split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
+                        hook_window_ms=hook_win_fb,
+                        end_card_start_ms=ec_start_fb,
+                        platform_profile=active_cfg.platform_profile,
+                    )
+                    fb_grounded = _validate_grounded_cards(
+                        fb_placed[:1],
+                        style=resolved_style,
+                        source_words=(*effective_words, *repaired),
+                    )
+                    if fb_grounded:
+                        effective_script = replace(effective_script, visual_interrupts=fb_grounded)
             polish_owns_hook = bool(
                 editorial_polish_res is not None
                 and editorial_polish_res.hook_synthesized
@@ -5685,6 +5845,7 @@ def compile_v8_clip(
             cur_mp4: Path,
             cur_words: Sequence[Word] = (),
             cur_script: DirectorScript | None = None,
+            cur_subs: SubtitleArtifact | None = None,
         ) -> VideoGrillReport | None:
             if not active_cfg.enable_grill:
                 return None
@@ -5697,7 +5858,10 @@ def compile_v8_clip(
                     else 0.48
                 )
                 sub_chunks: tuple[Any, ...] = ()
-                if cur_words:
+                if cur_subs is not None and cur_subs.chunks:
+                    # Measure the exact chunks burned on screen (zero drift from Skia/SRT).
+                    sub_chunks = cur_subs.chunks
+                elif cur_words:
                     pwi = (
                         frozenset(
                             b.power_word_index
@@ -5707,11 +5871,20 @@ def compile_v8_clip(
                         if cur_script is not None
                         else frozenset()
                     )
+                    sub_hard_breaks: tuple[int, ...] = (
+                        active_sub._hard_breaks_ms
+                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                        else _merge_split_hard_breaks(
+                            (co_end_ms,) if co_end_ms is not None and co_end_ms > 0 else (),
+                            [(s, e) for s, e, _, _ in split_windows],
+                            effective_duration_ms,
+                        )
+                    )
                     sub_chunks = pace_viral_captions(
                         cur_words,
                         duration_ms=effective_duration_ms,
                         power_word_indices=pwi,
-                        hard_breaks_ms=seam_cuts_ms,
+                        hard_breaks_ms=sub_hard_breaks,
                     )
                 report = grill_rendered_v8_video(
                     cur_mp4,
@@ -5746,7 +5919,7 @@ def compile_v8_clip(
             Path,
             VideoGrillReport | None,
         ]:
-            report = _grill(cur_mp4, cur_repaired, cur_script)
+            report = _grill(cur_mp4, cur_repaired, cur_script, cur_subs)
             if report is not None and not report.passed:
                 # Auto-repair camera-induced double/trailing cuts: first drop punch_cut moves
                 # while keeping smooth slow_push payoff moves; fall back to 1.00x tripod if needed.
@@ -5782,7 +5955,7 @@ def compile_v8_clip(
                             cur_subs,
                             cur_mp4,
                         ) = _run(repaired_script, reuse_subs=cur_subs)
-                        report = _grill(cur_mp4, cur_repaired, cur_script)
+                        report = _grill(cur_mp4, cur_repaired, cur_script, cur_subs)
                         if report is None or report.passed:
                             break
                 if report is not None and not report.passed:
@@ -5900,7 +6073,7 @@ def compile_v8_clip(
                         camera_jump_cuts_ms=camera_jumps,
                         subtitles=subtitles,
                         locked_crops=render_locked_crops,
-                        output_mp4=Path(vmaf_tmp) / f"{clip_id}.ref.mp4",
+                        output_mp4=Path(vmaf_tmp) / "ref.mp4",
                         config=ref_cfg,
                     )
                     measured_vmaf = measure_clip_vmaf(
@@ -6020,7 +6193,13 @@ def compile_v8_clip(
             "hard_breaks_ms": (
                 list(active_sub._hard_breaks_ms)
                 if isinstance(active_sub, DefaultV8SubtitleRenderer)
-                else ([co_end_ms] if co_end_ms is not None else [])
+                else list(
+                    _merge_split_hard_breaks(
+                        (co_end_ms,) if co_end_ms is not None and co_end_ms > 0 else (),
+                        [(s, e) for s, e, _, _ in split_windows],
+                        effective_duration_ms,
+                    )
+                )
             ),
             "split_screen_windows_ms": [[int(s), int(e)] for s, e, _, _ in split_windows],
             "protected_boxes_ms": (
@@ -6167,7 +6346,7 @@ def composite_subtitle_overlay_onto_clean_base(
     enc = resolve_encoder(encoder, binary)
     v_args = deliverable_video_args(enc, crf=crf, fps=fps, deliverable=deliverable)
     output_mp4.parent.mkdir(parents=True, exist_ok=True)
-    staged = output_mp4.with_suffix(f".remux.{uuid.uuid4().hex[:8]}.tmp.mp4")
+    staged = output_mp4.with_name(f".{uuid.uuid4().hex[:8]}.tmp.mp4")
     staged.unlink(missing_ok=True)
     cmd = [
         str(binary),
@@ -6689,6 +6868,9 @@ def remux_v8_clip_subtitles(
                 parsed_breaks.append(br)
         hard_breaks_ms = tuple(parsed_breaks)
 
+    if split_timings:
+        hard_breaks_ms = _merge_split_hard_breaks(hard_breaks_ms, split_timings, duration_ms)
+
     raw_protected_boxes = meta.get("protected_boxes_ms")
     protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
     if raw_protected_boxes is not None:
@@ -6737,10 +6919,9 @@ def remux_v8_clip_subtitles(
         default_sub.set_hook_y_top_px(hook_y_top_px)
         default_sub.set_hard_breaks_ms(hard_breaks_ms)
         default_sub.set_cold_open_end_ms(cold_open_end_ms)
+        default_sub._stage_stem = "s"
         active_sub = default_sub
 
-    staged_mp4 = out_dir / f"{clip_id}.remux_stage.{uuid.uuid4().hex[:8]}.mp4"
-    staged_mp4.unlink(missing_ok=True)
     staged_social_zip: Path | None = None
     srt_path = out_dir / f"{clip_id}.v8.srt"
     cover_path = out_dir / f"{clip_id}.v8.cover.png"
@@ -6748,8 +6929,9 @@ def remux_v8_clip_subtitles(
     grill_passed: bool | None = None
     measured_vmaf: float | None = None
     grill_report: VideoGrillReport | None = None
-    with tempfile.TemporaryDirectory(prefix=f".{clip_id}_remux_sub_", dir=out_dir) as sub_tmp:
+    with tempfile.TemporaryDirectory(prefix=".rmx_", dir=out_dir) as sub_tmp:
         sub_stage_dir = Path(sub_tmp)
+        staged_mp4 = sub_stage_dir / "s.mp4"
         sub_art = active_sub.render_subtitles(
             words=new_words,
             script=updated_script,
@@ -6774,18 +6956,44 @@ def remux_v8_clip_subtitles(
                 ffmpeg=ffmpeg,
             )
 
-            if enable_grill:
-                power_indices = frozenset(
-                    b.power_word_index
-                    for b in updated_script.caption_beats
-                    if b.power_word_index is not None
-                )
-                chunks = pace_viral_captions(
+            # Stage .v8.srt from the exact rendered subtitle chunks so forensic grill validates
+            # the real SRT cues about to be promoted (zero blind spots vs burned-in pixels).
+            power_idx = frozenset(
+                b.power_word_index
+                for b in updated_script.caption_beats
+                if b.power_word_index is not None
+            )
+            srt_chunks = (
+                sub_art.chunks
+                if sub_art.chunks
+                else pace_viral_captions(
                     new_words,
                     duration_ms=duration_ms,
-                    power_word_indices=power_indices,
+                    power_word_indices=power_idx,
                     hard_breaks_ms=hard_breaks_ms,
                 )
+            )
+            srt_sentences = tuple(
+                Sentence(
+                    words=tuple(
+                        Word(
+                            w.text,
+                            w.start_ms,
+                            chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                            new_words[w.index].conf,
+                        )
+                        for i, w in enumerate(chunk.words)
+                    ),
+                    complete=True,
+                )
+                for chunk in srt_chunks
+            )
+            staged_srt = sub_stage_dir / "s.srt"
+            write_text_atomic(
+                staged_srt, build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
+            )
+
+            if enable_grill:
                 grill_report = grill_rendered_v8_video(
                     staged_mp4,
                     expected_duration_ms=duration_ms,
@@ -6793,7 +7001,8 @@ def remux_v8_clip_subtitles(
                     cut_times_ms=seam_cuts_ms,
                     locked_crops=locked_crops,
                     source_height=source_height,
-                    subtitle_chunks=chunks,
+                    subtitle_srt_path=staged_srt,
+                    subtitle_chunks=srt_chunks,
                 )
                 grill_passed = grill_report.passed
 
@@ -6802,7 +7011,7 @@ def remux_v8_clip_subtitles(
                     ref_mp4 = composite_subtitle_overlay_onto_clean_base(
                         clean_base_path,
                         overlay_path,
-                        Path(vtmp) / f"{clip_id}.ref.mp4",
+                        Path(vtmp) / "ref.mp4",
                         encoder="libx264",
                         crf=4,
                         fps=fps,
@@ -6837,43 +7046,13 @@ def remux_v8_clip_subtitles(
                     + "; ".join(grill_report.defects)
                 )
 
-            # Stage .v8.srt, .v8.cover.png (from staged_mp4), and .v8.social.zip BEFORE promoting
+            # Stage .v8.cover.png (from staged_mp4) and .v8.social.zip BEFORE promoting
             # live mp4_path so any FFmpeg/IO failure leaves live deliverables untouched.
-            power_idx = frozenset(
-                b.power_word_index
-                for b in updated_script.caption_beats
-                if b.power_word_index is not None
-            )
-            srt_chunks = pace_viral_captions(
-                new_words,
-                duration_ms=duration_ms,
-                power_word_indices=power_idx,
-                hard_breaks_ms=hard_breaks_ms,
-            )
-            srt_sentences = tuple(
-                Sentence(
-                    words=tuple(
-                        Word(
-                            w.text,
-                            w.start_ms,
-                            chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
-                            new_words[w.index].conf,
-                        )
-                        for i, w in enumerate(chunk.words)
-                    ),
-                    complete=True,
-                )
-                for chunk in srt_chunks
-            )
-            staged_srt = sub_stage_dir / f"{clip_id}.v8.srt"
-            write_text_atomic(
-                staged_srt, build_srt(srt_sentences, clip_in_ms=0, clip_duration_ms=duration_ms)
-            )
-            staged_cover = sub_stage_dir / f"{clip_id}.v8.cover.png"
+            staged_cover = sub_stage_dir / "s.png"
             extract_v8_cover_png(staged_mp4, staged_cover, at_seconds=0.6, ffmpeg=ffmpeg)
 
             post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
-            variant_root = (sub_stage_dir / "variants").resolve()
+            variant_root = (sub_stage_dir / "v").resolve()
             variant_root.mkdir(parents=True, exist_ok=True)
             preserved_variants: list[tuple[Path, str]] = []
             if social_zip.is_file():

@@ -2005,13 +2005,12 @@ def resolve_chunk_safe_y_centers(
             and duration_ms is not None
             and mid >= max(0, duration_ms - _END_CARD_DURATION_MS)
         )
-        c_dur = max(1, chunk.end_ms - chunk.start_ms)
         if (
             split_screen_windows_ms
             and not in_end_card
             and any(
-                s_ms <= mid < e_ms
-                or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
+                e_ms > s_ms
+                and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
                 for s_ms, e_ms in split_screen_windows_ms
             )
         ):

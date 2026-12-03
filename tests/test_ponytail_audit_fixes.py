@@ -550,6 +550,7 @@ def test_remux_v8_clip_subtitles_cover_failure_preserves_live_mp4_and_cleans_sta
     assert cover.read_bytes() == b"\x89PNG\r\n\x1a\nLIVE_COVER"
     assert social.read_bytes() == b"LIVE_SOCIAL_ZIP"
     assert not (tmp_path / f"{clip_id}.remux_stage.mp4").exists()
+    assert not list(tmp_path.glob(".rmx_*"))
     assert not list(tmp_path.glob(f".{clip_id}_remux_sub_*"))
 
 

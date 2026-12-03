@@ -270,8 +270,25 @@ def chunk_viral_kurdish_words(
     if not words:
         return ()
 
-    def _crosses_break(end_ms: int, start_ms: int) -> bool:
-        return any(end_ms <= br + 40 and start_ms >= br - 40 for br in hard_breaks_ms)
+    def _crosses_break(
+        end_ms: int,
+        start_ms: int,
+        left_start_ms: int | None = None,
+        right_end_ms: int | None = None,
+    ) -> bool:
+        l_mid = ((left_start_ms + end_ms) // 2) if left_start_ms is not None else None
+        r_mid = ((start_ms + right_end_ms) // 2) if right_end_ms is not None else None
+        for br in hard_breaks_ms:
+            if (
+                (left_start_ms is None or left_start_ms < br)
+                and (right_end_ms is None or right_end_ms > br)
+                and end_ms <= br + 40
+                and start_ms >= br - 40
+            ):
+                return True
+            if l_mid is not None and r_mid is not None and l_mid < br <= r_mid:
+                return True
+        return False
 
     items: list[ViralCaptionWord] = []
     for idx, w in enumerate(words):
@@ -284,7 +301,7 @@ def chunk_viral_kurdish_words(
                 raw == "ی"
                 and items
                 and not _ends_sentence(items[-1].text)
-                and not _crosses_break(items[-1].end_ms, w.start_ms)
+                and not _crosses_break(items[-1].end_ms, w.start_ms, items[-1].start_ms, w.end_ms)
                 and (w.start_ms - items[-1].end_ms) <= 180
                 and len(items[-1].text) <= 12
             ):
@@ -300,7 +317,7 @@ def chunk_viral_kurdish_words(
             # Fuse ASR-split 'لای ڤە' -> 'لایڤە' and 'ئارکای بی' -> 'ئارکایڤی' for clean display.
             if (
                 items
-                and not _crosses_break(items[-1].end_ms, w.start_ms)
+                and not _crosses_break(items[-1].end_ms, w.start_ms, items[-1].start_ms, w.end_ms)
                 and (w.start_ms - items[-1].end_ms) <= 180
                 and (
                     (_clean(raw) == "ڤە" and items[-1].text == "لای")
@@ -345,7 +362,9 @@ def chunk_viral_kurdish_words(
             and not is_solo(a)
             and not is_solo(b)
             and not _ends_sentence(items[a].text)
-            and not _crosses_break(items[a].end_ms, items[b].start_ms)
+            and not _crosses_break(
+                items[a].end_ms, items[b].start_ms, items[a].start_ms, items[b].end_ms
+            )
             and (items[b].start_ms - items[a].end_ms) <= pause_split_ms
         )
 
@@ -366,7 +385,12 @@ def chunk_viral_kurdish_words(
                 has_next_after_2 = (
                     i + 2 < n
                     and not _ends_sentence(items[i + 1].text)
-                    and not _crosses_break(items[i + 1].end_ms, items[i + 2].start_ms)
+                    and not _crosses_break(
+                        items[i + 1].end_ms,
+                        items[i + 2].start_ms,
+                        items[i + 1].start_ms,
+                        items[i + 2].end_ms,
+                    )
                     and (items[i + 2].start_ms - items[i + 1].end_ms) <= proclitic_lookahead_ms
                 )
                 if can_third:
@@ -380,12 +404,23 @@ def chunk_viral_kurdish_words(
                     i + 3 >= n
                     or _ends_sentence(items[i + 2].text)
                     or is_solo(i + 3)
+                    or _crosses_break(
+                        items[i + 2].end_ms,
+                        items[i + 3].start_ms,
+                        items[i + 2].start_ms,
+                        items[i + 3].end_ms,
+                    )
                     or (items[i + 3].start_ms - items[i + 2].end_ms) > pause_split_ms
                 )
                 has_next_after_3 = (
                     i + 3 < n
                     and not _ends_sentence(items[i + 2].text)
-                    and not _crosses_break(items[i + 2].end_ms, items[i + 3].start_ms)
+                    and not _crosses_break(
+                        items[i + 2].end_ms,
+                        items[i + 3].start_ms,
+                        items[i + 2].start_ms,
+                        items[i + 3].end_ms,
+                    )
                     and (items[i + 3].start_ms - items[i + 2].end_ms) <= proclitic_lookahead_ms
                 )
                 dangles = _clean(items[i + 2].text) in _CAPTION_NON_TRAILING and has_next_after_3
@@ -422,17 +457,31 @@ def pace_viral_captions(
     groups = chunk_viral_kurdish_words(
         words, power_word_indices=power_word_indices, hard_breaks_ms=hard_breaks_ms
     )
+
+    def _crosses_hard(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+        l_mid = (left.start_ms + left.end_ms) // 2
+        r_mid = (right.start_ms + right.end_ms) // 2
+        return any(
+            (
+                left.start_ms < br < right.end_ms
+                and left.end_ms <= br + 40
+                and right.start_ms >= br - 40
+            )
+            or (l_mid < br <= r_mid)
+            for br in hard_breaks_ms
+        )
+
     target_ms = 650
     merged: list[ViralCaptionChunk] = []
     for g_idx, chunk in enumerate(groups):
         if merged:
             prior = merged[-1]
             combined = prior.words + chunk.words
-            crosses_hard = any(
-                prior.end_ms <= br + 40 and chunk.start_ms >= br - 40 for br in hard_breaks_ms
-            )
+            crosses_hard = _crosses_hard(prior, chunk)
             has_next_close = (
-                g_idx + 1 < len(groups) and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
+                g_idx + 1 < len(groups)
+                and not _crosses_hard(chunk, groups[g_idx + 1])
+                and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
             )
             dangles_end = has_next_close and _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
             prior_is_dangling_proc = (
@@ -463,6 +512,152 @@ def pace_viral_captions(
                 continue
         merged.append(chunk)
 
+    merged = [c for c in merged if c.start_ms < duration_ms]
+
+    # Force-absorb micro-orphan chunks (< 180 ms available display window) into an adjacent
+    # non-hard-break chunk via direct merge (<= 3 words) or 2-chunk rebalance (preserving the
+    # strict 1..3-word TikTok law) so 1-frame / 75 CPS flash cues can never be emitted.
+    micro_orphan_ms = 180
+    flash_floor_ms = 160
+
+    def _chunk_from_words(words_seq: tuple[ViralCaptionWord, ...]) -> ViralCaptionChunk:
+        return ViralCaptionChunk(
+            words=words_seq,
+            start_ms=words_seq[0].start_ms,
+            end_ms=max(w.end_ms for w in words_seq),
+            has_power_word=any(w.is_power_word for w in words_seq),
+        )
+
+    def _window_bounds(
+        c_start: int,
+        c_end: int,
+        prev_bound: int,
+        next_start: int,
+    ) -> tuple[int, int]:
+        start = max(0, c_start, prev_bound)
+        ceiling = min(next_start, duration_ms)
+        near_break = next(
+            (br for br in hard_breaks_ms if 0 < br - start <= 40 and c_end > br + 40),
+            None,
+        )
+        if near_break is not None and near_break < ceiling:
+            start = near_break
+        if start >= duration_ms or ceiling <= start:
+            return start, start
+        base_end = min(max(start + 1, c_end), ceiling)
+        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        hold_ceiling = max(base_end, min(ceiling, next_break))
+        return start, hold_ceiling
+
+    def _avail_ms(items: list[ViralCaptionChunk], pos: int) -> int:
+        p_end = items[pos - 1].end_ms if pos > 0 else 0
+        n_start = items[pos + 1].start_ms if pos + 1 < len(items) else duration_ms
+        w_start, w_end = _window_bounds(items[pos].start_ms, items[pos].end_ms, p_end, n_start)
+        return max(0, w_end - w_start)
+
+    max_passes = len(merged) * 2 + 4
+    for _ in range(max_passes):
+        changed_pass = False
+        for pos in range(len(merged)):
+            avail = _avail_ms(merged, pos)
+            if avail >= micro_orphan_ms:
+                continue
+            is_flash = avail < flash_floor_ms
+            max_span = 3000 if is_flash else 2200
+            max_gap = 600 if is_flash else 350
+
+            best_key: tuple[int, int, int, int, int, int] | None = None
+            best_slice: tuple[int, int] | None = None
+            best_replacement: list[ViralCaptionChunk] | None = None
+
+            neighbors: list[tuple[int, int]] = []
+            if pos > 0:
+                neighbors.append((pos - 1, pos + 1))
+            if pos + 1 < len(merged):
+                neighbors.append((pos, pos + 2))
+
+            for sl_start, sl_end in neighbors:
+                left = merged[sl_start]
+                right = merged[sl_start + 1]
+                if _crosses_hard(left, right):
+                    continue
+                gap = max(0, right.start_ms - left.end_ms)
+                if gap > max_gap:
+                    continue
+                all_words = left.words + right.words
+                same_sent = not _ends_sentence(left.words[-1].text)
+                prev_bound = merged[sl_start - 1].end_ms if sl_start > 0 else 0
+                next_bound = merged[sl_end].start_ms if sl_end < len(merged) else duration_ms
+
+                if len(all_words) <= 3:
+                    merged_chunk = _chunk_from_words(all_words)
+                    span = merged_chunk.end_ms - merged_chunk.start_ms
+                    if span <= max_span:
+                        ms_start, ms_end = _window_bounds(
+                            merged_chunk.start_ms,
+                            merged_chunk.end_ms,
+                            prev_bound,
+                            next_bound,
+                        )
+                        new_dur = max(0, ms_end - ms_start)
+                        dangles = (
+                            sl_end < len(merged)
+                            and not _crosses_hard(merged_chunk, merged[sl_end])
+                            and _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
+                        )
+                        cand_key = (
+                            0 if new_dur >= micro_orphan_ms else 1,
+                            0 if same_sent else 1,
+                            0 if span <= 2200 and gap <= 350 else 1,
+                            1 if dangles else 0,
+                            gap,
+                            len(merged_chunk.text),
+                        )
+                        if best_key is None or cand_key < best_key:
+                            best_key = cand_key
+                            best_slice = (sl_start, sl_end)
+                            best_replacement = [merged_chunk]
+                else:
+                    old_min = min(_avail_ms(merged, sl_start), _avail_ms(merged, sl_start + 1))
+                    for split_k in range(1, len(all_words)):
+                        if split_k > 3 or (len(all_words) - split_k) > 3:
+                            continue
+                        w1 = all_words[:split_k]
+                        w2 = all_words[split_k:]
+                        c1 = _chunk_from_words(w1)
+                        c2 = _chunk_from_words(w2)
+                        if _crosses_hard(c1, c2):
+                            continue
+                        if max(c1.end_ms - c1.start_ms, c2.end_ms - c2.start_ms) > max_span:
+                            continue
+                        s1, e1 = _window_bounds(c1.start_ms, c1.end_ms, prev_bound, c2.start_ms)
+                        d1 = max(0, e1 - s1)
+                        s2, e2 = _window_bounds(c2.start_ms, c2.end_ms, c1.end_ms, next_bound)
+                        d2 = max(0, e2 - s2)
+                        new_min = min(d1, d2)
+                        if new_min <= old_min:
+                            continue
+                        dangles = _clean(w1[-1].text) in _CAPTION_NON_TRAILING
+                        cand_key = (
+                            0 if new_min >= micro_orphan_ms else 1,
+                            0 if same_sent else 1,
+                            1,
+                            1 if dangles else 0,
+                            -new_min,
+                            gap,
+                        )
+                        if best_key is None or cand_key < best_key:
+                            best_key = cand_key
+                            best_slice = (sl_start, sl_end)
+                            best_replacement = [c1, c2]
+
+            if best_slice is not None and best_replacement is not None:
+                merged[best_slice[0] : best_slice[1]] = best_replacement
+                changed_pass = True
+                break
+        if not changed_pass:
+            break
+
     paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
         prev_end = paced[-1].end_ms if paced else 0
@@ -470,25 +665,37 @@ def pace_viral_captions(
         next_start = merged[index + 1].start_ms if index + 1 < len(merged) else duration_ms
         # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
         ceiling = min(next_start, duration_ms)
+        near_break = next(
+            (br for br in hard_breaks_ms if 0 < br - start <= 40 and chunk.end_ms > br + 40),
+            None,
+        )
+        if near_break is not None and near_break + flash_floor_ms <= ceiling:
+            start = near_break
         if start >= duration_ms or ceiling <= start:
             continue
         base_end = min(max(start + 1, chunk.end_ms), ceiling)
+        # Never extend post-speech hold past an upcoming hard break (e.g. solo -> 50/50 split cut).
+        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        hold_ceiling = max(base_end, min(ceiling, next_break))
         std_end = max(
             base_end,
-            min(start + target_ms, chunk.end_ms + 240, ceiling),
+            min(start + target_ms, chunk.end_ms + 240, hold_ceiling),
         )
         min_display_ms = max(280, len(chunk.text) * 42)
         # Lift micro-duration chunks capped by +240 ms to a comfortable reading floor (~24 CPS)
-        # without ever overlapping the next chunk or exceeding clip duration.
+        # without ever overlapping the next chunk, hard break, or clip duration.
         if std_end - start < target_ms and std_end - start < min_display_ms:
-            end = max(std_end, min(start + min_display_ms, ceiling))
+            end = max(std_end, min(start + min_display_ms, hold_ceiling))
         else:
             end = std_end
         # D-400: Pre-speech lead-in CPS smoothing — if a rapid chunk still sits below comfortable
-        # display duration (~24 CPS), borrow up to 80 ms of silence before start without overlap.
-        if end - start < min_display_ms and start > prev_end:
+        # display duration (~24 CPS), borrow up to 80 ms of silence before start without crossing
+        # the prior chunk or a hard break.
+        prev_break = max((br for br in hard_breaks_ms if br <= start), default=prev_end)
+        lead_floor = max(prev_end, prev_break)
+        if end - start < min_display_ms and start > lead_floor:
             deficit = min_display_ms - (end - start)
-            lead_in = min(80, deficit, start - prev_end)
+            lead_in = min(80, deficit, start - lead_floor)
             if lead_in > 0:
                 start -= lead_in
         if end <= start:
@@ -519,13 +726,32 @@ def spring_bounce_scale(elapsed_ms: float, *, duration_ms: float = SPRING_BOUNCE
     return 1.07 - 0.07 * (3.0 * u * u - 2.0 * u * u * u)
 
 
-def pill_glide_progress(elapsed_ms: float, *, glide_ms: float = PILL_GLIDE_MS) -> float:
+def _effective_pill_glide_ms(
+    word_dur_ms: float | None, *, glide_ms: float = PILL_GLIDE_MS
+) -> float:
+    """Cap pill glide duration for fast words; snap immediately when ``word_dur_ms < 80 ms``."""
+    if word_dur_ms is None:
+        return float(glide_ms)
+    if word_dur_ms < 80.0:
+        return 0.0
+    return min(float(glide_ms), float(word_dur_ms) * 0.45)
+
+
+def pill_glide_progress(
+    elapsed_ms: float,
+    *,
+    glide_ms: float = PILL_GLIDE_MS,
+    word_dur_ms: float | None = None,
+) -> float:
     """Cubic ease-out progress ``0.0 -> 1.0`` for active-word pill RTL glide."""
+    eff_glide_ms = _effective_pill_glide_ms(word_dur_ms, glide_ms=glide_ms)
+    if eff_glide_ms <= 0.0:
+        return 1.0
     if elapsed_ms <= 0.0:
         return 0.0
-    if elapsed_ms >= glide_ms:
+    if elapsed_ms >= eff_glide_ms:
         return 1.0
-    u = elapsed_ms / glide_ms
+    u = elapsed_ms / eff_glide_ms
     return 1.0 - (1.0 - u) ** 3
 
 
@@ -759,9 +985,9 @@ def _resolve_chunk_y_center(
             and duration_ms is not None
             and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
         )
-        c_dur = max(1, chunk.end_ms - chunk.start_ms)
         if not in_end_card and any(
-            s_ms <= mid < e_ms or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
+            e_ms > s_ms
+            and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
             for s_ms, e_ms in split_screen_windows_ms
         ):
             return height // 2
@@ -1444,7 +1670,14 @@ def _active_word_state(
 
     cur = words[idx]
     cur_rgb, cur_alpha, cur_ink = word_colors(cur)
-    if idx == 0 or (dt := t_ms - cur.word.start_ms) >= PILL_GLIDE_MS:
+    active_span_ms = float(
+        (words[idx + 1].word.start_ms if idx + 1 < len(words) else layout.chunk.end_ms)
+        - cur.word.start_ms
+    )
+    spoken_dur_ms = float(cur.word.end_ms - cur.word.start_ms)
+    word_dur_ms = min(spoken_dur_ms, active_span_ms) if active_span_ms > 0.0 else spoken_dur_ms
+    eff_glide_ms = _effective_pill_glide_ms(word_dur_ms)
+    if idx == 0 or eff_glide_ms <= 0.0 or (dt := t_ms - cur.word.start_ms) >= eff_glide_ms:
         return (
             idx,
             cur.pill_left,
@@ -1456,7 +1689,7 @@ def _active_word_state(
         )
     prev = words[idx - 1]
     prev_rgb, prev_alpha, prev_ink = word_colors(prev)
-    g = pill_glide_progress(dt)
+    g = pill_glide_progress(dt, glide_ms=eff_glide_ms)
     rgb = (
         round(prev_rgb[0] + (cur_rgb[0] - prev_rgb[0]) * g),
         round(prev_rgb[1] + (cur_rgb[1] - prev_rgb[1]) * g),
@@ -2101,7 +2334,19 @@ def _frame_state_key(
     lay = layouts[chunk_idx]
     dt = t_ms - lay.chunk.start_ms
     active_w, _, _, _, _, _, _ = _active_word_state(lay, t_ms, preset)
-    g_dt = t_ms - lay.words[active_w].word.start_ms if active_w > 0 else PILL_GLIDE_MS
+    cur_lw = lay.words[active_w]
+    active_span_ms = float(
+        (
+            lay.words[active_w + 1].word.start_ms
+            if active_w + 1 < len(lay.words)
+            else lay.chunk.end_ms
+        )
+        - cur_lw.word.start_ms
+    )
+    spoken_dur_ms = float(cur_lw.word.end_ms - cur_lw.word.start_ms)
+    word_dur_ms = min(spoken_dur_ms, active_span_ms) if active_span_ms > 0.0 else spoken_dur_ms
+    eff_glide_ms = _effective_pill_glide_ms(word_dur_ms)
+    g_dt = t_ms - cur_lw.word.start_ms if active_w > 0 else eff_glide_ms
     return (
         hook_key,
         int_key,
@@ -2110,7 +2355,7 @@ def _frame_state_key(
         chunk_idx,
         round(dt) if dt < SPRING_BOUNCE_MS else -1,
         active_w,
-        round(g_dt) if g_dt < PILL_GLIDE_MS else -1,
+        round(g_dt) if g_dt < eff_glide_ms else -1,
     )
 
 
@@ -2495,8 +2740,9 @@ def render_tiktok_overlay_video(
     )
     band_infos: dict[int, Any] = {}
     output_mov_or_mkv.parent.mkdir(parents=True, exist_ok=True)
+    stage_stem = output_mov_or_mkv.stem[:24]
     tmp_output = output_mov_or_mkv.with_name(
-        f"{output_mov_or_mkv.stem}.{uuid.uuid4().hex[:8]}.tmp{output_mov_or_mkv.suffix}"
+        f"{stage_stem}.{uuid.uuid4().hex[:8]}.tmp{output_mov_or_mkv.suffix}"
     )
     tmp_output.unlink(missing_ok=True)
     cmd = [
@@ -2715,9 +2961,8 @@ def build_viral_tiktok_ass(
         mid = (start_ms + end_ms) // 2
         if ec_start is not None and mid >= ec_start:
             return False
-        dur = max(1, end_ms - start_ms)
         return any(
-            s_ms <= mid < e_ms or (min(end_ms, e_ms) - max(start_ms, s_ms)) * 3 >= dur
+            e_ms > s_ms and (s_ms <= mid < e_ms or min(end_ms, e_ms) - max(start_ms, s_ms) > 0)
             for s_ms, e_ms in split_screen_windows_ms
         )
 

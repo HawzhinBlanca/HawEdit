@@ -56,6 +56,11 @@ _ASS_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\{[^}]*\}")
 _SRT_TIMECODE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}"
 )
+_SRT_TIMECODE_CAPTURE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2}),(\d{3})"
+)
+_SRT_MIN_CUE_MS: Final[int] = 140
+_SRT_MAX_CPS: Final[float] = 45.0
 _PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…\u200f\u200e"
 _VALID_PLATFORMS: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 _VALID_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "hyperframes", "libass"})
@@ -191,6 +196,55 @@ def _clean_token(tok: str) -> str:
 
 def _has_arabic_regression(text: str) -> bool:
     return any(ch in text for ch in _ARABIC_ONLY_REGRESSIONS)
+
+
+def _measure_srt_cue_pacing(
+    srt_path: Path,
+) -> tuple[int, int | None, float | None, float | None]:
+    """Parse SRT cues directly to compute ``(cue_count, min_cue_ms, p95_cps, max_cps)``."""
+    raw = srt_path.read_text(encoding="utf-8-sig")
+    durations_ms: list[int] = []
+    cps_values: list[float] = []
+    for block in re.split(r"\r?\n\r?\n+", raw.strip()):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        tc_idx = next(
+            (i for i, ln in enumerate(lines) if _SRT_TIMECODE_CAPTURE_RE.match(ln) is not None),
+            None,
+        )
+        if tc_idx is None:
+            continue
+        match = _SRT_TIMECODE_CAPTURE_RE.match(lines[tc_idx])
+        if match is None:
+            continue
+        h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(g) for g in match.groups())
+        start_ms = ((h1 * 60 + m1) * 60 + s1) * 1000 + ms1
+        end_ms = ((h2 * 60 + m2) * 60 + s2) * 1000 + ms2
+        body = " ".join(lines[tc_idx + 1 :])
+        clean = " ".join(
+            _ASS_TAG_RE.sub("", body).replace("\u200f", "").replace("\u200e", "").split()
+        )
+        if not clean:
+            continue
+        dur_ms = end_ms - start_ms
+        durations_ms.append(dur_ms)
+        if dur_ms > 0:
+            cps_values.append(len(clean) / (dur_ms / 1000.0))
+        else:
+            cps_values.append(float("inf"))
+    if not durations_ms:
+        return 0, None, None, None
+    vals = sorted(cps_values)
+    pos = 0.95 * (len(vals) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(vals) - 1, lo + 1)
+    p95 = vals[lo] + (pos - lo) * (vals[hi] - vals[lo])
+    max_val = vals[-1]
+    return (
+        len(durations_ms),
+        min(durations_ms),
+        round(p95, 2) if math.isfinite(p95) else p95,
+        round(max_val, 2) if math.isfinite(max_val) else max_val,
+    )
 
 
 def _extract_srt_tokens(srt_path: Path) -> tuple[int, list[str], list[str]]:
@@ -1148,6 +1202,8 @@ def _check_bit_9_subtitles_rtl_pacing(
         issues.append(f"subtitle_p95_cps={p95_cps} <= 0 (subtitles missing or unmeasured)")
     elif p95_cps > 28.0:
         issues.append(f"subtitle_p95_cps={p95_cps:.2f} exceeds 28.0 CPS ceiling")
+    if max_cps is not None and max_cps > _SRT_MAX_CPS:
+        issues.append(f"subtitle_max_cps={max_cps:.2f} exceeds {_SRT_MAX_CPS:.1f} CPS ceiling")
 
     trailing_cuts = grill_data.get("trailing_cuts")
     trailing_count = -1
@@ -1164,11 +1220,34 @@ def _check_bit_9_subtitles_rtl_pacing(
 
     subtitle_file: str | None = None
     cue_count = 0
+    srt_min_cue_ms: int | None = None
+    srt_p95_cps: float | None = None
+    srt_max_cps: float | None = None
     if srt_path.is_file() and srt_path.stat().st_size > 0:
         subtitle_file = srt_path.name
         cue_count, _toks, _bad = _extract_srt_tokens(srt_path)
         if cue_count == 0:
             issues.append(f"{srt_path.name} has 0 valid SRT cue blocks")
+        else:
+            _timed_cues, srt_min_cue_ms, srt_p95_cps, srt_max_cps = _measure_srt_cue_pacing(
+                srt_path
+            )
+            if srt_min_cue_ms is None:
+                issues.append(f"{srt_path.name} has 0 timed non-empty SRT cues")
+            elif srt_min_cue_ms < _SRT_MIN_CUE_MS:
+                issues.append(
+                    f"{srt_path.name} min_cue_ms={srt_min_cue_ms} ms < "
+                    f"{_SRT_MIN_CUE_MS} ms flash-cue floor"
+                )
+            if srt_max_cps is None:
+                issues.append(f"{srt_path.name} max_cps unmeasured")
+            elif not math.isfinite(srt_max_cps) or srt_max_cps > _SRT_MAX_CPS:
+                issues.append(
+                    f"{srt_path.name} max_cps={srt_max_cps:.2f} exceeds "
+                    f"{_SRT_MAX_CPS:.1f} CPS ceiling"
+                )
+            if srt_p95_cps is not None and (not math.isfinite(srt_p95_cps) or srt_p95_cps > 28.0):
+                issues.append(f"{srt_path.name} p95_cps={srt_p95_cps:.2f} exceeds 28.0 CPS ceiling")
     elif require_client_pack:
         issues.append(f"missing .v8.srt required by --require-client-pack ({srt_path})")
     elif ass_path.is_file() and ass_path.stat().st_size > 0:
@@ -1180,19 +1259,27 @@ def _check_bit_9_subtitles_rtl_pacing(
         issues.append("no non-empty .v8.srt or .v8.ass subtitle artifact found")
 
     passed = not issues
+    srt_suffix = (
+        f", min_cue={srt_min_cue_ms}ms, srt_max_cps={srt_max_cps:.2f}"
+        if srt_min_cue_ms is not None and srt_max_cps is not None and math.isfinite(srt_max_cps)
+        else ""
+    )
     return BitResult(
         bit=9,
         name="subtitles_and_rtl_pacing",
         passed=passed,
         summary=(
             f"p95_cps={p95_cps:.2f} (<=28), trailing_cuts=0, engine={sub_engine}, "
-            f"{subtitle_file} ({cue_count} cues)"
+            f"{subtitle_file} ({cue_count} cues{srt_suffix})"
             if passed and p95_cps is not None
             else "; ".join(issues)
         ),
         details={
             "subtitle_p95_cps": p95_cps,
             "subtitle_max_cps": max_cps,
+            "srt_min_cue_ms": srt_min_cue_ms,
+            "srt_p95_cps": srt_p95_cps,
+            "srt_max_cps": srt_max_cps,
             "trailing_cuts_count": trailing_count,
             "sub_engine": sub_engine,
             "subtitle_file": subtitle_file,

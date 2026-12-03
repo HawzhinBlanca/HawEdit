@@ -1016,17 +1016,17 @@ def test_remux_subs_atomic_staging_cleans_up_on_grill_failure_and_rejects_corrup
             ass.write_text("[Script Info]\n", encoding="utf-8")
             return SubtitleArtifact(engine=engine, ass_path=ass, overlay_path=ov, chunk_count=1)
 
-    composite_targets: list[str] = []
+    composite_targets: list[Path] = []
 
     def _fake_composite(_clean: Path, _ov: Path, out: Path, **_kw: Any) -> Path:
-        composite_targets.append(out.name)
+        composite_targets.append(out)
         out.write_bytes(b"new-staged-mp4-bytes")
         return out
 
-    grill_targets: list[str] = []
+    grill_targets: list[Path] = []
 
     def _failing_grill(video_path: Path, **_kw: Any) -> Any:
-        grill_targets.append(video_path.name)
+        grill_targets.append(video_path)
         raise ReelQualityError("simulated forensic grill defect")
 
     monkeypatch.setattr(
@@ -1043,11 +1043,14 @@ def test_remux_subs_atomic_staging_cleans_up_on_grill_failure_and_rejects_corrup
         )
 
     assert len(composite_targets) == 1
-    assert composite_targets[0].startswith(f"{clip_id}.remux_stage.")
-    assert composite_targets[0].endswith(".mp4")
+    assert composite_targets[0] != mp4
+    assert composite_targets[0].parent.parent == tmp_path
+    assert composite_targets[0].parent.name.startswith(".rmx_")
+    assert composite_targets[0].name == "s.mp4"
     assert grill_targets == composite_targets
     assert mp4.read_bytes() == b"original-published-mp4"
-    assert not (tmp_path / composite_targets[0]).exists()
+    assert not composite_targets[0].exists()
+    assert not list(tmp_path.glob(".rmx_*"))
     assert not list(tmp_path.glob(f"{clip_id}.remux_stage*.mp4"))
     assert not (tmp_path / f"{clip_id}.v8.overlay.mov").exists()
     assert not (tmp_path / f"{clip_id}.grill.json").exists()
@@ -1981,6 +1984,7 @@ def test_remux_subs_stages_ass_and_overlay_and_rejects_libass_before_render(
     assert mp4.read_bytes() == b"orig-mp4-bytes"
     assert ass_pub.read_bytes() == b"original-published-ass"
     assert ov_pub.read_bytes() == b"original-published-overlay"
+    assert not list(tmp_path.glob(".rmx_*"))
     assert not list(tmp_path.glob(f".{clip_id}_remux_sub_*"))
 
     # 3. On success, .v8.ass is atomically promoted alongside the new MP4.

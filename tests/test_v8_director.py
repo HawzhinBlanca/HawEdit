@@ -959,3 +959,127 @@ def test_select_local_chat_model_refuses_ambiguous_multi_model_server() -> None:
     ]
     with pytest.raises(ValueError, match="Multiple local models available"):
         select_local_chat_model(ambiguous, endpoint="http://127.0.0.1:1234/v1/models")
+
+
+def test_r2_director_prompt_highlights_grounded_card_candidates_and_respects_show_cards(
+    tmp_path: Path,
+) -> None:
+    """R2-4: Director prompt surfaces grounded spoken stat candidates and respects show_cards."""
+    dummy_proxy = tmp_path / "director_proxy.mp4"
+    dummy_proxy.write_bytes(b"mp4-proxy")
+
+    entries: list[tuple[str, int, int]] = [
+        ("کۆمپیوتەرەکە", 200, 900),
+        ("وەک", 950, 1300),
+        ("کاغەزە", 1350, 2000),
+        ("لە", 2100, 2400),
+        ("داهاتوودا", 2500, 3500),
+        ("خەڵک", 4500, 5300),
+        ("ئەتوانن", 5400, 6200),
+        ("تەنها", 7000, 7600),
+        ("1", 7800, 8100),
+        ("2", 8200, 8500),
+        ("ڕۆژ", 8600, 9300),
+        ("چاوەڕێ", 9400, 10200),
+        ("بکەن", 10300, 11100),
+        ("لەوانەیە", 15000, 16000),
+        ("لێت", 16200, 16900),
+        ("بە", 17100, 17500),
+        ("1", 17600, 18100),
+        ("دۆلار", 18200, 19000),
+        ("کۆمپیوتەرێک", 19100, 20200),
+        ("بکڕیت", 20300, 21200),
+        ("و", 21300, 21600),
+        ("بەڵام", 24000, 24800),
+        ("لە", 25000, 25300),
+        ("بازاڕدا", 25400, 26500),
+        ("سەتا", 28500, 29300),
+        ("80", 29400, 30100),
+        ("خەڵک", 30200, 31000),
+        ("هێشتا", 31100, 32000),
+        ("ئاگادار", 32100, 33100),
+        ("نین", 33200, 34000),
+        ("بۆیە", 36000, 37000),
+        ("تەکنەلۆژیا", 37200, 38600),
+        ("زۆر", 38800, 39500),
+        ("خێرا", 39600, 40500),
+        ("پێشدەکەوێت", 40600, 42500),
+        ("بەڕاستی", 42700, 44000),
+    ]
+    words = tuple(Word(w=tok, start_ms=s, end_ms=e, conf=0.95) for tok, s, e in entries)
+
+    sent_prompts: list[str] = []
+
+    def _capture_transport(
+        _url: str, body: bytes | None, _headers: Mapping[str, str]
+    ) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        user_parts = req["contents"][0]["parts"]
+        sent_prompts.append(str(user_parts[-1]["text"]))
+        payload = {
+            "hook_title_ckb": "کۆمپیوتەری یەک دۆلاری",
+            "word_repairs": [],
+            "cuts": [],
+            "camera_moves": [],
+            "caption_beats": [
+                {"word_indices": [0, 1], "power_word_index": 0, "accent_color": "#FFE500"},
+            ],
+            "visual_interrupts": (
+                [
+                    {
+                        "start_ms": 17600,
+                        "end_ms": 20300,
+                        "text_ckb": "1 دۆلار | نرخی کۆمپیوتەر",
+                        "position": "top",
+                    },
+                    {
+                        "start_ms": 28500,
+                        "end_ms": 31200,
+                        "text_ckb": "80% | ئاگادار نین",
+                        "position": "top",
+                    },
+                ]
+                if "Grounded visual_interrupts (cards): emit" in sent_prompts[-1]
+                else []
+            ),
+            "cold_open_span_ms": None,
+        }
+        return 200, _wrap_gemini_response(payload)
+
+    director = GeminiVideoDirector(api_key="test-key", transport=_capture_transport)
+
+    script_with_cards = director.direct_clip(
+        source_mp4=dummy_proxy,
+        clip_in_ms=0,
+        clip_out_ms=45_000,
+        clip_id="r2-cards-on",
+        words=words,
+        video_proxy=dummy_proxy,
+        show_cards=True,
+    )
+    prompt_on = sent_prompts[0]
+    assert "Grounded visual_interrupts (cards): emit" in prompt_on
+    assert "NEVER invent numbers" in prompt_on
+    assert "بە 1 دۆلار" in prompt_on
+    assert "سەتا 80" in prompt_on
+    # Trivial bare "1 2" sequence must not displace concrete currency/percentage stats.
+    assert "1 2" not in prompt_on.split("Word-indexed Central Kurdish")[0]
+    assert len(script_with_cards.visual_interrupts) == 2
+    assert script_with_cards.visual_interrupts[0].text_ckb == "1 دۆلار | نرخی کۆمپیوتەر"
+    assert script_with_cards.visual_interrupts[1].text_ckb == "80% | ئاگادار نین"
+
+    script_no_cards = director.direct_clip(
+        source_mp4=dummy_proxy,
+        clip_in_ms=0,
+        clip_out_ms=45_000,
+        clip_id="r2-cards-off",
+        words=words,
+        video_proxy=dummy_proxy,
+        show_cards=False,
+    )
+    prompt_off = sent_prompts[1]
+    assert "Grounded visual_interrupts (cards): disabled" in prompt_off
+    assert "visual_interrupts: []" in prompt_off
+    assert "Grounded visual_interrupts (cards): emit" not in prompt_off
+    assert script_no_cards.visual_interrupts == ()

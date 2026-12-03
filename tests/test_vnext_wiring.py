@@ -2408,3 +2408,1672 @@ def test_grounded_cards_cut_picker_fail_stop_confidential_and_wiring_helpers(
     eval_rep = score_blind_review_outcomes(outcomes, bootstrap_rounds=50)
     assert eval_rep.primary.wins == 12
     assert eval_rep.overall_passed is True
+
+
+def _make_timed_sorani_words(
+    count: int, *, word_ms: int = 320, gap_ms: int = 40
+) -> tuple[Word, ...]:
+    out: list[Word] = []
+    t = 0
+    for i in range(count):
+        tok = "گۆڕی." if i % 16 == 15 else f"وشە{i}"
+        out.append(Word(w=tok, start_ms=t, end_ms=t + word_ms, conf=0.95))
+        t += word_ms + gap_ms
+    return tuple(out)
+
+
+def test_r1_defect1_gemini_bounded_thinking_budget_across_v8(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect 1: Gemini v8 calls send bounded thinkingConfig.thinkingBudget (no thinkingLevel)."""
+    from hawedit.v8 import editorial_polish
+    from hawedit.v8.director import DEFAULT_GEMINI_THINKING_BUDGET, GeminiVideoDirector
+    from hawedit.v8.story_editor import (
+        DEFAULT_GEMINI_STORY_THINKING_BUDGET,
+        DEFAULT_GEMINI_VERIFY_THINKING_BUDGET,
+        DropRange,
+        plan_episode_multicut_stories,
+        refine_story_pruning,
+        verify_story_meaning_preservation,
+    )
+
+    words = _make_timed_sorani_words(120)
+    story_bodies: list[dict[str, Any]] = []
+
+    story_resp = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "stories": [
+                                            {
+                                                "story_id": "s1",
+                                                "hook_title_ckb": "نهێنی سەرکەوتنی زیرەکی دەستکرد",
+                                                "viral_score": 0.92,
+                                                "rationale_ckb": "چیرۆکێکی تەواوە",
+                                                "keep_spans": [
+                                                    {
+                                                        "start_word_idx": 0,
+                                                        "end_word_idx": 45,
+                                                        "role": "hook",
+                                                    },
+                                                    {
+                                                        "start_word_idx": 60,
+                                                        "end_word_idx": 115,
+                                                        "role": "payoff",
+                                                    },
+                                                ],
+                                                "drop_ranges": [
+                                                    {
+                                                        "start_word_idx": 5,
+                                                        "end_word_idx": 5,
+                                                        "kind": "filler",
+                                                        "reason": "filler",
+                                                    }
+                                                ],
+                                                "visual_cues": [],
+                                            }
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+
+    def _plan_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        story_bodies.append(json.loads(body.decode("utf-8")))
+        return 200, story_resp
+
+    recipes = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        max_stories=1,
+        min_duration_ms=20_000,
+        max_duration_ms=60_000,
+        api_key="test-key",
+        transport=_plan_tx,
+    )
+    assert len(recipes) == 1
+    plan_tc = story_bodies[-1]["generationConfig"]["thinkingConfig"]
+    assert plan_tc == {"thinkingBudget": DEFAULT_GEMINI_STORY_THINKING_BUDGET}
+    assert "thinkingLevel" not in plan_tc
+
+    refine_bodies: list[dict[str, Any]] = []
+    refine_resp = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "hook_title_ckb": "نهێنی سەرکەوتنی زیرەکی دەستکرد",
+                                        "cold_open_start_word_idx": -1,
+                                        "cold_open_end_word_idx": -1,
+                                        "drop_ranges": [],
+                                        "visual_cues": [],
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+
+    def _refine_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        refine_bodies.append(json.loads(body.decode("utf-8")))
+        return 200, refine_resp
+
+    refine_story_pruning(
+        words, recipes[0], backend="gemini", api_key="test-key", transport=_refine_tx
+    )
+    assert refine_bodies[-1]["generationConfig"]["thinkingConfig"] == {
+        "thinkingBudget": DEFAULT_GEMINI_STORY_THINKING_BUDGET
+    }
+
+    verify_bodies: list[dict[str, Any]] = []
+    verify_resp = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "approved": True,
+                                        "restore_drop_indices": [],
+                                        "reason_ckb": "تەواوە",
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+
+    def _verify_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        verify_bodies.append(json.loads(body.decode("utf-8")))
+        return 200, verify_resp
+
+    rec_with_drop = MultiCutStoryRecipe(
+        story_id="s1",
+        hook_title_ckb="نهێنی سەرکەوتن",
+        keep_spans=(WordSpan(0, 45, "hook"),),
+        drop_ranges=(DropRange(5, 5, "filler", "filler"),),
+        visual_cues=(),
+        rationale_ckb="تاقیکردنەوە",
+        viral_score=0.9,
+    )
+    verify_story_meaning_preservation(
+        words, rec_with_drop, backend="gemini", api_key="test-key", transport=_verify_tx
+    )
+    assert verify_bodies[-1]["generationConfig"]["thinkingConfig"] == {
+        "thinkingBudget": DEFAULT_GEMINI_VERIFY_THINKING_BUDGET
+    }
+
+    # GeminiVideoDirector direct_clip + critique_clip send bounded thinkingBudget=1024.
+    proxy = tmp_path / "proxy.mp4"
+    proxy.write_bytes(b"\x00\x00\x00\x18ftypmp42synthetic")
+    dir_bodies: list[dict[str, Any]] = []
+    dir_payload = {
+        "hook_title_ckb": "نهێنی سەرکەوتنی زیرەکی دەستکرد",
+        "word_repairs": [],
+        "cuts": [],
+        "camera_moves": [],
+        "caption_beats": [{"word_indices": [0], "power_word_index": 0, "accent_color": "#B8FF2E"}],
+        "visual_interrupts": [],
+        "cold_open_span_ms": None,
+    }
+    crit_payload = {"approved": True, "score": 92.0, "issues": [], "patch": None}
+
+    def _dir_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        dir_bodies.append(req)
+        out_p = dir_payload if len(dir_bodies) == 1 else crit_payload
+        return (
+            200,
+            json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps(out_p)}]}}]}),
+        )
+
+    director = GeminiVideoDirector(api_key="test-key", transport=_dir_tx)
+    script = director.direct_clip(
+        source_mp4=proxy,
+        clip_in_ms=0,
+        clip_out_ms=words[-1].end_ms,
+        clip_id="r1-clip",
+        words=words,
+        video_proxy=proxy,
+    )
+    director.critique_clip(
+        rendered_mp4=proxy,
+        script=script,
+        words=words,
+        duration_ms=words[-1].end_ms,
+        preview_mp4=proxy,
+    )
+    assert len(dir_bodies) == 2
+    for req in dir_bodies:
+        tc = req["generationConfig"]["thinkingConfig"]
+        assert tc == {"thinkingBudget": DEFAULT_GEMINI_THINKING_BUDGET}
+        assert "thinkingLevel" not in tc
+
+    # Legacy non-thinking gemini-2.0-flash omits thinkingConfig cleanly.
+    legacy_bodies: list[dict[str, Any]] = []
+
+    def _legacy_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        legacy_bodies.append(json.loads(body.decode("utf-8")))
+        return (
+            200,
+            json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(dir_payload)}]}}]}
+            ),
+        )
+
+    GeminiVideoDirector(
+        api_key="test-key", model_id="gemini-2.0-flash", transport=_legacy_tx
+    ).direct_clip(
+        source_mp4=proxy,
+        clip_in_ms=0,
+        clip_out_ms=words[-1].end_ms,
+        clip_id="r1-legacy",
+        words=words,
+        video_proxy=proxy,
+    )
+    assert "thinkingConfig" not in legacy_bodies[0]["generationConfig"]
+
+    # editorial_polish Gemini path also sets thinkingBudget=1024 without clamping maxOutputTokens.
+    polish_bodies: list[dict[str, Any]] = []
+    monkeypatch.setattr(editorial_polish, "read_credential", lambda _k: "test-key")
+
+    def _polish_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, bytes]:
+        assert body is not None
+        polish_bodies.append(json.loads(body.decode("utf-8")))
+        return (
+            200,
+            json.dumps(
+                {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "hook_title_ckb": "نهێنی سەرکەوتنی زیرەکی دەستکرد",
+                                                "word_repairs": [],
+                                            },
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                }
+            ).encode("utf-8"),
+        )
+
+    editorial_polish.polish_clip_editorial_ckb(
+        words[:12],
+        duration_ms=4_500,
+        backend="gemini",
+        include_cards=False,
+        include_visual_cues=False,
+        transport=_polish_tx,
+    )
+    assert polish_bodies[0]["generationConfig"]["thinkingConfig"] == {
+        "thinkingBudget": DEFAULT_GEMINI_THINKING_BUDGET
+    }
+    assert "maxOutputTokens" not in polish_bodies[0]["generationConfig"]
+
+
+def test_r1_defect2_holistic_gemini_window_vs_local_omni_chunking() -> None:
+    """Defect 2: 5,951-word episode runs in 1 Gemini call vs 6 serial local-omni windows."""
+    from hawedit.v8.story_editor import plan_episode_multicut_stories
+
+    words = _make_timed_sorani_words(5_951)
+    story_payload = {
+        "stories": [
+            {
+                "story_id": "s1",
+                "hook_title_ckb": "نهێنی زیرەکی دەستکرد لە کوردستان",
+                "viral_score": 0.91,
+                "rationale_ckb": "چیرۆکێکی گشتگیرە",
+                "keep_spans": [
+                    {"start_word_idx": 10, "end_word_idx": 65, "role": "hook"},
+                    {"start_word_idx": 90, "end_word_idx": 145, "role": "payoff"},
+                ],
+                "drop_ranges": [],
+                "visual_cues": [],
+            }
+        ]
+    }
+    gemini_prompts: list[str] = []
+
+    def _gemini_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        gemini_prompts.append(req["contents"][0]["parts"][0]["text"])
+        return (
+            200,
+            json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(story_payload)}]}}]}
+            ),
+        )
+
+    gemini_recipes = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        api_key="test-key",
+        transport=_gemini_tx,
+    )
+    assert len(gemini_prompts) == 1
+    assert "5951 total words, indices 0..5950" in gemini_prompts[0]
+    assert len(gemini_recipes) == 1
+
+    local_prompts: list[str] = []
+
+    def _local_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        local_prompts.append(req["messages"][-1]["content"])
+        return (
+            200,
+            json.dumps({"choices": [{"message": {"content": json.dumps(story_payload)}}]}),
+        )
+
+    plan_episode_multicut_stories(
+        words,
+        backend="local-omni",
+        model_id="local-4b",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        transport=_local_tx,
+    )
+    assert len(local_prompts) == 6
+    assert "1200 total words" in local_prompts[0]
+    assert "951 total words" in local_prompts[-1]
+
+
+def test_r1_defect3_gemini_nomination_checkpoint_resume_and_invalidation(tmp_path: Path) -> None:
+    """Defect 3: Gemini nomination checkpoints save, resume, and invalidate on config drift."""
+    from hawedit.v8.story_editor import plan_episode_multicut_stories
+
+    words = _make_timed_sorani_words(240)
+    ckpt_dir = tmp_path / "story-nominations"
+    calls = 0
+
+    def _make_resp(title: str) -> str:
+        payload = {
+            "stories": [
+                {
+                    "story_id": "g1",
+                    "hook_title_ckb": title,
+                    "viral_score": 0.93,
+                    "rationale_ckb": "چیرۆکێکی گرنگە",
+                    "keep_spans": [
+                        {"start_word_idx": 0, "end_word_idx": 55, "role": "hook"},
+                        {"start_word_idx": 80, "end_word_idx": 135, "role": "payoff"},
+                    ],
+                    "drop_ranges": [],
+                    "visual_cues": [],
+                }
+            ]
+        }
+        return json.dumps({"candidates": [{"content": {"parts": [{"text": json.dumps(payload)}]}}]})
+
+    def _tx(url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        assert body is not None
+        return 200, _make_resp(f"ناونیشانی ژمارە {calls}")
+
+    first = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        model_id="gemini-4-neon",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        api_key="test-key",
+        transport=_tx,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert calls == 1
+    saved_files = list(ckpt_dir.glob("gemini-*.json"))
+    assert len(saved_files) == 1
+
+    # Identical config resumes from checkpoint with ZERO network calls (even if transport fails).
+    def _fail_tx(_url: str, _body: bytes | None, _headers: Any) -> tuple[int, str]:
+        raise AssertionError("checkpoint should have prevented network call")
+
+    resumed = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        model_id="gemini-4-neon",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        api_key="test-key",
+        transport=_fail_tx,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert resumed == first
+
+    # Changing max_duration_ms invalidates the cache and triggers a fresh call.
+    changed_dur = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        model_id="gemini-4-neon",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=60_000,
+        api_key="test-key",
+        transport=_tx,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert calls == 2
+    assert changed_dur[0].hook_title_ckb == "ناونیشانی ژمارە 2"
+
+    # Changing model_id invalidates the cache and triggers a fresh call.
+    changed_model = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        model_id="gemini-3.8-flash",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        api_key="test-key",
+        transport=_tx,
+        checkpoint_dir=ckpt_dir,
+    )
+    assert calls == 3
+    assert changed_model[0].hook_title_ckb == "ناونیشانی ژمارە 3"
+    assert len(list(ckpt_dir.glob("gemini-*.json"))) == 3
+
+
+def test_r1_defect4_adaptive_30s_to_180s_story_discovery_blocks_and_compile(
+    tmp_path: Path,
+) -> None:
+    """Defect 4: Adaptive 30s-180s story (120s / 330 words) passes discovery, DOM, and compile."""
+    from hawedit.v8.story_editor import (
+        compile_story_to_assembly_spans,
+        format_episode_transcript_dom,
+        plan_episode_multicut_stories,
+        plan_local_block_multicut_stories,
+    )
+
+    # 450 words @ 360 ms/word (~162 s episode); select 330 kept words (~118.8 s) across 3 beats.
+    words = _make_timed_sorani_words(450, word_ms=320, gap_ms=40)
+    captured_prompt: list[str] = []
+    story_payload = {
+        "stories": [
+            {
+                "story_id": "deep-arc-120s",
+                "hook_title_ckb": "چیرۆکی تەواوی گەشەی زیرەکی دەستکرد",
+                "viral_score": 0.95,
+                "rationale_ckb": "چیرۆکێکی قووڵی دوو خولەکییە",
+                "keep_spans": [
+                    {"start_word_idx": 0, "end_word_idx": 109, "role": "hook"},
+                    {"start_word_idx": 140, "end_word_idx": 249, "role": "escalation"},
+                    {"start_word_idx": 290, "end_word_idx": 399, "role": "payoff"},
+                ],
+                "drop_ranges": [],
+                "visual_cues": [],
+            }
+        ]
+    }
+
+    def _gemini_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        captured_prompt.append(req["contents"][0]["parts"][0]["text"])
+        return (
+            200,
+            json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(story_payload)}]}}]}
+            ),
+        )
+
+    recipes = plan_episode_multicut_stories(
+        words,
+        backend="gemini",
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        api_key="test-key",
+        transport=_gemini_tx,
+    )
+    assert len(recipes) == 1
+    assert "90-165 kept words" not in captured_prompt[0]
+    assert "75-540 kept words" in captured_prompt[0]
+    assert "30s to 180s" in captured_prompt[0]
+    assert "adaptively" in captured_prompt[0]
+
+    compiled_story = compile_story_to_assembly_spans(words, recipes[0])
+    assert 110_000 <= compiled_story.total_duration_ms <= 130_000
+    assert len(compiled_story.remapped_words) >= 320
+
+    # Local DOM block planner also honors max_duration_ms=180_000 (no hardcoded 66s ceiling).
+    _dom_txt, dom_blocks = format_episode_transcript_dom(words)
+    assert len(dom_blocks) >= 12
+    chosen_block_ids = [b.block_id for b in dom_blocks if b.end_ms <= 125_000 and b.start_ms >= 0]
+    assert words[dom_blocks[chosen_block_ids[-1]].end_word_idx].end_ms > 100_000
+
+    dom_prompts: list[str] = []
+
+    def _dom_tx(_url: str, body: bytes | None, _headers: Any) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        prompt = req["messages"][-1]["content"]
+        dom_prompts.append(prompt)
+        if "WORD-INDEXED STORY WINDOW" in prompt:
+            s_i = dom_blocks[chosen_block_ids[0]].start_word_idx
+            e_i = dom_blocks[chosen_block_ids[-1]].end_word_idx
+            return (
+                200,
+                json.dumps(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": json.dumps(
+                                        {
+                                            "start_word_idx": s_i,
+                                            "end_word_idx": e_i,
+                                            "cold_open_start_idx": -1,
+                                            "cold_open_end_idx": -1,
+                                            "hook_title_ckb": "چیرۆکی قووڵی دوو خولەکی کوردی",
+                                            "stat_cues": [],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                ),
+            )
+        return (
+            200,
+            json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "stories": [
+                                            {
+                                                "edit_plan_en": "Complete 2-minute story arc.",
+                                                "story_id": "dom-120s",
+                                                "hook_title_ckb": "چیرۆکی قووڵی دوو خولەکی کوردی",
+                                                "keep_block_ids": chosen_block_ids,
+                                                "cold_open_block_id": -1,
+                                                "stat_cues": [],
+                                                "viral_score": 0.94,
+                                                "rationale_ckb": "چیرۆکێکی تەواوە",
+                                            }
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        }
+                    ]
+                }
+            ),
+        )
+
+    dom_recipes = plan_local_block_multicut_stories(
+        words,
+        max_stories=1,
+        min_duration_ms=30_000,
+        max_duration_ms=180_000,
+        model_id="local-test",
+        transport=_dom_tx,
+    )
+    assert len(dom_recipes) == 1
+    assert "66s raw block duration" not in dom_prompts[0]
+    assert "207s raw block duration" in dom_prompts[0]
+    dom_est_ms = (
+        words[dom_recipes[0].keep_spans[-1].end_word_idx].end_ms
+        - words[dom_recipes[0].keep_spans[0].start_word_idx].start_ms
+    )
+    assert dom_est_ms > 100_000
+
+    # End-to-end compile_v8_clip with 120s / 330-word story succeeds cleanly with zero 60s refusal.
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    out_dir = tmp_path / "out_120s"
+    clip_dur = compiled_story.total_duration_ms
+
+    class _FakeDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            assert kw["clip_out_ms"] - kw["clip_in_ms"] == clip_dur
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="چیرۆکی تەواوی گەشەی زیرەکی دەستکرد",
+                camera_moves=(
+                    CameraMove(10_000, 14_000, "punch_cut", 1.08, 1.08, "beat 1"),
+                    CameraMove(65_000, 69_000, "slow_push", 1.00, 1.06, "beat 2"),
+                    CameraMove(105_000, 109_000, "punch_cut", 1.08, 1.08, "payoff"),
+                ),
+                caption_beats=(
+                    CaptionBeat((5,), 5, "#B8FF2E"),
+                    CaptionBeat((150,), 150, "#B8FF2E"),
+                    CaptionBeat((300,), 300, "#B8FF2E"),
+                ),
+                visual_interrupts=(
+                    VisualInterrupt(15_000, 18_000, "خاڵی یەکەم", "top"),
+                    VisualInterrupt(55_000, 58_000, "خاڵی دووەم", "chest"),
+                    VisualInterrupt(95_000, 98_000, "خاڵی سێیەم", "top"),
+                ),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=94.0)
+
+    class _FakeSub:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            ass = kw["out_dir"] / f"{kw['script'].clip_id}.v8.ass"
+            ass.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(engine="skia", ass_path=ass, chunk_count=len(kw["words"]))
+
+    class _FakeRnd:
+        def render_clip_media(self, **kw: Any) -> Path:
+            out_mp4: Path = kw["output_mp4"]
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42rendered")
+            return out_mp4
+
+    res = compile_v8_clip(
+        source_mp4=src_mp4,
+        clip_id="zarpod-120s-adaptive",
+        clip_in_ms=0,
+        clip_out_ms=clip_dur,
+        words=compiled_story.remapped_words,
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="gemini",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=True,
+            show_hook_banner=True,
+            show_cards=True,
+        ),
+        director=_FakeDir(),
+        subtitle_renderer=_FakeSub(),
+        clip_renderer=_FakeRnd(),
+    )
+    assert res.output_mp4.is_file()
+    assert len(res.repaired_words) >= 320
+    assert len(res.script.visual_interrupts) == 3
+    assert res.critique is not None and res.critique.approved is True
+
+
+def test_r2_1_deep_path_remux_subs_and_atomic_fs_avoid_windows_max_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug R2-1: Compact .rmx_ staging and atomic_fs temp names keep 60-char IDs < 260 chars."""
+    from hawedit import atomic_fs
+    from hawedit.v8.compiler import (
+        DefaultV8SubtitleRenderer,
+        VideoGrillReport,
+        remux_v8_clip_subtitles,
+    )
+
+    # Build a realistic deep nested directory (>= 135 chars) + 58-char YouTube ZARPODCAST clip_id.
+    clip_id = "zar-ai-half-episode-lamo-2026-07-08__RO1PmSoqmCM-r01-mc-r2"
+    assert len(clip_id) == 58
+    deep_dir = tmp_path / "zarpodcast_stress_r2" / "remux_proof" / ("nested_dir_" * 4)
+    deep_dir.mkdir(parents=True, exist_ok=True)
+    # Target path fits under 260 chars; old double-clip-id staging blew past 290 chars.
+    mp4 = deep_dir / f"{clip_id}.v8.mp4"
+    assert len(str(mp4)) < 250
+
+    clean_base = deep_dir / f"{clip_id}.v8.clean.mp4"
+    mp4.write_bytes(b"orig-live-mp4")
+    clean_base.write_bytes(b"orig-clean-base")
+    words_json = deep_dir / f"{clip_id}.words.json"
+    director_json = deep_dir / f"{clip_id}.director.json"
+    script = DirectorScript(
+        clip_id=clip_id,
+        hook_title_ckb="کۆمپیوتەر دەبێتە پارچە کاغەزێک",
+        caption_beats=(CaptionBeat((0, 1), 0),),
+    )
+    atomic_fs.write_text_atomic(director_json, script.to_json(indent=2) + "\n")
+    atomic_fs.write_text_atomic(
+        words_json,
+        json.dumps(
+            {
+                "clip_id": clip_id,
+                "duration_ms": 2_000,
+                "fps": 25.0,
+                "width": 1080,
+                "height": 1920,
+                "sub_engine": "skia",
+                "style_preset": "viral_gold",
+                "platform_profile": "reels",
+                "clean_base_mp4": clean_base.name,
+                "hook_title_ckb": script.hook_title_ckb,
+                "source_width": 1920,
+                "source_height": 1080,
+                "hook_y_top_px": 140.0,
+                "hard_breaks_ms": [],
+                "split_screen_windows_ms": [],
+                "protected_boxes_ms": [],
+                "locked_crops": [],
+                "words": [
+                    {"idx": 0, "w": "سڵاو", "start_ms": 100, "end_ms": 600, "conf": 0.99},
+                    {"idx": 1, "w": "نموونەە", "start_ms": 650, "end_ms": 1400, "conf": 0.92},
+                ],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+    )
+
+    observed_paths: list[Path] = []
+    real_atomic_stage = atomic_fs._atomic_staging_path
+
+    def _spy_stage(path: Path) -> Path:
+        staged = real_atomic_stage(path)
+        observed_paths.append(staged)
+        assert len(staged.name) <= 18
+        return staged
+
+    monkeypatch.setattr(atomic_fs, "_atomic_staging_path", _spy_stage)
+
+    def _fake_render_overlay(
+        _chunks: Any,
+        *,
+        output_mov_or_mkv: Path,
+        **_kw: Any,
+    ) -> Path:
+        observed_paths.append(output_mov_or_mkv)
+        assert output_mov_or_mkv.name == "s.mov"
+        output_mov_or_mkv.write_bytes(b"fake-prores-overlay")
+        return output_mov_or_mkv
+
+    def _fake_composite(_clean: Path, _ov: Path, out_mp4: Path, **_kw: Any) -> Path:
+        observed_paths.append(out_mp4)
+        assert out_mp4.name == "s.mp4"
+        assert out_mp4.parent.name.startswith(".rmx_")
+        out_mp4.write_bytes(b"remuxed-mp4-bytes")
+        return out_mp4
+
+    def _fake_grill(video_path: Path, **kw: Any) -> VideoGrillReport:
+        srt_arg = kw.get("subtitle_srt_path")
+        assert isinstance(srt_arg, Path) and srt_arg.is_file()
+        assert srt_arg.name == "s.srt"
+        observed_paths.append(srt_arg)
+        return VideoGrillReport(
+            mp4_path=video_path,
+            duration_ms=2_000,
+            fps=25.0,
+            frame_count=50,
+            cut_times_s=(),
+            double_cuts=(),
+            trailing_cuts=(),
+            long_silences=(),
+            audio_flat_factor=0.0,
+            passed=True,
+            defects=(),
+            subtitle_p95_cps=12.0,
+            subtitle_max_cps=14.0,
+            subtitle_min_cue_ms=1300,
+        )
+
+    def _fake_cover(_mp4: Path, out_png: Path, **_kw: Any) -> Path:
+        observed_paths.append(out_png)
+        assert out_png.name == "s.png"
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+        return out_png
+
+    monkeypatch.setattr("hawedit.v8.compiler.render_tiktok_overlay_video", _fake_render_overlay)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.composite_subtitle_overlay_onto_clean_base", _fake_composite
+    )
+    monkeypatch.setattr("hawedit.v8.compiler.grill_rendered_v8_video", _fake_grill)
+    monkeypatch.setattr("hawedit.v8.delivery_pack.extract_v8_cover_png", _fake_cover)
+
+    # Confirm DefaultV8SubtitleRenderer stages s.ass/s.mov in .rmx_* and keeps every path < 260.
+    res = remux_v8_clip_subtitles(
+        mp4,
+        [WordRepair(1, "نموونەە", "نموونە", "fix")],
+        enable_grill=True,
+    )
+    assert res.mp4_path == mp4
+    assert mp4.read_bytes() == b"remuxed-mp4-bytes"
+    assert (deep_dir / f"{clip_id}.v8.ass").is_file()
+    assert (deep_dir / f"{clip_id}.v8.srt").is_file()
+    assert (deep_dir / f"{clip_id}.v8.cover.png").is_file()
+    assert (deep_dir / f"{clip_id}.v8.social.zip").is_file()
+    assert not list(deep_dir.glob(".rmx_*"))
+    assert observed_paths and all(len(str(p)) < 255 for p in observed_paths)
+    # Sanity: DefaultV8SubtitleRenderer still uses normal filenames outside remux staging.
+    normal_sub = DefaultV8SubtitleRenderer()
+    assert normal_sub._stage_stem is None
+
+
+def test_r2_2_micro_chunk_absorption_pill_glide_snap_grill_srt_and_bit9(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug R2-2: Zero <160ms flash cues, fast-word pill snap, real SRT grill, & Bit 9 gate."""
+    import importlib.util
+    import subprocess
+    from itertools import pairwise
+
+    from hawedit.v8 import compiler as compiler_mod
+    from hawedit.v8.styles import get_client_style_preset
+    from hawedit.v8.tiktok_subs import (
+        ViralCaptionChunk,
+        ViralCaptionWord,
+        _active_word_state,
+        _LaidOutChunk,
+        _LaidOutWord,
+        _ShapedWord,
+        pace_viral_captions,
+        pill_glide_progress,
+    )
+
+    # (a) 40 ms 2-word flash cue ('1' 20ms + '2' 20ms) between 2-word chunks + 140ms orphan cue.
+    words = (
+        Word("ئەڵێین", 0, 260, 0.96),
+        Word("لێرە", 270, 560, 0.96),
+        Word("1", 560, 580, 0.92),
+        Word("2", 580, 600, 0.92),
+        Word("پارچە", 600, 920, 0.96),
+        Word("کاغەزە", 930, 1280, 0.96),
+        Word("بە", 1320, 1390, 0.95),
+        Word("2", 1390, 1460, 0.95),
+        Word("سەد", 1460, 1780, 0.96),
+        Word("پەنجا.", 1790, 2200, 0.97),
+    )
+    paced = pace_viral_captions(words, duration_ms=2_400)
+    assert [w.text for c in paced for w in c.words] == [w.w for w in words]
+    for ch in paced:
+        assert 1 <= len(ch.words) <= 3
+        assert ch.end_ms - ch.start_ms >= 180, f"Flash cue survived pacing: {ch}"
+    for prev, nxt in pairwise(paced):
+        assert prev.end_ms <= nxt.start_ms
+
+    # Hard breaks are strictly respected even around micro-chunks.
+    hb_words = (
+        Word("سەرەتا", 0, 320, 0.98),
+        Word("تەواو", 330, 500, 0.98),
+        Word("1", 520, 560, 0.95),
+        Word("دوای", 560, 900, 0.98),
+    )
+    hb_paced = pace_viral_captions(hb_words, duration_ms=1_200, hard_breaks_ms=(510,))
+    assert hb_paced[0].end_ms <= 520
+    assert "1" not in hb_paced[0].text
+    assert hb_paced[1].text.startswith("1") and hb_paced[1].end_ms - hb_paced[1].start_ms >= 300
+
+    # (b) pill_glide_progress snaps to 1.0 for word_dur_ms < 80 ms and caps to 0.45 * word_dur_ms.
+    assert pill_glide_progress(5.0, word_dur_ms=20.0) == pytest.approx(1.0)
+    assert pill_glide_progress(1.0, word_dur_ms=79.0) == pytest.approx(1.0)
+    assert pill_glide_progress(45.0, word_dur_ms=100.0) == pytest.approx(1.0)
+    assert 0.0 < pill_glide_progress(20.0, word_dur_ms=100.0) < 1.0
+    assert pill_glide_progress(30.0) < 1.0  # default (word_dur_ms=None) preserves 60 ms curve
+
+    # _active_word_state locks the pill directly on a 20 ms word instead of mid-glide!
+    w0 = ViralCaptionWord(0, "1", 100, 120)
+    w1 = ViralCaptionWord(1, "2", 120, 140)
+    ch_fast = ViralCaptionChunk(words=(w0, w1), start_ms=100, end_ms=140)
+    dummy_shape = _ShapedWord(
+        blob=None, advance_px=40.0, ink_left=0.0, ink_top=-50.0, ink_right=40.0, ink_bottom=10.0
+    )
+    lw0 = _LaidOutWord(
+        word=w0, shaped=dummy_shape, x_origin=500.0, pill_left=490.0, pill_right=540.0
+    )
+    lw1 = _LaidOutWord(
+        word=w1, shaped=dummy_shape, x_origin=420.0, pill_left=410.0, pill_right=460.0
+    )
+    lay = _LaidOutChunk(
+        chunk=ch_fast,
+        words=(lw0, lw1),
+        baseline_y=1380.0,
+        pill_top=1320.0,
+        pill_bottom=1420.0,
+        center_x=475.0,
+        center_y=1370.0,
+        font_size_px=90.0,
+    )
+    active_i, p_left, p_right, *_ = _active_word_state(
+        lay, 125.0, get_client_style_preset("viral_gold")
+    )
+    assert active_i == 1
+    assert p_left == pytest.approx(lw1.pill_left)
+    assert p_right == pytest.approx(lw1.pill_right)
+
+    # (c) Forensic grill catches a 40ms / 75 CPS flash cue directly from .v8.srt!
+    mp4 = tmp_path / "flash.v8.mp4"
+    mp4.write_bytes(b"\x00" * 64)
+    bad_srt = tmp_path / "flash.v8.srt"
+    bad_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:00,800\nسڵاو هاوڕێیان\n\n"
+        "2\n00:00:00,800 --> 00:00:00,840\n1 2\n\n"
+        "3\n00:00:00,840 --> 00:00:01,800\nپارچە کاغەزە\n",
+        encoding="utf-8",
+    )
+    fake_frames = bytes([128] * (compiler_mod._GRILL_SCAN_W * compiler_mod._GRILL_SCAN_H * 4))
+    audio_stderr = 'Peak level dB: -1.500000\nFlat factor: 0.000000\n{"input_lra" : "3.20"}\n'
+
+    def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[Any]:
+        if any("rawvideo" in str(a) for a in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_frames, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=audio_stderr)
+
+    monkeypatch.setattr(compiler_mod, "probe_duration_ms", lambda *_a, **_k: 2_000)
+    monkeypatch.setattr(compiler_mod, "frame_rate", lambda *_a, **_k: 25.0)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    bad_report = compiler_mod.grill_rendered_v8_video(
+        mp4, ffmpeg=Path("ffmpeg"), subtitle_srt_path=bad_srt
+    )
+    assert bad_report.passed is False
+    assert bad_report.subtitle_min_cue_ms == 40
+    assert bad_report.subtitle_max_cps == pytest.approx(75.0)
+    assert any("subtitle_flash_cue" in d for d in bad_report.defects)
+    assert any("subtitle_extreme_cps" in d for d in bad_report.defects)
+
+    # compile_v8_clip passes the exact rendered sub_art.chunks to grill (never re-paced by seams).
+    captured_grill_chunks: list[tuple[Any, ...]] = []
+
+    def _spy_grill(video_path: Path, **kw: Any) -> compiler_mod.VideoGrillReport:
+        captured_grill_chunks.append(tuple(kw.get("subtitle_chunks") or ()))
+        return compiler_mod.VideoGrillReport(
+            mp4_path=video_path,
+            duration_ms=2_000,
+            fps=25.0,
+            frame_count=50,
+            cut_times_s=(),
+            double_cuts=(),
+            trailing_cuts=(),
+            long_silences=(),
+            audio_flat_factor=0.0,
+            passed=True,
+            defects=(),
+            subtitle_p95_cps=12.0,
+            subtitle_max_cps=14.0,
+            subtitle_min_cue_ms=500,
+        )
+
+    sentinel_chunks = (
+        ViralCaptionChunk(
+            words=(ViralCaptionWord(0, "تاقی", 100, 900),),
+            start_ms=100,
+            end_ms=900,
+        ),
+    )
+
+    class _ExactChunkSub:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            ass = kw["out_dir"] / f"{kw['script'].clip_id}.v8.ass"
+            ass.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(
+                engine="skia",
+                ass_path=ass,
+                chunk_count=len(sentinel_chunks),
+                chunks=sentinel_chunks,
+            )
+
+    src_exact = tmp_path / "exact_src.mp4"
+    src_exact.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    exact_words = (Word("سڵاو", 100, 600, 0.99), Word("تاقی", 650, 1200, 0.99))
+    dummy_wav = tmp_path / "exact.wav"
+    dummy_wav.write_bytes(b"RIFF")
+
+    from hawedit.visual_saliency import VisualSaliencyTimeline
+
+    monkeypatch.setattr(compiler_mod, "grill_rendered_v8_video", _spy_grill)
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_k: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=2_000,
+            effective_words=exact_words,
+            raw_shot_cuts_ms=(),
+            effective_shot_cuts_ms=(),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=dummy_wav,
+            proxy_mp4_path=src_exact,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (
+            kw["output_mp4"].write_bytes(b"\x00\x00\x00\x18ftypmp42exact"),
+            kw["output_mp4"],
+        )[1],
+    )
+    compile_v8_clip(
+        source_mp4=src_exact,
+        clip_id="grill-exact-chunks",
+        clip_in_ms=0,
+        clip_out_ms=2_000,
+        words=exact_words,
+        out_dir=tmp_path / "exact_out",
+        config=V8CompileConfig(
+            enable_asd=False,
+            enable_critique=False,
+            enable_grill=True,
+            enable_local_vlm=False,
+        ),
+        director=_StubDirector(
+            DirectorScript(
+                clip_id="grill-exact-chunks",
+                hook_title_ckb="سڵاو تاقی",
+            )
+        ),
+        subtitle_renderer=_ExactChunkSub(),
+        clip_renderer=None,
+    )
+    assert captured_grill_chunks == [sentinel_chunks]
+
+    # (d) Bit 9 stress monitor catches the 40 ms / 75 CPS SRT flash cue even if grill JSON lied!
+    mon_path = (
+        Path(__file__).resolve().parents[1]
+        / ".agents"
+        / "skills"
+        / "hawedit-zarpodcast-stress-test"
+        / "scripts"
+        / "hawedit_stress_monitor.py"
+    )
+    import sys
+
+    spec = importlib.util.spec_from_file_location("hawedit_stress_monitor_test", mon_path)
+    assert spec is not None and spec.loader is not None
+    mon_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mon_mod)
+    spec.loader.exec_module(mon_mod)
+
+    clean_grill = {
+        "subtitle_p95_cps": 23.81,
+        "subtitle_max_cps": 28.57,
+        "trailing_cuts": [],
+    }
+    words_meta = {"sub_engine": "skia"}
+    bit9_bad = mon_mod._check_bit_9_subtitles_rtl_pacing(
+        clean_grill,
+        words_meta,
+        srt_path=bad_srt,
+        ass_path=tmp_path / "missing.v8.ass",
+        require_client_pack=True,
+    )
+    assert bit9_bad.passed is False
+    assert bit9_bad.details["srt_min_cue_ms"] == 40
+    assert bit9_bad.details["srt_max_cps"] == pytest.approx(75.0)
+    assert "flash-cue floor" in bit9_bad.summary
+    assert "45.0 CPS" in bit9_bad.summary
+
+    good_srt = tmp_path / "good.v8.srt"
+    good_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:00,800\nسڵاو هاوڕێیان\n\n"
+        "2\n00:00:00,800 --> 00:00:01,500\nپارچە کاغەزە\n",
+        encoding="utf-8",
+    )
+    bit9_ok = mon_mod._check_bit_9_subtitles_rtl_pacing(
+        clean_grill,
+        words_meta,
+        srt_path=good_srt,
+        ass_path=tmp_path / "missing.v8.ass",
+        require_client_pack=True,
+    )
+    assert bit9_ok.passed is True
+    assert bit9_ok.details["srt_min_cue_ms"] == 700
+    assert bit9_ok.details["srt_max_cps"] <= 45.0
+
+
+def test_r2_3_sorani_spoken_numeral_repair_and_numeric_guards() -> None:
+    """Bug R2-3: Repair spoken 1/2 + Kurdish measure collocates without mutating badges/decimals."""
+    from hawedit.caption_polish import repair_kurdish_asr_orthography
+    from hawedit.sentences import Sentence
+
+    raw = [
+        "بە",
+        "1",
+        "پارچە",
+        "بە",
+        "2",
+        "سەد",
+        "تەنها",
+        "1",
+        "دۆلار",
+        "و",
+        "2",
+        "ملیۆن",
+        "1",
+        "کەسێک",
+        "لە",
+        "1",
+        "ساڵ",
+        "بۆ",
+        "2",
+        "خاڵ",
+        "١",
+        "مەتر",
+        "٢",
+        "هەزار",
+    ]
+    sent = Sentence(
+        words=tuple(Word(tok, i * 200, i * 200 + 180, 0.95) for i, tok in enumerate(raw)),
+        complete=True,
+    )
+    repaired, count = repair_kurdish_asr_orthography((sent,))
+    assert count == 9
+    assert [w.w for w in repaired[0].words] == [
+        "بە",
+        "یەک",
+        "پارچە",
+        "بە",
+        "دوو",
+        "سەد",
+        "تەنها",
+        "یەک",
+        "دۆلار",
+        "و",
+        "دوو",
+        "ملیۆن",
+        "یەک",
+        "کەسێک",
+        "لە",
+        "یەک",
+        "ساڵ",
+        "بۆ",
+        "دوو",
+        "خاڵ",
+        "یەک",
+        "مەتر",
+        "دوو",
+        "هەزار",
+    ]
+    # Exact 1:1 timestamp preservation & idempotency.
+    for orig, rep in zip(sent.words, repaired[0].words, strict=True):
+        assert (rep.start_ms, rep.end_ms, rep.conf) == (orig.start_ms, orig.end_ms, orig.conf)
+    repaired2, count2 = repair_kurdish_asr_orthography(repaired)
+    assert count2 == 0 and repaired2 == repaired
+
+    # Never mutate multi-digit numbers, decimals, currency badges, '1.', or isolated digits.
+    guards = [
+        "10",
+        "دۆلار",
+        "2025",
+        "ساڵ",
+        "100",
+        "پارچە",
+        "1.5",
+        "مەتر",
+        "$1",
+        "دۆلار",
+        "1.",
+        "پارچە",
+        "ژمارە",
+        "1",
+        "بەشی",
+        "2",
+    ]
+    guard_sent = Sentence(
+        words=tuple(Word(tok, i * 200, i * 200 + 180, 0.95) for i, tok in enumerate(guards)),
+        complete=True,
+    )
+    unchanged, unchanged_cnt = repair_kurdish_asr_orthography((guard_sent,))
+    assert unchanged_cnt == 0
+    assert unchanged[0] == guard_sent
+
+
+def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug R3-2 + R3-3: Split-screen cuts enter hard_breaks_ms, >=80ms overlap snaps to y=960,
+    and skia --show-cards emits a grounded solo-shot insight card when stat cards fall in split."""
+    from hawedit.v8 import compiler as compiler_mod
+    from hawedit.v8.compiler import (
+        DefaultV8SubtitleRenderer,
+        _merge_split_hard_breaks,
+        remux_v8_clip_subtitles,
+    )
+    from hawedit.v8.tiktok_subs import (
+        ViralCaptionChunk,
+        ViralCaptionWord,
+        _resolve_chunk_y_center,
+        build_viral_tiktok_ass,
+        pace_viral_captions,
+    )
+    from hawedit.v8.visual_aware import ShotVisualProfile
+    from hawedit.visual_saliency import VisualSaliencyTimeline, resolve_chunk_safe_y_centers
+
+    # 1. Exact R3 geometry: split_screen_windows_ms boundaries merge into hard_breaks_ms
+    #    and split 'کاغەزی تەنک' (9154..9890) cleanly from 'پارچە' (9955..10315) at 9960 ms!
+    merged_hb = _merge_split_hard_breaks(
+        (2_424,),
+        ((9_960, 16_280), (26_680, 35_244)),
+        35_244,
+    )
+    assert merged_hb == (2_424, 9_960, 16_280, 26_680)
+
+    r3_words = (
+        Word("کاغەزی", 9_154, 9_540, 0.98),
+        Word("تەنک", 9_560, 9_890, 0.98),
+        Word("پارچە", 9_955, 10_315, 0.98),
+        Word("بچووکە", 10_340, 10_820, 0.98),
+    )
+    split_paced = pace_viral_captions(r3_words, duration_ms=18_000, hard_breaks_ms=merged_hb)
+    assert split_paced[0].text == "کاغەزی تەنک"
+    assert split_paced[0].end_ms <= 9_960
+    assert split_paced[1].text.startswith("پارچە")
+    assert split_paced[1].start_ms >= 9_955
+    for ch in split_paced:
+        assert not (ch.start_ms < 9_960 < ch.end_ms), f"Chunk straddled split cut: {ch}"
+
+    # 2. Defensive >= 80 ms overlap Y-snap: even if a single chunk straddles 9960 ms for 355 ms
+    #    (< 1/3 of 1161 ms, mid=9734 < 9960), Skia, visual_saliency, & ASS ALL snap to y=960!
+    straddle_r3 = ViralCaptionChunk(
+        words=(
+            ViralCaptionWord(0, "کاغەزی", 9_154, 9_540),
+            ViralCaptionWord(1, "تەنک", 9_560, 9_890),
+            ViralCaptionWord(2, "پارچە", 9_955, 10_315),
+        ),
+        start_ms=9_154,
+        end_ms=10_315,
+    )
+    splits = ((9_960, 16_280),)
+    assert (
+        _resolve_chunk_y_center(
+            straddle_r3,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=35_244,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+        )
+        == 960
+    )
+    assert resolve_chunk_safe_y_centers(
+        (straddle_r3,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=35_244,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        protected_boxes_ms=((0, 1_000, 100, 200),),
+    ) == (960,)
+    ass_txt = build_viral_tiktok_ass(
+        (straddle_r3,),
+        clip_duration_ms=35_244,
+        split_screen_windows_ms=splits,
+    )
+    assert r"\an5\pos(540,960)" in ass_txt
+
+    # Any positive overlap (ov > 0) snaps to 960; exact boundary touch (ov == 0) stays at solo 1380.
+    ov_85 = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "باشە", 9_060, 10_045),), start_ms=9_060, end_ms=10_045
+    )
+    ov_20 = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "باشە", 9_060, 9_980),), start_ms=9_060, end_ms=9_980
+    )
+    ov_0 = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "باشە", 9_060, 9_960),), start_ms=9_060, end_ms=9_960
+    )
+    assert (
+        _resolve_chunk_y_center(
+            ov_85,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+        )
+        == 960
+    )
+    assert (
+        _resolve_chunk_y_center(
+            ov_20,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+        )
+        == 960
+    )
+    assert (
+        _resolve_chunk_y_center(
+            ov_0,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+        )
+        == 1380
+    )
+
+    # 3. remux_v8_clip_subtitles merges split_screen_windows_ms into hard_breaks_ms automatically.
+    rmx_dir = tmp_path / "rmx_split"
+    rmx_dir.mkdir()
+    cid = "split-rmx-01"
+    mp4 = rmx_dir / f"{cid}.v8.mp4"
+    clean = rmx_dir / f"{cid}.v8.clean.mp4"
+    mp4.write_bytes(b"live")
+    clean.write_bytes(b"clean")
+    (rmx_dir / f"{cid}.director.json").write_text(
+        DirectorScript(clip_id=cid, hook_title_ckb="تاقیکردنەوە").to_json(), encoding="utf-8"
+    )
+    (rmx_dir / f"{cid}.words.json").write_text(
+        json.dumps(
+            {
+                "clip_id": cid,
+                "duration_ms": 20_000,
+                "fps": 25.0,
+                "width": 1080,
+                "height": 1920,
+                "sub_engine": "skia",
+                "style_preset": "viral_gold",
+                "platform_profile": "reels",
+                "clean_base_mp4": clean.name,
+                "hook_title_ckb": "تاقیکردنەوە",
+                "source_width": 1920,
+                "source_height": 1080,
+                "hook_y_top_px": 140.0,
+                "cold_open_end_ms": 2_424,
+                "hard_breaks_ms": [2_424],
+                "split_screen_windows_ms": [[9_960, 16_280]],
+                "protected_boxes_ms": [],
+                "locked_crops": [],
+                "words": [
+                    {"idx": 0, "w": "کاغەزی", "start_ms": 9_154, "end_ms": 9_540, "conf": 0.98},
+                    {"idx": 1, "w": "تەنکە", "start_ms": 9_560, "end_ms": 9_890, "conf": 0.98},
+                    {"idx": 2, "w": "پارچە", "start_ms": 9_955, "end_ms": 10_315, "conf": 0.98},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    seen_rmx_breaks: list[tuple[int, ...]] = []
+
+    def _spy_rmx_sub(
+        self: DefaultV8SubtitleRenderer,
+        *,
+        words: Any,
+        script: DirectorScript,
+        clip_duration_ms: int,
+        out_dir: Path,
+        engine: Any,
+    ) -> SubtitleArtifact:
+        seen_rmx_breaks.append(self._hard_breaks_ms)
+        ch = pace_viral_captions(
+            words, duration_ms=clip_duration_ms, hard_breaks_ms=self._hard_breaks_ms
+        )
+        ov = out_dir / "s.mov"
+        ov.write_bytes(b"ov")
+        ass = out_dir / "s.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(
+            engine=engine, ass_path=ass, overlay_path=ov, chunk_count=len(ch), chunks=ch
+        )
+
+    monkeypatch.setattr(DefaultV8SubtitleRenderer, "render_subtitles", _spy_rmx_sub)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.composite_subtitle_overlay_onto_clean_base",
+        lambda _c, _ov, out, **_kw: (out.write_bytes(b"new-mp4"), out)[1],
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.delivery_pack.extract_v8_cover_png",
+        lambda _m, png, **_kw: (png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16), png)[1],
+    )
+    remux_v8_clip_subtitles(
+        mp4,
+        [WordRepair(1, "تەنکە", "تەنک", "fix")],
+        enable_grill=False,
+    )
+    assert seen_rmx_breaks == [(2_424, 9_960, 16_280)]
+    persisted_hb = json.loads((rmx_dir / f"{cid}.words.json").read_text(encoding="utf-8"))[
+        "hard_breaks_ms"
+    ]
+    assert persisted_hb == [2_424, 9_960, 16_280]
+
+    # 4. Bonus R3-3: On skia + --show-cards, when stat_card lands inside 50/50 split-screen
+    #    (suppressed by split_screen_active), grounded solo-shot insight fallback populates a card!
+    import wave
+
+    src_r3 = tmp_path / "r3_src.mp4"
+    src_r3.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    wav_r3 = tmp_path / "r3.wav"
+    with wave.open(str(wav_r3), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16_000)
+        wf.writeframes(b"\x00\x00" * 16_000)
+    solo_And_split_words = (
+        Word("کۆمپیوتەرەکە", 3_000, 3_600, 0.98),
+        Word("دەبێتە", 3_650, 4_100, 0.98),
+        Word("پارچە", 4_150, 4_600, 0.98),
+        Word("کاغەزێکی", 4_650, 5_200, 0.98),
+        Word("زیرەک.", 5_250, 5_800, 0.98),
+        Word("تەکنەلۆژیای", 17_000, 17_600, 0.98),
+        Word("داهاتوو", 17_650, 18_200, 0.98),
+        Word("زانیارییەکان", 18_250, 18_900, 0.98),
+        Word("بەخێرایی", 18_950, 19_500, 0.98),
+        Word("پەیوەندی", 19_550, 20_100, 0.98),
+        Word("دروستدەکات.", 20_150, 20_800, 0.98),
+        Word("بە", 31_000, 31_200, 0.98),
+        Word("1", 31_220, 31_500, 0.98),
+        Word("دۆلار", 31_520, 32_000, 0.98),
+    )
+    fake_profiles = (
+        ShotVisualProfile(
+            start_ms=0,
+            end_ms=26_680,
+            shot_scale="medium",
+            track_ids=(1,),
+            dual_active_banter=False,
+            hand_motion_energy=0.02,
+            safe_overlay_zone="chest",
+            split_crops=None,
+        ),
+        ShotVisualProfile(
+            start_ms=26_680,
+            end_ms=35_244,
+            shot_scale="wide_2shot",
+            track_ids=(1, 2),
+            dual_active_banter=True,
+            hand_motion_energy=0.02,
+            safe_overlay_zone="chest",
+            split_crops=((100, 100, 600, 533), (900, 100, 600, 533)),
+        ),
+    )
+
+    class _FakeOfflineDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="کۆمپیوتەرەکە دەبێتە پارچە کاغەزێکی زیرەک",
+                visual_interrupts=(VisualInterrupt(31_000, 33_500, "1 | بە یەک دۆلار", "chest"),),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=35_244,
+            effective_words=solo_And_split_words,
+            raw_shot_cuts_ms=(26_680,),
+            effective_shot_cuts_ms=(26_680,),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=wav_r3,
+            proxy_mp4_path=src_r3,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(compiler_mod, "create_director_brain", lambda *_a, **_k: _FakeOfflineDir())
+    monkeypatch.setattr(
+        compiler_mod, "analyze_shot_visual_profiles", lambda *_a, **_k: fake_profiles
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_k: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (
+            kw["output_mp4"].write_bytes(b"\x00\x00\x00\x18ftypmp42skia"),
+            kw["output_mp4"],
+        )[1],
+    )
+    monkeypatch.setattr(
+        DefaultV8SubtitleRenderer,
+        "render_subtitles",
+        _spy_rmx_sub,
+    )
+
+    def _fake_plan_crops(self: Any, **_kw: Any) -> tuple[LockedCropWindow, ...]:
+        self.last_proxy_dims = (640, 360)
+        return (
+            LockedCropWindow(0, 26_680, 960, 360, 220, 1),
+            LockedCropWindow(26_680, 35_244, 960, 360, 220, 2),
+        )
+
+    monkeypatch.setattr(compiler_mod, "preflight_asd_onnx", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ActiveSpeakerTracker,
+        "plan_locked_crops",
+        _fake_plan_crops,
+    )
+
+    r3_res = compile_v8_clip(
+        source_mp4=src_r3,
+        clip_id="r3-skia-cards",
+        clip_in_ms=0,
+        clip_out_ms=35_244,
+        words=solo_And_split_words,
+        out_dir=tmp_path / "r3_skia_out",
+        config=V8CompileConfig(
+            sub_engine="skia",
+            show_cards=True,
+            show_hook_banner=True,
+            enable_asd=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        director=None,
+        speaker_tracker=None,
+        clip_renderer=None,
+    )
+    assert len(r3_res.script.visual_interrupts) == 1
+    vi = r3_res.script.visual_interrupts[0]
+    assert "خاڵی سەرەکی |" in vi.text_ckb
+    assert vi.end_ms <= 26_680  # Strictly on solo shot, never inside [26680, 35244] split-screen!
+    out_wdoc = json.loads(
+        (tmp_path / "r3_skia_out" / "r3-skia-cards.words.json").read_text(encoding="utf-8")
+    )
+    assert 26_680 in out_wdoc["hard_breaks_ms"]
+
+
+def test_d414_hard_break_micro_orphan_and_zero_deadzone_split_y_snap() -> None:
+    """D-414 #334 Bugs 1 & 2: zero <160 ms flash cues at hard breaks & zero 1..79 ms Y dead zone."""
+    from hawedit.v8.tiktok_subs import (
+        _resolve_chunk_y_center,
+        build_viral_tiktok_ass,
+        pace_viral_captions,
+    )
+    from hawedit.visual_saliency import resolve_chunk_safe_y_centers
+
+    # Repro 1a-i: hold_ceiling at hard_breaks_ms=(3008,) must rebalance 'بۆ' (never 138 ms flash).
+    repro_1a_i = pace_viral_captions(
+        [
+            Word("و", 2_178, 2_286, 0.95),
+            Word("و", 2_306, 2_394, 0.95),
+            Word("ئێستا", 2_544, 2_870, 0.95),
+            Word("بۆ", 2_870, 2_997, 0.95),
+            Word("دەتوانین", 3_077, 3_468, 0.95),
+            Word("بڵێین", 3_488, 3_916, 0.95),
+        ],
+        duration_ms=5_000,
+        hard_breaks_ms=(3_008,),
+    )
+    assert all((c.end_ms - c.start_ms) >= 160 for c in repro_1a_i), repro_1a_i
+    assert all(not (c.start_ms < 3_008 < c.end_ms) for c in repro_1a_i), repro_1a_i
+
+    # Repro 1a-ii: power_word_indices={0}, hard_breaks_ms=(4502,) must absorb 'بە' (never 123 ms).
+    repro_1a_ii = pace_viral_captions(
+        [
+            Word("دەتوانین", 3_824, 4_359, 0.95),
+            Word("بە", 4_379, 4_483, 0.95),
+            Word("سەرسوڕهێنەرە", 4_633, 5_158, 0.95),
+        ],
+        duration_ms=6_000,
+        power_word_indices={0},
+        hard_breaks_ms=(4_502,),
+    )
+    assert all((c.end_ms - c.start_ms) >= 160 for c in repro_1a_ii), repro_1a_ii
+    assert all(not (c.start_ms < 4_502 < c.end_ms) for c in repro_1a_ii), repro_1a_ii
+
+    # Repro 1b: near_break snap at 9960 ms must absorb 'کێیە؟' into 'منم' (never 145 ms flash).
+    repro_1b = pace_viral_captions(
+        [
+            Word("ئەمە", 9_200, 9_750, 0.95),
+            Word("کێیە؟", 9_925, 10_040, 0.95),
+            Word("منم", 10_105, 10_500, 0.95),
+        ],
+        duration_ms=12_000,
+        hard_breaks_ms=(9_960,),
+    )
+    assert all((c.end_ms - c.start_ms) >= 160 for c in repro_1b), repro_1b
+    assert repro_1b[0].end_ms <= 9_960
+    assert repro_1b[1].start_ms >= 9_960
+
+    # Repro 2a (Exit 65 ms) & Repro 2b (Entry 55 ms): ov > 0 snaps to y=960 (never solo 1420).
+    splits = ((9_960, 15_000),)
+    repro_2a = pace_viral_captions(
+        [Word("کۆمپیوتەرەکە", 14_935, 15_600, 0.95)],
+        duration_ms=20_000,
+        hard_breaks_ms=(9_960, 15_000),
+    )
+    repro_2b = pace_viral_captions(
+        [Word("کۆمپیوتەرەکە", 9_350, 10_015, 0.95)],
+        duration_ms=20_000,
+        hard_breaks_ms=(9_960, 15_000),
+    )
+    for ch_seq in (repro_2a, repro_2b):
+        assert len(ch_seq) == 1
+        assert (
+            _resolve_chunk_y_center(
+                ch_seq[0],
+                y_center_px=1420,
+                height=1920,
+                duration_ms=20_000,
+                has_end_card=False,
+                split_screen_windows_ms=splits,
+            )
+            == 960
+        )
+        assert resolve_chunk_safe_y_centers(
+            ch_seq,
+            y_center_px=1420,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            protected_boxes_ms=((0, 1_000, 100, 200),),
+        ) == (960,)
+        ass_str = build_viral_tiktok_ass(
+            ch_seq,
+            clip_duration_ms=20_000,
+            split_screen_windows_ms=splits,
+        )
+        assert r"\an5\pos(540,960)" in ass_str

@@ -30,6 +30,7 @@ import urllib.request
 import wave
 from array import array
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -57,11 +58,13 @@ from hawedit.v8.ckb_lexicon import (
 )
 from hawedit.v8.director import (
     DEFAULT_GEMINI_DIRECTOR_MODEL,
+    DEFAULT_GEMINI_THINKING_BUDGET,
     DEFAULT_GEMINI_TIMEOUT_S,
     DEFAULT_OMNI_TIMEOUT_S,
     DEFAULT_OMNI_URL,
     OMNI_MODEL_ENV,
     OMNI_URL_ENV,
+    _gemini_thinking_config,
     _openai_strict_schema,
     _strip_json_wrappers,
     select_local_chat_model,
@@ -104,6 +107,12 @@ Transport = Callable[[str, bytes | None, Mapping[str, str]], tuple[int, str]]
 
 DEFAULT_STORY_ARCHITECT_MODEL: Final[str] = DEFAULT_GEMINI_DIRECTOR_MODEL  # "gemini-4-neon"
 DEFAULT_STORY_VERIFIER_MODEL: Final[str] = "gemini-4-carbon"
+DEFAULT_GEMINI_STORY_THINKING_BUDGET: Final[int] = 2048
+DEFAULT_GEMINI_VERIFY_THINKING_BUDGET: Final[int] = DEFAULT_GEMINI_THINKING_BUDGET
+GEMINI_MAX_WINDOW_WORDS: Final[int] = 12_000
+GEMINI_WINDOW_OVERLAP_WORDS: Final[int] = 2_000
+LOCAL_OMNI_MAX_WINDOW_WORDS: Final[int] = 1_200
+LOCAL_OMNI_WINDOW_OVERLAP_WORDS: Final[int] = 200
 MAX_STORY_RESPONSE_BYTES: Final[int] = 4 * 1024 * 1024
 _MAX_ERROR_CHARS: Final[int] = 512
 
@@ -327,19 +336,21 @@ STORY_ARCHITECT_SYSTEM_PROMPT: Final[str] = (
     "Video Editor for HawEdit V11.\n"
     "You receive the ENTIRE word-indexed Sorani podcast transcript (`idx:word`), annotated with "
     "Stage 0 acoustic vocal peaks (`[ENERGY:HIGH]`) and natural pauses (`[PAUSE:1.2s]`).\n"
-    "Your job is to craft the MOST FUN, GRIPPING, SELF-CONTAINED viral vertical shorts (28-50 s "
-    "each) by assembling TRUE MULTI-CUT stories and ruthlessly pruning dead verbal crutches "
-    "WITHOUT changing the speaker's true meaning.\n\n"
+    "Your job is to craft the MOST FUN, GRIPPING, SELF-CONTAINED viral vertical reels (sized "
+    "adaptively within the target duration window in the prompt based on the subject's natural "
+    "narrative depth) by assembling TRUE MULTI-CUT stories and ruthlessly pruning dead verbal "
+    "crutches WITHOUT changing the speaker's true meaning.\n\n"
     "MANDATORY EDITORIAL RULES:\n"
     "1. COMPLETE, SELF-CONTAINED MULTI-CUT STORIES (NEVER MID-THOUGHT):\n"
     "   - Every story MUST open with an irresistible hook (startling claim, sharp question, bold "
     "contrast, or dramatic peak — NEVER podcast small-talk intros like 'بۆ من ئەم پۆدکاستە "
     "ئەڵقەکانی پێشووتریشم', 'ئەوە', 'یانی', 'وەڵا', or mid-sentence words missing their subject) "
     "and END cleanly on a resolved punchline or finished Kurdish verb.\n"
-    "   - Assemble 2 to 5 genuinely non-contiguous `keep_spans` (`hook`, `setup`, `escalation`, "
-    "`payoff`) that skip >= 10 words of boring tangents between beats (NEVER fake multiple beats "
-    "by splitting one continuous paragraph into touching 1-word-gap chunks). Each beat MUST start "
-    "with a full subject and end at a complete clause boundary.\n"
+    "   - Assemble 2 or more genuinely non-contiguous `keep_spans` (`hook`, `setup`, `escalation`, "
+    "`payoff`) matching the prompt's beat budget that skip >= 10 words of boring tangents between "
+    "beats (NEVER fake multiple beats by splitting one continuous paragraph into touching "
+    "1-word-gap chunks). Each beat MUST start with a full subject and end at a complete clause "
+    "boundary.\n"
     "   - Stories MUST cover distinct non-overlapping parts of the episode.\n\n"
     "2. SURGICAL MEANING-PRESERVING PRUNING (`drop_ranges`):\n"
     "   - Mark Kurdish verbal crutches (`یانی`, `یەعنی`, `ئێ`, `ئا`, `وەڵا`, `وەڵڵا`, `ئەها`, "
@@ -364,8 +375,8 @@ STORY_ARCHITECT_SYSTEM_PROMPT: Final[str] = (
 
 STORY_REFINER_SYSTEM_PROMPT: Final[str] = (
     "You are the Line-by-Line Kurdish (Sorani) Master Short-Form Editor for HawEdit V11 (Pass 2).\n"
-    "You receive ONE candidate multi-cut viral story (~120-220 words with exact original word "
-    "indices `idx:word`). Your laser-focused job is surgical word-level polish WITHOUT changing "
+    "You receive ONE candidate multi-cut viral story with exact original word "
+    "indices (`idx:word`). Your laser-focused job is surgical word-level polish WITHOUT changing "
     "the speaker's true meaning or breaking Sorani grammar:\n"
     "1. STUMBLES & FALSE STARTS (`kind: 'stumble'`): Catch verbal restarts, partial-word slips, "
     "or repeated phrases (e.g. `ئەم پۆست پۆدکاستە` -> drop `پۆست`; `لەسەر سەر` -> drop `سەر`; "
@@ -377,7 +388,8 @@ STORY_REFINER_SYSTEM_PROMPT: Final[str] = (
     "3. DILUTING HEDGES (`kind: 'redundant_clause'`): Drop brief rambling filler clauses or "
     "duplicated restatements that repeat what was just said and add zero factual/emotional value.\n"
     "4. STRICT MEANING GUARD: NEVER drop negations (`نە`, `نا`, `نییە`, `نەبوو`, `قەت`, `هیچ`), "
-    "numbers, names, or grammatical connectors needed for fluent Sorani speech.\n"
+    "numbers, names, grammatical connectors needed for fluent Sorani speech, or words anchoring "
+    "a nominated `stat_card` / `visual_cues` highlight and its immediate spoken clause.\n"
     "5. COLD-OPEN CLIMAX TEASER (`cold_open_start_word_idx`, `cold_open_end_word_idx`): For "
     "`shortlist-*` clips always return `-1` for both. Otherwise, if a complete dramatic 2.0-3.8 s "
     "punchline appears later in the story, return its exact indices; else return `-1` for both.\n"
@@ -510,9 +522,9 @@ _NOMINATION_SCHEMA: Final[dict[str, Any]] = {
     },
 }
 _NOMINATION_PROMPT = (
-    "You edit Sorani podcasts. Nominate the single strongest standalone short in this excerpt. "
-    "Choose 2-4 short source spans in spoken order with a hook, enough context "
-    "and a resolved payoff. "
+    "You edit Sorani podcasts. Nominate the single strongest standalone reel in this excerpt. "
+    "Choose 2 or more source spans in spoken order matching the target duration with a hook, "
+    "enough context and a resolved payoff. "
     "Preserve names, numbers, negation, attribution and speaker intent. Avoid mid-sentence starts, "
     "greetings, repeats and incomplete endings. Use inclusive word indices. Write a short Sorani "
     "headline and one sentence explaining the choice. Score editorial strength from 0 to 1. "
@@ -666,20 +678,25 @@ def _call_structured_llm(
     transport: Transport | None,
     local_reasoning_effort: str = "none",
     local_max_tokens: int = 4096,
+    gemini_thinking_budget: int = DEFAULT_GEMINI_STORY_THINKING_BUDGET,
 ) -> tuple[dict[str, Any], str]:
     if backend == "gemini":
         key = _resolve_gemini_key(api_key)
         resolved_model = model_id.strip() if model_id and model_id.strip() else default_gemini_model
         tx = transport or _make_story_transport(DEFAULT_GEMINI_TIMEOUT_S)
+        gen_cfg: dict[str, Any] = {
+            "responseMimeType": "application/json",
+            "responseSchema": schema,
+            "temperature": 0.2,
+        }
+        thinking_cfg = _gemini_thinking_config(resolved_model, gemini_thinking_budget)
+        if thinking_cfg is not None:
+            gen_cfg["thinkingConfig"] = thinking_cfg
         payload = json.dumps(
             {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-                "generationConfig": {
-                    "responseMimeType": "application/json",
-                    "responseSchema": schema,
-                    "temperature": 0.2,
-                },
+                "generationConfig": gen_cfg,
             },
             ensure_ascii=False,
         ).encode("utf-8")
@@ -1042,13 +1059,14 @@ def _parse_and_validate_recipes(
                         start_word_idx=co_s, end_word_idx=co_e, role="cold_open"
                     )
 
+        max_cues = max(5, min(10, max_duration_ms // 25_000))
         parsed.append(
             MultiCutStoryRecipe(
                 story_id=story_id,
                 hook_title_ckb=hook_title,
                 keep_spans=tuple(keeps),
                 drop_ranges=tuple(drops),
-                visual_cues=tuple(cues[:5]),
+                visual_cues=tuple(cues[:max_cues]),
                 rationale_ckb=rationale,
                 viral_score=viral_score,
                 cold_open_span=cold_open_span,
@@ -1123,6 +1141,29 @@ def _episode_recipe(recipe: MultiCutStoryRecipe, offset: int) -> MultiCutStoryRe
     )
 
 
+def _adaptive_story_budget_guidance(min_duration_ms: int, max_duration_ms: int) -> str:
+    """Compute adaptive word-count and beat-count prompt guidance from duration bounds."""
+    min_s = min_duration_ms / 1000.0
+    max_s = max_duration_ms / 1000.0
+    min_words = max(45, int(round(min_s * 2.5)))
+    max_words = max(min_words + 40, int(round(max_s * 3.0)))
+    max_beats = max(4, min(10, int(round(max_s / 15.0))))
+    depth_note = (
+        f"Size each video adaptively to the subject's natural depth: keep tight punchy subjects "
+        f"concise (30-55s), and let rich multi-beat narratives breathe up to {max_s:.0f}s when "
+        "the arc earns it; NEVER pad with filler and NEVER cut off a rich story early."
+        if max_duration_ms > 65_000
+        else "Size each video adaptively to the subject's natural depth; NEVER pad with filler "
+        "and NEVER cut off a rich story early."
+    )
+    return (
+        f"Target edited duration per story (AFTER subtracting drop_ranges): "
+        f"{min_s:.0f}s to {max_s:.0f}s "
+        f"(aim for {min_words}-{max_words} kept words across 2-{max_beats} beats per story). "
+        f"{depth_note}"
+    )
+
+
 def plan_episode_multicut_stories(
     words: Sequence[Word],
     *,
@@ -1143,53 +1184,78 @@ def plan_episode_multicut_stories(
     if max_stories < 1:
         raise StoryEditorError(f"max_stories must be >= 1, got {max_stories}")
 
-    if backend == "local-omni" and checkpoint_dir is not None:
-        base_url = (
-            (base_url or os.environ.get(OMNI_URL_ENV) or DEFAULT_OMNI_URL).strip().rstrip("/")
-        )
-        model_id = _resolve_local_model(
-            base_url, model_id, transport or _make_story_transport(DEFAULT_OMNI_TIMEOUT_S)
-        )
+    cache_endpoint: str | None = None
+    cache_model: str | None = None
+    if checkpoint_dir is not None:
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        if backend == "local-omni":
+            base_url = (
+                (base_url or os.environ.get(OMNI_URL_ENV) or DEFAULT_OMNI_URL).strip().rstrip("/")
+            )
+            model_id = _resolve_local_model(
+                base_url, model_id, transport or _make_story_transport(DEFAULT_OMNI_TIMEOUT_S)
+            )
+            cache_endpoint = base_url
+            cache_model = model_id
+        else:
+            cache_endpoint = API_ROOT
+            cache_model = (
+                model_id.strip() if model_id and model_id.strip() else DEFAULT_STORY_ARCHITECT_MODEL
+            )
+
+    total_episode_words = len(words)
+    duration_guidance = _adaptive_story_budget_guidance(min_duration_ms, max_duration_ms)
 
     def nominate(
-        words: Sequence[Word], max_stories: int, compact: bool
+        win_words: Sequence[Word],
+        win_max_stories: int,
+        compact: bool,
+        *,
+        window_start: int,
+        window_end: int,
     ) -> tuple[MultiCutStoryRecipe, ...]:
-        ep_dur_s = (words[-1].end_ms - words[0].start_ms) / 1000.0
-        indexed_text = _format_indexed_episode_transcript(words, audio_wav=audio_wav)
+        ep_dur_s = (win_words[-1].end_ms - win_words[0].start_ms) / 1000.0
+        indexed_text = _format_indexed_episode_transcript(win_words, audio_wav=audio_wav)
         user_prompt = (
             f"Source section duration: {ep_dur_s:.1f} s "
-            f"({len(words)} total words, indices 0..{len(words) - 1}).\n"
-            f"Return {max_stories} distinct non-overlapping viral multi-cut stories in `stories` "
-            "(spread across early, middle, and late sections of the transcript).\n"
-            f"Target edited duration per story (AFTER subtracting drop_ranges): "
-            f"{min_duration_ms / 1000.0:.0f}s to {max_duration_ms / 1000.0:.0f}s "
-            "(aim for 90-165 kept words across 2-4 beats per story).\n\n"
+            f"({len(win_words)} total words, indices 0..{len(win_words) - 1}).\n"
+            f"Return {win_max_stories} distinct non-overlapping viral multi-cut stories in "
+            "`stories` (spread across early, middle, and late sections of the transcript).\n"
+            f"{duration_guidance}\n\n"
             f"INDEXED SORANI TRANSCRIPT:\n{indexed_text}\n"
         )
 
         system = _NOMINATION_PROMPT if compact else STORY_ARCHITECT_SYSTEM_PROMPT
         schema = _NOMINATION_SCHEMA if compact else MULTICUT_EPISODE_SCHEMA
         cache_file = None
-        if checkpoint_dir is not None and backend == "local-omni":
+        if checkpoint_dir is not None:
             signature = json.dumps(
                 [
-                    base_url,
-                    model_id,
+                    backend,
+                    cache_endpoint,
+                    cache_model,
+                    window_start,
+                    window_end,
+                    total_episode_words,
+                    min_duration_ms,
+                    max_duration_ms,
+                    win_max_stories,
                     schema,
                     system,
                     user_prompt,
-                    [(w.start_ms, w.end_ms) for w in words],
+                    [(w.w, w.start_ms, w.end_ms) for w in win_words],
                 ],
                 ensure_ascii=False,
             )
-            cache_file = checkpoint_dir / (hashlib.sha256(signature.encode()).hexdigest() + ".json")
+            cache_file = (
+                checkpoint_dir / f"{backend}-{hashlib.sha256(signature.encode()).hexdigest()}.json"
+            )
 
         def validate(payload: Mapping[str, Any]) -> tuple[MultiCutStoryRecipe, ...]:
             return _parse_and_validate_recipes(
                 payload,
-                words,
-                max_stories=max_stories,
+                win_words,
+                max_stories=win_max_stories,
                 min_duration_ms=min_duration_ms,
                 max_duration_ms=max_duration_ms,
             )
@@ -1218,6 +1284,7 @@ def plan_episode_multicut_stories(
             base_url=base_url,
             transport=transport,
             local_max_tokens=700 if compact else 4096,
+            gemini_thinking_budget=DEFAULT_GEMINI_STORY_THINKING_BUDGET,
         )
         selected = () if payload.get("stories") == [] else validate(payload)
         if cache_file is not None:
@@ -1233,7 +1300,13 @@ def plan_episode_multicut_stories(
         return selected
 
     start = 0
-    window_size = min(1200, len(words))
+    max_window_words = (
+        GEMINI_MAX_WINDOW_WORDS if backend == "gemini" else LOCAL_OMNI_MAX_WINDOW_WORDS
+    )
+    overlap_cap = (
+        GEMINI_WINDOW_OVERLAP_WORDS if backend == "gemini" else LOCAL_OMNI_WINDOW_OVERLAP_WORDS
+    )
+    window_size = min(max_window_words, len(words))
     nominations: list[MultiCutStoryRecipe] = []
     while start < len(words):
         end = min(start + window_size, len(words))
@@ -1241,7 +1314,13 @@ def plan_episode_multicut_stories(
         try:
             compact = backend == "local-omni" and not whole_episode
             count = 1 if compact else (max_stories if whole_episode else min(3, max_stories))
-            local = nominate(words[start:end], count, compact)
+            local = nominate(
+                words[start:end],
+                count,
+                compact,
+                window_start=start,
+                window_end=end,
+            )
             if whole_episode:
                 return local
             nominations.extend(_episode_recipe(story, start) for story in local)
@@ -1255,7 +1334,7 @@ def plan_episode_multicut_stories(
                 raise
         if end == len(words):
             break
-        start = end - min(200, window_size // 3)
+        start = end - min(overlap_cap, window_size // 3)
     if not nominations:
         raise _NoStory("No episode window produced a valid source-grounded story")
     return _distinct_recipes(nominations, max_stories)
@@ -1328,8 +1407,9 @@ _BLOCK_MULTICUT_SYSTEM_PROMPT: Final[str] = (
     "annotated with real acoustic delivery cues (`[ENERGY:HIGH]`, `[BURST]` vocal peak/laughter, "
     "`[FAST]` passionate delivery, `[RESET]` clean topic pause) and narrative cues "
     "(`[QUESTION]`, `[CONTRAST]`, `[CLIMAX]`, `[STAT]`, `[META]`).\n"
-    "Craft COMPLETE, SELF-CONTAINED, scroll-stopping viral multi-cut reels (target 36-54 s edited "
-    "after trimming fillers/pauses -> pick ~44-64 s of raw block duration across 2-5 beats).\n"
+    "Craft COMPLETE, SELF-CONTAINED, scroll-stopping viral multi-cut reels sized adaptively "
+    "within the prompt's target duration window based on the subject's natural narrative depth "
+    "(never pad filler and never cut off a rich story early).\n"
     "MANDATORY RULES:\n"
     "1. First fill `edit_plan_en` (2 short sentences) explaining WHY this moment is the most "
     "emotionally compelling, surprising, or insightful story in the chapter and which boring/"
@@ -1637,7 +1717,8 @@ _WORD_BOUNDARY_SURGEON_PROMPT: Final[str] = (
     "2. `end_word_idx`: MUST end cleanly on the FINAL word of a complete, resolved Sorani "
     "declarative punchline/verb (trim any trailing host question, podcast meta-chatter, "
     "unfinished 'ئەگەر ...' clause, or a half-started next paragraph ('لە هەموو موهیمتر'!).\n"
-    "3. Keep duration 32-56s (trim weak/tangential outer edges, NEVER cut mid-clause).\n"
+    "3. Stay within the prompt's target duration window (trim weak/tangential outer edges, NEVER "
+    "cut mid-clause).\n"
     "4. `cold_open_start_idx` / `cold_open_end_idx`: pick ONE razor-sharp 5-10 word COMPLETE "
     "Sorani sentence from the second half of the story (NOT the opening, NOT starting with 'وەڵای' "
     "or mid-'ئەگەر') that creates instant curiosity, or -1 if none qualifies.\n"
@@ -1922,11 +2003,11 @@ def plan_local_block_multicut_stories(
     # For full episodes (> 20 blocks), run windowed Map-Reduce over up to 5 top multimodal
     # chapters (acoustic emotion + vocal bursts + narrative tension) so a local 27B model never
     # misses the #1 moment in a 30-60+ min episode (D-398).
+    win_size = max(20, min(45, int(round(max_duration_ms / 4_500.0))))
     windows_to_scan: list[tuple[int, int, int]] = []  # (start_bid, end_bid_excl, ask_count)
-    if n_blocks <= 20:
+    if n_blocks <= win_size:
         windows_to_scan.append((0, n_blocks, max_stories))
     else:
-        win_size = 20
         stride = 6
         scored_wins: list[tuple[float, int, int]] = []
         pos = 0
@@ -1993,17 +2074,20 @@ def plan_local_block_multicut_stories(
     for ws, we, ask_n in windows_to_scan:
         win_dom = "\n".join(dom_lines[ws:we])
         win_dur_s = (blocks[we - 1].end_ms - blocks[ws].start_ms) / 1000.0
+        raw_min_s = min_duration_ms * 1.05 / 1000.0
+        raw_max_s = int(round(max_duration_ms * 1.15)) / 1000.0
+        max_blks = max(12, min(36, int(round(max_duration_ms / 5_000.0))))
         user_prompt = (
             f"Podcast chapter covers blocks B{ws:02d}..B{we - 1:02d} "
             f"({we - ws} blocks, {win_dur_s:.1f}s total).\n"
             f"Return {ask_n} distinct viral multi-cut {'story' if ask_n == 1 else 'stories'} in "
-            "`stories` using ONLY the sharpest 6-12 block subset forming ONE self-contained topic "
-            "(NEVER dump all blocks of the chapter; skip `[META]`, greetings, tangents, and "
-            "trailing host questions).\n"
+            f"`stories` using ONLY the sharpest 6-{max_blks} block subset forming ONE "
+            "self-contained topic (NEVER dump all blocks of the chapter; skip `[META]`, greetings, "
+            "tangents, and trailing host questions).\n"
             f"Target edited duration: {min_duration_ms / 1000.0:.0f}s-"
-            f"{max_duration_ms / 1000.0:.0f}s "
-            f"(pick {min_duration_ms * 1.05 / 1000.0:.0f}s-"
-            f"{min(max_duration_ms * 1.15, 66_000) / 1000.0:.0f}s raw block duration).\n\n"
+            f"{max_duration_ms / 1000.0:.0f}s — size adaptively to the subject's natural depth "
+            f"(pick {raw_min_s:.0f}s-{raw_max_s:.0f}s raw block duration; "
+            "never pad filler and never cut off a rich story early).\n\n"
             f"TRANSCRIPT DOM:\n{win_dom}\n"
         )
         try:
@@ -2272,8 +2356,11 @@ def plan_local_block_multicut_stories(
             closer_adj += 0.05
             closure_clean = 1.0
 
-        target_ms = min(max_duration_ms, max(min_duration_ms, 42_000))
-        dur_bonus = 0.05 * max(0.0, 1.0 - abs(est_dur - target_ms) / 20_000.0)
+        if max_duration_ms <= 65_000:
+            target_ms = min(max_duration_ms, max(min_duration_ms, 42_000))
+            dur_bonus = 0.05 * max(0.0, 1.0 - abs(est_dur - target_ms) / 20_000.0)
+        else:
+            dur_bonus = 0.05 if min_duration_ms <= est_dur <= max_duration_ms else 0.0
         # D-400: Acoustic ASR clarity hygiene — when word confidences are calibrated
         # (episode median >= 0.30), penalize mumbled/garbled stretches so crystal-clear clips win.
         clarity_pen = 0.0
@@ -2747,6 +2834,55 @@ def rank_local_source_spans(
     return _distinct_recipes(ranked, max_stories)
 
 
+def _protected_visual_cue_word_indices(
+    words: Sequence[Word],
+    keep_spans: Sequence[WordSpan],
+    existing_drops: Sequence[DropRange],
+    visual_cues: Sequence[VisualCue],
+    det_fillers: frozenset[int] | set[int],
+) -> set[int]:
+    """Protect nominated visual_cues anchor words and their ±3-word spoken clause context."""
+    existing_drop_set: set[int] = set()
+    for dr in existing_drops:
+        existing_drop_set.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+    protected: set[int] = set()
+    n_words = len(words)
+    for vc in visual_cues:
+        anchor = vc.anchor_word_idx
+        if not (0 <= anchor < n_words):
+            continue
+        containing = next(
+            (sp for sp in keep_spans if sp.start_word_idx <= anchor <= sp.end_word_idx),
+            None,
+        )
+        if containing is None:
+            continue
+        protected.add(anchor)
+        # Protect up to 3 clause words on the left (stopping at existing drops, pauses, or closers).
+        lo_bound = max(containing.start_word_idx, anchor - 3)
+        for k in range(anchor - 1, lo_bound - 1, -1):
+            if k in existing_drop_set:
+                break
+            if words[k + 1].start_ms - words[k].end_ms >= 500:
+                break
+            if _is_kurdish_clause_closer(words[k].w):
+                break
+            if k not in det_fillers:
+                protected.add(k)
+        # Protect up to 3 clause words on the right (stopping after a clause closer or pause).
+        hi_bound = min(containing.end_word_idx, anchor + 3)
+        for k in range(anchor + 1, hi_bound + 1):
+            if k in existing_drop_set:
+                break
+            if words[k].start_ms - words[k - 1].end_ms >= 500:
+                break
+            if k not in det_fillers:
+                protected.add(k)
+            if _is_kurdish_clause_closer(words[k].w):
+                break
+    return protected
+
+
 def refine_story_pruning(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
@@ -2781,10 +2917,38 @@ def refine_story_pruning(
         if recipe.drop_ranges
         else "none"
     )
+    single_fillers = {
+        wi
+        for wi in kept_set
+        if words[wi].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
+    }
+    protected_cue_words = _protected_visual_cue_word_indices(
+        words, recipe.keep_spans, recipe.drop_ranges, recipe.visual_cues, single_fillers
+    )
+    det_fillers = _detect_spoken_filler_indices(words, recipe.keep_spans) - protected_cue_words
+    protected_cues_lines = [
+        f"- anchor {vc.anchor_word_idx} ({vc.layout}"
+        + (f", stat={vc.stat_hero!r}" if vc.stat_hero else "")
+        + "): "
+        + " ".join(
+            f"{i}:{words[i].w}"
+            for i in range(max(0, vc.anchor_word_idx - 2), min(n_words, vc.anchor_word_idx + 3))
+            if i in kept_set
+        )
+        for vc in recipe.visual_cues
+        if vc.anchor_word_idx in kept_set
+    ]
+    protected_cues_block = (
+        "Protected Pass-1 visual_cues anchors (DO NOT drop these anchor words or their "
+        "immediate ±3-word spoken clause):\n" + "\n".join(protected_cues_lines) + "\n\n"
+        if protected_cues_lines
+        else ""
+    )
     user_prompt = (
         f"Story ID: {recipe.story_id}\n"
         f"Current Kurdish Hook Title: {recipe.hook_title_ckb}\n"
         f"Pass-1 drop_ranges:\n{existing_drops_txt}\n\n"
+        f"{protected_cues_block}"
         "WORD-INDEXED STORY BEATS (inspect EVERY word for stumbles, repeated restarts, Kurdish "
         "verbal crutches, and non-essential hedges; return the COMPLETE final `drop_ranges` and "
         "2-4 concrete `visual_cues` anchored to surviving word indices):\n"
@@ -2803,11 +2967,14 @@ def refine_story_pruning(
         base_url=base_url,
         transport=transport,
         local_reasoning_effort="none",
+        gemini_thinking_budget=DEFAULT_GEMINI_STORY_THINKING_BUDGET,
     )
 
     new_drops: list[DropRange] = list(recipe.drop_ranges)
     seen_spans: set[tuple[int, int]] = {(dr.start_word_idx, dr.end_word_idx) for dr in new_drops}
-    det_fillers = _detect_spoken_filler_indices(words, recipe.keep_spans)
+    whole_beat_bounds: set[tuple[int, int]] = {
+        (sp.start_word_idx, sp.end_word_idx) for sp in recipe.keep_spans
+    }
 
     def _local_micro_drop_allowed(ds: int, de: int, kind: DropKind) -> bool:
         if backend != "local-omni" or (de - ds) > 1 or kind not in ("filler", "stumble"):
@@ -2850,6 +3017,14 @@ def refine_story_pruning(
                 continue
             kind: DropKind = kind_raw if kind_raw in _VALID_DROP_KINDS else "filler"  # type: ignore[assignment]
             if not _local_micro_drop_allowed(ds, de, kind):
+                continue
+            # Protect nominated visual_cues / stat_card anchor words & ±3-word spoken clause
+            # unless the drop removes an entire beat.
+            if (
+                protected_cue_words
+                and (ds, de) not in whole_beat_bounds
+                and any(wi in protected_cue_words for wi in range(ds, de + 1))
+            ):
                 continue
             seen_spans.add((ds, de))
             new_drops.append(
@@ -2946,11 +3121,34 @@ def refine_story_pruning(
     final_hook = hook_cand if hook_cand and len(hook_cand) >= 4 else recipe.hook_title_ckb
     if recipe.story_id.startswith("shortlist-"):
         final_hook = recipe.hook_title_ckb
+    hook_stems, body_stems = _extract_story_subject_stems(final_hook, words, recipe.keep_spans)
+    co_dropped = dropped_set | det_fillers
     final_cold_open = recipe.cold_open_span
-    if final_cold_open is not None and _cold_open_has_broken_subject(
-        words, final_cold_open.start_word_idx
-    ):
-        final_cold_open = None
+    if final_cold_open is not None:
+        co_s0 = _trim_cold_open_leading_orphan(
+            words,
+            final_cold_open.start_word_idx,
+            final_cold_open.end_word_idx,
+            dropped=co_dropped,
+        )
+        co_e0 = _trim_cold_open_trailing_orphan(
+            words, co_s0, final_cold_open.end_word_idx, dropped=co_dropped
+        )
+        co_kept0 = [k for k in range(co_s0, co_e0 + 1) if 0 <= k < n_words and k not in co_dropped]
+        co_drops0 = [k for k in range(co_s0, co_e0 + 1) if k in co_dropped]
+        if len(co_kept0) < 3 or len(co_drops0) > 3:
+            final_cold_open = None
+        else:
+            co_s0, co_e0 = co_kept0[0], co_kept0[-1]
+            ok0, _ = _cold_open_subject_closure_ok(
+                words, co_s0, co_e0, hook_stems, body_stems, dropped=co_dropped
+            )
+            if not ok0 or words[co_e0].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+                final_cold_open = None
+            elif co_s0 != final_cold_open.start_word_idx or co_e0 != final_cold_open.end_word_idx:
+                final_cold_open = WordSpan(
+                    start_word_idx=co_s0, end_word_idx=co_e0, role="cold_open"
+                )
     co_s = payload.get("cold_open_start_word_idx")
     co_e = payload.get("cold_open_end_word_idx")
     if (
@@ -2962,13 +3160,32 @@ def refine_story_pruning(
         and co_e in kept_set
         and co_s != recipe.keep_spans[0].start_word_idx
     ):
-        co_dur = words[co_e].end_ms - words[co_s].start_ms
-        if (
-            1_400 <= co_dur <= 4_500
-            and (co_e - co_s + 1) >= 3
-            and not _cold_open_has_broken_subject(words, co_s)
-        ):
-            final_cold_open = WordSpan(start_word_idx=co_s, end_word_idx=co_e, role="cold_open")
+        co_s = _trim_cold_open_leading_orphan(words, co_s, co_e, dropped=co_dropped)
+        co_e = _trim_cold_open_trailing_orphan(words, co_s, co_e, dropped=co_dropped)
+        co_kept = [k for k in range(co_s, co_e + 1) if k not in co_dropped]
+        co_drops_in = tuple(
+            DropRange(k, k, "filler", "co") for k in range(co_s, co_e + 1) if k in co_dropped
+        )
+        if len(co_kept) >= 3 and len(co_drops_in) <= 3:
+            co_s, co_e = co_kept[0], co_kept[-1]
+            co_dur = _estimate_kept_duration_ms(
+                words, (WordSpan(co_s, co_e, "cold_open"),), co_drops_in
+            )
+            co_toks = [words[k].w.strip(_HOOK_EDGE) for k in co_kept]
+            co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
+                len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+            )
+            co_ok, _ = _cold_open_subject_closure_ok(
+                words, co_s, co_e, hook_stems, body_stems, dropped=co_dropped
+            )
+            if (
+                1_400 <= co_dur <= 4_500
+                and co_ok
+                and not co_has_meta
+                and words[co_e].w.strip(_HOOK_EDGE) not in _DANGLING_ENDING_TAILS
+                and _ends_on_unclosed_conditional(words, co_s, co_e, dropped=co_dropped) is None
+            ):
+                final_cold_open = WordSpan(start_word_idx=co_s, end_word_idx=co_e, role="cold_open")
     refined = replace(
         recipe,
         hook_title_ckb=final_hook,
@@ -3045,6 +3262,7 @@ def verify_story_meaning_preservation(
         base_url=base_url,
         transport=transport,
         local_reasoning_effort="none",
+        gemini_thinking_budget=DEFAULT_GEMINI_VERIFY_THINKING_BUDGET,
     )
     approved = bool(payload.get("approved", False))
     raw_restore = payload.get("restore_drop_indices", [])
@@ -3376,20 +3594,307 @@ _NON_CLOSING_MODALS: Final[frozenset[str]] = frozenset(
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
 
 
-_COLD_OPEN_ANAPHORIC_CLITICS: Final[frozenset[str]] = frozenset({"لێی", "پێی", "تێی", "بۆی"})
+_COLD_OPEN_ANAPHORIC_CLITICS: Final[frozenset[str]] = frozenset(
+    {
+        "لێی",
+        "پێی",
+        "تێی",
+        "بۆی",
+        "پێوەی",
+        "لێوەی",
+        "تێیدا",
+        "تیایدا",
+        "تیایە",
+        "لەسەری",
+        "لەگەڵی",
+        "پێیان",
+        "لێیان",
+        "بۆیان",
+    }
+)
+_CKB_BARE_3SG_LIGHT_VERBS: Final[frozenset[str]] = frozenset(
+    {
+        "ئەکا",
+        "ئەکات",
+        "ئەکاتەوە",
+        "دەکا",
+        "دەکات",
+        "دەکاتەوە",
+        "ئەبێ",
+        "ئەبێت",
+        "ئەبێتەوە",
+        "ئەبێوە",
+        "دەبێ",
+        "دەبێت",
+        "دەبێتەوە",
+        "دەبێوە",
+        "ئەدا",
+        "ئەدات",
+        "دەدا",
+        "دەدات",
+        "ئەیات",
+        "ئەگرێ",
+        "ئەگرێت",
+        "دەگرێ",
+        "دەگرێت",
+        "ئەچێ",
+        "ئەچێت",
+        "دەچێ",
+        "دەچێت",
+        "ئەڵێ",
+        "ئەڵێت",
+        "دەڵێ",
+        "دەڵێت",
+        "ئەگەڕێتەوە",
+        "دەگەڕێتەوە",
+        "ئەمێنێتەوە",
+        "دەمێنێتەوە",
+    }
+)
+_CKB_EXPLICIT_SUBJECT_OPENERS: Final[frozenset[str]] = frozenset(
+    {
+        "من",
+        "تۆ",
+        "ئێمە",
+        "ئەوان",
+        "مرۆڤ",
+        "خەڵک",
+        "خەڵکی",
+        "کۆمپیوتەر",
+        "جیهان",
+        "داهاتوو",
+        "تەکنەلۆژیا",
+        "کۆمەڵگا",
+        "کۆمەڵگە",
+        "کۆمەڵگەی",
+        "زانست",
+        "ژیری",
+        "زمانی",
+        "هەموو",
+        "هەر",
+        "کەس",
+    }
+)
+_CKB_SUBJECT_SUFFIXES: Final[tuple[str, ...]] = (
+    "ەکانی",
+    "ەکان",
+    "اکانی",
+    "اکان",
+    "ەکەت",
+    "ەکەم",
+    "ەکەی",
+    "ەکە",
+    "اکە",
+    "ێکی",
+    "ێک",
+    "ییە",
+    "یە",
+    "یش",
+    "ان",
+    "ە",
+    "ی",
+)
 
 
-def _trim_cold_open_leading_orphan(words: Sequence[Word], s_idx: int, e_idx: int) -> int:
+def _trim_cold_open_leading_orphan(
+    words: Sequence[Word],
+    s_idx: int,
+    e_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> int:
     """Skip an isolated 1-2 word leading stub separated from the hook by a >= 420 ms pause."""
-    cur = s_idx
+    kept = [k for k in range(s_idx, e_idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if not kept:
+        return s_idx
+    pos = 0
     for _ in range(2):
-        if cur + 3 >= e_idx:
+        if pos + 3 >= len(kept):
             break
-        if words[cur + 1].start_ms - words[cur].end_ms >= 420:
-            cur += 1
+        if (
+            kept[pos + 1] == kept[pos] + 1
+            and words[kept[pos + 1]].start_ms - words[kept[pos]].end_ms >= 420
+        ):
+            pos += 1
         else:
             break
-    return cur
+    return kept[pos]
+
+
+def _trim_cold_open_trailing_orphan(
+    words: Sequence[Word],
+    s_idx: int,
+    e_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> int:
+    """Drop trailing isolated 1-word pause stubs or tacked-on interjections from a cold open."""
+    kept = [k for k in range(s_idx, e_idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if not kept:
+        return e_idx
+    interjections = _COPULA_PREDICATES_CKB | frozenset(
+        {"باشە", "بەڵێ", "بەڵی", "سەیرە", "تەواوە", "ڕاستە", "یانی", "وەڵا", "وەڵڵا", "ئێ", "ئا"}
+    )
+    end_pos = len(kept) - 1
+    for _ in range(2):
+        if end_pos < 3:
+            break
+        cur = kept[end_pos]
+        prev = kept[end_pos - 1]
+        tok = words[cur].w.strip(_HOOK_EDGE)
+        if tok in _DANGLING_ENDING_TAILS:
+            end_pos -= 1
+            continue
+        if prev == cur - 1 and (words[cur].start_ms - words[prev].end_ms) >= 320:
+            end_pos -= 1
+            continue
+        if tok in interjections and _is_kurdish_clause_closer(words[prev].w):
+            end_pos -= 1
+            continue
+        break
+    return kept[end_pos]
+
+
+def _sorani_subject_stem(raw_token: str) -> str:
+    """Normalize a Sorani noun/content token to a stem for subject & hook-title alignment."""
+    tok = raw_token.strip().strip(_STRIP_PUNCT_FILLER).strip(_HOOK_EDGE)
+    if len(tok) < 3 or tok.isdecimal():
+        return ""
+    for suf in _CKB_SUBJECT_SUFFIXES:
+        if tok.endswith(suf) and len(tok) - len(suf) >= 3:
+            return tok[: -len(suf)]
+    return tok
+
+
+def _extract_story_subject_stems(
+    hook_title_ckb: str,
+    words: Sequence[Word],
+    keep_spans: Sequence[WordSpan],
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Extract substantive Sorani subject stems from the hook title and kept story beats."""
+    stop = (
+        _COLD_OPEN_WEAK_STARTS
+        | _DANGLING_ENDING_TAILS
+        | _PREPOSITION_OBJECT_INTROS
+        | _COPULA_PREDICATES_CKB
+        | _CKB_BARE_3SG_LIGHT_VERBS
+        | frozenset({"دەبێتە", "ئەبێتە", "بۆچی", "چۆن", "چییە", "کێ", "زۆر", "کەم", "وەکو", "وەک"})
+    )
+    hook_stems: set[str] = set()
+    for raw in hook_title_ckb.split():
+        clean = raw.strip(_HOOK_EDGE)
+        if clean in stop:
+            continue
+        stem = _sorani_subject_stem(clean)
+        if len(stem) >= 3 and stem not in stop:
+            hook_stems.add(stem)
+    counts: dict[str, int] = {}
+    n_words = len(words)
+    for sp in keep_spans:
+        for idx in range(sp.start_word_idx, min(sp.end_word_idx + 1, n_words)):
+            clean = words[idx].w.strip(_HOOK_EDGE)
+            if clean in stop:
+                continue
+            stem = _sorani_subject_stem(clean)
+            if len(stem) >= 4 and stem not in stop:
+                counts[stem] = counts.get(stem, 0) + 1
+    body_stems = frozenset(stem for stem, cnt in counts.items() if cnt >= 2)
+    return frozenset(hook_stems), body_stems
+
+
+def _is_definite_or_explicit_subject(raw_tok: str, hook_stems: frozenset[str]) -> bool:
+    """True when ``raw_tok`` names an explicit Sorani subject rather than a bare preverb."""
+    tok = raw_tok.strip(_HOOK_EDGE)
+    if not tok:
+        return False
+    if tok in _CKB_EXPLICIT_SUBJECT_OPENERS:
+        return True
+    if tok.endswith(("ەکە", "ەکان", "اکە", "اکان", "ێک", "ێکی")) and len(tok) >= 5:
+        return True
+    stem = _sorani_subject_stem(tok)
+    return bool(stem and stem in hook_stems)
+
+
+def _closes_cold_open_clause(
+    words: Sequence[Word],
+    e_idx: int,
+    s_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> bool:
+    """True when ``words[s_idx..e_idx]`` ends on a closed Sorani verb or copula complement."""
+    if _is_kurdish_clause_closer(words[e_idx].w) or _closes_with_copula_complement(
+        words, e_idx, s_idx, dropped=dropped
+    ):
+        return True
+    kept = [k for k in range(s_idx, e_idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if len(kept) >= 2 and kept[-1] == e_idx:
+        prev_tok = words[kept[-2]].w.strip(_HOOK_EDGE)
+        cur_tok = words[e_idx].w.strip(_HOOK_EDGE)
+        if (
+            prev_tok in {"ئەی", "دەی", "ئە", "دە"}
+            and len(cur_tok) >= 3
+            and cur_tok.endswith(("یت", "ێت", "ێ", "ن", "م"))
+        ):
+            return True
+    return False
+
+
+def _cold_open_subject_closure_ok(
+    words: Sequence[Word],
+    s_idx: int,
+    e_idx: int,
+    hook_stems: frozenset[str],
+    body_stems: frozenset[str] = frozenset(),
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> tuple[bool, int]:
+    """Verify referent & subject self-containment via StoryContextGraph cues + subject alignment."""
+    if s_idx < 0 or e_idx < s_idx or e_idx >= len(words):
+        return False, -10
+    kept_indices = [k for k in range(s_idx, e_idx + 1) if k not in dropped]
+    if not kept_indices:
+        return False, -10
+    if _cold_open_has_broken_subject(words, kept_indices[0]):
+        return False, -10
+    slice_toks = [t for k in kept_indices if (t := words[k].w.strip(_HOOK_EDGE))]
+    slice_text = " ".join(slice_toks)
+    if not slice_text:
+        return False, -10
+    # Lazy import breaks cycle: story_context_graph -> v8.ckb_lexicon -> v8.__init__ -> story_editor
+    from hawedit.story_context_graph import detect_discourse_cues
+
+    cues = detect_discourse_cues(slice_text, dialect="ckb")
+    if cues.leading_referent is not None or cues.starts_with_contrastive:
+        return False, -10
+
+    # Reject subject-less 3sg light-verb compounds ('پەیوەندی ئەکا بە کڵاودەوە' = '[it] connects').
+    if (
+        len(slice_toks) >= 2
+        and slice_toks[1] in _CKB_BARE_3SG_LIGHT_VERBS
+        and not _is_definite_or_explicit_subject(slice_toks[0], hook_stems)
+    ):
+        return False, -10
+
+    # Reject unresolved anaphoric clitics ('پێوەی', 'لێی', 'پێی') lacking a prior explicit subject.
+    slice_stems = {_sorani_subject_stem(t) for t in slice_toks} - {""}
+    hook_hits = len(slice_stems & hook_stems)
+    body_hits = len(slice_stems & body_stems)
+    clitic_positions = [i for i, t in enumerate(slice_toks) if t in _COLD_OPEN_ANAPHORIC_CLITICS]
+    if clitic_positions:
+        first_clitic = clitic_positions[0]
+        has_prior_subject = any(
+            _is_definite_or_explicit_subject(slice_toks[j], hook_stems) for j in range(first_clitic)
+        )
+        if not has_prior_subject and (len(slice_toks) < 6 or hook_hits == 0):
+            return False, -10
+
+    bonus = min(12, hook_hits * 4) + min(3, body_hits)
+    if _is_definite_or_explicit_subject(slice_toks[0], hook_stems):
+        bonus += 3
+    if clitic_positions:
+        bonus -= 2
+    return True, bonus
 
 
 _COLD_OPEN_WEAK_STARTS: Final[frozenset[str]] = (
@@ -3432,28 +3937,42 @@ _SUBJUNCTIVE_COND_VERBS: Final[frozenset[str]] = frozenset(
 )
 
 
-def _closes_with_copula_complement(words: Sequence[Word], idx: int, start_idx: int) -> bool:
+def _closes_with_copula_complement(
+    words: Sequence[Word],
+    idx: int,
+    start_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> bool:
     """True for explicit copula predicate + complement ('کارەساتە بۆ کۆمەڵگاکەمان')."""
-    if idx - start_idx < 2:
+    kept = [k for k in range(start_idx, idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if len(kept) < 3 or kept[-1] != idx:
         return False
-    prep = words[idx - 1].w.strip(_HOOK_EDGE)
-    pred = words[idx - 2].w.strip(_HOOK_EDGE)
+    prep = words[kept[-2]].w.strip(_HOOK_EDGE)
+    pred = words[kept[-3]].w.strip(_HOOK_EDGE)
     return prep in _COPULA_COMPLEMENT_PREPS and pred in _COPULA_PREDICATES_CKB
 
 
 def _ends_on_unclosed_conditional(
-    words: Sequence[Word], start_idx: int, end_idx: int
+    words: Sequence[Word],
+    start_idx: int,
+    end_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
 ) -> int | None:
     """Return index of 'ئەگەر' when the tail is an unclosed conditional clause, else None."""
-    probe_end = end_idx
-    while probe_end > start_idx and words[probe_end].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
-        probe_end -= 1
-    tail_tok = words[probe_end].w.strip(_HOOK_EDGE)
+    kept = [k for k in range(start_idx, end_idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if not kept:
+        return None
+    pos = len(kept) - 1
+    while pos > 0 and words[kept[pos]].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+        pos -= 1
+    tail_tok = words[kept[pos]].w.strip(_HOOK_EDGE)
     if tail_tok not in _SUBJUNCTIVE_COND_VERBS:
         return None
-    for probe in range(probe_end - 1, max(start_idx - 1, probe_end - 19), -1):
-        if words[probe].w.strip(_HOOK_EDGE) == "ئەگەر":
-            return probe
+    for j in range(pos - 1, max(-1, pos - 19), -1):
+        if words[kept[j]].w.strip(_HOOK_EDGE) == "ئەگەر":
+            return kept[j]
     return None
 
 
@@ -3598,6 +4117,9 @@ def synthesize_cold_open_span(
         else list(recipe.keep_spans)
     )
     first_body_start = recipe.keep_spans[0].start_word_idx
+    hook_stems, body_stems = _extract_story_subject_stems(
+        recipe.hook_title_ckb, words, recipe.keep_spans
+    )
     n_words = len(words)
     scored: list[tuple[int, int, int, int]] = []  # (score, beat_pref, s_idx, e_idx)
     for beat_rank, sp in enumerate(candidates):
@@ -3627,9 +4149,9 @@ def synthesize_cold_open_span(
             # Never open a cold-open teaser on a hanging relative-clause opener ('1/یەک شت کە...').
             if (
                 s_tok in {"1", "یەک"}
-                and s_idx + 2 < n_words
-                and words[s_idx + 1].w.strip(_HOOK_EDGE) in {"شت", "شتێک", "شتی"}
-                and words[s_idx + 2].w.strip(_HOOK_EDGE) == "کە"
+                and start_pos + 2 < len(surviving)
+                and words[surviving[start_pos + 1]].w.strip(_HOOK_EDGE) in {"شت", "شتێک", "شتی"}
+                and words[surviving[start_pos + 2]].w.strip(_HOOK_EDGE) == "کە"
             ):
                 continue
             # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...').
@@ -3639,7 +4161,13 @@ def synthesize_cold_open_span(
                 continue
             if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
                 continue
-            # Start only at a natural clause boundary (span start, pause, dropped filler, or verb).
+            # Start only at a natural clause boundary (span start, pause, dropped filler, closer,
+            # or a concrete subject noun following a CTC-smeared pause word >= 750 ms).
+            smeared_pause_before = (
+                s_idx > 0
+                and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
+                and _is_definite_or_explicit_subject(s_tok, hook_stems)
+            )
             at_clause_start = (
                 s_idx == sp.start_word_idx
                 or s_idx == 0
@@ -3647,20 +4175,39 @@ def synthesize_cold_open_span(
                 or words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
                 or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
                 or _is_kurdish_clause_closer(words[s_idx - 1].w)
+                or smeared_pause_before
             )
             if not at_clause_start:
                 continue
             if _cold_open_has_broken_subject(words, s_idx):
                 continue
             # Never open a cold-open teaser on an isolated 1-word stub before a >= 420 ms gap.
-            if s_idx + 1 < n_words and (words[s_idx + 1].start_ms - words[s_idx].end_ms) >= 420:
+            if (
+                s_idx + 1 < n_words
+                and (s_idx + 1) not in dropped
+                and (words[s_idx + 1].start_ms - words[s_idx].end_ms) >= 420
+            ):
                 continue
             for end_pos in range(start_pos + 3, min(len(surviving), start_pos + 13)):
-                e_idx = surviving[end_pos]
-                # Require a contiguous source slice (no dropped holes inside the cold open).
-                if any(k in dropped for k in range(s_idx, e_idx + 1)):
+                raw_e_idx = surviving[end_pos]
+                # Allow at most one small internal filler/stutter drop (<= 3 words) inside a
+                # cold open; reject wider gaps so the teaser stays a single tight sentence.
+                dropped_inside = [k for k in range(s_idx, raw_e_idx + 1) if k in dropped]
+                if len(dropped_inside) > 3:
                     break
-                dur_ms = words[e_idx].end_ms - words[s_idx].start_ms
+                e_idx = _trim_cold_open_trailing_orphan(words, s_idx, raw_e_idx, dropped=dropped)
+                kept_in_co = [k for k in range(s_idx, e_idx + 1) if k not in dropped]
+                if len(kept_in_co) < 4:
+                    continue
+                e_idx = kept_in_co[-1]
+                co_drops = tuple(
+                    DropRange(k, k, "filler", "co") for k in range(s_idx, e_idx + 1) if k in dropped
+                )
+                dur_ms = _estimate_kept_duration_ms(
+                    words,
+                    (WordSpan(s_idx, e_idx, "cold_open"),),
+                    co_drops,
+                )
                 if dur_ms < 1_600:
                     continue
                 if dur_ms > 3_800:
@@ -3668,32 +4215,28 @@ def synthesize_cold_open_span(
                 e_tok = words[e_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
                 if not e_tok or e_tok in _DANGLING_ENDING_TAILS:
                     continue
-                if _ends_on_unclosed_conditional(words, s_idx, e_idx) is not None:
+                if _ends_on_unclosed_conditional(words, s_idx, e_idx, dropped=dropped) is not None:
                     continue
-                closes_clean = _is_kurdish_clause_closer(
-                    words[e_idx].w
-                ) or _closes_with_copula_complement(words, e_idx, s_idx)
-                if not closes_clean:
+                if not _closes_cold_open_clause(words, e_idx, s_idx, dropped=dropped):
                     continue
-                slice_toks = [
-                    words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in range(s_idx, e_idx + 1)
-                ]
+                slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
                 if any(bad in slice_toks for bad in ("بەڵێ",)):
                     continue
                 if any(t in _COLD_OPEN_META_TOKENS for t in slice_toks) or (
                     len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
                 ):
                     continue
-                # Short 4-5 word cold opens with unresolved anaphoric clitics ('لێی تێئەگا')
-                # leave viewers confused about what 'it' refers to; require >= 6 words or skip.
-                if len(slice_toks) < 6 and any(
-                    t in _COLD_OPEN_ANAPHORIC_CLITICS for t in slice_toks
-                ):
+                closure_ok, subject_bonus = _cold_open_subject_closure_ok(
+                    words, s_idx, e_idx, hook_stems, body_stems, dropped=dropped
+                )
+                if not closure_ok:
                     continue
-                hit_score = sum(
+                hit_score = subject_bonus + sum(
                     2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdecimal()
                 )
                 if 2_000 <= dur_ms <= 3_300:
+                    hit_score += 1
+                if not dropped_inside:
                     hit_score += 1
                 scored.append((hit_score, -beat_rank, s_idx, e_idx))
     if not scored:
@@ -4445,7 +4988,17 @@ def compile_story_to_assembly_spans(
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
     if auto_prune_fillers:
-        dropped.update(_detect_spoken_filler_indices(words, effective_keep_spans))
+        single_fillers = {
+            wi
+            for sp in effective_keep_spans
+            for wi in range(sp.start_word_idx, min(sp.end_word_idx + 1, len(words)))
+            if words[wi].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
+        }
+        protected_cue_words = _protected_visual_cue_word_indices(
+            words, effective_keep_spans, recipe.drop_ranges, recipe.visual_cues, single_fillers
+        )
+        auto_fillers = _detect_spoken_filler_indices(words, effective_keep_spans)
+        dropped.update(auto_fillers - protected_cue_words)
 
     spans_to_tighten = (
         (recipe.cold_open_span, *effective_keep_spans)
@@ -4595,13 +5148,18 @@ def compile_story_to_assembly_spans(
     raw_runs: list[tuple[list[int], StoryBeatRole]] = []
     if recipe.cold_open_span is not None:
         co = recipe.cold_open_span
-        co_indices = [
-            idx
-            for idx in range(co.start_word_idx, co.end_word_idx + 1)
-            if 0 <= idx < len(eff_src_words) and idx not in dropped
-        ]
-        if co_indices:
-            raw_runs.append((co_indices, "cold_open"))
+        co_cur: list[int] = []
+        for idx in range(co.start_word_idx, co.end_word_idx + 1):
+            if not (0 <= idx < len(eff_src_words)):
+                continue
+            if idx in dropped:
+                if co_cur:
+                    raw_runs.append((co_cur, "cold_open"))
+                    co_cur = []
+            else:
+                co_cur.append(idx)
+        if co_cur:
+            raw_runs.append((co_cur, "cold_open"))
     # Merge explicit protected intervals with CPU-detected laughter/reaction beats so punchline
     # laughs are preserved intact rather than compressed by silence excision (D-401).
     all_protected: list[tuple[int, int]] = [
@@ -4674,17 +5232,35 @@ def compile_story_to_assembly_spans(
         raise StoryEditorError(f"Story {recipe.story_id!r} has zero surviving words after drops")
 
     # Trim leading weak continuation fragments from the opening body run.
-    body_start_pos = 1 if raw_runs and raw_runs[0][1] == "cold_open" else 0
+    body_start_pos = 0
+    while body_start_pos < len(raw_runs) and raw_runs[body_start_pos][1] == "cold_open":
+        body_start_pos += 1
     total_body_words = sum(len(r[0]) for r in raw_runs[body_start_pos:])
     while total_body_words >= 8 and body_start_pos < len(raw_runs):
         first_run = raw_runs[body_start_pos][0]
-        head_tok = eff_src_words[first_run[0]].w.strip().strip(_STRIP_PUNCT_FILLER)
+        first_w = eff_src_words[first_run[0]]
+        head_tok = first_w.w.strip().strip(_STRIP_PUNCT_FILLER)
         is_lone_orphan_verb = (
             len(first_run) == 1
-            and head_tok in {"هەیە", "نییە", "بوو", "بووە"}
+            and head_tok
+            in ({"هەیە", "نییە", "بوو", "بووە", "بەڵێ", "بەڵی"} | _COPULA_PREDICATES_CKB)
             and body_start_pos + 1 < len(raw_runs)
         )
-        if head_tok in _WEAK_OPENING_TAILS or is_lone_orphan_verb:
+        is_isolated_interjection_stub = head_tok in {
+            "سەیرە",
+            "باشە",
+            "بەڵێ",
+            "بەڵی",
+            "تەواوە",
+            "ڕاستە",
+        } and (
+            (first_w.end_ms - first_w.start_ms) >= 900
+            or (
+                len(first_run) >= 2
+                and (eff_src_words[first_run[1]].start_ms - first_w.end_ms) >= 320
+            )
+        )
+        if head_tok in _WEAK_OPENING_TAILS or is_lone_orphan_verb or is_isolated_interjection_stub:
             first_run.pop(0)
             dropped_word_count += 1
             total_body_words -= 1

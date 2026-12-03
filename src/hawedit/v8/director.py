@@ -67,6 +67,7 @@ __all__ = [
     "CRITIQUE_SYSTEM_PROMPT",
     "CRITIQUE_VERDICT_SCHEMA",
     "DEFAULT_GEMINI_DIRECTOR_MODEL",
+    "DEFAULT_GEMINI_THINKING_BUDGET",
     "DEFAULT_GEMINI_TIMEOUT_S",
     "DEFAULT_OMNI_TIMEOUT_S",
     "DEFAULT_OMNI_URL",
@@ -100,6 +101,7 @@ JumpCutInput = int | tuple[int, int]
 Transport = Callable[[str, bytes | None, Mapping[str, str]], tuple[int, str]]
 
 DEFAULT_GEMINI_DIRECTOR_MODEL: Final[str] = "gemini-4-neon"
+DEFAULT_GEMINI_THINKING_BUDGET: Final[int] = 1024
 DEFAULT_GEMINI_TIMEOUT_S: Final[float] = 180.0
 DEFAULT_OMNI_URL: Final[str] = "http://127.0.0.1:1234/v1"
 DEFAULT_OMNI_TIMEOUT_S: Final[float] = 240.0
@@ -748,6 +750,106 @@ def _parse_critique_verdict_json(raw_text: str) -> CritiqueVerdict:
         raise DirectorUnavailable(f"Critic returned invalid CritiqueVerdict JSON: {exc}") from exc
 
 
+_CARD_STAT_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "سەتا",
+        "سەدا",
+        "لەسەدا",
+        "لەسەتا",
+        "دۆلار",
+        "دۆلاری",
+        "سەد",
+        "هەزار",
+        "ملیۆن",
+        "ملیار",
+        "ساڵ",
+        "چرکە",
+        "یەکەم",
+        "دووەم",
+    }
+)
+
+
+def _extract_grounded_card_candidates(words: Sequence[Word], duration_ms: int) -> list[str]:
+    """Identify retained spoken numeric/stat and key-concept beats for grounded card prompts."""
+    if duration_ms < 28_000 or not words:
+        return []
+    n_words = len(words)
+    hi_ms = duration_ms - 3_500
+    candidates: list[tuple[int, str]] = []
+
+    def _snippet(center: int) -> str:
+        lo = max(0, center - 2)
+        hi = min(n_words, center + 3)
+        return " ".join(words[k].w for k in range(lo, hi))
+
+    # 1. Rank spoken numbers, currencies, percentages, and scale units by informativeness
+    #    so concrete stats ("بە 1 دۆلار", "سەتا 80", "250") beat trivial bare small digits ("1 2").
+    stat_scored: list[tuple[int, int, str]] = []
+    for idx, w in enumerate(words):
+        if w.start_ms < 4_200 or w.start_ms > hi_ms:
+            continue
+        tok = w.w.strip(_PUNCT_STRIP)
+        if not tok:
+            continue
+        has_digit = any(ch.isdecimal() for ch in tok)
+        nxt = words[idx + 1].w.strip(_PUNCT_STRIP) if idx + 1 < n_words else ""
+        prv = words[idx - 1].w.strip(_PUNCT_STRIP) if idx > 0 else ""
+        priority = 0
+        if (
+            "%" in tok
+            or "٪" in tok
+            or tok
+            in {"سەتا", "سەدا", "لەسەدا", "لەسەتا", "دۆلار", "دۆلاری", "ملیۆن", "ملیار", "هەزار"}
+            or (
+                has_digit
+                and nxt in {"دۆلار", "دۆلاری", "سەد", "سەو", "هەزار", "ملیۆن", "ملیار", "ساڵ"}
+            )
+        ):
+            priority = 3
+        elif (
+            has_digit and (len(tok) >= 2 or prv in {"سەتا", "سەدا", "لەسەدا"})
+        ) or tok in _CARD_STAT_TOKENS:
+            priority = 2
+        elif (
+            has_digit
+            and not any(ch.isdecimal() for ch in nxt)
+            and not any(ch.isdecimal() for ch in prv)
+        ):
+            priority = 1
+        if priority > 0:
+            stat_scored.append(
+                (priority, w.start_ms, f'stat @ {w.start_ms}ms (word[{idx}]): "{_snippet(idx)}"')
+            )
+
+    stat_scored.sort(key=lambda item: (-item[0], item[1]))
+    for _prio, ms, line in stat_scored:
+        if any(abs(ms - prev_ms) < 8_000 for prev_ms, _ in candidates):
+            continue
+        candidates.append((ms, line))
+        if len(candidates) >= 6:
+            break
+
+    # 2. Fill with well-spaced key-concept beats if fewer than 3 stat candidates exist.
+    if len(candidates) < 3:
+        for idx, w in enumerate(words):
+            if w.start_ms < 6_000 or w.start_ms > hi_ms:
+                continue
+            tok = w.w.strip(_PUNCT_STRIP)
+            if len(tok) < 7 or tok in _KURDISH_STOP_WORDS:
+                continue
+            if any(abs(w.start_ms - prev_ms) < 12_000 for prev_ms, _ in candidates):
+                continue
+            candidates.append(
+                (w.start_ms, f'concept @ {w.start_ms}ms (word[{idx}]): "{_snippet(idx)}"')
+            )
+            if len(candidates) >= 4:
+                break
+
+    candidates.sort(key=lambda item: item[0])
+    return [line for _, line in candidates[:6]]
+
+
 def _format_director_user_prompt(
     *,
     clip_id: str,
@@ -756,6 +858,7 @@ def _format_director_user_prompt(
     shot_cuts_ms: Sequence[int],
     jump_cuts_ms: Sequence[tuple[int, int]],
     visual_context: Sequence[str] = (),
+    show_cards: bool = True,
 ) -> str:
     word_lines = "\n".join(
         f"[{idx}] {w.start_ms}..{w.end_ms}ms: {w.w}" for idx, w in enumerate(words)
@@ -776,6 +879,26 @@ def _format_director_user_prompt(
         if visual_context
         else ""
     )
+    cards_block = ""
+    if not show_cards:
+        cards_block = (
+            "Grounded visual_interrupts (cards): disabled — emit `visual_interrupts: []`.\n\n"
+        )
+    elif duration_ms >= 28_000:
+        max_cards = max(3, min(5, duration_ms // 30_000))
+        cand_lines = _extract_grounded_card_candidates(words, duration_ms)
+        cand_txt = (
+            "\n".join(f"- {ln}" for ln in cand_lines) + "\n"
+            if cand_lines
+            else "- Pick 1-2 clearest spoken thesis/payoff moments in the body.\n"
+        )
+        cards_block = (
+            f"Grounded visual_interrupts (cards): emit 1-{max_cards} grounded Sorani cards "
+            f"(2200-3400 ms each, spaced >= 9000 ms, strictly inside "
+            f"[4200, {duration_ms - 2600}] ms; any digit in a stat card MUST appear verbatim "
+            "in the spoken transcript below — NEVER invent numbers):\n"
+            f"{cand_txt}\n"
+        )
     return (
         f"Clip ID: {clip_id}\n"
         f"Clip duration: {duration_ms} ms\n"
@@ -784,6 +907,7 @@ def _format_director_user_prompt(
         f"Source shot cuts: {shot_str}\n"
         f"Candidate editorial jump-cuts: {jump_str}\n\n"
         f"{vis_block}"
+        f"{cards_block}"
         f"Word-indexed Central Kurdish (Sorani) ASR transcript ({len(words)} words):\n"
         f"{word_lines}\n"
     )
@@ -822,6 +946,16 @@ def _validate_clip_inputs(
     if not words:
         raise ValueError("words must be non-empty")
     return end_ms - start_ms
+
+
+def _gemini_thinking_config(model_id: str, budget: int) -> dict[str, int] | None:
+    """Return bounded Gemini ``thinkingConfig`` for thinking-capable models."""
+    if budget < 0:
+        raise ValueError(f"thinking_budget must be >= 0, got {budget}")
+    lower = model_id.strip().lower()
+    if lower.startswith(("gemini-1.", "gemini-2.0-")) and "thinking" not in lower:
+        return None
+    return {"thinkingBudget": int(budget)}
 
 
 def _extract_gemini_error(status: int, body: str) -> str:
@@ -888,16 +1022,21 @@ class GeminiVideoDirector:
         system_prompt: str,
         parts: list[dict[str, Any]],
         response_schema: Mapping[str, Any],
+        thinking_budget: int = DEFAULT_GEMINI_THINKING_BUDGET,
     ) -> str:
         url = f"{API_ROOT}/models/{self.model_id}:generateContent"
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": dict(response_schema),
+        }
+        thinking_cfg = _gemini_thinking_config(self.model_id, thinking_budget)
+        if thinking_cfg is not None:
+            gen_cfg["thinkingConfig"] = thinking_cfg
         payload: dict[str, Any] = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {
-                "temperature": 0.1,
-                "responseMimeType": "application/json",
-                "responseSchema": dict(response_schema),
-            },
+            "generationConfig": gen_cfg,
         }
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = self._resolve_headers()
@@ -939,6 +1078,7 @@ class GeminiVideoDirector:
         jump_cuts_ms: Sequence[JumpCutInput] = (),
         video_proxy: Path | None = None,
         visual_context: Sequence[str] = (),
+        show_cards: bool = True,
     ) -> DirectorScript:
         duration_ms = _validate_clip_inputs(
             clip_id=clip_id,
@@ -954,6 +1094,7 @@ class GeminiVideoDirector:
             shot_cuts_ms=shot_cuts_ms,
             jump_cuts_ms=normalized_jumps,
             visual_context=visual_context,
+            show_cards=show_cards,
         )
         if video_proxy is not None:
             video_part = self._encode_inline_mp4(video_proxy, label="director proxy")
@@ -1462,6 +1603,7 @@ class LocalOmniDirector:
         video_proxy: Path | None = None,
         audio_wav: Path | None = None,
         visual_context: Sequence[str] = (),
+        show_cards: bool = True,
     ) -> DirectorScript:
         duration_ms = _validate_clip_inputs(
             clip_id=clip_id,
@@ -1507,6 +1649,7 @@ class LocalOmniDirector:
             shot_cuts_ms=shot_cuts_ms,
             jump_cuts_ms=normalized_jumps,
             visual_context=visual_context,
+            show_cards=show_cards,
         )
         raw_text = self._call_chat_completion(
             system_prompt=DIRECTOR_SYSTEM_PROMPT,
