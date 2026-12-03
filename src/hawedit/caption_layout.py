@@ -474,16 +474,14 @@ def detect_protected_visual_regions(
     if not cap.isOpened():
         raise CaptionLayoutError(f"Cannot open source video for region detection: {source_video}")
 
+    from hawedit.visual_saliency import _iter_sampled_video_frames
+
     crop_w = min(src_w, max(2, int(round(src_h * 9 / 16)) & ~1))
     teaser_samples: list[tuple[int, int, tuple[float, float, float, float]]] = []
     table_samples: list[tuple[int, int, tuple[float, float, float, float]]] = []
     frames_decoded = 0
     try:
-        for t_ms in range(clip_in_ms, clip_out_ms, sample_step_ms):
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
+        for t_ms, frame in _iter_sampled_video_frames(cap, clip_in_ms, clip_out_ms, sample_step_ms):
             frames_decoded += 1
             fh, fw = frame.shape[:2]
             cx_scaled = int(

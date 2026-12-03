@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
-from hawedit.atomic_fs import exclusive_file_lock, is_reparse_point, rename_directory_noreplace
+from hawedit.atomic_fs import (
+    exclusive_file_lock,
+    is_reparse_point,
+    rename_directory_noreplace,
+    rmtree_readonly_safe,
+)
 
 YOUTUBE_MAX_BYTES_ENV: Final[str] = "HAWEDIT_YOUTUBE_MAX_BYTES"
 DEFAULT_YOUTUBE_MAX_BYTES: Final[int] = 20 * 1024 * 1024 * 1024
@@ -176,7 +181,7 @@ def resolve_youtube_source(url: str, library: Path) -> Path:
                         raise ValueError(
                             f"Stale YouTube cache directory {cached} could not be replaced: {exc}"
                         ) from exc
-                    shutil.rmtree(stale, ignore_errors=True)
+                    rmtree_readonly_safe(stale, ignore_errors=True)
                 else:
                     raise ValueError(f"Invalid YouTube cache path blocks {cached}")
             try:

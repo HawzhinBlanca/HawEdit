@@ -1439,3 +1439,129 @@ def test_round2_adversarial_mug_vertical_framing_preclip_hysteresis_and_neg_boun
             source_dimensions=(640, 360),
             enable_temporal_graphics=False,
         )
+
+
+def test_yaw_profile_landmark_immunity_and_v8_cli_episode_flags(tmp_path: Path) -> None:
+    """Real-media yaw immunity + V8 CLI/episode --confidential and CPU-ONNX flag wiring."""
+    from hawedit.atomic_fs import rmtree_readonly_safe
+    from hawedit.v8.__main__ import build_episode_parser, build_parser
+    from hawedit.v8.__main__ import main as v8_main
+    from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, _build_compile_config
+
+    # 1. Profile head turns (iod collapses 36 -> 5 px while face h stays ~85 px) must NOT trigger
+    # false head_nod or expressive_shift spans (caught on real 4K Zar Podcast AI footage!).
+    frontal_lm = (82.0, 90.0, 118.0, 90.0, 100.0, 106.0, 91.0, 122.0, 109.0, 122.0)
+    profile_lm = (98.0, 90.0, 103.0, 90.0, 114.0, 106.0, 100.0, 122.0, 106.0, 122.0)
+    yaw_dets = tuple(
+        FaceDetectionFrame(
+            at_ms=t,
+            track_id=1,
+            cx=100.0,
+            cy=105.0,
+            w=70.0,
+            h=85.0,
+            landmarks=profile_lm if 1_000 <= t <= 3_000 else frontal_lm,
+        )
+        for t in range(0, 5_000, 500)
+    )
+    assert compute_landmark_reaction_energy(yaw_dets) == ()
+
+    # 2. Both single-clip and episode parsers expose --confidential and CPU-ONNX flags.
+    det_path = tmp_path / "cli_det.onnx"
+    det_sha = _write_real_dbnet_onnx(det_path)
+    pose_path = tmp_path / "cli_pose.onnx"
+    pose_sha = _write_real_simcc_pose_onnx(pose_path)
+
+    s_args = build_parser().parse_args(
+        [
+            "src.mp4",
+            "--transcript",
+            "t.json",
+            "--sentences",
+            "0",
+            "--out-dir",
+            str(tmp_path),
+            "--confidential",
+            "--graphic-det-onnx",
+            str(det_path),
+            "--graphic-det-sha256",
+            det_sha,
+            "--pose-onnx",
+            str(pose_path),
+            "--pose-onnx-sha256",
+            pose_sha,
+        ]
+    )
+    assert s_args.confidential is True
+    assert s_args.graphic_det_onnx == det_path and s_args.graphic_det_sha256 == det_sha
+    assert s_args.pose_onnx == pose_path and s_args.pose_onnx_sha256 == pose_sha
+
+    ep_args = build_episode_parser().parse_args(
+        [
+            "src.mp4",
+            "--out-dir",
+            str(tmp_path),
+            "--confidential",
+            "--graphic-det-onnx",
+            str(det_path),
+            "--graphic-det-sha256",
+            det_sha,
+            "--pose-onnx",
+            str(pose_path),
+            "--pose-onnx-sha256",
+            pose_sha,
+        ]
+    )
+    assert ep_args.confidential is True and ep_args.pose_onnx == pose_path
+
+    # 3. V8EpisodeConfig forwards flags into V8CompileConfig and enforces confidential fail-stop.
+    ep_cfg = V8EpisodeConfig(
+        director="offline",
+        confidential=True,
+        graphic_det_onnx=det_path,
+        graphic_det_sha256=det_sha,
+        pose_onnx=pose_path,
+        pose_onnx_sha256=pose_sha,
+    )
+    comp_cfg = _build_compile_config(ep_cfg)
+    assert comp_cfg.confidential is True
+    assert comp_cfg.graphic_det_onnx == det_path and comp_cfg.pose_onnx == pose_path
+
+    with pytest.raises(V8EpisodeError, match="refuses non-ZDR Gemini"):
+        V8EpisodeConfig(director="gemini", confidential=True)
+    with pytest.raises(V8EpisodeError, match="refuses external web stock"):
+        V8EpisodeConfig(director="offline", allow_web_stock=True, confidential=True)
+    with pytest.raises(V8EpisodeError, match="loopback"):
+        V8EpisodeConfig(
+            director="offline",
+            asr_urls=("http://10.0.0.5:8080/transcribe",),
+            confidential=True,
+        )
+    with pytest.raises(V8EpisodeError, match="SHA-256 mismatch"):
+        V8EpisodeConfig(
+            director="offline",
+            graphic_det_onnx=det_path,
+            graphic_det_sha256="0" * 64,
+        )
+
+    # Episode CLI refuses YouTube URL downloads immediately under --confidential (exit 2).
+    rc = v8_main(
+        [
+            "episode",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "--out-dir",
+            str(tmp_path / "ep_out"),
+            "--confidential",
+        ]
+    )
+    assert rc == 2
+
+    # 4. rmtree_readonly_safe(..., ignore_errors=True) handles missing/readonly trees cleanly.
+    ro_dir = tmp_path / "ro_stage"
+    ro_dir.mkdir()
+    ro_file = ro_dir / "locked.txt"
+    ro_file.write_text("data", encoding="utf-8")
+    ro_file.chmod(0o444)
+    rmtree_readonly_safe(ro_dir, ignore_errors=True)
+    assert not ro_dir.exists()
+    rmtree_readonly_safe(tmp_path / "nonexistent_dir", ignore_errors=True)

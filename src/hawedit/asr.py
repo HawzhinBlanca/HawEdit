@@ -28,7 +28,6 @@ import hashlib
 import json
 import math
 import os
-import shutil
 import stat
 import subprocess
 import sys
@@ -435,8 +434,9 @@ def _held_fused_checkpoint(checkpoint: Path, asset: FusedCheckpointAsset) -> Ite
             aliases.chmod(0o500)
             yield alias.as_uri()
         finally:
-            aliases.chmod(0o700)
-            shutil.rmtree(aliases)
+            from hawedit.atomic_fs import rmtree_readonly_safe
+
+            rmtree_readonly_safe(aliases)
         after = os.fstat(stream.fileno())
         if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != key:
             raise RuntimeError("Fused champion checkpoint changed during verified access")
@@ -678,8 +678,9 @@ def _verified_adapter_aliases(adapter_dir: Path) -> Iterator[tuple[Path, str]]:
             aliases.chmod(0o500)
             yield aliases, fingerprint
         finally:
-            aliases.chmod(0o700)
-            shutil.rmtree(aliases)
+            from hawedit.atomic_fs import rmtree_readonly_safe
+
+            rmtree_readonly_safe(aliases)
 
 
 def _qwen_audio_input(audio_path: Path) -> str | tuple[Any, int]:

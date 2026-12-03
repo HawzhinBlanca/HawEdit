@@ -27,6 +27,7 @@ from hawedit.atomic_fs import (
     is_reparse_point,
     reject_duplicate_json_keys,
     rename_directory_noreplace,
+    rmtree_readonly_safe,
     write_text_atomic,
 )
 from hawedit.transcripts import validate_media_id
@@ -359,7 +360,7 @@ class ScopedResourceOwnership:
                 if f.is_file():
                     f.unlink(missing_ok=True)
                 elif f.is_dir():
-                    shutil.rmtree(f, ignore_errors=True)
+                    rmtree_readonly_safe(f, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,7 +412,7 @@ def classify_and_contain_fault(
                 if item.is_file():
                     item.unlink(missing_ok=True)
                 elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
+                    rmtree_readonly_safe(item, ignore_errors=True)
         except Exception:
             resources_released = False
 
@@ -697,7 +698,7 @@ def publish_visual_package_idempotent(
         ) from exc
     finally:
         if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
+            rmtree_readonly_safe(staging_dir, ignore_errors=True)
 
     return PublishedVisualPackage(
         package_id=safe_package_id,

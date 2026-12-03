@@ -33,6 +33,7 @@ from hawedit.atomic_fs import (
     canonical_json_bytes,
     exclusive_file_lock,
     read_bound_file,
+    rmtree_readonly_safe,
     write_bytes_atomic,
 )
 from hawedit.cli import program_name, use_utf8_streams
@@ -345,7 +346,7 @@ def _publish_source_snapshot(source: Path, source_root: Path) -> Path:
         return snapshot
     finally:
         if staged is not None:
-            shutil.rmtree(staged, ignore_errors=True)
+            rmtree_readonly_safe(staged, ignore_errors=True)
 
 
 def package_fingerprint(package_dir: Path | None = None) -> str:
@@ -1325,7 +1326,7 @@ def provision_wsl_runtime(
             if candidate is not None and candidate_identity is not None:
                 _unlink_owned_runtime_candidate(candidate, candidate_identity)
             if source_snapshot is not None and not receipt_published:
-                shutil.rmtree(source_snapshot, ignore_errors=True)
+                rmtree_readonly_safe(source_snapshot, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

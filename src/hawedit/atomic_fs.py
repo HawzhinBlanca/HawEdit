@@ -562,7 +562,7 @@ def rename_directory_noreplace(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), destination)
 
 
-def rmtree_readonly_safe(path: Path) -> None:
+def rmtree_readonly_safe(path: Path, *, ignore_errors: bool = False) -> None:
     """Remove a directory tree even when staged entries were marked read-only (0o444 on Windows).
 
     Refuses to traverse symlinks/reparse points and clears user write bits top-down before
@@ -572,8 +572,16 @@ def rmtree_readonly_safe(path: Path) -> None:
         root_stat = os.lstat(path)
     except FileNotFoundError:
         return
+    except OSError:
+        if ignore_errors:
+            return
+        raise
     if stat.S_ISLNK(root_stat.st_mode) or is_reparse_point(root_stat):
-        os.unlink(path)
+        try:
+            os.unlink(path)
+        except OSError:
+            if not ignore_errors:
+                raise
         return
     with suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
@@ -604,4 +612,4 @@ def rmtree_readonly_safe(path: Path) -> None:
                 entry_stat = os.lstat(entry)
                 if not (stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat)):
                     os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
-    shutil.rmtree(path)
+    shutil.rmtree(path, ignore_errors=ignore_errors)

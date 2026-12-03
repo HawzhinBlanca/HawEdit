@@ -12,6 +12,7 @@ import dataclasses
 import hashlib
 import json
 import math
+import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -231,6 +232,11 @@ class V8EpisodeConfig:
     asr_urls: tuple[str, ...] = ()
     align_urls: tuple[str, ...] = ()
     calibration_profile: Path | None = None
+    confidential: bool = False
+    graphic_det_onnx: Path | None = None
+    graphic_det_sha256: str | None = None
+    pose_onnx: Path | None = None
+    pose_onnx_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.director not in _DIRECTOR_BACKENDS:
@@ -288,6 +294,60 @@ class V8EpisodeConfig:
                 RetentionCalibrationProfile.load(self.calibration_profile)
             except RetentionLoopError as exc:
                 raise V8EpisodeError(f"Invalid retention calibration profile: {exc}") from exc
+        if self.graphic_det_sha256 is not None and self.graphic_det_onnx is None:
+            raise V8EpisodeError("graphic_det_sha256 requires graphic_det_onnx to be set")
+        if self.pose_onnx_sha256 is not None and self.pose_onnx is None:
+            raise V8EpisodeError("pose_onnx_sha256 requires pose_onnx to be set")
+        if self.graphic_det_onnx is not None or self.pose_onnx is not None:
+            from hawedit.visual_saliency import VisualSaliencyError, verify_onnx_model_file
+
+            try:
+                if self.graphic_det_onnx is not None:
+                    verify_onnx_model_file(
+                        self.graphic_det_onnx, expected_sha256=self.graphic_det_sha256
+                    )
+                if self.pose_onnx is not None:
+                    verify_onnx_model_file(self.pose_onnx, expected_sha256=self.pose_onnx_sha256)
+            except (VisualSaliencyError, ValueError, TypeError) as exc:
+                raise V8EpisodeError(f"Visual saliency ONNX preflight failed: {exc}") from exc
+        if self.confidential:
+            from hawedit.http_transport import validate_local_endpoint_url
+            from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
+
+            if self.director == "gemini":
+                raise V8EpisodeError(
+                    "V8 confidential mode refuses non-ZDR Gemini Developer API director; "
+                    "use director='offline' or loopback 'local-omni'"
+                )
+            if self.allow_web_stock:
+                raise V8EpisodeError(
+                    "V8 confidential mode refuses external web stock B-roll egress "
+                    "(allow_web_stock=True)"
+                )
+            eff_omni = (
+                self.omni_url.strip()
+                if self.omni_url is not None and self.omni_url.strip()
+                else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
+            )
+            if self.director == "local-omni" or (
+                self.omni_url is not None and self.omni_url.strip()
+            ):
+                try:
+                    validate_local_endpoint_url(
+                        eff_omni, label="V8EpisodeConfig.omni_url", require_loopback=True
+                    )
+                except ValueError as exc:
+                    raise V8EpisodeError(str(exc)) from exc
+            for raw_url in (*self.asr_urls, *self.align_urls):
+                for part in raw_url.split("|"):
+                    tok = part.strip()
+                    if tok:
+                        try:
+                            validate_local_endpoint_url(
+                                tok, label="V8EpisodeConfig.asr_url", require_loopback=True
+                            )
+                        except ValueError as exc:
+                            raise V8EpisodeError(str(exc)) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -335,6 +395,9 @@ class V8EpisodeConfig:
             "calibration_profile": (
                 str(self.calibration_profile) if self.calibration_profile else None
             ),
+            "confidential": self.confidential,
+            "graphic_det_onnx": str(self.graphic_det_onnx) if self.graphic_det_onnx else None,
+            "pose_onnx": str(self.pose_onnx) if self.pose_onnx else None,
         }
 
 
@@ -1034,6 +1097,11 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "measure_vmaf": cfg.measure_vmaf,
         "keep_clean_base": cfg.keep_clean_base,
         "enable_audio_proofread": cfg.enable_audio_proofread,
+        "confidential": cfg.confidential,
+        "graphic_det_onnx": cfg.graphic_det_onnx,
+        "graphic_det_sha256": cfg.graphic_det_sha256,
+        "pose_onnx": cfg.pose_onnx,
+        "pose_onnx_sha256": cfg.pose_onnx_sha256,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }

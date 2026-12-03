@@ -198,6 +198,38 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Attach clip WAV to an audio-capable backend for ASR proofreading (strict).",
     )
+    p.add_argument(
+        "--confidential",
+        action="store_true",
+        help=(
+            "Strict zero-egress mode: refuses non-ZDR Gemini API, external web stock, "
+            "YouTube downloads, and non-loopback local-omni/ASR URLs (D-409)."
+        ),
+    )
+    p.add_argument(
+        "--graphic-det-onnx",
+        type=Path,
+        default=None,
+        help="Optional CPU-ONNX DBNet text/graphic box detector (e.g. PP-OCRv5_mobile_det.onnx).",
+    )
+    p.add_argument(
+        "--graphic-det-sha256",
+        type=str,
+        default=None,
+        help="Optional 64-char SHA-256 hex pin for --graphic-det-onnx (strict fail-stop).",
+    )
+    p.add_argument(
+        "--pose-onnx",
+        type=Path,
+        default=None,
+        help="Optional CPU-ONNX RTMPose/RTMW hand & gesture detector (0 MiB GPU VRAM).",
+    )
+    p.add_argument(
+        "--pose-onnx-sha256",
+        type=str,
+        default=None,
+        help="Optional 64-char SHA-256 hex pin for --pose-onnx (strict fail-stop).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -581,6 +613,10 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
 
     with machine_readable_stdout() as report_stream:
         try:
+            if args.confidential and "://" in args.source:
+                raise V8EpisodeError(
+                    "V8 confidential mode refuses external YouTube/URL source download"
+                )
             source = (
                 resolve_youtube_source(
                     args.source, args.source_library or args.out_dir / ".sources"
@@ -647,6 +683,11 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 asr_urls=tuple(args.asr_url),
                 align_urls=tuple(args.align_url),
                 calibration_profile=args.calibration_profile,
+                confidential=bool(args.confidential),
+                graphic_det_onnx=args.graphic_det_onnx,
+                graphic_det_sha256=args.graphic_det_sha256,
+                pose_onnx=args.pose_onnx,
+                pose_onnx_sha256=args.pose_onnx_sha256,
             )
             result = compile_v8_episode(
                 source=source,
@@ -820,6 +861,11 @@ def main(
                         args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
                     ),
                     enable_audio_proofread=bool(args.audio_proofread),
+                    confidential=bool(args.confidential),
+                    graphic_det_onnx=args.graphic_det_onnx,
+                    graphic_det_sha256=args.graphic_det_sha256,
+                    pose_onnx=args.pose_onnx,
+                    pose_onnx_sha256=args.pose_onnx_sha256,
                     # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                     keep_overlay=True if args.client_pack else args.keep_overlay,
                 ),
