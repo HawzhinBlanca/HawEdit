@@ -1452,3 +1452,33 @@ clean-runner CI checks remain required before marking CI-done):
   `mypy --strict` pass on all `524` files across `src tests scripts .agents`; 4/4 SHA-256 skill parity
   verified; VEX re-pinned and in sync (`source_sha256=105f514caa2625b015c756eccbb92cdf1a563f73d839659d637f78f5090d6359`,
   reviewed `2026-11-25`, expires `2026-12-25`).
+
+
+# D-415 — Editorial Craft, Safe-Zone Cards, Kinetic Camera, Broadcast Speech Chain & Gemini 4 Carbon/Hydrogen Speedup (WIP, 2026-12-03)
+
+Branch `antigravity/overnight-perfection` (`D-415`; local full-suite `scripts/verify.sh` and required
+clean-runner CI checks remain required before marking CI-done):
+
+- **Broadcast Speech Chain, Sorani Clause/Subtitle Craft, Safe-Zone Cards & `350 ms` Double-Cut Gate (`render.py`, `caption_polish.py`, `visual_saliency.py`, `v8/schema.py`, `v8/story_editor.py`, `v8/tiktok_subs.py`, `v8/broll.py`, `v8/director.py`, `v8/compiler.py`):**
+  Fixed `SPEECH_CHAIN_FILTERS` (`makeup=3.5dB`, `limit=-1.5dB`; measured FFmpeg 8.1.1 two-pass `loudnorm`
+  at `-13.90 LUFS / -1.00 dBTP` synthetic speech, `-14.20 LUFS / -0.80 dBTP` ZARPODCAST Ep54 Cosmos, and
+  `-13.90 LUFS / -1.80 dBTP` AI Lamo), `:normalize=0` music `amix`, and cut-boundary `punch_ins` in
+  `crop_filter` (`100%` line coverage on touched `render.py` paths); closed mid-clause Sorani verb/clitic
+  drops (`0` surviving drops across `150+` adversarial combinations), capped drop density, and rejected
+  off-topic cold opens; added `مۆدێڵ* -> مۆدێل*` + metric numeral collocates and a 3-word atomic
+  numeral+scale+unit subtitle DAG (`0 / 5,000` fuzzed splits or `< 160 ms` flashes); added `upper_left` /
+  `lower_chest` card slots with projected 9:16 horizontal face bounds and Skia shadow/pop-in clearance
+  (`min_y >= 221 px`, `max_x <= 874 px`, `max_y <= 1258 px` across 16 RGBA frames); enabled `<= 1.09x`
+  medium-closeup + power-word camera moves; coalesced `< 350 ms` split-screen seam slivers; and raised
+  `grill_rendered_v8_video` `double_cut_window_s` to `0.35 s` (`350 ms`).
+- **Gemini 4 `carbon`/`hydrogen` Tiered Routing, Fast WAV/Proxy Reuse & Stress Monitor (`ingest.py`, `v8/__main__.py`, `v8/episode.py`, `v8/director.py`, `v8/editorial_polish.py`, `v8/asd.py`, `hawedit_stress_monitor.py`):**
+  Defaulted primary multimodal/discovery routing to `gemini-4-carbon` and secondary verify/polish/critique
+  routing to `gemini-4-hydrogen` (`90.0 s` text timeout, `--fast-model` CLI override); added
+  `extract_audio(..., normalize=False)` for transcript-present RMS WAV extraction and single-input proxy
+  reuse in cut detection and spliced director proxies; and added `--require-cards` + dangling Sorani
+  preposition/relativizer SRT checks to `hawedit_stress_monitor.py` (4/4 SHA-256 synced with global skill).
+- **Adversarial Verification & VEX Sync (2026-12-03, Win10/11 `.venv`, Python 3.12, ruff 0.9.6, mypy 1.15.0, pytest 9.1.1):**
+  Independent `d415-verifier` closed 4 peer-to-peer defects and passed `512/512` tests across 19 suites;
+  `ruff format --check`, `ruff check`, and `mypy` pass on all `524` files across `src tests scripts .agents`;
+  VEX re-pinned and in sync (`source_sha256=dfcbf4f3a51cea4524bf618f5e896a7fe2aa21331f8da6ae21f508080240d640`,
+  reviewed `2026-11-25`, expires `2026-12-25`).

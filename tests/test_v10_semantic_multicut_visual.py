@@ -153,7 +153,7 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
     )
 
     def _plan_tx(url: str, body: bytes | None, headers: Any) -> tuple[int, str]:
-        assert "gemini-4-neon:generateContent" in url
+        assert "gemini-4-carbon:generateContent" in url
         assert headers.get("x-goog-api-key") == "test-key"
         return 200, gemini_story_resp
 
@@ -250,7 +250,7 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
         == resized
     )
 
-    # Gemini 4 Carbon verifier catches drop[1] (the risky negation drop) and restores ONLY drop[1].
+    # Gemini 4 Hydrogen verifier catches drop[1] (risky negation drop) and restores ONLY drop[1].
     verify_payload = {
         "approved": False,
         "restore_drop_indices": [1],
@@ -261,7 +261,7 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
     )
 
     def _verify_tx(url: str, body: bytes | None, headers: Any) -> tuple[int, str]:
-        assert "gemini-4-carbon:generateContent" in url
+        assert "gemini-4-hydrogen:generateContent" in url
         return 200, gemini_verify_resp
 
     hardened, vres = verify_story_meaning_preservation(
@@ -278,7 +278,7 @@ def test_multicut_story_plan_and_meaning_preservation_surgical_restore(tmp_path:
     remapped_tokens = [w.w for w in compiled.remapped_words]
     assert "یانی" not in remapped_tokens
     assert "وەڵا" not in remapped_tokens
-    assert "نا" in remapped_tokens  # restored by gemini-4-carbon!
+    assert "نا" in remapped_tokens  # restored by gemini-4-hydrogen!
     assert "وشە0" not in remapped_tokens  # skipped tangent!
     assert compiled.dropped_word_count == 2
     assert compiled.word_idx_to_output_ms[28] >= 0
@@ -2249,3 +2249,448 @@ def test_d414_cold_open_excludes_internal_dropped_fillers() -> None:
         transport=lambda *_a, **_k: (200, fake_resp),
     )
     assert refined.cold_open_span is None
+
+
+def test_d415_micro_drop_protection_all_backends_and_splice_density_budget() -> None:
+    """D-415: micro-drop syntax protection applies on BOTH gemini & local-omni + splice budget."""
+    from hawedit.v8.story_editor import (
+        STORY_REFINER_SYSTEM_PROMPT,
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        _apply_splice_density_budget,
+        refine_story_pruning,
+    )
+
+    assert "SPLICE RESTRAINT (D-415)" in STORY_REFINER_SYSTEM_PROMPT
+    assert "COLD-OPEN RELEVANCE" in STORY_REFINER_SYSTEM_PROMPT
+
+    # Build a 35-word beat (~17.5 s):
+    # - idx 2: 'یانی' (filler -> allowed)
+    # - idx 5: 'دەگۆڕێت' (Sorani clause-closing verb right after object 'ژیانت' -> REJECTED)
+    # - idx 9..10: 'ماڵەوە کار' right after 'لە' at idx 8 -> exposes dangling 'لە' -> REJECTED
+    tokens = [
+        "ئەم",
+        "تەکنەلۆژیایە",
+        "یانی",
+        "بەتەواوی",
+        "ژیانت",
+        "دەگۆڕێت",
+        "کاتێک",
+        "ئێمە",
+        "لە",
+        "ماڵەوە",
+        "کار",
+        "دەکەین",
+        *(f"وشەی{i}" for i in range(22)),
+        "باشە.",
+    ]
+    words = _make_words(tokens, step_ms=420, gap_ms=80)
+    base_recipe = MultiCutStoryRecipe(
+        story_id="d415-micro-drop",
+        hook_title_ckb="تەکنەلۆژیا ژیانت دەگۆڕێت",
+        keep_spans=(WordSpan(0, len(words) - 1, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    proposed = {
+        "hook_title_ckb": "تەکنەلۆژیا ژیانت دەگۆڕێت",
+        "drop_ranges": [
+            {"start_word_idx": 2, "end_word_idx": 2, "kind": "filler", "reason": "یانی"},
+            {"start_word_idx": 5, "end_word_idx": 5, "kind": "redundant_clause", "reason": "verb"},
+            {
+                "start_word_idx": 9,
+                "end_word_idx": 10,
+                "kind": "redundant_clause",
+                "reason": "dangling لە",
+            },
+        ],
+        "visual_cues": [],
+        "cold_open_start_word_idx": -1,
+        "cold_open_end_word_idx": -1,
+    }
+    gem_resp = json.dumps(
+        {"candidates": [{"content": {"parts": [{"text": json.dumps(proposed)}]}}]}
+    )
+    loc_resp = json.dumps({"choices": [{"message": {"content": json.dumps(proposed)}}]})
+
+    gem_ref = refine_story_pruning(
+        words,
+        base_recipe,
+        backend="gemini",
+        api_key="test-key",
+        transport=lambda *_a, **_k: (200, gem_resp),
+    )
+    loc_ref = refine_story_pruning(
+        words,
+        base_recipe,
+        backend="local-omni",
+        model_id="local-test",
+        transport=lambda *_a, **_k: (200, loc_resp),
+    )
+    assert [(d.start_word_idx, d.end_word_idx) for d in gem_ref.drop_ranges] == [(2, 2)]
+    assert [(d.start_word_idx, d.end_word_idx) for d in loc_ref.drop_ranges] == [(2, 2)]
+
+    # Adversarial check (#353): ZERO nearby filler drops to mask _micro_drop_allowed — verify
+    # mid-clause finite verbs ('دەگۆڕێت', 'لادەبات', 'دەشکێنێت', 'تێدەپەڕێنێت', 'شکاند', 'لابەن')
+    # and 2-word preverb+verb ('لێ لابا') after 'ڕێگرییەکانی' / 'ڕێگریەکانی' are BOTH rejected
+    # in refine_story_pruning (gemini & local-omni) AND restored in verify!
+    approve_ok = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "approved": True,
+                                        "restore_drop_indices": [],
+                                        "reason_ckb": "ok",
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+    for obj_tok in ("ڕێگرییەکانی", "ڕێگریەکانی", "بەربەستێک"):
+        for verb_phrase in (
+            ("دەگۆڕێت",),
+            ("لادەبات",),
+            ("دەشکێنێت",),
+            ("تێدەپەڕێنێت",),
+            ("شکاند",),
+            ("لابەن",),
+            ("لێ", "لابا"),
+        ):
+            adv_toks = [
+                "ژیریی",
+                "دەستکرد",
+                "هەموو",
+                obj_tok,
+                *verb_phrase,
+                "کاتێک",
+                "شتێک",
+                "باشە",
+                *(f"وشە{i}" for i in range(18)),
+                "تەواوە.",
+            ]
+            adv_words = _make_words(adv_toks, step_ms=420, gap_ms=60)
+            ds, de = 4, 4 + len(verb_phrase) - 1
+            adv_base = MultiCutStoryRecipe(
+                story_id="d415-adv-verb",
+                hook_title_ckb="ژیریی دەستکرد ڕێگری لادەبات",
+                keep_spans=(WordSpan(0, len(adv_words) - 1, "hook"),),
+                drop_ranges=(),
+                visual_cues=(),
+                rationale_ckb="test",
+                viral_score=0.9,
+            )
+            adv_prop = {
+                "hook_title_ckb": "ژیریی دەستکرد ڕێگری لادەبات",
+                "drop_ranges": [
+                    {
+                        "start_word_idx": ds,
+                        "end_word_idx": de,
+                        "kind": "redundant_clause",
+                        "reason": "verb",
+                    }
+                ],
+                "visual_cues": [],
+                "cold_open_start_word_idx": -1,
+                "cold_open_end_word_idx": -1,
+            }
+            adv_gem = json.dumps(
+                {"candidates": [{"content": {"parts": [{"text": json.dumps(adv_prop)}]}}]}
+            )
+            adv_loc = json.dumps({"choices": [{"message": {"content": json.dumps(adv_prop)}}]})
+            assert (
+                refine_story_pruning(
+                    adv_words,
+                    adv_base,
+                    backend="gemini",
+                    api_key="test-key",
+                    transport=lambda *_a, _r=adv_gem, **_k: (200, _r),
+                ).drop_ranges
+                == ()
+            ), f"gemini leaked {obj_tok} + {verb_phrase}"
+            assert (
+                refine_story_pruning(
+                    adv_words,
+                    adv_base,
+                    backend="local-omni",
+                    model_id="local-test",
+                    transport=lambda *_a, _r=adv_loc, **_k: (200, _r),
+                ).drop_ranges
+                == ()
+            ), f"local-omni leaked {obj_tok} + {verb_phrase}"
+
+            with_drop = MultiCutStoryRecipe(
+                story_id="d415-adv-verify",
+                hook_title_ckb="ژیریی دەستکرد ڕێگری لادەبات",
+                keep_spans=(WordSpan(0, len(adv_words) - 1, "hook"),),
+                drop_ranges=(DropRange(ds, de, "redundant_clause", "verb"),),
+                visual_cues=(),
+                rationale_ckb="test",
+                viral_score=0.9,
+            )
+            restored_rec, vres = verify_story_meaning_preservation(
+                adv_words,
+                with_drop,
+                backend="gemini",
+                api_key="test-key",
+                transport=lambda *_a, **_k: (200, approve_ok),
+            )
+            assert restored_rec.drop_ranges == (), f"verify leaked {obj_tok} + {verb_phrase}"
+            assert vres.restored_drop_indices == (0,)
+
+    # Splice-density budget: 28 s clip (~70 words) -> max(3, round(28/7)) == 4 interior events,
+    # >= 5 kept words or >= 2200 ms apart, prioritizing largest pause/filler time gain.
+    dense_toks = [f"بابەت{i}" for i in range(70)]
+    dense_toks[-1] = "دەکات."
+    dense_words = list(_make_words(dense_toks, step_ms=340, gap_ms=60))
+    # Give drop @ idx 40 a huge surrounding pause so it ranks #1 by time gain.
+    dense_words[41] = Word(
+        w=dense_words[41].w,
+        start_ms=dense_words[41].start_ms + 1_800,
+        end_ms=dense_words[41].end_ms + 1_800,
+        conf=0.95,
+    )
+    for k in range(42, len(dense_words)):
+        dense_words[k] = Word(
+            w=dense_words[k].w,
+            start_ms=dense_words[k].start_ms + 1_800,
+            end_ms=dense_words[k].end_ms + 1_800,
+            conf=0.95,
+        )
+    # 8 interior drops, including two only 2 words apart (indices 10 and 13).
+    many_drops = [
+        DropRange(4, 4, "filler", "d0"),
+        DropRange(10, 10, "filler", "d1"),
+        DropRange(13, 13, "filler", "too-close-to-10"),
+        DropRange(20, 20, "filler", "d3"),
+        DropRange(28, 28, "filler", "d4"),
+        DropRange(40, 40, "filler", "big-pause-gain"),
+        DropRange(50, 50, "filler", "d6"),
+        DropRange(60, 60, "filler", "d7"),
+    ]
+    budgeted = _apply_splice_density_budget(
+        dense_words,
+        (WordSpan(0, len(dense_words) - 1, "setup"),),
+        many_drops,
+        frozenset({d.start_word_idx for d in many_drops}),
+    )
+    kept_starts = [d.start_word_idx for d in budgeted]
+    assert 40 in kept_starts  # largest pause gain prioritized
+    assert not (10 in kept_starts and 13 in kept_starts)  # < 5 words & < 2200 ms enforced
+    assert len(budgeted) <= 5
+
+
+def test_d415_deterministic_clause_integrity_and_context_graph_gate_plus_90s_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-415: verify_story_meaning_preservation restores broken clauses + uses 90s Hydrogen."""
+    import subprocess
+    import sys
+
+    from hawedit.v8 import story_editor as se
+    from hawedit.v8.story_editor import (
+        DEFAULT_STORY_ARCHITECT_MODEL,
+        DEFAULT_STORY_VERIFIER_MODEL,
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        verify_story_meaning_preservation,
+    )
+
+    assert DEFAULT_STORY_ARCHITECT_MODEL == "gemini-4-carbon"
+    assert DEFAULT_STORY_VERIFIER_MODEL == "gemini-4-hydrogen"
+
+    # Fresh subprocess bidirectional import check (zero circular import with story_context_graph).
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import hawedit.story_context_graph; import hawedit.v8.story_editor",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # Beat 0: dropping idx 3..4 ('ماڵەوە کار') leaves dangling 'کە لە' before 'بکەین.'.
+    # Beat 1: dropping idx 8 ('گرنگە.') removes the SOLE clause-closing predicate of Beat 1.
+    # Beat 2: dropping idx 9..12 ('ئەگەر کاتت نەبێت،') drops conditional premise required by Beat 2!
+    toks = [
+        "شتێک",  # 0
+        "کە",  # 1
+        "لە",  # 2
+        "ماڵەوە",  # 3
+        "کار",  # 4
+        "بکەین.",  # 5
+        "ئەم",  # 6
+        "بابەتە",  # 7
+        "گرنگە.",  # 8
+        "ئەگەر",  # 9
+        "کاتت",  # 10
+        "نەبێت،",  # 11
+        "سەرکەوتوو",  # 12
+        "نابیت.",  # 13
+        "یانی",  # 14 (pure filler -> stays dropped!)
+        "تەواوە.",  # 15
+    ]
+    words = _make_words(toks, step_ms=420, gap_ms=60)
+    recipe = MultiCutStoryRecipe(
+        story_id="d415-clause-gate",
+        hook_title_ckb="ئەم بابەتە گرنگە",
+        keep_spans=(
+            WordSpan(0, 5, "hook"),
+            WordSpan(6, 8, "setup"),
+            WordSpan(9, 15, "payoff"),
+        ),
+        drop_ranges=(
+            DropRange(3, 4, "redundant_clause", "exposes کە لە"),
+            DropRange(8, 8, "redundant_clause", "sole closer of beat 1"),
+            DropRange(9, 11, "redundant_clause", "conditional premise"),
+            DropRange(14, 14, "filler", "pure filler"),
+        ),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+
+    seen_timeouts: list[float] = []
+    seen_urls: list[str] = []
+    approve_all = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "approved": True,
+                                        "restore_drop_indices": [],
+                                        "reason_ckb": "پەسەندە",
+                                    }
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    )
+
+    def _fake_make_tx(timeout_s: float) -> Any:
+        seen_timeouts.append(timeout_s)
+
+        def _tx(url: str, _body: bytes | None, _headers: Any) -> tuple[int, str]:
+            seen_urls.append(url)
+            return 200, approve_all
+
+        return _tx
+
+    monkeypatch.setattr(se, "_make_story_transport", _fake_make_tx)
+    hardened, vres = verify_story_meaning_preservation(
+        words, recipe, backend="gemini", api_key="test-key"
+    )
+    assert seen_timeouts == [90.0]
+    assert seen_urls and "gemini-4-hydrogen:generateContent" in seen_urls[0]
+    assert vres.restored_drop_indices == (0, 1, 2)
+    assert vres.approved is False
+    assert [(d.start_word_idx, d.end_word_idx) for d in hardened.drop_ranges] == [(14, 14)]
+
+
+def test_d415_seam_tail_stripping_chapter_jump_island_and_900ms_closing_verb() -> None:
+    """D-415: strip 1-2 word 'کە لە' islands, avoid pre-jump micro-splits, keep <900ms closers."""
+    from hawedit.v8.story_editor import (
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        compile_story_to_assembly_spans,
+    )
+
+    # 1) A 2-word 'کە لە' connector island before a 2-word jump cut (omitted < 4 words) is
+    # dropped whole instead of surviving into captions.
+    toks_island = [
+        "ئەمە",
+        "شتێکە",
+        "زۆر",
+        "گرنگە",  # 0..3
+        "یانی",  # 4 (dropped filler creates separate 'کە لە' run 5..6)
+        "کە",  # 5
+        "لە",  # 6
+        "ژیانی",  # 7 (dropped)
+        "ڕۆژانە",  # 8 (dropped -> omitted=2 words!)
+        "ئێمە",  # 9
+        "سوودی",  # 10
+        "لێ",  # 11
+        "دەبینین.",  # 12
+    ]
+    w_island = _make_words(toks_island, step_ms=420, gap_ms=60)
+    rec_island = MultiCutStoryRecipe(
+        story_id="d415-ke-le-island",
+        hook_title_ckb="شتێکی زۆر گرنگە",
+        keep_spans=(WordSpan(0, 12, "setup"),),
+        drop_ranges=(
+            DropRange(4, 4, "filler", "یانی"),
+            DropRange(7, 8, "redundant_clause", "short jump"),
+        ),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp_island = compile_story_to_assembly_spans(w_island, rec_island)
+    out_toks = [w.w for w in comp_island.remapped_words]
+    assert "کە" not in out_toks and "لە" not in out_toks
+    assert out_toks[-1] == "دەبینین."
+
+    # 2) A < 600 ms single-word closing verb ('بکات', 360 ms) after a 620 ms internal pause right
+    # before a >= 3000 ms chapter jump is NOT split into a tiny micro-cut span; AND a trailing
+    # < 900 ms span carrying the closing verb ('دەگۆڕێت.', 480 ms) is NOT popped!
+    w_jump = [
+        Word("ئەم", 0, 350, 0.95),
+        Word("سیستەمە", 380, 900, 0.95),
+        Word("دەتوانێت", 930, 1_450, 0.95),
+        Word("کارەکە", 1_480, 1_950, 0.95),
+        # 620 ms modest pause before 360 ms closing verb 'بکات', followed by 5000 ms chapter jump!
+        Word("بکات", 2_570, 2_930, 0.95),
+        # Skipped chapter words (3..5 s away)
+        Word("شتێکیتر", 5_000, 5_400, 0.95),
+        # Beat 2: main body + 650 ms pause + < 900 ms closing verb ('دەگۆڕێت.', 480 ms)
+        Word("بەڵام", 8_000, 8_400, 0.95),
+        Word("ئاییندەمان", 8_430, 9_100, 0.95),
+        Word("بەتەواوی", 9_130, 9_700, 0.95),
+        Word("دەگۆڕێت.", 10_400, 10_880, 0.95),
+    ]
+    rec_jump = MultiCutStoryRecipe(
+        story_id="d415-jump-and-tail",
+        hook_title_ckb="ئاییندەمان دەگۆڕێت",
+        keep_spans=(WordSpan(0, 4, "hook"), WordSpan(6, 9, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp_jump = compile_story_to_assembly_spans(
+        w_jump, rec_jump, max_internal_pause_ms=520, target_pause_ms=120
+    )
+    # Beat 0 stays 1 contiguous span (words 0..4 including 'بکات', zero micro-cut!).
+    assert [w.w for w in comp_jump.assembly_spans[0].sentences[0].words] == [
+        "ئەم",
+        "سیستەمە",
+        "دەتوانێت",
+        "کارەکە",
+        "بکات",
+    ]
+    # Trailing < 900 ms span carrying closing verb 'دەگۆڕێت.' is preserved!
+    assert comp_jump.remapped_words[-1].w == "دەگۆڕێت."
+    assert comp_jump.assembly_spans[-1].duration_ms < 900

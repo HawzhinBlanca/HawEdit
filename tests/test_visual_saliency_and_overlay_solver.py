@@ -2167,3 +2167,199 @@ def test_audit271_and_270_visual_saliency_nan_dims_bool_box_and_platform_safe_zo
     )
     assert placed_gen[0].position == "top" and dec_gen[0].action == "relocated"
     assert placed_sh[0].position == "chest" and dec_sh[0].action == "kept"
+
+
+def test_d415_closeup_compact_card_fallbacks_and_broll_excluded_windows() -> None:
+    """D-415: Tight closeups relocate occluded top/chest cards to lower_chest or upper_left,
+    and broll card extractors skip split-screen/hook windows while keeping salient 1-unit stats.
+    """
+    from hawedit.v8.broll import (
+        extract_kurdish_insight_callouts,
+        extract_kurdish_stat_interrupts,
+    )
+    from hawedit.v8.schema import DirectorScript, validate_director_script
+
+    # 1. Schema accepts all 4 VisualInterruptPosition literals.
+    words_chk = (Word("سڵاو", 0, 500, 0.99), Word("باشە", 600, 1_100, 0.99))
+    ds = DirectorScript.from_dict(
+        {
+            "clip_id": "d415_pos",
+            "hook_title_ckb": "سەردێڕ",
+            "visual_interrupts": [
+                {
+                    "start_ms": 3000,
+                    "end_ms": 4800,
+                    "text_ckb": "1 گرام | ئاڵتوون",
+                    "position": "lower_chest",
+                },
+                {
+                    "start_ms": 5200,
+                    "end_ms": 7000,
+                    "text_ckb": "خاڵی سەرەکی | ژیری",
+                    "position": "upper_left",
+                },
+            ],
+        }
+    )
+    validate_director_script(ds, duration_ms=10_000, words=words_chk)
+    assert [v.position for v in ds.visual_interrupts] == ["lower_chest", "upper_left"]
+
+    # 2. Tight 4K closeup (face_share = 610 / 2160 = 0.282 -> fy0=0.239 < 0.245, fy1=0.521 > 0.48)
+    # blocks BOTH top & chest, but calm hands allow compact 'lower_chest' (y=0.53..0.63)!
+    vi_card = VisualInterrupt(
+        start_ms=4_000, end_ms=6_200, text_ckb="1 گرام | ئاڵتوونی پاک", position="top"
+    )
+    tight_4k_crop = (
+        LockedShotCrop(
+            start_ms=0,
+            end_ms=10_000,
+            focus_x_px=1920,
+            face_center_y_px=820,
+            face_height_px=610,
+            active_track_id=1,
+        ),
+    )
+    calm_prof = (
+        ShotVisualProfile(
+            start_ms=0,
+            end_ms=10_000,
+            shot_scale="closeup",
+            track_ids=(1,),
+            dual_active_banter=False,
+            hand_motion_energy=0.04,
+            safe_overlay_zone="chest",
+        ),
+    )
+    placed_lc, dec_lc = solve_overlay_card_placements(
+        (vi_card,),
+        (),
+        shot_profiles=calm_prof,
+        locked_crops=tight_4k_crop,
+        source_height=2160,
+        source_width=3840,
+        hook_window_ms=(0, 2_400),
+    )
+    assert len(placed_lc) == 1 and placed_lc[0].position == "lower_chest"
+    assert dec_lc[0].action == "relocated"
+
+    # 3. Same tight 4K closeup WITH active lower-frame hand gestures (safe_overlay_zone='top_pip')
+    # blocks top, chest, AND lower_chest -> relocates post-hook card cleanly to 'upper_left'!
+    gesture_prof = (
+        ShotVisualProfile(
+            start_ms=0,
+            end_ms=10_000,
+            shot_scale="closeup",
+            track_ids=(1,),
+            dual_active_banter=False,
+            hand_motion_energy=0.22,
+            safe_overlay_zone="top_pip",
+        ),
+    )
+    placed_ul, dec_ul = solve_overlay_card_placements(
+        (vi_card,),
+        (),
+        shot_profiles=gesture_prof,
+        locked_crops=tight_4k_crop,
+        source_height=2160,
+        source_width=3840,
+        hook_window_ms=(0, 2_400),
+    )
+    assert len(placed_ul) == 1 and placed_ul[0].position == "upper_left"
+    assert dec_ul[0].action == "relocated"
+
+    # R4's exact 2560x1440 tight closeup (fy0=0.15, face_share=0.28, hand_motion_energy=0.18)
+    # clears centered horizontal face bounds [0.32, 0.68] and places cleanly at 'upper_left'!
+    r4_lsc = (
+        LockedShotCrop(
+            start_ms=0,
+            end_ms=20_000,
+            focus_x_px=1280,
+            face_center_y_px=418,
+            face_height_px=403,
+            active_track_id=1,
+        ),
+    )
+    r4_prof = (
+        ShotVisualProfile(
+            start_ms=0,
+            end_ms=20_000,
+            shot_scale="closeup",
+            track_ids=(1,),
+            dual_active_banter=False,
+            hand_motion_energy=0.18,
+            safe_overlay_zone="top_pip",
+        ),
+    )
+    r4_vi = VisualInterrupt(
+        start_ms=6_000, end_ms=8_500, text_ckb="1 گرام | بەردی ئاسمانی", position="top"
+    )
+    placed_r4, dec_r4 = solve_overlay_card_placements(
+        (r4_vi,),
+        (),
+        shot_profiles=r4_prof,
+        locked_crops=r4_lsc,
+        source_height=1440,
+        source_width=2560,
+        platform_profile="reels",
+        hook_window_ms=(0, 3_000),
+    )
+    assert len(placed_r4) == 1 and placed_r4[0].position == "upper_left"
+    assert dec_r4[0].action == "relocated"
+
+    # During hook_window_ms, 'upper_left' is also blocked -> all 4 occluded -> suppressed!
+    vi_hook = VisualInterrupt(
+        start_ms=1_800, end_ms=3_800, text_ckb="1 گرام | ئاڵتوون", position="top"
+    )
+    placed_hk, dec_hk = solve_overlay_card_placements(
+        (vi_hook,),
+        (),
+        shot_profiles=gesture_prof,
+        locked_crops=tight_4k_crop,
+        source_height=2160,
+        source_width=3840,
+        hook_window_ms=(0, 2_400),
+    )
+    assert placed_hk == ()
+    assert dec_hk[0].action == "suppressed" and dec_hk[0].reason == "all_card_zones_occluded"
+
+    # 4. broll extractors skip excluded_windows_ms and extract salient 1-unit stats.
+    stat_words = (
+        Word("سەتا", 5_000, 5_300, 0.99),
+        Word("90", 5_320, 5_600, 0.99),
+        Word("گەشەی", 5_620, 5_950, 0.99),
+        Word("خێرای", 5_970, 6_300, 0.99),
+        Word("تەکنەلۆژیا", 6_320, 6_800, 0.99),
+        Word("تەنها", 16_000, 16_300, 0.99),
+        Word("یەک", 16_320, 16_550, 0.99),
+        Word("گرام", 16_570, 16_900, 0.99),
+        Word("ماددەی", 16_920, 17_300, 0.99),
+        Word("نایاب", 17_320, 17_700, 0.99),
+    )
+    stat_cards = extract_kurdish_stat_interrupts(
+        stat_words,
+        duration_ms=26_000,
+        excluded_windows_ms=((4_000, 9_000),),
+        max_cards=1,
+    )
+    assert len(stat_cards) == 1
+    assert stat_cards[0].text_ckb.startswith("1 گرام | ")
+    assert stat_cards[0].start_ms >= 16_000
+
+    insight_words = (
+        # Anchor inside split-screen [12s..17s] must NOT shadow non-split fallback at 21s!
+        Word("گرنگترین", 13_000, 13_400, 0.99),
+        Word("خاڵی", 13_420, 13_750, 0.99),
+        Word("تەکنەلۆژیا", 13_770, 14_250, 0.99),
+        Word("پاراستنی", 21_000, 21_400, 0.99),
+        Word("زانیارییەکان", 21_420, 21_900, 0.99),
+        Word("بنەمایەکی", 21_920, 22_350, 0.99),
+        Word("سەرەکییە", 22_370, 22_800, 0.99),
+    )
+    ins_cards = extract_kurdish_insight_callouts(
+        insight_words,
+        duration_ms=30_000,
+        excluded_windows_ms=((12_000, 17_000),),
+        max_cards=1,
+    )
+    assert len(ins_cards) == 1
+    assert ins_cards[0].start_ms >= 21_000

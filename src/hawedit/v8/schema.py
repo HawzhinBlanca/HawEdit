@@ -42,13 +42,15 @@ __all__ = [
 
 CutKind = Literal["filler", "silence", "tangent", "cold_open"]
 CameraMoveKind = Literal["locked", "punch_cut", "slow_push", "wide_release"]
-VisualInterruptPosition = Literal["top", "chest"]
+VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left"]
 
 _CUT_KINDS: Final[frozenset[str]] = frozenset({"filler", "silence", "tangent", "cold_open"})
 _CAMERA_MOVE_KINDS: Final[frozenset[str]] = frozenset(
     {"locked", "punch_cut", "slow_push", "wide_release"}
 )
-_VISUAL_INTERRUPT_POSITIONS: Final[frozenset[str]] = frozenset({"top", "chest"})
+_VISUAL_INTERRUPT_POSITIONS: Final[frozenset[str]] = frozenset(
+    {"top", "chest", "lower_chest", "upper_left"}
+)
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _T = TypeVar("_T")
 
@@ -323,7 +325,7 @@ class CaptionBeat:
 
 @dataclass(frozen=True, slots=True)
 class VisualInterrupt:
-    """Earned Kurdish on-screen callout card placed at top or chest."""
+    """Earned Kurdish on-screen callout card placed in a safe vertical/corner slot."""
 
     start_ms: int
     end_ms: int

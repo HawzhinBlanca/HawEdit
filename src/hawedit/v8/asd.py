@@ -1052,6 +1052,7 @@ def detect_exact_assembled_cuts_ms(
     min_shot_gap_ms: int = 400,
     include_audio: bool = True,
     ffmpeg: Path | None = None,
+    assembled_proxy_mp4: Path | str | None = None,
 ) -> tuple[int, ...]:
     """Detect exact ``[v_cfr]`` shot/splice cuts on an assembled multi-span clip (D-387).
 
@@ -1074,6 +1075,39 @@ def detect_exact_assembled_cuts_ms(
         s_in = _req_int(raw_in, "assembly_spans_ms start")
         s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
         validated.append((s_in, s_out))
+
+    if assembled_proxy_mp4 is not None:
+        proxy_src = Path(assembled_proxy_mp4)
+        if not proxy_src.is_file() or proxy_src.stat().st_size == 0:
+            raise FileNotFoundError(f"Assembled proxy video not found or empty: {proxy_src}")
+        total_dur_s = sum((s_out - s_in) / 1000.0 for s_in, s_out in validated)
+        proxy_cmd = [
+            str(binary),
+            "-hide_banner",
+            "-i",
+            str(proxy_src),
+            "-vf",
+            f"scale=320:-2,fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ]
+        proxy_proc = subprocess.run(
+            proxy_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=max(60.0, total_dur_s * 3.0),
+        )
+        if proxy_proc.returncode != 0:
+            raise ActiveSpeakerError(
+                f"Assembled CFR shot-cut detection failed on {proxy_src}: "
+                f"{proxy_proc.stderr.strip()[-400:]}"
+            )
+        return _parse_showinfo_cuts_ms(proxy_proc.stderr, min_shot_gap_ms=gap_ms)
 
     n = len(validated)
     from itertools import pairwise

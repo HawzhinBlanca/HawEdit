@@ -404,3 +404,68 @@ def test_dead_air_tightening_preserves_kurdish_repeats_and_clears_e3_edl() -> No
         detect_restarts=True,
     )
     assert explicit_plan.excised_word_count >= 3
+
+
+def test_d415_sorani_model_orthography_and_metric_collocates() -> None:
+    """D-415: Standardize مۆدێڵ* -> مۆدێل* and restore یەک/دوو before metric collocates."""
+    from hawedit.caption_polish import repair_kurdish_asr_orthography
+
+    sent = Sentence(
+        words=(
+            _w("مۆدێڵ", 0, 200),
+            _w("مۆدێڵە", 220, 420),
+            _w("مۆدێڵێ", 440, 640),
+            _w("مۆدێڵێک", 660, 860),
+            _w("مۆدێڵەکان", 880, 1080),
+            _w("مۆدێڵی", 1100, 1300),
+            _w("1", 1320, 1450),
+            _w("گرام", 1460, 1650),
+            _w("١", 1670, 1800),
+            _w("گرامی", 1810, 2000),
+            _w("2", 2020, 2150),
+            _w("لیتر", 2160, 2350),
+            _w("1", 2370, 2500),
+            _w("سەنتیمەتر", 2510, 2750),
+            _w("٢", 2770, 2900),
+            _w("کیلۆمەتر", 2910, 3150),
+            # Protected numerals: multi-digit, decimal, currency
+            _w("100", 3170, 3350),
+            _w("گرام", 3360, 3550),
+            _w("1.5", 3570, 3750),
+            _w("لیتر", 3760, 3950),
+            _w("$1", 3970, 4150),
+            _w("گرامی.", 4160, 4350),
+        ),
+        complete=True,
+    )
+    repaired, count = repair_kurdish_asr_orthography((sent,))
+    assert count >= 11
+    got = [w.w for w in repaired[0].words]
+    assert got == [
+        "مۆدێل",
+        "مۆدێلە",
+        "مۆدێلێک",
+        "مۆدێلێک",
+        "مۆدێلەکان",
+        "مۆدێلی",
+        "یەک",
+        "گرام",
+        "یەک",
+        "گرامی",
+        "دوو",
+        "لیتر",
+        "یەک",
+        "سەنتیمەتر",
+        "دوو",
+        "کیلۆمەتر",
+        "100",
+        "گرام",
+        "1.5",
+        "لیتر",
+        "$1",
+        "گرامی.",
+    ]
+    # Exact 1:1 token count and timestamps preserved (Invariant #1 & #5).
+    assert [(w.start_ms, w.end_ms) for w in repaired[0].words] == [
+        (w.start_ms, w.end_ms) for w in sent.words
+    ]

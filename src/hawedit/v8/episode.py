@@ -216,6 +216,7 @@ class V8EpisodeConfig:
     end_card_subtitle_ckb: str | None = None
     end_card_handle: str | None = None
     director_model: str | None = None
+    fast_model: str | None = None
     omni_url: str | None = None
     local_modality: str | None = None
     asd_onnx_path: Path | None = None
@@ -279,6 +280,10 @@ class V8EpisodeConfig:
             raise V8EpisodeError("silence thresholds must be non-negative")
         if not self.style_preset.strip():
             raise V8EpisodeError("style_preset must be non-empty")
+        if self.fast_model is not None and (
+            not isinstance(self.fast_model, str) or not self.fast_model.strip()
+        ):
+            raise V8EpisodeError("fast_model must be a non-empty string or None")
         if (
             self.brand_accent_hex is not None
             and _HEX_COLOR_RE.fullmatch(self.brand_accent_hex) is None
@@ -409,6 +414,7 @@ class V8EpisodeConfig:
             "end_card_title_ckb": self.end_card_title_ckb,
             "end_card_handle": self.end_card_handle,
             "director_model": self.director_model,
+            "fast_model": self.fast_model,
             "omni_url": self.omni_url,
             "music_mood": self.music_mood,
             "music_stem_path": str(self.music_stem_path) if self.music_stem_path else None,
@@ -1176,6 +1182,7 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
     }
     supported = {f.name for f in dataclasses.fields(V8CompileConfig)}
     optional_v9: dict[str, Any] = {
+        "fast_model": cfg.fast_model,
         "style_preset": cfg.style_preset,
         "brand_accent_hex": cfg.brand_accent_hex,
         "speaker_name_ckb": cfg.speaker_name_ckb,
@@ -1493,7 +1500,12 @@ def compile_v8_episode(
             ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
             if ffmpeg_bin is not None:
                 work_dir.mkdir(parents=True, exist_ok=True)
-                resolved_wav_path = extract_audio(source, work_dir / "audio.wav", ffmpeg=ffmpeg_bin)
+                resolved_wav_path = extract_audio(
+                    source,
+                    work_dir / "audio.wav",
+                    ffmpeg=ffmpeg_bin,
+                    normalize=transcript_path is None,
+                )
         ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
         src_dur_ms = probe_duration_ms(source, ffmpeg_bin) if ffmpeg_bin is not None else None
         plan_count = cfg.max_clips + 2 if cfg.overgenerate_candidates else cfg.max_clips
@@ -1582,7 +1594,7 @@ def compile_v8_episode(
                     words,
                     refined_recipe,
                     backend=story_backend,
-                    model_id=cfg.director_model if story_backend == "local-omni" else None,
+                    model_id=cfg.fast_model if story_backend == "gemini" else cfg.director_model,
                     base_url=cfg.omni_url,
                 )
                 if cfg.cold_open and verified_recipe.cold_open_span is None:
@@ -1840,7 +1852,12 @@ def compile_v8_episode(
                     "No ffmpeg binary available to extract Stage 0 WAV for offline arc discovery"
                 )
             work_dir.mkdir(parents=True, exist_ok=True)
-            resolved_wav_path = extract_audio(source, work_dir / "audio.wav", ffmpeg=ffmpeg_bin)
+            resolved_wav_path = extract_audio(
+                source,
+                work_dir / "audio.wav",
+                ffmpeg=ffmpeg_bin,
+                normalize=transcript_path is None,
+            )
         effective_max_dur_ms = (
             max(cfg.max_duration_ms, 95_000) if cfg.condense else cfg.max_duration_ms
         )

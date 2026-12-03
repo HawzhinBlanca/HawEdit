@@ -62,6 +62,22 @@ _SRT_TIMECODE_CAPTURE_RE: Final[re.Pattern[str]] = re.compile(
 _SRT_MIN_CUE_MS: Final[int] = 140
 _SRT_MAX_CPS: Final[float] = 45.0
 _PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…\u200f\u200e"
+_DANGLING_TRAILING_PREPOSITIONS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "لە",
+        "بە",
+        "بۆ",
+        "لەسەر",
+        "بەسەر",
+        "لەناو",
+        "لەگەڵ",
+        "بێ",
+        "کە",
+        "چونکە",
+        "بەڵام",
+        "ئەگەر",
+    }
+)
 _VALID_PLATFORMS: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 _VALID_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "hyperframes", "libass"})
 _CONTACT_FRACTIONS: Final[tuple[float, ...]] = (0.10, 0.25, 0.45, 0.65, 0.80, 0.92)
@@ -283,6 +299,72 @@ def _extract_srt_tokens(srt_path: Path) -> tuple[int, list[str], list[str]]:
             if _has_arabic_regression(norm):
                 bad_arabic.append(norm)
     return cue_count, tokens, bad_arabic
+
+
+def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
+    """Detect severed dangling 'کە لە' cues or a dangling trailing preposition at SRT end."""
+    raw = srt_path.read_text(encoding="utf-8-sig")
+    cue_tokens_list: list[tuple[int, list[str]]] = []
+    cue_num = 0
+    for block in re.split(r"\r?\n\r?\n+", raw.strip()):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        tc_idx = next(
+            (i for i, ln in enumerate(lines) if _SRT_TIMECODE_CAPTURE_RE.match(ln) is not None),
+            None,
+        )
+        if tc_idx is None:
+            continue
+        cue_num += 1
+        body = " ".join(lines[tc_idx + 1 :])
+        cleaned = _ASS_TAG_RE.sub("", body).replace("\u200f", "").replace("\u200e", "")
+        toks = [_clean_token(tok) for tok in cleaned.split() if _clean_token(tok)]
+        if toks:
+            cue_tokens_list.append((cue_num, toks))
+
+    dangling: list[str] = []
+    for idx, toks in cue_tokens_list:
+        if len(toks) >= 2 and toks[-2:] == ["کە", "لە"]:
+            dangling.append(f"cue[{idx}] ends on dangling 'کە لە' ('{' '.join(toks)}')")
+    if cue_tokens_list:
+        last_idx, last_toks = cue_tokens_list[-1]
+        if last_toks[-1] in _DANGLING_TRAILING_PREPOSITIONS_CKB and not (
+            len(last_toks) >= 2 and last_toks[-2:] == ["کە", "لە"]
+        ):
+            dangling.append(
+                f"final cue[{last_idx}] ends on dangling trailing preposition "
+                f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
+            )
+    return dangling
+
+
+def _compute_cuts_per_min(
+    words_data: Mapping[str, Any] | None,
+    grill_data: Mapping[str, Any] | None = None,
+    out_dur_s: float | None = None,
+) -> float | None:
+    """Compute splice/edit cuts per minute from .words.json seam_cuts_ms (or .grill.json)."""
+    raw_seams = words_data.get("seam_cuts_ms") if words_data is not None else None
+    cut_count: int | None = len(raw_seams) if isinstance(raw_seams, list) else None
+    if (
+        cut_count is None
+        and grill_data is not None
+        and isinstance(grill_data.get("cut_times_s"), list)
+    ):
+        cut_count = len(grill_data["cut_times_s"])
+    dur_s: float | None = None
+    if words_data is not None:
+        w_dur_ms = _parse_int(words_data.get("duration_ms"))
+        if w_dur_ms is not None and w_dur_ms > 0:
+            dur_s = w_dur_ms / 1000.0
+    if dur_s is None and grill_data is not None:
+        g_dur_ms = _parse_int(grill_data.get("duration_ms"))
+        if g_dur_ms is not None and g_dur_ms > 0:
+            dur_s = g_dur_ms / 1000.0
+    if dur_s is None and out_dur_s is not None and out_dur_s > 0.0:
+        dur_s = out_dur_s
+    if cut_count is None or dur_s is None or dur_s <= 0.0:
+        return None
+    return round(cut_count / (dur_s / 60.0), 2)
 
 
 def _extract_ass_default_tokens(ass_path: Path) -> tuple[int, list[str], list[str]]:
@@ -719,7 +801,15 @@ def _check_bit_3_kurdish_sorani(
     )
 
 
-def _check_bit_4_story_context_closure(clip_id: str, words: Sequence[Word]) -> BitResult:
+def _check_bit_4_story_context_closure(
+    clip_id: str,
+    words: Sequence[Word],
+    *,
+    words_data: Mapping[str, Any] | None = None,
+    grill_data: Mapping[str, Any] | None = None,
+    srt_path: Path | None = None,
+    out_dur_s: float | None = None,
+) -> BitResult:
     if not words:
         return BitResult(
             bit=4,
@@ -757,17 +847,37 @@ def _check_bit_4_story_context_closure(clip_id: str, words: Sequence[Word]) -> B
 
     graph = StoryContextGraph(nodes, dialect="ckb")
     report = verify_context_closure([n.node_id for n in nodes], graph)
-    passed = report.is_closed and not report.has_meaning_reversal and len(report.violations) == 0
+    dangling_clauses = (
+        _find_srt_dangling_clauses(srt_path)
+        if (srt_path is not None and srt_path.is_file() and srt_path.stat().st_size > 0)
+        else []
+    )
+    eff_dur_s = out_dur_s if out_dur_s is not None else (words[-1].end_ms / 1000.0)
+    cuts_per_min = _compute_cuts_per_min(words_data, grill_data, eff_dur_s)
+
+    closure_ok = (
+        report.is_closed and not report.has_meaning_reversal and len(report.violations) == 0
+    )
+    passed = closure_ok and not dangling_clauses
+    cpm_tag = f", cuts/min={cuts_per_min:.2f}" if cuts_per_min is not None else ""
+    fail_parts: list[str] = []
+    if not closure_ok:
+        fail_parts.append(
+            f"context closure failed: reversal={report.has_meaning_reversal}, "
+            f"{len(report.violations)} violation(s)"
+        )
+    if dangling_clauses:
+        fail_parts.append(f"dangling SRT clause(s): {dangling_clauses[:2]}")
 
     return BitResult(
         bit=4,
         name="story_context_closure",
         passed=passed,
         summary=(
-            f"{len(nodes)} sentences, {len(graph.edges)} discourse edges, 0 closure violations"
+            f"{len(nodes)} sentences, {len(graph.edges)} discourse edges, "
+            f"0 closure/dangling violations{cpm_tag}"
             if passed
-            else f"context closure failed: reversal={report.has_meaning_reversal}, "
-            f"{len(report.violations)} violation(s)"
+            else "; ".join(fail_parts)
         ),
         details={
             "sentence_count": len(nodes),
@@ -777,12 +887,14 @@ def _check_bit_4_story_context_closure(clip_id: str, words: Sequence[Word]) -> B
             "has_meaning_reversal": report.has_meaning_reversal,
             "unresolved_referents": list(report.unresolved_referents),
             "violations": [v.to_dict() for v in report.violations],
+            "cuts_per_min": cuts_per_min,
+            "srt_dangling_clauses": dangling_clauses,
         },
         root_cause_hint=(
             None
             if passed
             else "Inspect story_context_graph closure / story_editor pruning — clip starts on "
-            "unresolved referent or drops a required negation/qualifier"
+            "unresolved referent, drops a required negation/qualifier, or leaves dangling 'کە لە'"
         ),
     )
 
@@ -868,32 +980,47 @@ def _check_bit_5_audio_craft(
             true_peak_dbfs = measured_tp
             if not math.isfinite(measured_tp):
                 issues.append(f"non-finite true peak ({measured_tp})")
-            elif measured_tp > -0.5:
-                issues.append(f"true_peak={measured_tp:.2f} dBTP > -0.5 dBTP ceiling")
             elif measured_tp <= -60.0:
                 issues.append(f"audio effectively silent ({measured_tp:.2f} dBTP)")
+            elif measured_tp < -3.5:
+                issues.append(
+                    f"true_peak={measured_tp:.2f} dBTP < -3.5 dBTP broadcast headroom floor "
+                    "(over-limited dynamics)"
+                )
+            elif measured_tp > -0.5:
+                issues.append(f"true_peak={measured_tp:.2f} dBTP > -0.5 dBTP ceiling")
     else:
         issues.append("missing output MP4 for true-peak measurement")
 
+    cuts_per_min = _compute_cuts_per_min(words_data, grill_data)
+    tp_rounded = (
+        round(true_peak_dbfs, 3)
+        if true_peak_dbfs is not None and math.isfinite(true_peak_dbfs)
+        else None
+    )
+    tp_headroom_db = round(-tp_rounded, 3) if tp_rounded is not None else None
     passed = not issues
+    cpm_suffix = f", cuts/min={cuts_per_min:.2f}" if cuts_per_min is not None else ""
     return BitResult(
         bit=5,
         name="guarded_cut_picker_audio",
         passed=passed,
         summary=(
-            f"seam_clicks=0, LRA={lra_lu:.2f} LU, silences=0, true_peak={true_peak_dbfs:.2f} dBTP"
+            f"seam_clicks=0, LRA={lra_lu:.2f} LU, silences=0, "
+            f"true_peak={true_peak_dbfs:.2f} dBTP{cpm_suffix}"
             if passed and lra_lu is not None and true_peak_dbfs is not None
             else "; ".join(issues)
         ),
         details={
             "seam_click_defects_count": seam_count,
             "seam_cuts_count": seam_cuts_count,
+            "cuts_per_min": cuts_per_min,
             "max_seam_click_db": max_seam_click_db,
             "lra_lu": lra_lu,
             "long_silences_count": silence_count,
-            "true_peak_dbfs": round(true_peak_dbfs, 3)
-            if true_peak_dbfs is not None and math.isfinite(true_peak_dbfs)
-            else None,
+            "true_peak_dbtp": tp_rounded,
+            "true_peak_dbfs": tp_rounded,
+            "true_peak_headroom_db": tp_headroom_db,
         },
         root_cause_hint=(
             None
@@ -1223,9 +1350,15 @@ def _check_bit_9_subtitles_rtl_pacing(
     srt_min_cue_ms: int | None = None
     srt_p95_cps: float | None = None
     srt_max_cps: float | None = None
+    srt_dangling_clauses: list[str] = []
     if srt_path.is_file() and srt_path.stat().st_size > 0:
         subtitle_file = srt_path.name
         cue_count, _toks, _bad = _extract_srt_tokens(srt_path)
+        srt_dangling_clauses = _find_srt_dangling_clauses(srt_path)
+        if srt_dangling_clauses:
+            issues.append(
+                f"{srt_path.name} contains dangling clause(s): {srt_dangling_clauses[:2]}"
+            )
         if cue_count == 0:
             issues.append(f"{srt_path.name} has 0 valid SRT cue blocks")
         else:
@@ -1280,6 +1413,7 @@ def _check_bit_9_subtitles_rtl_pacing(
             "srt_min_cue_ms": srt_min_cue_ms,
             "srt_p95_cps": srt_p95_cps,
             "srt_max_cps": srt_max_cps,
+            "srt_dangling_clauses": srt_dangling_clauses,
             "trailing_cuts_count": trailing_count,
             "sub_engine": sub_engine,
             "subtitle_file": subtitle_file,
@@ -1300,6 +1434,7 @@ def _check_bit_10_watch_and_grill(
     *,
     mp4_path: Path,
     words_data: Mapping[str, Any] | None = None,
+    require_cards: bool = False,
 ) -> BitResult:
     issues: list[str] = []
     grill_passed = False
@@ -1354,6 +1489,7 @@ def _check_bit_10_watch_and_grill(
     director_valid = False
     beat_count = 0
     repair_count = 0
+    visual_interrupt_count = 0
     if not director_path.is_file():
         issues.append(f"missing .director.json: {director_path}")
     else:
@@ -1362,8 +1498,11 @@ def _check_bit_10_watch_and_grill(
             director_valid = True
             beat_count = len(script.caption_beats)
             repair_count = len(script.word_repairs)
+            visual_interrupt_count = len(script.visual_interrupts)
             if beat_count == 0:
                 issues.append(".director.json contains 0 caption_beats")
+            if require_cards and visual_interrupt_count < 1:
+                issues.append(".director.json contains 0 visual_interrupts despite --require-cards")
         except Exception as exc:
             issues.append(f".director.json validation failed: {exc}")
 
@@ -1374,7 +1513,7 @@ def _check_bit_10_watch_and_grill(
         passed=passed,
         summary=(
             f"grill_passed=True (0 defects, mp4 verified), DirectorScript valid "
-            f"({beat_count} beats, {repair_count} word repairs)"
+            f"({beat_count} beats, {repair_count} word repairs, {visual_interrupt_count} card(s))"
             if passed
             else "; ".join(issues)
         ),
@@ -1386,6 +1525,8 @@ def _check_bit_10_watch_and_grill(
             "director_valid": director_valid,
             "caption_beat_count": beat_count,
             "word_repair_count": repair_count,
+            "visual_interrupt_count": visual_interrupt_count,
+            "require_cards": require_cards,
         },
         root_cause_hint=(
             None
@@ -1953,6 +2094,7 @@ def run_monitor(
     max_dur_s: float,
     require_client_pack: bool,
     confidential: bool = False,
+    require_cards: bool = False,
 ) -> dict[str, Any]:
     """Execute all 14 deterministic bit checks and return the structured scorecard."""
     ffmpeg, ffprobe = _resolve_ffmpeg_tools()
@@ -1997,7 +2139,14 @@ def run_monitor(
         ass_path=ass_path,
         require_client_pack=require_client_pack,
     )
-    bit4 = _check_bit_4_story_context_closure(clip_id, word_objs)
+    bit4 = _check_bit_4_story_context_closure(
+        clip_id,
+        word_objs,
+        words_data=words_data,
+        grill_data=grill_data,
+        srt_path=srt_path,
+        out_dur_s=out_dur_s,
+    )
     bit5 = _check_bit_5_audio_craft(ffmpeg, mp4_path, grill_data, words_data)
     bit6 = _check_bit_6_semi_markov_camera(camera_plan_path, grill_data)
     bit7 = _check_bit_7_asd_framing(grill_data, words_data)
@@ -2014,6 +2163,7 @@ def run_monitor(
         director_path,
         mp4_path=mp4_path,
         words_data=words_data,
+        require_cards=require_cards,
     )
     bit11, plan = _check_bit_11_editorial_ir(
         plan_path,
@@ -2091,6 +2241,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "client-review.html).",
     )
     p.add_argument(
+        "--require-cards",
+        action="store_true",
+        help="Strictly require >= 1 grounded VisualInterrupt card in .director.json.",
+    )
+    p.add_argument(
         "--confidential",
         action="store_true",
         help="Enforce confidential source URI redaction (file://<basename>, no host paths).",
@@ -2123,6 +2278,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_dur_s=args.max_dur_s,
             require_client_pack=bool(args.require_client_pack),
             confidential=bool(args.confidential),
+            require_cards=bool(args.require_cards),
         )
     except Exception as exc:
         print(f"hawedit_stress_monitor fatal error: {exc}", file=sys.stderr)

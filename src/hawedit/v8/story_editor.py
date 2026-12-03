@@ -58,6 +58,8 @@ from hawedit.v8.ckb_lexicon import (
 )
 from hawedit.v8.director import (
     DEFAULT_GEMINI_DIRECTOR_MODEL,
+    DEFAULT_GEMINI_FAST_MODEL,
+    DEFAULT_GEMINI_TEXT_TIMEOUT_S,
     DEFAULT_GEMINI_THINKING_BUDGET,
     DEFAULT_GEMINI_TIMEOUT_S,
     DEFAULT_OMNI_TIMEOUT_S,
@@ -105,8 +107,8 @@ VisualCueLayout = Literal["broll_fullscreen", "broll_pip", "stat_card", "quote_c
 StoryBackend = Literal["gemini", "local-omni"]
 Transport = Callable[[str, bytes | None, Mapping[str, str]], tuple[int, str]]
 
-DEFAULT_STORY_ARCHITECT_MODEL: Final[str] = DEFAULT_GEMINI_DIRECTOR_MODEL  # "gemini-4-neon"
-DEFAULT_STORY_VERIFIER_MODEL: Final[str] = "gemini-4-carbon"
+DEFAULT_STORY_ARCHITECT_MODEL: Final[str] = DEFAULT_GEMINI_DIRECTOR_MODEL  # "gemini-4-carbon"
+DEFAULT_STORY_VERIFIER_MODEL: Final[str] = DEFAULT_GEMINI_FAST_MODEL  # "gemini-4-hydrogen"
 DEFAULT_GEMINI_STORY_THINKING_BUDGET: Final[int] = 2048
 DEFAULT_GEMINI_VERIFY_THINKING_BUDGET: Final[int] = DEFAULT_GEMINI_THINKING_BUDGET
 GEMINI_MAX_WINDOW_WORDS: Final[int] = 12_000
@@ -395,6 +397,12 @@ STORY_REFINER_SYSTEM_PROMPT: Final[str] = (
     "punchline appears later in the story, return its exact indices; else return `-1` for both.\n"
     "6. VISUAL CUES (`visual_cues`): Keep or upgrade 2-4 concrete visual cues (`broll_fullscreen` "
     "aligned near major cuts, `broll_pip` on vivid objects, `stat_card` on numbers/years).\n"
+    "7. SPLICE RESTRAINT (D-415): NEVER prune single words from the middle of a clause; never "
+    "drop a clause-closing verb or leave a dangling `کە`, `لە`, `بە`, `بۆ`, `چونکە`, `ئەگەر` "
+    "before a cut. Prefer whole hesitations or whole digressions; keep at most ~1 cut per 7 s "
+    "and >= 5 kept words between cuts.\n"
+    "8. COLD-OPEN RELEVANCE: a cold open MUST set up the hook title and Beat 0's topic; return "
+    "`-1` rather than an unrelated aside.\n"
     "Return ONLY valid JSON matching the schema."
 )
 
@@ -679,11 +687,12 @@ def _call_structured_llm(
     local_reasoning_effort: str = "none",
     local_max_tokens: int = 4096,
     gemini_thinking_budget: int = DEFAULT_GEMINI_STORY_THINKING_BUDGET,
+    gemini_timeout_s: float = DEFAULT_GEMINI_TIMEOUT_S,
 ) -> tuple[dict[str, Any], str]:
     if backend == "gemini":
         key = _resolve_gemini_key(api_key)
         resolved_model = model_id.strip() if model_id and model_id.strip() else default_gemini_model
-        tx = transport or _make_story_transport(DEFAULT_GEMINI_TIMEOUT_S)
+        tx = transport or _make_story_transport(gemini_timeout_s)
         gen_cfg: dict[str, Any] = {
             "responseMimeType": "application/json",
             "responseSchema": schema,
@@ -2970,20 +2979,18 @@ def refine_story_pruning(
         gemini_thinking_budget=DEFAULT_GEMINI_STORY_THINKING_BUDGET,
     )
 
-    new_drops: list[DropRange] = list(recipe.drop_ranges)
-    seen_spans: set[tuple[int, int]] = {(dr.start_word_idx, dr.end_word_idx) for dr in new_drops}
     whole_beat_bounds: set[tuple[int, int]] = {
         (sp.start_word_idx, sp.end_word_idx) for sp in recipe.keep_spans
     }
 
-    def _local_micro_drop_allowed(ds: int, de: int, kind: DropKind) -> bool:
-        if backend != "local-omni" or (de - ds) > 1 or kind not in ("filler", "stumble"):
+    def _micro_drop_allowed(ds: int, de: int, kind: DropKind) -> bool:
+        """D-415: syntax-safe 1-3 word drops on every backend (was local-omni only)."""
+        if de - ds > 2:
             return True
+        non_filler: list[int] = []
         for wi in range(ds, de + 1):
-            if wi in det_fillers:
-                continue
             tok = words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if tok in _AUTO_PRUNE_FILLER_SINGLES:
+            if wi in det_fillers or tok in _AUTO_PRUNE_FILLER_SINGLES:
                 continue
             nxt = words[wi + 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi + 1 < len(words) else ""
             prv = words[wi - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi > 0 else ""
@@ -2997,8 +3004,19 @@ def refine_story_pruning(
                 )
             )
             if not is_slip:
-                return False
-        return True
+                non_filler.append(wi)
+        if not non_filler:
+            return True
+        if (de - ds) <= 1 and kind in ("filler", "stumble"):
+            return False
+        return not _splice_breaks_clause(words, ds, de, kept_set, set(non_filler))
+
+    new_drops: list[DropRange] = [
+        dr
+        for dr in recipe.drop_ranges
+        if _micro_drop_allowed(dr.start_word_idx, dr.end_word_idx, dr.kind)
+    ]
+    seen_spans: set[tuple[int, int]] = {(dr.start_word_idx, dr.end_word_idx) for dr in new_drops}
 
     raw_drops = payload.get("drop_ranges")
     if isinstance(raw_drops, list):
@@ -3016,7 +3034,7 @@ def refine_story_pruning(
             if (ds, de) in seen_spans:
                 continue
             kind: DropKind = kind_raw if kind_raw in _VALID_DROP_KINDS else "filler"  # type: ignore[assignment]
-            if not _local_micro_drop_allowed(ds, de, kind):
+            if not _micro_drop_allowed(ds, de, kind):
                 continue
             # Protect nominated visual_cues / stat_card anchor words & ±3-word spoken clause
             # unless the drop removes an entire beat.
@@ -3030,6 +3048,10 @@ def refine_story_pruning(
             new_drops.append(
                 DropRange(start_word_idx=ds, end_word_idx=de, kind=kind, reason=reason)
             )
+
+    new_drops = _apply_splice_density_budget(
+        words, recipe.keep_spans, new_drops, det_fillers | single_fillers
+    )
 
     # Guard: never exceed 45% word pruning, drop below 12 surviving words, or starve a winning
     # story below min_kept_ms into post-compile quarantine (D-398).
@@ -3123,7 +3145,9 @@ def refine_story_pruning(
         final_hook = recipe.hook_title_ckb
     hook_stems, body_stems = _extract_story_subject_stems(final_hook, words, recipe.keep_spans)
     co_dropped = dropped_set | det_fillers
+    b0_stems = _beat0_stems(words, recipe.keep_spans, co_dropped)
     final_cold_open = recipe.cold_open_span
+    final_co_bonus = -10
     if final_cold_open is not None:
         co_s0 = _trim_cold_open_leading_orphan(
             words,
@@ -3140,8 +3164,14 @@ def refine_story_pruning(
             final_cold_open = None
         else:
             co_s0, co_e0 = co_kept0[0], co_kept0[-1]
-            ok0, _ = _cold_open_subject_closure_ok(
-                words, co_s0, co_e0, hook_stems, body_stems, dropped=co_dropped
+            ok0, final_co_bonus = _cold_open_subject_closure_ok(
+                words,
+                co_s0,
+                co_e0,
+                hook_stems,
+                body_stems,
+                dropped=co_dropped,
+                beat0_stems=b0_stems,
             )
             if not ok0 or words[co_e0].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
                 final_cold_open = None
@@ -3175,12 +3205,19 @@ def refine_story_pruning(
             co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
                 len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
             )
-            co_ok, _ = _cold_open_subject_closure_ok(
-                words, co_s, co_e, hook_stems, body_stems, dropped=co_dropped
+            co_ok, co_bonus = _cold_open_subject_closure_ok(
+                words,
+                co_s,
+                co_e,
+                hook_stems,
+                body_stems,
+                dropped=co_dropped,
+                beat0_stems=b0_stems,
             )
             if (
                 1_400 <= co_dur <= 4_500
                 and co_ok
+                and (final_cold_open is None or co_bonus >= final_co_bonus)
                 and not co_has_meta
                 and words[co_e].w.strip(_HOOK_EDGE) not in _DANGLING_ENDING_TAILS
                 and _ends_on_unclosed_conditional(words, co_s, co_e, dropped=co_dropped) is None
@@ -3263,6 +3300,7 @@ def verify_story_meaning_preservation(
         transport=transport,
         local_reasoning_effort="none",
         gemini_thinking_budget=DEFAULT_GEMINI_VERIFY_THINKING_BUDGET,
+        gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
     )
     approved = bool(payload.get("approved", False))
     raw_restore = payload.get("restore_drop_indices", [])
@@ -3281,7 +3319,7 @@ def verify_story_meaning_preservation(
             if dr.kind in ("redundant_clause", "tangent")
         ] or list(range(len(recipe.drop_ranges)))
 
-    restored_set = set(restored)
+    restored_set = set(restored) | _deterministic_clause_restore(words, recipe)
     surviving_drops = tuple(
         dr for idx, dr in enumerate(recipe.drop_ranges) if idx not in restored_set
     )
@@ -3766,6 +3804,23 @@ def _sorani_subject_stem(raw_token: str) -> str:
     return tok
 
 
+def _beat0_stems(
+    words: Sequence[Word],
+    recipe_keep_spans: Sequence[WordSpan],
+    dropped: AbstractSet[int] = frozenset(),
+) -> frozenset[str]:
+    """Content stems (>= 4 chars) of the surviving Beat-0 words the cold open must bridge to."""
+    if not recipe_keep_spans:
+        return frozenset()
+    sp = recipe_keep_spans[0]
+    stems = {
+        _sorani_subject_stem(words[i].w)
+        for i in range(max(0, sp.start_word_idx), min(len(words), sp.end_word_idx + 1))
+        if i not in dropped
+    }
+    return frozenset(s for s in stems if len(s) >= 4)
+
+
 def _extract_story_subject_stems(
     hook_title_ckb: str,
     words: Sequence[Word],
@@ -3848,8 +3903,13 @@ def _cold_open_subject_closure_ok(
     body_stems: frozenset[str] = frozenset(),
     *,
     dropped: AbstractSet[int] = frozenset(),
+    beat0_stems: frozenset[str] | None = None,
 ) -> tuple[bool, int]:
-    """Verify referent & subject self-containment via StoryContextGraph cues + subject alignment."""
+    """Verify referent & subject self-containment via StoryContextGraph cues + subject alignment.
+
+    With ``beat0_stems`` (D-415) the teaser must also be on-topic: >= 1 hook-title stem or
+    Beat-0 stem, else it is an unrelated aside and is rejected.
+    """
     if s_idx < 0 or e_idx < s_idx or e_idx >= len(words):
         return False, -10
     kept_indices = [k for k in range(s_idx, e_idx + 1) if k not in dropped]
@@ -3890,6 +3950,12 @@ def _cold_open_subject_closure_ok(
             return False, -10
 
     bonus = min(12, hook_hits * 4) + min(3, body_hits)
+    if beat0_stems is not None:
+        beat0_hits = len(slice_stems & beat0_stems)
+        if hook_hits == 0 and beat0_hits == 0:
+            return False, -10
+        if beat0_hits:
+            bonus += 3
     if _is_definite_or_explicit_subject(slice_toks[0], hook_stems):
         bonus += 3
     if clitic_positions:
@@ -4110,7 +4176,7 @@ def synthesize_cold_open_span(
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
     dropped.update(_detect_spoken_filler_indices(words, recipe.keep_spans))
-    # Prefer later beats so the hook teases what is coming without repeating beat 0.
+    # Sample later beats so the hook teases what is coming without repeating beat 0.
     candidates: list[WordSpan] = (
         list(reversed(recipe.keep_spans[1:]))
         if len(recipe.keep_spans) > 1
@@ -4121,8 +4187,21 @@ def synthesize_cold_open_span(
         recipe.hook_title_ckb, words, recipe.keep_spans
     )
     n_words = len(words)
-    scored: list[tuple[int, int, int, int]] = []  # (score, beat_pref, s_idx, e_idx)
-    for beat_rank, sp in enumerate(candidates):
+    # D-415: cutting from the teaser into a Beat 0 that opens on a subjectless dangling verb
+    # ('[it] connects...') is disorienting, so no cold open at all beats a broken bridge.
+    beat0_first = next(
+        (
+            i
+            for i in range(first_body_start, min(recipe.keep_spans[0].end_word_idx + 1, len(words)))
+            if i not in dropped
+        ),
+        None,
+    )
+    if beat0_first is None or _cold_open_has_broken_subject(words, beat0_first):
+        return None
+    b0_stems = _beat0_stems(words, recipe.keep_spans, dropped)
+    scored: list[tuple[int, int, int]] = []  # (score, s_idx, e_idx)
+    for sp in candidates:
         surviving = [
             idx
             for idx in range(sp.start_word_idx, min(sp.end_word_idx + 1, n_words))
@@ -4227,7 +4306,13 @@ def synthesize_cold_open_span(
                 ):
                     continue
                 closure_ok, subject_bonus = _cold_open_subject_closure_ok(
-                    words, s_idx, e_idx, hook_stems, body_stems, dropped=dropped
+                    words,
+                    s_idx,
+                    e_idx,
+                    hook_stems,
+                    body_stems,
+                    dropped=dropped,
+                    beat0_stems=b0_stems,
                 )
                 if not closure_ok:
                     continue
@@ -4238,11 +4323,13 @@ def synthesize_cold_open_span(
                     hit_score += 1
                 if not dropped_inside:
                     hit_score += 1
-                scored.append((hit_score, -beat_rank, s_idx, e_idx))
+                scored.append((hit_score, s_idx, e_idx))
     if not scored:
         return None
-    scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    _, _, best_s, best_e = scored[0]
+    # Composite relevance (hook +4/hit, Beat-0 bridge +3, explicit subject +3) decides; the
+    # earliest start breaks ties deterministically.
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    _, best_s, best_e = scored[0]
     return WordSpan(start_word_idx=best_s, end_word_idx=best_e, role="cold_open")
 
 
@@ -4291,6 +4378,439 @@ def _is_kurdish_clause_closer(raw_word: str) -> bool:
             and tok.endswith(_HOOK_VERB_ENDINGS)
         )
     )
+
+
+# D-415: connectors/prepositions/determiners in _DANGLING_ENDING_TAILS that must never sit
+# directly before a mid-sentence splice (excluding standalone pronouns & discourse particles).
+_SPLICE_DANGLING_CONNECTORS: Final[frozenset[str]] = _DANGLING_ENDING_TAILS - frozenset(
+    {
+        "من",
+        "تۆ",
+        "ئەوان",
+        "ئێ",
+        "ئا",
+        "جا",
+        "ئیتر",
+        "بەس",
+        "ئەوەش",
+        "ئەمەش",
+        "ئەوانەش",
+        "دواتریش",
+        "پاشانیش",
+    }
+)
+_PREVERBAL_CLITICS: Final[frozenset[str]] = frozenset(
+    {"لێ", "پێ", "تێ", "لێی", "پێی", "تێی", "لێمان", "پێمان", "تێمان", "لێیان", "پێیان", "تێیان"}
+)
+_SORANI_PREVERBS: Final[tuple[str, ...]] = (
+    "پێشکەش",
+    "هەڵ",
+    "دەر",
+    "ڕێک",
+    "کەم",
+    "تێ",
+    "لێ",
+    "پێ",
+    "لا",
+    "ڕا",
+)
+_SORANI_PREVERB_BARE_VERBS: Final[frozenset[str]] = frozenset(
+    {
+        "با",
+        "بات",
+        "بەن",
+        "بەم",
+        "بەین",
+        "بەی",
+        "کا",
+        "کات",
+        "کەن",
+        "دا",
+        "دات",
+        "دەن",
+        "خا",
+        "خات",
+        "خەن",
+        "برد",
+        "کرد",
+        "گرت",
+        "خست",
+        "هێنا",
+        "چوو",
+        "هات",
+        "پەڕاند",
+        "شکاند",
+        "گەیشت",
+        "سەند",
+    }
+)
+_SORANI_EXACT_FINITE_VERBS: Final[frozenset[str]] = frozenset(
+    {
+        "بکا",
+        "بکات",
+        "بکەن",
+        "بکەم",
+        "بکەین",
+        "بکەی",
+        "بدا",
+        "بدات",
+        "بدەن",
+        "ببا",
+        "ببات",
+        "ببەن",
+        "بڵێ",
+        "بڵێت",
+        "بڵێن",
+        "بچێت",
+        "بچێ",
+        "بگرێت",
+        "بگرێ",
+        "بزانێت",
+        "بزانێ",
+        "لابا",
+        "لابات",
+        "لابەن",
+        "لابرد",
+        "دەربخات",
+        "دەربێنێت",
+    }
+)
+_SORANI_PAST_FINITE_STEMS: Final[frozenset[str]] = frozenset(
+    {
+        "کرد",
+        "کردووە",
+        "کردبوو",
+        "کردەوە",
+        "برد",
+        "بردووە",
+        "بردبوو",
+        "بردەوە",
+        "گرت",
+        "گرتووە",
+        "گرتەوە",
+        "وت",
+        "وتووە",
+        "گوت",
+        "داوە",
+        "دایەوە",
+        "بوو",
+        "بووە",
+        "هێشت",
+        "هێشتووە",
+        "خست",
+        "خستووە",
+        "خستەوە",
+        "گۆڕی",
+        "گۆڕیوە",
+        "شکاند",
+        "شکاندووە",
+        "گەیشت",
+        "گەیشتووە",
+    }
+)
+_SORANI_FINITE_ENDINGS: Final[tuple[str, ...]] = (
+    "ێتەوە",
+    "اتەوە",
+    "ێنەوە",
+    "نەوە",
+    "مەوە",
+    "یتەوە",
+    "ینەوە",
+    "ێت",
+    "ات",
+    "ێن",
+    "ەن",
+    "ەین",
+    "یت",
+    "ێتە",
+    "اتە",
+)
+
+
+def _is_sorani_finite_verb(raw_word: str) -> bool:
+    """D-415: detect Sorani finite verbs (unpunctuated TAM, preverbs, subjunctives, past stems)."""
+    if _is_kurdish_clause_closer(raw_word):
+        return True
+    tok = raw_word.strip(_HOOK_EDGE)
+    if len(tok) < 2 or tok in _DANGLING_ENDING_TAILS:
+        return False
+    if tok.endswith(("ەکەم", "ەکەی", "ەکان", "ەکانی", "انی")) and not tok.endswith(
+        ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
+    ):
+        return False
+    if tok in _SORANI_EXACT_FINITE_VERBS:
+        return True
+    stem = tok
+    for pv in _SORANI_PREVERBS:
+        if tok.startswith(pv) and len(tok) - len(pv) >= 2:
+            stem = tok[len(pv) :]
+            if stem in _SORANI_PREVERB_BARE_VERBS:
+                return True
+            break
+    for cand in (tok, stem):
+        if (
+            len(cand) >= 4
+            and cand.startswith(("دە", "ئە", "نا", "نە"))
+            and cand not in {"ئەوان", "ئەمان", "دەوران", "ئەڵمان"}
+            and (
+                cand.endswith(_SORANI_FINITE_ENDINGS)
+                or (cand.endswith("ن") and not cand.endswith("ان"))
+            )
+        ):
+            return True
+        if (
+            len(cand) >= 4
+            and cand.startswith("ب")
+            and not cand.startswith("بە")
+            and (
+                cand.endswith(_SORANI_FINITE_ENDINGS)
+                or (cand.endswith("ن") and not cand.endswith(("ان", "بن", "ژن")))
+            )
+        ):
+            return True
+        if len(cand) >= 5 and cand.endswith(("اند", "اندووە", "اندبوو", "ێنرا")):
+            return True
+        if cand.removeprefix("نە") in _SORANI_PAST_FINITE_STEMS:
+            return True
+    return False
+
+
+def _splice_breaks_clause(
+    words: Sequence[Word],
+    ds: int,
+    de: int,
+    kept: AbstractSet[int],
+    content: AbstractSet[int],
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+) -> bool:
+    """True when cutting ``words[ds..de]`` mid-sentence removes a single non-filler word, strands
+    a connector / preverbal clitic / ezafe-cliticized noun before the seam, or (1-3 word drops)
+    deletes a Sorani finite verb right after a non-verb constituent."""
+    left = ds - 1
+    while left in dropped:
+        left -= 1
+    right = de + 1
+    while right in dropped:
+        right += 1
+    if left not in kept or right not in kept:
+        return False  # beat edge: not a mid-sentence splice
+    if ds == de and content:
+        return True  # a 1-word non-filler mid-sentence cut is never a valid clause/tangent drop
+    left_tok = words[left].w.strip(_HOOK_EDGE)
+    if (
+        left_tok in _SPLICE_DANGLING_CONNECTORS
+        or left_tok in _PREVERBAL_CLITICS
+        or (len(left_tok) >= 5 and left_tok.endswith(("ەکانی", "انی")))
+    ):
+        return True
+    return (
+        de - ds <= 2
+        and any(_is_sorani_finite_verb(words[i].w) for i in content)
+        and not _is_sorani_finite_verb(words[left].w)
+    )
+
+
+def _apply_splice_density_budget(
+    words: Sequence[Word],
+    keep_spans: Sequence[WordSpan],
+    drops: Sequence[DropRange],
+    fillers: AbstractSet[int],
+) -> list[DropRange]:
+    """D-415: keep <= max(3, kept_s / 7) interior splice events, >= 5 kept words or 2.2 s apart.
+
+    Contiguous drops (or drops separated only by hesitation fillers) count as one event; events
+    are kept by largest removed time (pauses included) so the best cuts survive the cap.
+    """
+    n = len(words)
+    span_of: dict[int, int] = {}
+    for si, sp in enumerate(keep_spans):
+        for i in range(max(0, sp.start_word_idx), min(n, sp.end_word_idx + 1)):
+            span_of.setdefault(i, si)
+    edge: list[DropRange] = []
+    interior: list[DropRange] = []
+    for d in drops:
+        owner = span_of.get(d.start_word_idx)
+        if (
+            owner is None
+            or d.end_word_idx >= n
+            or d.start_word_idx <= keep_spans[owner].start_word_idx
+            or d.end_word_idx >= keep_spans[owner].end_word_idx
+        ):
+            edge.append(d)
+        else:
+            interior.append(d)
+    if not interior:
+        return list(drops)
+    interior.sort(key=lambda d: (d.start_word_idx, d.end_word_idx))
+    events: list[list[DropRange]] = []
+    for d in interior:
+        if events:
+            prev_end = max(x.end_word_idx for x in events[-1])
+            between = range(prev_end + 1, d.start_word_idx)
+            if span_of[d.start_word_idx] == span_of[events[-1][0].start_word_idx] and all(
+                i in fillers for i in between
+            ):
+                events[-1].append(d)
+                continue
+        events.append([d])
+
+    def _bounds(ev: Sequence[DropRange]) -> tuple[int, int]:
+        return min(x.start_word_idx for x in ev), max(x.end_word_idx for x in ev)
+
+    def _gain_ms(ev: Sequence[DropRange]) -> int:
+        s, e = _bounds(ev)
+        lo = words[s - 1].end_ms if s > 0 else words[s].start_ms
+        hi = words[e + 1].start_ms if e + 1 < n else words[e].end_ms
+        return hi - lo
+
+    cap = max(3, int(round(_estimate_kept_duration_ms(words, keep_spans, drops) / 7_000.0)))
+    accepted: list[list[DropRange]] = []
+    for ev in sorted(events, key=lambda ev: (-_gain_ms(ev), _bounds(ev))):
+        if len(accepted) >= cap:
+            break
+        s, e = _bounds(ev)
+        too_close = False
+        for other in accepted:
+            os_, oe = _bounds(other)
+            if span_of[os_] != span_of[s]:
+                continue
+            a_e, b_s = (oe, s) if oe < s else (e, os_)
+            kept_between = [i for i in range(a_e + 1, b_s) if i not in fillers]
+            between_ms = (
+                words[kept_between[-1]].end_ms - words[kept_between[0]].start_ms
+                if kept_between
+                else 0
+            )
+            if len(kept_between) < 5 and between_ms < 2_200:
+                too_close = True
+                break
+        if not too_close:
+            accepted.append(ev)
+    kept_drops = edge + [d for ev in accepted for d in ev]
+    return sorted(kept_drops, key=lambda d: (d.start_word_idx, d.end_word_idx))
+
+
+def _deterministic_clause_restore(
+    words: Sequence[Word],
+    recipe: MultiCutStoryRecipe,
+) -> set[int]:
+    """D-415 Sorani clause-integrity gate: indices of drops that must be restored because they
+    (a) leave a dangling connector before the seam, (b) remove a beat's only clause-closing
+    verb, or (c) break StoryContextGraph closure (premise / qualifier / referent dropped)."""
+    n = len(words)
+    kept: set[int] = set()
+    for sp in recipe.keep_spans:
+        kept.update(range(max(0, sp.start_word_idx), min(n, sp.end_word_idx + 1)))
+    dropped: set[int] = set()
+    for dr in recipe.drop_ranges:
+        dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+    fillers = _detect_spoken_filler_indices(words, recipe.keep_spans) | {
+        i
+        for i in kept
+        if words[i].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
+    }
+    content_of: dict[int, set[int]] = {}
+    restore: set[int] = set()
+    for di, dr in enumerate(recipe.drop_ranges):
+        idxs = range(max(0, dr.start_word_idx), min(n, dr.end_word_idx + 1))
+        content: set[int] = set()
+        for i in idxs:
+            if i in fillers:
+                continue
+            tok = words[i].w.strip().strip(_STRIP_PUNCT_FILLER)
+            nxt = words[i + 1].w.strip().strip(_STRIP_PUNCT_FILLER) if i + 1 < n else ""
+            prv = words[i - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if i > 0 else ""
+            is_slip = (
+                len(tok) >= 2
+                and tok not in _NON_STUMBLE_FUNC_WORDS
+                and (
+                    (nxt and (tok == nxt or (len(nxt) > len(tok) and nxt[:2] == tok[:2])))
+                    or (prv and tok == prv)
+                )
+            )
+            if not is_slip:
+                content.add(i)
+        if not content:
+            continue  # pure hesitation / slip removal never breaks a clause
+        content_of[di] = content
+        # A stumble restart ('لە ئەو... لە ماڵەوە') is re-spoken right after the cut.
+        first_tok = words[min(content)].w.strip(_HOOK_EDGE)
+        after = [i for i in range(dr.end_word_idx + 1, min(n, dr.end_word_idx + 4))]
+        if dr.kind == "stumble" and any(words[i].w.strip(_HOOK_EDGE) == first_tok for i in after):
+            continue
+        # (a) 1-word mid-clause drop, dangling connector/clitic/ezafe, or 1-3 word verb deletion.
+        if _splice_breaks_clause(
+            words, dr.start_word_idx, dr.end_word_idx, kept, content, dropped=dropped
+        ):
+            restore.add(di)
+    # (b) never remove the only finite/clause-closing verb(s) of a beat.
+    for sp in recipe.keep_spans:
+        closers = [
+            i
+            for i in range(max(0, sp.start_word_idx), min(n, sp.end_word_idx + 1))
+            if _is_sorani_finite_verb(words[i].w)
+        ]
+        if closers and all(i in dropped for i in closers):
+            restore.update(
+                di for di, content in content_of.items() if any(i in content for i in closers)
+            )
+    # (c) StoryContextGraph closure over kept vs dropped segments of every beat.
+    # Lazy import breaks cycle: story_context_graph -> v8.ckb_lexicon -> v8.__init__ -> story_editor
+    from hawedit.story_context_graph import (
+        StoryContextGraph,
+        StorySentenceNode,
+        verify_context_closure,
+    )
+
+    nodes: list[StorySentenceNode] = []
+    drop_node: dict[str, int] = {}
+    kept_nodes: list[str] = []
+    seen_ids: set[str] = set()
+    for si, sp in enumerate(recipe.keep_spans):
+        span_idxs = range(max(0, sp.start_word_idx), min(n, sp.end_word_idx + 1))
+        groups: list[tuple[int | None, list[int]]] = []
+        for i in span_idxs:
+            owner = next(
+                (
+                    di
+                    for di, dr in enumerate(recipe.drop_ranges)
+                    if dr.start_word_idx <= i <= dr.end_word_idx
+                ),
+                None,
+            )
+            if groups and groups[-1][0] == owner:
+                groups[-1][1].append(i)
+            else:
+                groups.append((owner, [i]))
+        for gi, (owner, g) in enumerate(groups):
+            text = " ".join(t for i in g if (t := words[i].w.strip()))
+            nid = f"b{si}g{gi}"
+            if not text or nid in seen_ids:
+                continue
+            seen_ids.add(nid)
+            start = max(0, words[g[0]].start_ms)
+            nodes.append(
+                StorySentenceNode(
+                    node_id=nid,
+                    episode_id="story",
+                    token_ids=tuple(f"w{i}" for i in g),
+                    start_ms=start,
+                    end_ms=max(start + 1, words[g[-1]].end_ms),
+                    speaker_id="speaker",
+                    text=text,
+                )
+            )
+            if owner is None:
+                kept_nodes.append(nid)
+            elif owner in content_of:
+                drop_node[nid] = owner
+    if nodes and kept_nodes and drop_node:
+        report = verify_context_closure(kept_nodes, StoryContextGraph(nodes, dialect="ckb"))
+        for v in report.violations:
+            if v.required_node_id in drop_node:
+                restore.add(drop_node[v.required_node_id])
+    return restore
 
 
 def _snap_keep_spans_to_clause_bounds(
@@ -4961,6 +5481,45 @@ def _split_span_on_pcm_silences(
     return sub_spans or [(span_in, span_out)]
 
 
+def _is_island_before_chapter_jump(
+    words: Sequence[Word],
+    keep_spans: Sequence[WordSpan],
+    sp_pos: int,
+    idx: int,
+    dropped: AbstractSet[int],
+    gap_ms: int,
+) -> bool:
+    """D-415: True when splitting at ``idx`` over a modest 500-750 ms pause would strand a
+    < 600 ms single word right before a >= 3 s source skip (a ~280 ms micro-cut on screen)."""
+    w = words[idx]
+    if not 500 <= gap_ms <= 750 or (w.end_ms - w.start_ms) >= 600:
+        return False
+    sp = keep_spans[sp_pos]
+    nxt = next((j for j in range(idx + 1, sp.end_word_idx + 1) if j not in dropped), None)
+    if nxt is not None and nxt != idx + 1:
+        nxt_ms: int | None = words[nxt].start_ms
+    elif nxt is not None:
+        return False  # the next word is contiguous speech, so idx is not an island
+    else:
+        later = keep_spans[sp_pos + 1] if sp_pos + 1 < len(keep_spans) else None
+        first_later = (
+            next(
+                (
+                    j
+                    for j in range(later.start_word_idx, min(later.end_word_idx + 1, len(words)))
+                    if j not in dropped
+                ),
+                None,
+            )
+            if later is not None
+            else None
+        )
+        nxt_ms = words[first_later].start_ms if first_later is not None else None
+    if nxt_ms is None:
+        return False
+    return nxt_ms - w.end_ms >= 3_000 or nxt_ms < w.start_ms
+
+
 def compile_story_to_assembly_spans(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
@@ -5191,7 +5750,7 @@ def compile_story_to_assembly_spans(
                     hesitation_spans.append((h_sp.start_ms, h_sp.end_ms))
 
     dropped_word_count = 0
-    for sp in effective_keep_spans:
+    for sp_pos, sp in enumerate(effective_keep_spans):
         cur: list[int] = []
         for idx in range(sp.start_word_idx, sp.end_word_idx + 1):
             if idx in dropped:
@@ -5219,6 +5778,12 @@ def compile_story_to_assembly_spans(
                     and (
                         (gap_ms >= max_internal_pause_ms and not gap_is_protected)
                         or gap_has_hesitation
+                    )
+                    and not (
+                        not gap_has_hesitation
+                        and _is_island_before_chapter_jump(
+                            eff_src_words, effective_keep_spans, sp_pos, idx, dropped, gap_ms
+                        )
                     )
                 ):
                     raw_runs.append((cur, sp.role))
@@ -5275,9 +5840,23 @@ def compile_story_to_assembly_spans(
         left_run = raw_runs[seam_i][0]
         right_run = raw_runs[seam_i + 1][0]
         if left_run and right_run:
-            # Across a real multi-word jump cut (>=4 omitted source words), never leave a dangling
-            # 'کە'/'و'/'ئەوەی' clause stub at the tail of left_run.
-            if right_run[0] - left_run[-1] >= 4:
+            # Across any jump cut (>= 1 omitted source word), never leave a dangling
+            # 'کە'/'و'/'ئەوەی' clause stub at the tail of left_run (D-415: was >= 4 words).
+            omitted = range(left_run[-1] + 1, right_run[0])
+            filler_seam = all(
+                eff_src_words[i].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
+                for i in omitted
+            )  # speech continues straight across a pure filler excision
+            if len(omitted) >= 1 and not filler_seam:
+                # A 1-2 word island made only of connectors ('کە لە') is dropped whole.
+                if len(left_run) <= 2 and all(
+                    eff_src_words[i].w.strip().strip(_STRIP_PUNCT_FILLER) in _DANGLING_ENDING_TAILS
+                    for i in left_run
+                ):
+                    dropped_word_count += len(left_run)
+                    raw_runs.pop(seam_i)
+                    seam_i = max(body_start_pos, seam_i - 1)
+                    continue
                 while len(left_run) > 1 and (
                     eff_src_words[left_run[-1]].w.strip().strip(_STRIP_PUNCT_FILLER)
                     in _DANGLING_ENDING_TAILS
@@ -5359,6 +5938,7 @@ def compile_story_to_assembly_spans(
                 raw_runs.pop()
 
     assembly_spans: list[AssemblySpan] = []
+    span_src_indices: list[list[int]] = []  # source word indices per assembly span
     remapped_words: list[Word] = []
     semantic_cuts: list[tuple[int, int]] = []
     orig_to_out_idx: dict[int, int] = {}
@@ -5621,6 +6201,7 @@ def compile_story_to_assembly_spans(
                     role=span_role,
                 )
             )
+            span_src_indices.append(list(sub_word_indices))
 
             for src_i in sub_word_indices:
                 w = eff_src_words[src_i]
@@ -5636,9 +6217,28 @@ def compile_story_to_assembly_spans(
             out_cursor_ms += sub_dur
 
     # Never leave a tiny < 900 ms trailing fragment after a jump-cut at the very end of the
-    # reel (prevents jarring trailing cuts in the final 0.80 s).
+    # reel (prevents jarring trailing cuts in the final 0.80 s) -- unless (D-415) that fragment
+    # carries the closing verb, or popping it would end the reel on a dangling connector or right
+    # before a sliced continuation ('کە', 'چونکە', ...).
+    def _tail_tok(i: int) -> str:
+        return eff_src_words[i].w.strip().strip(_STRIP_PUNCT_FILLER)
+
     while len(assembly_spans) >= 2 and assembly_spans[-1].duration_ms < 900:
+        last_src, prev_src = span_src_indices[-1], span_src_indices[-2]
+        if _is_clean_clause_end(eff_src_words, last_src[-1], min(prev_src[0], last_src[0])):
+            break
+        exposed = prev_src[-1]
+        if (
+            not _is_clean_clause_end(eff_src_words, exposed, prev_src[0])
+            or _tail_tok(exposed) in _CONTINUATION_AFTER_CLIP
+            or (
+                exposed + 1 < len(eff_src_words)
+                and _tail_tok(exposed + 1) in _CONTINUATION_AFTER_CLIP
+            )
+        ):
+            break
         dropped_tail = assembly_spans.pop()
+        span_src_indices.pop()
         out_cursor_ms -= dropped_tail.duration_ms
         remapped_words = [w for w in remapped_words if w.end_ms <= out_cursor_ms]
         semantic_cuts = [sc for sc in semantic_cuts if sc[0] < out_cursor_ms]

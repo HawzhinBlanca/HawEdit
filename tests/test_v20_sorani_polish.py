@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from itertools import pairwise
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -326,3 +327,69 @@ def test_hyperframes_extended_chunk_hold_keeps_active_pill_anchored() -> None:
     assert "function resolveActiveWordIndex(words, tMs, chunkEndMs)" in html_doc
     assert "resolveActiveWordIndex(ch.words, tMs, ch.end_ms)" in html_doc
     assert f'"end_ms": {paced[0].end_ms}' in html_doc
+
+
+def test_d415_polish_clip_editorial_defaults_to_gemini_hydrogen_and_90s_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """D-415: Gemini editorial polish defaults to gemini-4-hydrogen & 90s text-only timeout."""
+    from hawedit.v8 import editorial_polish as ep
+
+    words = _make_words(["ئەمڕۆ", "ئۆپنەی", "تەکنەلۆژیای", "نوێ", "ژیانمان", "دەگۆڕێت."])
+    seen_timeouts: list[float] = []
+    seen_urls: list[str] = []
+    resp_bytes = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "hook_title_ckb": "تەکنەلۆژیای نوێ ژیانمان دەگۆڕێت",
+                                        "word_repairs": [
+                                            {
+                                                "word_index": 1,
+                                                "original": "ئۆپنەی",
+                                                "repaired": "ئۆپنئەیئای",
+                                            }
+                                        ],
+                                        "cards": [],
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    def _fake_default_tx(timeout_s: float) -> Any:
+        seen_timeouts.append(timeout_s)
+
+        def _tx(url: str, _body: bytes, _headers: Mapping[str, str]) -> tuple[int, bytes]:
+            seen_urls.append(url)
+            return 200, resp_bytes
+
+        return _tx
+
+    monkeypatch.setattr(ep, "read_credential", lambda _k: "test-key")
+    monkeypatch.setattr(ep, "_default_transport", _fake_default_tx)
+
+    res_text = polish_clip_editorial_ckb(
+        words, duration_ms=4_000, backend="gemini", include_cards=False
+    )
+    assert res_text.word_repairs and res_text.word_repairs[0].repaired == "ئۆپنئەیئای"
+    assert seen_timeouts == [90.0]
+    assert "models/gemini-4-hydrogen:generateContent" in seen_urls[0]
+
+    # When audio_wav is supplied (multimodal audio proofread), full 180.0s timeout is preserved.
+    wav_path = tmp_path / "clip.wav"
+    wav_path.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+    polish_clip_editorial_ckb(
+        words, duration_ms=4_000, backend="gemini", include_cards=False, audio_wav=wav_path
+    )
+    assert seen_timeouts == [90.0, 180.0]

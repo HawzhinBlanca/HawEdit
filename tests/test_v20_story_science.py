@@ -464,3 +464,104 @@ def test_v20_ai_cold_open_preserved_and_demonstrative_possessive_tail_trimmed() 
     assert _is_cold_open_weak_start(words, 0, 2) is False
     assert _is_clean_clause_end(words, 2, 0) is True
     assert _is_clean_clause_end(words, 4, 0) is False
+
+
+def test_d415_hook_relevant_cold_open_selection_and_beat0_subject_guard() -> None:
+    """D-415: cold open requires hook/Beat-0 overlap, ranks by relevance, & guards Beat-0 verb."""
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        synthesize_cold_open_span,
+    )
+
+    # 1) Unrelated late-clip privacy aside (zero hook or Beat-0 stem overlap) returns None.
+    unrelated_words = [
+        # Beat 0 (0..5): about AI models ('مۆدێلەکانی ژیریی دەستکرد کار دەکەن.')
+        Word("مۆدێلەکانی", 0, 480, 0.95),
+        Word("ژیریی", 510, 880, 0.95),
+        Word("دەستکرد", 910, 1_380, 0.95),
+        Word("زۆر", 1_410, 1_700, 0.95),
+        Word("خێرا", 1_730, 2_100, 0.95),
+        Word("دەگۆڕێن.", 2_130, 2_650, 0.95),
+        # Beat 1 (6..11): unrelated late aside ('منداڵەکان لە قوتابخانە وانە دەخوێنن.')
+        Word("منداڵەکان", 10_000, 10_520, 0.95),
+        Word("لە", 10_550, 10_760, 0.95),
+        Word("قوتابخانە", 10_790, 11_320, 0.95),
+        Word("هەموو", 11_350, 11_700, 0.95),
+        Word("وانەیەک", 11_730, 12_180, 0.95),
+        Word("دەخوێنن.", 12_210, 12_700, 0.95),
+    ]
+    unrelated_rec = MultiCutStoryRecipe(
+        story_id="d415-co-unrelated",
+        hook_title_ckb="مۆدێلەکانی ژیریی دەستکرد",
+        keep_spans=(WordSpan(0, 5, "hook"), WordSpan(6, 11, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert synthesize_cold_open_span(unrelated_words, unrelated_rec) is None
+
+    # 2) Relevant Beat 1 with hook + Beat-0 overlap beats a later Beat 2 with only Beat-0 overlap
+    # (composite relevance score replaces old reversed-beat tiebreak!).
+    ranked_words = [
+        # Beat 0 (0..5): 'مۆدێلەکانی کۆمپیوتەر زۆر بەهێز دەبن.'
+        Word("مۆدێلەکانی", 0, 480, 0.95),
+        Word("کۆمپیوتەر", 510, 980, 0.95),
+        Word("ئەمڕۆ", 1_010, 1_380, 0.95),
+        Word("زۆر", 1_410, 1_700, 0.95),
+        Word("بەهێز", 1_730, 2_120, 0.95),
+        Word("دەبن.", 2_150, 2_600, 0.95),
+        # Beat 1 (6..10): hits BOTH hook ('زیرەکی', 'مۆدێلەکان') + Beat 0 ('مۆدێل')!
+        Word("مۆدێلەکان", 8_000, 8_520, 0.95),
+        Word("زیرەکی", 8_550, 9_020, 0.95),
+        Word("مرۆڤایەتی", 9_050, 9_580, 0.95),
+        Word("تێدەپەڕێنن", 9_610, 10_150, 0.95),
+        Word("بەتەواوی.", 10_180, 10_650, 0.95),
+        # Beat 2 (11..15): later beat, shares only 'کۆمپیوتەر' with Beat 0 (0 hook hits).
+        Word("کۆمپیوتەرەکان", 16_000, 16_560, 0.95),
+        Word("لە", 16_590, 16_800, 0.95),
+        Word("بازاڕدا", 16_830, 17_320, 0.95),
+        Word("ئێستا", 17_350, 17_760, 0.95),
+        Word("هەرزانن.", 17_790, 18_320, 0.95),
+    ]
+    ranked_rec = MultiCutStoryRecipe(
+        story_id="d415-co-rank",
+        hook_title_ckb="مۆدێلەکان و زیرەکی نوێ",
+        keep_spans=(
+            WordSpan(0, 5, "hook"),
+            WordSpan(6, 10, "escalation"),
+            WordSpan(11, 15, "payoff"),
+        ),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    co = synthesize_cold_open_span(ranked_words, ranked_rec)
+    assert co is not None
+    assert (co.start_word_idx, co.end_word_idx) == (6, 10)
+
+    # 3) If Beat 0 starts on a bare subjectless verb ('دەگۆڕێت ...' whose subject 'ژیانمان' sits
+    # immediately before Beat 0), synthesize_cold_open_span refuses to prepend a cold open.
+    broken_b0_words = [
+        Word("ژیانمان", 0, 420, 0.95),  # 0 (outside Beat 0!)
+        Word("دەگۆڕێت", 450, 900, 0.95),  # 1 (Beat 0 opens on subjectless verb!)
+        Word("بەهۆی", 930, 1_300, 0.95),
+        Word("مۆدێلەکان", 1_330, 1_850, 0.95),
+        Word("ئەمڕۆ.", 1_880, 2_350, 0.95),
+        Word("مۆدێلەکان", 8_000, 8_520, 0.95),
+        Word("زیرەکی", 8_550, 9_020, 0.95),
+        Word("مرۆڤایەتی", 9_050, 9_580, 0.95),
+        Word("دەگۆڕن.", 9_610, 10_200, 0.95),
+    ]
+    broken_b0_rec = MultiCutStoryRecipe(
+        story_id="d415-co-broken-b0",
+        hook_title_ckb="مۆدێلەکان و زیرەکی",
+        keep_spans=(WordSpan(1, 4, "hook"), WordSpan(5, 8, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert synthesize_cold_open_span(broken_b0_words, broken_b0_rec) is None

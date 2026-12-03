@@ -302,6 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-progress-bar", action="store_true")
     p.add_argument("--asd-onnx", type=Path, default=None, help="Optional Light-ASD ONNX model.")
     p.add_argument("--director-model", type=str, default=None)
+    p.add_argument(
+        "--fast-model",
+        type=str,
+        default=None,
+        help="Optional fast secondary model override for verify/polish/critique (D-415).",
+    )
     p.add_argument("--omni-url", type=str, default=None)
     p.add_argument("--no-critique", action="store_true")
     p.add_argument("--no-asd", action="store_true")
@@ -398,6 +404,12 @@ def build_episode_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-progress-bar", action="store_true")
     p.add_argument("--asd-onnx", type=Path, default=None)
     p.add_argument("--director-model", type=str, default=None)
+    p.add_argument(
+        "--fast-model",
+        type=str,
+        default=None,
+        help="Optional fast secondary model override for verify/polish/critique (D-415).",
+    )
     p.add_argument("--omni-url", type=str, default=None)
     p.add_argument("--no-critique", action="store_true")
     p.add_argument("--no-asd", action="store_true")
@@ -1001,6 +1013,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 end_card_subtitle_ckb=args.end_card_subtitle,
                 end_card_handle=args.end_card_handle,
                 director_model=args.director_model,
+                fast_model=args.fast_model,
                 omni_url=args.omni_url,
                 local_modality=local_modality,
                 asd_onnx_path=args.asd_onnx,
@@ -1194,6 +1207,7 @@ def main(
                     show_cards=bool(args.show_cards),
                     asd_onnx_path=args.asd_onnx,
                     director_model=args.director_model,
+                    fast_model=args.fast_model,
                     omni_url=args.omni_url,
                     local_modality=local_modality,
                     style_preset=args.style_preset,

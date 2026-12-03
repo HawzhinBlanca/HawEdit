@@ -67,6 +67,8 @@ __all__ = [
     "CRITIQUE_SYSTEM_PROMPT",
     "CRITIQUE_VERDICT_SCHEMA",
     "DEFAULT_GEMINI_DIRECTOR_MODEL",
+    "DEFAULT_GEMINI_FAST_MODEL",
+    "DEFAULT_GEMINI_TEXT_TIMEOUT_S",
     "DEFAULT_GEMINI_THINKING_BUDGET",
     "DEFAULT_GEMINI_TIMEOUT_S",
     "DEFAULT_OMNI_TIMEOUT_S",
@@ -100,9 +102,13 @@ LocalDirectorModality = Literal["omni", "vision", "text"]
 JumpCutInput = int | tuple[int, int]
 Transport = Callable[[str, bytes | None, Mapping[str, str]], tuple[int, str]]
 
-DEFAULT_GEMINI_DIRECTOR_MODEL: Final[str] = "gemini-4-neon"
+DEFAULT_GEMINI_DIRECTOR_MODEL: Final[str] = "gemini-4-carbon"
+# D-415 fast tier: text-only verify/polish and rendered-preview critique.
+DEFAULT_GEMINI_FAST_MODEL: Final[str] = "gemini-4-hydrogen"
 DEFAULT_GEMINI_THINKING_BUDGET: Final[int] = 1024
 DEFAULT_GEMINI_TIMEOUT_S: Final[float] = 180.0
+# D-415: text-only verify/polish calls fail fast on a stalled upstream.
+DEFAULT_GEMINI_TEXT_TIMEOUT_S: Final[float] = 90.0
 DEFAULT_OMNI_URL: Final[str] = "http://127.0.0.1:1234/v1"
 DEFAULT_OMNI_TIMEOUT_S: Final[float] = 240.0
 OMNI_URL_ENV: Final[str] = "HAWEDIT_OMNI_URL"
@@ -978,8 +984,12 @@ class GeminiVideoDirector:
         timeout_s: float = DEFAULT_GEMINI_TIMEOUT_S,
         ffmpeg: Path | None = None,
         transport: Transport | None = None,
+        fast_model: str | None = None,
     ) -> None:
         self.model_id: str = validate_model_id(model_id, label="model_id")
+        self._fast_model: str = validate_model_id(
+            fast_model or DEFAULT_GEMINI_FAST_MODEL, label="fast_model"
+        )
         self.timeout_s: float = _validate_positive_finite(timeout_s, "timeout_s")
         self._api_key: str | None = api_key.strip() if api_key and api_key.strip() else None
         self._ffmpeg: Path | None = ffmpeg
@@ -1023,14 +1033,16 @@ class GeminiVideoDirector:
         parts: list[dict[str, Any]],
         response_schema: Mapping[str, Any],
         thinking_budget: int = DEFAULT_GEMINI_THINKING_BUDGET,
+        model_id: str | None = None,
     ) -> str:
-        url = f"{API_ROOT}/models/{self.model_id}:generateContent"
+        mid = model_id or self.model_id
+        url = f"{API_ROOT}/models/{mid}:generateContent"
         gen_cfg: dict[str, Any] = {
             "temperature": 0.1,
             "responseMimeType": "application/json",
             "responseSchema": dict(response_schema),
         }
-        thinking_cfg = _gemini_thinking_config(self.model_id, thinking_budget)
+        thinking_cfg = _gemini_thinking_config(mid, thinking_budget)
         if thinking_cfg is not None:
             gen_cfg["thinkingConfig"] = thinking_cfg
         payload: dict[str, Any] = {
@@ -1048,12 +1060,11 @@ class GeminiVideoDirector:
             )
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise DirectorUnavailable(
-                f"GeminiVideoDirector ({self.model_id}) request failed — HTTP 0: "
-                f"{_bounded_text(str(exc))}"
+                f"GeminiVideoDirector ({mid}) request failed — HTTP 0: {_bounded_text(str(exc))}"
             ) from exc
         if status != 200:
             raise DirectorUnavailable(
-                f"GeminiVideoDirector ({self.model_id}) request failed — "
+                f"GeminiVideoDirector ({mid}) request failed — "
                 f"{_extract_gemini_error(status, body)}"
             )
         try:
@@ -1155,6 +1166,7 @@ class GeminiVideoDirector:
             system_prompt=CRITIQUE_SYSTEM_PROMPT,
             parts=[preview_part, {"text": user_prompt}],
             response_schema=CRITIQUE_VERDICT_SCHEMA,
+            model_id=self._fast_model,
         )
         return _parse_critique_verdict_json(raw_text)
 
@@ -2034,6 +2046,7 @@ class OfflineRestrainedDirector:
         jump_cuts_ms: Sequence[tuple[int, int]],
         forbidden_windows_ms: Sequence[tuple[int, int]] = (),
         strict_cut_aligned: bool = False,
+        caption_beats: Sequence[CaptionBeat] = (),
     ) -> tuple[CameraMove, ...]:
         max_moves = min(3, max(2, math.ceil(duration_ms / 15_000)))
         max_moving_ms = int(duration_ms * 0.20)  # Guarantees >= 80% rock-steady locked tripod.
@@ -2184,6 +2197,60 @@ class OfflineRestrainedDirector:
                     reason=f"disguise major editorial jump-cut ({rem_ms} ms removed)",
                 )
             )
+
+        # (c) D-415: fill remaining slots with up to 3 subtle (1.07-1.08x) emphasis moves on
+        # the loudest unforbidden caption power words anywhere in [0.15, 0.88] of the clip.
+        emphasis_budget = int(duration_ms * 0.25) - used_moving_ms
+        power_idx = sorted(
+            {
+                b.power_word_index
+                for b in caption_beats
+                if b.power_word_index is not None and 0 <= b.power_word_index < len(words)
+            },
+            key=lambda i: (-(energy_scores[i] if i < len(energy_scores) else 0.0), i),
+        )
+        n_emphasis = 0
+        for idx in power_idx:
+            if n_emphasis >= 3 or len(moves) >= max_moves:
+                break
+            at_ms = words[idx].start_ms
+            if not int(duration_ms * 0.15) <= at_ms <= int(duration_ms * 0.88):
+                continue
+            if any(abs(at_ms - c) < 900 for c in all_cuts):
+                continue  # a punch next to a real cut reads as a forensic double-cut
+            if strict_cut_aligned:
+                next_cuts = [c for c in all_cuts if c >= at_ms + 1_400]
+                if next_cuts and next_cuts[0] - at_ms <= 7_500:
+                    end_ms = next_cuts[0]
+                elif 1_400 <= duration_ms - at_ms <= 5_500:
+                    end_ms = duration_ms
+                else:
+                    continue
+                kind: Literal["punch_cut", "slow_push"] = "punch_cut"
+                s0, s1 = 1.08, 1.08
+            else:
+                hold_ms = min(1_800, emphasis_budget, duration_ms - at_ms - 400)
+                if hold_ms < 800:
+                    continue
+                end_ms = at_ms + hold_ms
+                kind, s0, s1 = "slow_push", 1.00, 1.07
+            if _is_forbidden(at_ms, end_ms):
+                continue
+            if any(not (end_ms <= m.start_ms - 900 or at_ms >= m.end_ms + 900) for m in moves):
+                continue
+            moves.append(
+                CameraMove(
+                    start_ms=at_ms,
+                    end_ms=end_ms,
+                    kind=kind,
+                    scale_start=s0,
+                    scale_end=s1,
+                    reason=f"subtle emphasis on caption power word #{idx}",
+                )
+            )
+            if not strict_cut_aligned:
+                emphasis_budget -= end_ms - at_ms
+            n_emphasis += 1
 
         moves.sort(key=lambda m: (m.start_ms, m.end_ms))
         return tuple(moves)
@@ -2519,6 +2586,7 @@ def create_director_brain(
     audio_wav: Path | None = None,
     ffmpeg: Path | None = None,
     transport: Transport | None = None,
+    fast_model: str | None = None,
 ) -> DirectorBrain:
     """Instantiate an explicit ``DirectorBrain`` backend with ZERO silent fallback."""
     if backend == "gemini":
@@ -2528,6 +2596,7 @@ def create_director_brain(
             timeout_s=timeout_s if timeout_s is not None else DEFAULT_GEMINI_TIMEOUT_S,
             ffmpeg=ffmpeg,
             transport=transport,
+            fast_model=fast_model,
         )
     if backend == "local-omni":
         return LocalOmniDirector(

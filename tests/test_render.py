@@ -2915,3 +2915,20 @@ def test_crop_filter_snaps_instant_shot_cut_before_new_shot_frame() -> None:
     assert "if(lt(t\\,1.244)\\,15\\," in chain
     assert "/0.001)" not in chain
     assert "lt(t\\,1.247)" not in chain
+
+
+def test_d415_speech_chain_db_units_and_cut_punch_preservation() -> None:
+    """D-415: SPEECH_CHAIN_FILTERS uses explicit 3.5dB makeup & -1.5dB ceiling."""
+    assert "makeup=3.5dB" in SPEECH_CHAIN_FILTERS
+    assert "makeup=3.5," not in SPEECH_CHAIN_FILTERS
+    assert "alimiter=limit=-1.5dB:" in SPEECH_CHAIN_FILTERS
+    shots = ((1_000, 4_000, 480, 280), (4_000, 8_000, 360, 140))
+    chain = crop_filter(
+        1920,
+        1080,
+        focus_x=960,
+        per_shot_boxes=shots,
+        punch_ins=((2_998, 1.08), (5_500, 1.0)),
+        clip_in_ms=1_000,
+    )
+    assert "2.998 crop w 482;2.998 crop h 862" in chain, chain

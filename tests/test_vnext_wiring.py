@@ -4077,3 +4077,652 @@ def test_d414_hard_break_micro_orphan_and_zero_deadzone_split_y_snap() -> None:
             split_screen_windows_ms=splits,
         )
         assert r"\an5\pos(540,960)" in ass_str
+
+
+def test_d415_fast_model_tiered_routing_and_non_asr_wav_speedup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-415: --fast-model routes to Gemini secondary passes & transcript skips loudnorm."""
+    import hawedit.v8.compiler as compiler_mod
+    import hawedit.v8.editorial_polish as polish_mod
+    import hawedit.v8.episode as ep_mod
+
+    p_single = build_parser().parse_args(
+        [
+            "in.mp4",
+            "--transcript",
+            "t.json",
+            "--sentences",
+            "0",
+            "--out-dir",
+            "out",
+            "--director",
+            "gemini",
+            "--director-model",
+            "gemini-4-carbon",
+            "--fast-model",
+            "gemini-4-hydrogen",
+        ]
+    )
+    assert p_single.director_model == "gemini-4-carbon"
+    assert p_single.fast_model == "gemini-4-hydrogen"
+
+    p_ep = build_episode_parser().parse_args(
+        [
+            "ep.mp4",
+            "--out-dir",
+            "out",
+            "--director",
+            "gemini",
+            "--fast-model",
+            "gemini-4-hydrogen",
+        ]
+    )
+    assert p_ep.fast_model == "gemini-4-hydrogen"
+
+    with pytest.raises(V8CompileError, match="fast_model"):
+        V8CompileConfig(fast_model="  ")
+    with pytest.raises(V8EpisodeError, match="fast_model"):
+        V8EpisodeConfig(fast_model="")
+
+    ep_cfg = V8EpisodeConfig(
+        director="gemini",
+        story_mode="semantic-multicut",
+        max_clips=1,
+        min_duration_ms=4_000,
+        max_duration_ms=12_000,
+        overgenerate_candidates=False,
+        enable_local_vlm=False,
+        director_model="gemini-4-carbon",
+        fast_model="gemini-4-hydrogen-custom",
+    )
+    assert ep_cfg.to_dict()["fast_model"] == "gemini-4-hydrogen-custom"
+    ccfg = _build_compile_config(ep_cfg)
+    assert ccfg.fast_model == "gemini-4-hydrogen-custom"
+
+    # Verify episode Stage 0 WAV uses normalize=False when transcript_path is pre-supplied,
+    # and normalize=True when running ASR, plus verify_story_meaning_preservation gets fast_model.
+    src = tmp_path / "ep_fast.mp4"
+    src.write_bytes(b"ftypmp42")
+    words = _sample_words()
+    tr_path = tmp_path / "ep.words.json"
+    tr_path.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf}
+                    for w in words
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    wav_out = tmp_path / "stage0.wav"
+    _write_test_wav(wav_out, [0] * (16_000 * 7))
+
+    extract_normalize_flags: list[bool] = []
+    seen_verify_models: list[tuple[str, str | None]] = []
+
+    def _spy_extract_audio(_src: Path, _dst: Path, **_kw: Any) -> Path:
+        extract_normalize_flags.append(bool(_kw.get("normalize", True)))
+        return wav_out
+
+    def _spy_verify(_w: Any, r: Any, **kw: Any) -> tuple[Any, MeaningVerificationResult]:
+        seen_verify_models.append((str(kw.get("backend")), kw.get("model_id")))
+        return (
+            r,
+            MeaningVerificationResult(
+                approved=True,
+                restored_drop_indices=(),
+                reason_ckb="ok",
+                model_id=str(kw.get("model_id") or "gemini-4-hydrogen"),
+            ),
+        )
+
+    def _stub_clip_compiler(**kwargs: Any) -> V8CompileResult:
+        cid = str(kwargs["clip_id"])
+        return compile_v8_clip(
+            source_mp4=src,
+            clip_id=cid,
+            clip_in_ms=0,
+            clip_out_ms=10_000,
+            words=words,
+            out_dir=Path(kwargs["out_dir"]),
+            config=V8CompileConfig(
+                director_backend="offline",
+                enable_asd=False,
+                enable_critique=False,
+                enable_grill=False,
+                enable_local_vlm=False,
+            ),
+            director=_StubDirector(_sample_script(cid)),
+            subtitle_renderer=_StubSubtitles(),
+            clip_renderer=_StubRenderer(),
+        )
+
+    def _fake_cover(_mp4: Path, out_png: Path, _at_s: float) -> Path:
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        return out_png
+
+    recipe = MultiCutStoryRecipe(
+        story_id="story-fast-1",
+        hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟",
+        keep_spans=(WordSpan(start_word_idx=0, end_word_idx=5, role="hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="ok",
+        viral_score=9.0,
+    )
+    monkeypatch.setattr(ep_mod, "find_ffmpeg", lambda: Path("ffmpeg"))
+    monkeypatch.setattr(ep_mod, "probe_duration_ms", lambda *_a, **_kw: 10_000)
+    monkeypatch.setattr(ep_mod, "extract_audio", _spy_extract_audio)
+    monkeypatch.setattr(ep_mod, "refine_story_pruning", lambda _w, r, **_kw: r)
+    monkeypatch.setattr(ep_mod, "verify_story_meaning_preservation", _spy_verify)
+
+    compile_v8_episode(
+        source=src,
+        out_dir=tmp_path / "ep_out_gemini",
+        transcript_path=tr_path,
+        config=ep_cfg,
+        story_recipes=(recipe,),
+        clip_compiler=_stub_clip_compiler,
+        cover_extractor=_fake_cover,
+    )
+    assert extract_normalize_flags == [False]
+    assert seen_verify_models == [("gemini", "gemini-4-hydrogen-custom")]
+
+    # On local-omni + asr_runner (no transcript_path), normalize=True and director_model is used.
+    compile_v8_episode(
+        source=src,
+        out_dir=tmp_path / "ep_out_omni",
+        use_omni_asr=True,
+        asr_runner=lambda _s, _w: (words, tr_path),
+        config=V8EpisodeConfig(
+            director="local-omni",
+            story_mode="semantic-multicut",
+            max_clips=1,
+            min_duration_ms=4_000,
+            max_duration_ms=12_000,
+            overgenerate_candidates=False,
+            enable_local_vlm=False,
+            director_model="qwen-local-7b",
+            fast_model="ignored-on-local-omni",
+        ),
+        story_recipes=(recipe,),
+        clip_compiler=_stub_clip_compiler,
+        cover_extractor=_fake_cover,
+    )
+    assert extract_normalize_flags == [False, True]
+    assert seen_verify_models[-1] == ("local-omni", "qwen-local-7b")
+
+    # Verify compiler.py passes fast_model into create_director_brain and polish_clip_editorial_ckb.
+    seen_brain_fast: list[str | None] = []
+    seen_polish_models: list[tuple[str, str | None]] = []
+
+    class _BrainStub:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(clip_id=kw["clip_id"], hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟")
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    def _spy_create_brain(backend: str, **kw: Any) -> Any:
+        _ = backend
+        seen_brain_fast.append(kw.get("fast_model"))
+        return _BrainStub()
+
+    def _spy_polish(*_a: Any, **kw: Any) -> Any:
+        seen_polish_models.append((str(kw.get("backend")), kw.get("model_id")))
+        return polish_mod.EditorialPolishResult(
+            hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟",
+            hook_synthesized=True,
+            insight_interrupts=(),
+            word_repairs=(),
+            visual_cues=(),
+        )
+
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=10_000,
+            effective_words=words,
+            raw_shot_cuts_ms=(),
+            effective_shot_cuts_ms=(),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=wav_out,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(compiler_mod, "create_director_brain", _spy_create_brain)
+    monkeypatch.setattr(polish_mod, "polish_clip_editorial_ckb", _spy_polish)
+    from hawedit.visual_saliency import VisualSaliencyTimeline
+
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_k: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (kw["output_mp4"].write_bytes(b"mp4"), kw["output_mp4"])[1],
+    )
+
+    for backend_name, d_mod, f_mod in (
+        ("gemini", "gemini-4-carbon", None),
+        ("gemini", "gemini-4-carbon", "gemini-4-hydrogen-fast"),
+        ("local-omni", "qwen-omni-local", "gemini-4-hydrogen-fast"),
+    ):
+        compile_v8_clip(
+            source_mp4=src,
+            clip_id=f"fast-{backend_name}-{f_mod or 'def'}",
+            clip_in_ms=0,
+            clip_out_ms=10_000,
+            words=words,
+            out_dir=tmp_path / f"out_{backend_name}_{f_mod or 'def'}",
+            config=V8CompileConfig(
+                director_backend=backend_name,  # type: ignore[arg-type]
+                director_model=d_mod,
+                fast_model=f_mod,
+                enable_asd=False,
+                enable_critique=False,
+                enable_grill=False,
+                enable_local_vlm=False,
+            ),
+            subtitle_renderer=_StubSubtitles(),
+        )
+    assert seen_brain_fast == [None, "gemini-4-hydrogen-fast", "gemini-4-hydrogen-fast"]
+    assert seen_polish_models == [
+        ("gemini", None),
+        ("gemini", "gemini-4-hydrogen-fast"),
+        ("local-omni", "qwen-omni-local"),
+    ]
+
+
+def test_d415_proxy_reuse_split_snap_medium_closeup_zoom_and_350ms_grill(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-415: single-input proxy reuse, 400ms split-seam snap, 1.09x closeup clamp & 350ms grill."""
+    import subprocess as sp_mod
+
+    import hawedit.v8.asd as asd_mod
+    import hawedit.v8.broll as broll_mod
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan
+    from hawedit.captions import find_ffmpeg
+    from hawedit.sentences import Sentence
+    from hawedit.v8.visual_aware import ShotVisualProfile
+    from hawedit.visual_saliency import VisualSaliencyTimeline
+
+    # 1. Split-screen 400 ms seam snapping & degenerate sliver removal.
+    c_box = (100, 100, 600, 533)
+    snapped_splits = compiler_mod._snap_split_windows_to_seams(
+        (
+            (26_880, 35_000, c_box, c_box),  # 280 ms before 27_160 seam -> snaps start to 27_160
+            (36_000, 36_280, c_box, c_box),  # 280 ms sliver onto 36_300 seam -> dropped (< 800 ms)
+        ),
+        seam_cuts_ms=(27_160, 36_300),
+        duration_ms=40_000,
+    )
+    assert snapped_splits == ((27_160, 35_000, c_box, c_box),)
+
+    # 2. Medium-closeup (0.22 <= face_share < 0.34) clamps <= 1.09x, >= 0.34 forbids,
+    #    and stat/insight card extractors receive excluded_windows_ms.
+    clamped = compiler_mod._clamp_medium_closeup_camera_moves(
+        (
+            CameraMove(4_000, 8_000, "punch_cut", 1.14, 1.14, "mc punch"),
+            CameraMove(12_000, 15_000, "punch_cut", 1.12, 1.12, "wide punch"),
+        ),
+        medium_closeup_windows_ms=((0, 10_000),),
+    )
+    assert clamped[0].scale_start == pytest.approx(1.09)
+    assert clamped[0].scale_end == pytest.approx(1.09)
+    assert clamped[1].scale_end == pytest.approx(1.12)
+
+    src = tmp_path / "mc_src.mp4"
+    src.write_bytes(b"ftypmp42")
+    wav = tmp_path / "mc.wav"
+    _write_test_wav(wav, [1_500] * (16_000 * 30))
+    hook_sentence = ("کۆمپیوتەرەکە", "دەبێتە", "پارچە", "کاغەزێکی", "زیرەک.")
+    long_words = tuple(
+        Word(hook_sentence[i], i * 450 + 200, i * 450 + 600, 0.98)
+        if i < len(hook_sentence)
+        else Word("تەکنەلۆژیایە", 4_000 + (i - 5) * 900, 4_000 + (i - 5) * 900 + 750, 0.98)
+        for i in range(30)
+    )
+    seen_stat_excl: list[tuple[tuple[int, int], ...]] = []
+    seen_insight_excl: list[tuple[tuple[int, int], ...]] = []
+
+    def _spy_stat(*_a: Any, **kw: Any) -> tuple[VisualInterrupt, ...]:
+        seen_stat_excl.append(tuple(kw.get("excluded_windows_ms", ())))
+        return ()
+
+    def _spy_insight(*_a: Any, **kw: Any) -> tuple[VisualInterrupt, ...]:
+        seen_insight_excl.append(tuple(kw.get("excluded_windows_ms", ())))
+        return ()
+
+    class _SplitMoveDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="کۆمپیوتەرەکە دەبێتە پارچە کاغەزێکی زیرەک",
+                # Split-screen move [20000, 28000] gets stripped -> fallback plans 1.08x solo!
+                camera_moves=(CameraMove(21_000, 25_000, "punch_cut", 1.12, 1.12, "in split"),),
+                caption_beats=(
+                    CaptionBeat(word_indices=(8,), power_word_index=8, accent_color="#B8FF2E"),
+                ),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    monkeypatch.setattr(compiler_mod, "extract_kurdish_stat_interrupts", _spy_stat)
+    monkeypatch.setattr(compiler_mod, "extract_kurdish_insight_callouts", _spy_insight)
+    monkeypatch.setattr(broll_mod, "extract_kurdish_stat_interrupts", _spy_stat)
+    monkeypatch.setattr(broll_mod, "extract_kurdish_insight_callouts", _spy_insight)
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=28_000,
+            effective_words=long_words,
+            raw_shot_cuts_ms=(11_000, 20_000),
+            effective_shot_cuts_ms=(11_000, 20_000),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=wav,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(compiler_mod, "create_director_brain", lambda *_a, **_k: _SplitMoveDir())
+    monkeypatch.setattr(
+        compiler_mod,
+        "analyze_shot_visual_profiles",
+        lambda *_a, **_k: (
+            ShotVisualProfile(
+                start_ms=0,
+                end_ms=20_000,
+                shot_scale="closeup",  # 300 / 1080 = 0.278 in [0.22, 0.34) medium-closeup!
+                track_ids=(1,),
+                dual_active_banter=False,
+                hand_motion_energy=0.02,
+                safe_overlay_zone="chest",
+                split_crops=None,
+            ),
+            ShotVisualProfile(
+                start_ms=20_000,
+                end_ms=28_000,
+                shot_scale="wide_2shot",
+                track_ids=(1, 2),
+                dual_active_banter=True,
+                hand_motion_energy=0.02,
+                safe_overlay_zone="top",
+                split_crops=(c_box, c_box),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_k: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+
+    def _fake_mc_crops(self: Any, **_kw: Any) -> tuple[LockedCropWindow, ...]:
+        self.last_proxy_dims = (640, 360)
+        return (
+            LockedCropWindow(0, 20_000, 960, 380, 300, 1),  # 300/1080 = 0.278 (< 0.34)
+            LockedCropWindow(20_000, 28_000, 960, 380, 220, 2),
+        )
+
+    monkeypatch.setattr(compiler_mod, "preflight_asd_onnx", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ActiveSpeakerTracker,
+        "plan_locked_crops",
+        _fake_mc_crops,
+    )
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (kw["output_mp4"].write_bytes(b"mp4"), kw["output_mp4"])[1],
+    )
+
+    mc_res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="d415-mc-zoom",
+        clip_in_ms=0,
+        clip_out_ms=28_000,
+        words=long_words,
+        out_dir=tmp_path / "mc_out",
+        config=V8CompileConfig(
+            show_cards=True,
+            show_hook_banner=True,
+            enable_asd=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        subtitle_renderer=_StubSubtitles(),
+    )
+    assert len(mc_res.script.camera_moves) >= 1
+    for mv in mc_res.script.camera_moves:
+        assert mv.end_ms <= 20_000
+        assert mv.scale_end <= 1.09
+    assert seen_stat_excl == [((20_000, 28_000), (0, 3_000))]
+    assert len(seen_insight_excl) >= 2
+    assert all(ex == ((20_000, 28_000), (0, 3_000)) for ex in seen_insight_excl)
+
+    # 3. Pass 1 assembled proxy reuse: single-input FFmpeg call for cut detect & director proxy.
+    proxy_file = tmp_path / "clip_track_proxy.mp4"
+    proxy_file.write_bytes(b"proxy640p")
+    wav_file = tmp_path / "clip_16k.wav"
+    _write_test_wav(wav_file, [0] * 16_000)
+    seen_ffmpeg_cmds: list[list[str]] = []
+
+    def _spy_ffmpeg_run(cmd: list[str], **_kw: Any) -> sp_mod.CompletedProcess[Any]:
+        seen_ffmpeg_cmds.append(list(cmd))
+        if cmd[-1].endswith(".mp4"):
+            Path(cmd[-1]).write_bytes(b"director360p")
+        return sp_mod.CompletedProcess(
+            cmd, 0, stdout="", stderr="[Parsed_showinfo_2] pts_time:1.2\n"
+        )
+
+    monkeypatch.setattr(sp_mod, "run", _spy_ffmpeg_run)
+    cuts = asd_mod.detect_exact_assembled_cuts_ms(
+        src,
+        [(10_000, 15_000), (200_000, 205_000)],  # >120s jump would normally open 2 inputs on src!
+        fps=25.0,
+        ffmpeg=Path("ffmpeg"),
+        assembled_proxy_mp4=proxy_file,
+    )
+    assert cuts == (1_200,)
+    assert seen_ffmpeg_cmds[0].count("-i") == 1
+    assert str(proxy_file) in seen_ffmpeg_cmds[0]
+    assert str(src) not in seen_ffmpeg_cmds[0]
+
+    dir_out = tmp_path / "director_spliced_proxy.mp4"
+    s1 = Sentence(words=(Word("سڵاو", 10_000, 11_000, 1.0),), complete=True)
+    spans = (
+        AssemblySpan(0, 10_000, 15_000, 5_000, (s1,)),
+        AssemblySpan(1, 200_000, 205_000, 5_000, (s1,)),
+    )
+    built = compiler_mod._build_spliced_director_proxy(
+        src,
+        clip_in_ms=10_000,
+        clip_out_ms=205_000,
+        silence_plan=None,
+        assembly_spans=spans,
+        out_mp4=dir_out,
+        ffmpeg=Path("ffmpeg"),
+        assembled_proxy_mp4=proxy_file,
+        assembled_wav=wav_file,
+    )
+    assert built == dir_out
+    assert seen_ffmpeg_cmds[1].count("-i") == 2
+    assert str(proxy_file) in seen_ffmpeg_cmds[1]
+    assert str(wav_file) in seen_ffmpeg_cmds[1]
+    assert str(src) not in seen_ffmpeg_cmds[1]
+    monkeypatch.undo()
+
+    # 4. Real FFmpeg 350 ms double_cut_window_s catches 280 ms micro-cut pair (R4 26.88->27.16s).
+    ffmpeg_bin = find_ffmpeg()
+    assert ffmpeg_bin is not None
+    micro_280 = tmp_path / "micro_280ms.mp4"
+    sp_mod.run(
+        [
+            str(ffmpeg_bin),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-filter_complex",
+            "color=c=0x101010:s=180x320:r=25:d=1.00[v0];"
+            "color=c=0xE8E8E8:s=180x320:r=25:d=0.28[v1];"
+            "color=c=0x202020:s=180x320:r=25:d=1.72[v2];"
+            "[v0][v1][v2]concat=n=3:v=1:a=0[v];"
+            "sine=frequency=440:sample_rate=48000:duration=3.0,volume=0.25[a]",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(micro_280),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    rep_280 = compiler_mod.grill_rendered_v8_video(micro_280, ffmpeg=ffmpeg_bin)
+    assert rep_280.passed is False
+    assert len(rep_280.double_cuts) == 1
+    assert any("<= 0.35s" in d for d in rep_280.defects)
+
+
+def test_d415_stress_monitor_require_cards_dangling_srt_and_true_peak_headroom(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-415: Stress monitor checks --require-cards, dangling 'کە لە', cuts_per_min & dBTP floor."""
+    import importlib.util
+    import subprocess as sp_mod
+    import sys
+
+    mon_path = (
+        Path(__file__).resolve().parents[1]
+        / ".agents"
+        / "skills"
+        / "hawedit-zarpodcast-stress-test"
+        / "scripts"
+        / "hawedit_stress_monitor.py"
+    )
+    spec = importlib.util.spec_from_file_location("hawedit_stress_monitor_d415", mon_path)
+    assert spec is not None and spec.loader is not None
+    mon_mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, mon_mod)
+    spec.loader.exec_module(mon_mod)
+
+    parsed = mon_mod._build_parser().parse_args(
+        ["--clip-dir", "d", "--clip-id", "c", "--source-mp4", "s.mp4", "--require-cards"]
+    )
+    assert parsed.require_cards is True
+
+    # 1. Dangling 'کە لە' cue in .v8.srt fails Bit 4 & Bit 9, and reports cuts_per_min.
+    bad_srt = tmp_path / "dangling.v8.srt"
+    bad_srt.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nئەمە بابەتێکە\n\n"
+        "2\n00:00:01,000 --> 00:00:01,800\nکە لە\n\n"
+        "3\n00:00:01,800 --> 00:00:02,800\nتەکنەلۆژیای نوێیە.\n",
+        encoding="utf-8",
+    )
+    words_objs = [
+        Word("ئەمە", 0, 400, 0.99),
+        Word("بابەتێکە.", 450, 1_000, 0.99),
+    ]
+    words_meta = {
+        "seam_cuts_ms": [5_000, 15_000, 25_000],
+        "duration_ms": 30_000,
+        "sub_engine": "skia",
+    }
+    b4_bad = mon_mod._check_bit_4_story_context_closure(
+        "c1", words_objs, words_data=words_meta, srt_path=bad_srt, out_dur_s=30.0
+    )
+    assert b4_bad.passed is False
+    assert b4_bad.details["cuts_per_min"] == pytest.approx(6.0)
+    assert b4_bad.details["srt_dangling_clauses"]
+
+    # 2. Bit 10 enforces --require-cards when visual_interrupts is empty.
+    mp4 = tmp_path / "c1.v8.mp4"
+    mp4.write_bytes(b"mp4")
+    dir_empty = tmp_path / "c1.director.json"
+    dir_empty.write_text(
+        DirectorScript(
+            clip_id="c1",
+            hook_title_ckb="سڵاو کوردستان",
+            caption_beats=(CaptionBeat((0,), power_word_index=0),),
+            visual_interrupts=(),
+        ).to_json(),
+        encoding="utf-8",
+    )
+    grill_ok = {"passed": True, "defects": [], "mp4_path": str(mp4)}
+    b10_no_req = mon_mod._check_bit_10_watch_and_grill(
+        grill_ok, dir_empty, mp4_path=mp4, require_cards=False
+    )
+    assert b10_no_req.passed is True
+    b10_req_fail = mon_mod._check_bit_10_watch_and_grill(
+        grill_ok, dir_empty, mp4_path=mp4, require_cards=True
+    )
+    assert b10_req_fail.passed is False
+    assert "0 visual_interrupts" in b10_req_fail.summary
+
+    # 3. Bit 5 reports true_peak_dbtp + cuts_per_min and flags crushed <-3.5 dBTP audio.
+    import numpy as np
+
+    t_s = np.arange(4800, dtype=np.float32) / 48_000.0
+    sine_2ch = np.column_stack(
+        (np.sin(2.0 * np.pi * 440.0 * t_s), np.sin(2.0 * np.pi * 440.0 * t_s))
+    )
+    crushed_pcm = (sine_2ch * (10.0 ** (-5.54 / 20.0))).astype(np.float32).tobytes()
+    good_pcm = (sine_2ch * (10.0 ** (-1.80 / 20.0))).astype(np.float32).tobytes()
+    grill_b5 = {
+        "seam_click_defects": [],
+        "max_seam_click_db": 2.1,
+        "lra_lu": 5.2,
+        "long_silences": [],
+        "duration_ms": 30_000,
+    }
+    monkeypatch.setattr(
+        sp_mod,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(cmd, 0, stdout=crushed_pcm, stderr=b""),
+    )
+    b5_crushed = mon_mod._check_bit_5_audio_craft(Path("ffmpeg"), mp4, grill_b5, words_meta)
+    assert b5_crushed.passed is False
+    assert b5_crushed.details["true_peak_dbtp"] == pytest.approx(-5.54, abs=0.05)
+    assert b5_crushed.details["cuts_per_min"] == pytest.approx(6.0)
+
+    monkeypatch.setattr(
+        sp_mod,
+        "run",
+        lambda cmd, **_kw: sp_mod.CompletedProcess(cmd, 0, stdout=good_pcm, stderr=b""),
+    )
+    b5_good = mon_mod._check_bit_5_audio_craft(Path("ffmpeg"), mp4, grill_b5, words_meta)
+    assert b5_good.passed is True
+    assert -3.5 <= b5_good.details["true_peak_dbtp"] <= -0.5

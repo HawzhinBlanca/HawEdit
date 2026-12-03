@@ -122,6 +122,91 @@ _EDGE_PUNCT_RE: Final = re.compile(
     r"^[«»\"'“”‘’()\[\]{}،,.;:!؟?…\-–—\s]+|[«»\"'“”‘’()\[\]{}،,.;:!؟?…\-–—\s]+$"
 )
 _TERMINAL_PUNCT: Final[frozenset[str]] = frozenset(".!؟?؛…")
+_NUMERAL_DIGIT_MAP: Final = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+_NUMERAL_TOKEN_RE: Final = re.compile(r"^\d+(?:[.,]\d+)?$")
+_SORANI_SCALE_WORDS: Final[frozenset[str]] = frozenset({"سەد", "هەزار", "ملیۆن", "ملیار"})
+_SORANI_NUMERAL_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "یەک",
+        "دوو",
+        "سێ",
+        "چوار",
+        "پێنج",
+        "شەش",
+        "حەوت",
+        "هەشت",
+        "نۆ",
+        "دە",
+        "پازدە",
+        "بیست",
+        "سی",
+        "چل",
+        "پەنجا",
+        "شەست",
+        "حەفتا",
+        "هەشتا",
+        "نەوەد",
+        "سەد",
+        "هەزار",
+        "ملیۆن",
+        "ملیار",
+    }
+)
+_SORANI_UNIT_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "گرام",
+        "گرامی",
+        "گرامە",
+        "ساڵ",
+        "ساڵە",
+        "ساڵی",
+        "ساڵەی",
+        "دۆلار",
+        "دۆلاری",
+        "دۆلارە",
+        "چرکە",
+        "چرکەی",
+        "خولەک",
+        "خولەکی",
+        "کاتژمێر",
+        "کاتژمێری",
+        "مانگ",
+        "مانگە",
+        "مانگی",
+        "هەفتە",
+        "ڕۆژ",
+        "ڕۆژە",
+        "ڕۆژی",
+        "پارچە",
+        "پارچەی",
+        "جار",
+        "جاری",
+        "مەتر",
+        "مەتری",
+        "سەنتیمەتر",
+        "کیلۆمەتر",
+        "کیلۆ",
+        "کیلۆی",
+        "لیتر",
+        "لیتری",
+        "ملیۆن",
+        "ملیار",
+        "سەد",
+        "هەزار",
+        "%",
+        "٪",
+    }
+)
+_DISPLAY_SPLIT_WORD_FUSIONS: Final[dict[tuple[str, str], str]] = {
+    ("لای", "ڤە"): "لایڤە",
+    ("ئارکای", "بی"): "ئارکایڤی",
+    ("نەدۆزیوە", "تۆ"): "نەدۆزیوەتەوە",
+    ("دۆزیوە", "تۆ"): "دۆزیوەتەوە",
+    ("کاڵکوڵەی", "شنی"): "کاڵکوڵەیشنی",
+}
+_CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS: Final[dict[tuple[str, str], tuple[frozenset[str], str]]] = {
+    ("دەست", "کرد"): (frozenset({"ژیری", "ژیریی"}), "دەستکرد"),
+}
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ASS_BRACE_RE: Final = re.compile(r"[{}]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
@@ -251,6 +336,23 @@ def _ends_sentence(text: str) -> bool:
     return bool(s) and s[-1] in _TERMINAL_PUNCT
 
 
+def _is_numeral_unit_pair(left_text: str, right_text: str) -> bool:
+    """Return True when ``left_text`` is a numeral and ``right_text`` is its unit/scale."""
+    if _ends_sentence(left_text) or any(p in left_text for p in ("،", "؛", ";", ":")):
+        return False
+    if left_text.rstrip("«»\"'“”‘’()[] ").endswith(","):
+        return False
+    left_clean = _clean(left_text)
+    right_clean = _clean(right_text)
+    if not left_clean or not right_clean:
+        return False
+    left_norm = left_clean.translate(_NUMERAL_DIGIT_MAP)
+    if left_clean in _SORANI_SCALE_WORDS and right_clean in _SORANI_SCALE_WORDS:
+        return False
+    is_num = left_clean in _SORANI_NUMERAL_WORDS or bool(_NUMERAL_TOKEN_RE.fullmatch(left_norm))
+    return is_num and right_clean in _SORANI_UNIT_WORDS
+
+
 def chunk_viral_kurdish_words(
     words: Sequence[Word],
     *,
@@ -314,26 +416,39 @@ def chunk_viral_kurdish_words(
                     prev.is_power_word or is_pw,
                 )
                 continue
-            # Fuse ASR-split 'لای ڤە' -> 'لایڤە' and 'ئارکای بی' -> 'ئارکایڤی' for clean display.
+            # Fuse display-only 2-to-1 ASR split words (preserving prev.index & Invariant #1).
             if (
                 items
+                and not _ends_sentence(items[-1].text)
+                and not any(p in items[-1].text for p in ("،", ",", "؛", ";", ":"))
                 and not _crosses_break(items[-1].end_ms, w.start_ms, items[-1].start_ms, w.end_ms)
-                and (w.start_ms - items[-1].end_ms) <= 180
-                and (
-                    (_clean(raw) == "ڤە" and items[-1].text == "لای")
-                    or (_clean(raw) == "بی" and items[-1].text == "ئارکای")
-                )
+                and (w.start_ms - items[-1].end_ms) <= 220
             ):
                 prev = items[-1]
-                fused_text = "ئارکایڤی" if prev.text == "ئارکای" else f"{prev.text}{raw}"
-                items[-1] = ViralCaptionWord(
-                    prev.index,
-                    fused_text,
-                    prev.start_ms,
-                    max(prev.end_ms, w.end_ms),
-                    prev.is_power_word or is_pw,
-                )
-                continue
+                prev_clean = _clean(prev.text)
+                cur_clean = _clean(raw)
+                fused_core = _DISPLAY_SPLIT_WORD_FUSIONS.get((prev_clean, cur_clean))
+                if fused_core is None:
+                    ctx_entry = _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS.get((prev_clean, cur_clean))
+                    if (
+                        ctx_entry is not None
+                        and len(items) >= 2
+                        and _clean(items[-2].text) in ctx_entry[0]
+                    ):
+                        fused_core = ctx_entry[1]
+                if fused_core is not None:
+                    lead_idx = prev.text.find(prev_clean) if prev_clean else -1
+                    lead = prev.text[:lead_idx] if lead_idx > 0 else ""
+                    trail_idx = raw.rfind(cur_clean) if cur_clean else -1
+                    trail = raw[trail_idx + len(cur_clean) :] if trail_idx >= 0 else ""
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        f"{lead}{fused_core}{trail}",
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
             items.append(ViralCaptionWord(idx, raw, w.start_ms, w.end_ms, is_pw))
             continue
         # Expand space-separated multi-word ASR repairs (e.g. 'جوابت ئەیاتەوە') proportionally
@@ -353,13 +468,28 @@ def chunk_viral_kurdish_words(
             cur_ms = next_ms
     n = len(items)
 
+    proclitic_lookahead_ms = max(pause_split_ms, 450)
+
     def is_solo(pos: int) -> bool:
         return items[pos].is_power_word or len(_clean(items[pos].text)) >= long_word_chars
 
-    def can_pair(a: int, b: int) -> bool:
+    def is_bound_num_unit(a: int, b: int) -> bool:
         return (
-            b < n
-            and not is_solo(a)
+            0 <= a < b < n
+            and _is_numeral_unit_pair(items[a].text, items[b].text)
+            and not _crosses_break(
+                items[a].end_ms, items[b].start_ms, items[a].start_ms, items[b].end_ms
+            )
+            and (items[b].start_ms - items[a].end_ms) <= proclitic_lookahead_ms
+        )
+
+    def can_pair(a: int, b: int) -> bool:
+        if b >= n:
+            return False
+        if is_bound_num_unit(a, b):
+            return True
+        return (
+            not is_solo(a)
             and not is_solo(b)
             and not _ends_sentence(items[a].text)
             and not _crosses_break(
@@ -368,21 +498,38 @@ def chunk_viral_kurdish_words(
             and (items[b].start_ms - items[a].end_ms) <= pause_split_ms
         )
 
-    proclitic_lookahead_ms = max(pause_split_ms, 450)
     chunks: list[ViralCaptionChunk] = []
     i = 0
     while i < n:
         group: tuple[ViralCaptionWord, ...]
-        if is_solo(i) or not can_pair(i, i + 1):
+        if (is_solo(i) and not is_bound_num_unit(i, i + 1)) or not can_pair(i, i + 1):
             group = (items[i],)
         else:
+            compound_3_chain = is_bound_num_unit(i, i + 1) and is_bound_num_unit(i + 1, i + 2)
+            three_char_limit = max(max_short_3_chars, 28) if compound_3_chain else max_short_3_chars
             can_third = (
                 can_pair(i + 1, i + 2)
                 and len(f"{items[i].text} {items[i + 1].text} {items[i + 2].text}")
-                <= max_short_3_chars
+                <= three_char_limit
             )
-            if _clean(items[i + 1].text) in _CAPTION_NON_TRAILING:
-                has_next_after_2 = (
+            has_next_after_3 = (
+                i + 3 < n
+                and not _ends_sentence(items[i + 2].text)
+                and not _crosses_break(
+                    items[i + 2].end_ms,
+                    items[i + 3].start_ms,
+                    items[i + 2].start_ms,
+                    items[i + 3].end_ms,
+                )
+                and (items[i + 3].start_ms - items[i + 2].end_ms) <= proclitic_lookahead_ms
+            )
+            dangles_after_3 = can_third and (
+                (_clean(items[i + 2].text) in _CAPTION_NON_TRAILING and has_next_after_3)
+                or is_bound_num_unit(i + 2, i + 3)
+            )
+            next_binds_num_unit = is_bound_num_unit(i + 1, i + 2)
+            if _clean(items[i + 1].text) in _CAPTION_NON_TRAILING or next_binds_num_unit:
+                has_next_after_2 = next_binds_num_unit or (
                     i + 2 < n
                     and not _ends_sentence(items[i + 1].text)
                     and not _crosses_break(
@@ -393,10 +540,10 @@ def chunk_viral_kurdish_words(
                     )
                     and (items[i + 2].start_ms - items[i + 1].end_ms) <= proclitic_lookahead_ms
                 )
-                if can_third:
+                if can_third and not dangles_after_3:
                     group = (items[i], items[i + 1], items[i + 2])
-                elif has_next_after_2:
-                    group = (items[i],)  # avoid dangling proclitic/connector at chunk end
+                elif has_next_after_2 and not is_bound_num_unit(i, i + 1):
+                    group = (items[i],)  # avoid splitting proclitic or numeral+unit across chunks
                 else:
                     group = (items[i], items[i + 1])
             elif can_third:
@@ -412,24 +559,12 @@ def chunk_viral_kurdish_words(
                     )
                     or (items[i + 3].start_ms - items[i + 2].end_ms) > pause_split_ms
                 )
-                has_next_after_3 = (
-                    i + 3 < n
-                    and not _ends_sentence(items[i + 2].text)
-                    and not _crosses_break(
-                        items[i + 2].end_ms,
-                        items[i + 3].start_ms,
-                        items[i + 2].start_ms,
-                        items[i + 3].end_ms,
-                    )
-                    and (items[i + 3].start_ms - items[i + 2].end_ms) <= proclitic_lookahead_ms
-                )
-                dangles = _clean(items[i + 2].text) in _CAPTION_NON_TRAILING and has_next_after_3
                 leads_proc = _clean(items[i].text) in _CAPTION_NON_TRAILING and (
                     ends_clause or can_pair(i + 3, i + 4)
                 )
                 group = (
                     (items[i], items[i + 1], items[i + 2])
-                    if not dangles and (ends_clause or leads_proc)
+                    if not dangles_after_3 and (ends_clause or leads_proc)
                     else (items[i], items[i + 1])
                 )
             else:
@@ -483,10 +618,16 @@ def pace_viral_captions(
                 and not _crosses_hard(chunk, groups[g_idx + 1])
                 and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
             )
-            dangles_end = has_next_close and _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
+            dangles_end = has_next_close and (
+                _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
+                or _is_numeral_unit_pair(chunk.words[-1].text, groups[g_idx + 1].words[0].text)
+            )
             prior_is_dangling_proc = (
                 len(prior.words) == 1
-                and _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
+                and (
+                    _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
+                    or _is_numeral_unit_pair(prior.words[0].text, chunk.words[0].text)
+                )
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
                 and chunk.start_ms - prior.end_ms <= 450
@@ -603,7 +744,12 @@ def pace_viral_captions(
                         dangles = (
                             sl_end < len(merged)
                             and not _crosses_hard(merged_chunk, merged[sl_end])
-                            and _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
+                            and (
+                                _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
+                                or _is_numeral_unit_pair(
+                                    merged_chunk.words[-1].text, merged[sl_end].words[0].text
+                                )
+                            )
                         )
                         cand_key = (
                             0 if new_dur >= micro_orphan_ms else 1,
@@ -627,6 +773,8 @@ def pace_viral_captions(
                         c1 = _chunk_from_words(w1)
                         c2 = _chunk_from_words(w2)
                         if _crosses_hard(c1, c2):
+                            continue
+                        if _is_numeral_unit_pair(w1[-1].text, w2[0].text):
                             continue
                         if max(c1.end_ms - c1.start_ms, c2.end_ms - c2.start_ms) > max_span:
                             continue
@@ -698,6 +846,22 @@ def pace_viral_captions(
             lead_in = min(80, deficit, start - lead_floor)
             if lead_in > 0:
                 start -= lead_in
+        # Rescue unmergeable micro-orphan locked before a 3-word atomic numeral+scale+unit group:
+        # borrow minimal ms forward so neither cue falls below flash_floor_ms (160 ms).
+        if (
+            end - start < flash_floor_ms
+            and index + 1 < len(merged)
+            and not _crosses_hard(chunk, merged[index + 1])
+        ):
+            nxt_end = min(
+                duration_ms,
+                max(merged[index + 1].end_ms, merged[index + 1].start_ms + flash_floor_ms),
+            )
+            wanted_end = min(duration_ms, start + flash_floor_ms)
+            if nxt_end - wanted_end >= flash_floor_ms and not any(
+                end < br <= wanted_end for br in hard_breaks_ms
+            ):
+                end = wanted_end
         if end <= start:
             continue
         clamped_words = tuple(
@@ -934,6 +1098,27 @@ def _platform_bottom_chrome_norm(platform_profile: PlatformProfile) -> float:
         (float(e.box[1]) for e in exclusions if float(e.box[3]) >= 0.99 and float(e.box[1]) > 0.5),
         default=0.80,
     )
+
+
+def _platform_card_ui_limits_px(
+    platform_profile: PlatformProfile, width: int, height: int
+) -> tuple[float, float]:
+    exclusions = PLATFORM_UI_EXCLUSIONS.get(platform_profile)
+    if exclusions is None:
+        raise ValueError(f"Unsupported platform_profile: {platform_profile!r}")
+    top_norm = max(
+        (
+            float(e.box[3])
+            for e in exclusions
+            if float(e.box[0]) <= 0.1 and float(e.box[2]) >= 0.9 and float(e.box[1]) <= 0.05
+        ),
+        default=0.0,
+    )
+    right_norm = min(
+        (float(e.box[0]) for e in exclusions if float(e.box[0]) >= 0.5 and float(e.box[2]) >= 0.95),
+        default=1.0,
+    )
+    return top_norm * float(height), right_norm * float(width)
 
 
 def _platform_default_y_center_px(platform_profile: PlatformProfile, height: int) -> int:
@@ -1274,27 +1459,107 @@ class _SkiaHarfBuzzShaper:
         height: int,
         y_center_px: int,
         preset: ClientStylePreset,
+        platform_profile: PlatformProfile = "reels",
     ) -> _VisualInterruptLayout:
         tokens = text_ckb.strip().split()
         if not tokens:
             raise ValueError("visual_interrupt text_ckb must not be empty")
         border_hex = (
             preset.interrupt_top_border_hex
-            if position == "top"
+            if position in ("top", "upper_left")
             else preset.interrupt_chest_border_hex
         )
         border_rgb = _hex_to_rgb(border_hex)
+        platform_top_y_px, platform_right_x_px = _platform_card_ui_limits_px(
+            platform_profile, width, height
+        )
+        # Pad box bounds by outer blur shadow (sigma=11 -> ~33 px) + stroke + 1.04x spring pop-in
+        # so zero rendered alpha>0 pixels bleed into platform top header, right rail, or captions.
+        shadow_pad_x = 50.0 * (float(width) / 1080.0)
+        shadow_pad_top = 34.0 * (float(height) / 1920.0)
+        right_edge_max = platform_right_x_px - shadow_pad_x
         card = _parse_visual_interrupt_card(text_ckb)
+
+        def _horizontal_bounds(inner_w: float, pad_x_val: float) -> tuple[float, float, float]:
+            box_w = min(max_w, inner_w + 2.0 * pad_x_val)
+            if position == "upper_left":
+                b_left = 0.045 * float(width)
+                b_right = b_left + box_w
+                return b_left, b_right, (b_left + b_right) * 0.5
+            b_left = (width - box_w) * 0.5
+            b_right = b_left + box_w
+            if position in ("chest", "lower_chest") and b_right > right_edge_max:
+                shift = b_right - right_edge_max
+                min_left = 0.06 * float(width) if position == "lower_chest" else 36.0
+                b_left = max(min_left, b_left - shift)
+                b_right = min(right_edge_max, b_left + box_w)
+            return b_left, b_right, (b_left + b_right) * 0.5
+
+        def _vertical_top(box_h_val: float, structured: bool) -> float:
+            if position == "upper_left":
+                ul_top = (
+                    (platform_top_y_px + shadow_pad_top)
+                    if platform_profile != "generic"
+                    else (platform_top_y_px + 8.0)
+                )
+                return max(8.0, min(float(height) - box_h_val - 16.0, ul_top))
+            if position == "lower_chest":
+                target_y = 0.58 * float(height)
+                if y_center_px > 400:
+                    max_bot = min(float(y_center_px - 162), 1218.0 * (float(height) / 1920.0))
+                    target_y = min(target_y, max_bot - box_h_val * 0.5)
+                return max(72.0, min(float(height) - box_h_val - 72.0, target_y - box_h_val * 0.5))
+            if position == "top":
+                target_y = float(VISUAL_INTERRUPT_TOP_Y_PX + (28 if structured else 0))
+                min_top = (
+                    (platform_top_y_px + shadow_pad_top) if platform_profile != "generic" else 72.0
+                )
+                return max(
+                    min_top, min(float(height) - box_h_val - 72.0, target_y - box_h_val * 0.5)
+                )
+            target_y = float(VISUAL_INTERRUPT_CHEST_Y_PX)
+            if y_center_px > 400:
+                max_bot = min(float(y_center_px - 162), 1218.0 * (float(height) / 1920.0))
+                target_y = min(target_y, max_bot - box_h_val * 0.5)
+            return max(72.0, min(float(height) - box_h_val - 72.0, target_y - box_h_val * 0.5))
 
         # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), or VS ('VS:...')
         if card.hero is not None and card.body_lines:
-            max_w, pad_x, pad_y = float(width - 180), 42.0, 22.0
             is_structured = card.kind in ("checklist", "vs")
-            hero_sz = 50.0 if is_structured else 82.0
-            label_sz = 38.0 if is_structured else 40.0
+            if position == "upper_left":
+                max_w = max(80.0, 0.255 * float(width))
+                pad_x = min(18.0, max_w * 0.12)
+                pad_y = 11.0
+                hero_sz = 30.0 if is_structured else 38.0
+                label_sz = 22.0 if is_structured else 24.0
+                min_hero, min_lbl = 18.0, 16.0
+                div_gap_top, div_h, div_gap_bot = 6.0, 2.5, 7.0
+            elif position == "lower_chest":
+                max_w = max(
+                    120.0,
+                    min(0.76 * float(width), right_edge_max - 0.06 * float(width)),
+                )
+                pad_x = min(28.0, max_w * 0.12)
+                pad_y = 14.0
+                hero_sz = 40.0 if is_structured else 52.0
+                label_sz = 30.0 if is_structured else 32.0
+                min_hero, min_lbl = 26.0, 22.0
+                div_gap_top, div_h, div_gap_bot = 8.0, 3.0, 10.0
+            else:
+                base_max_w = float(width - 180)
+                if position == "chest":
+                    max_w = max(160.0, min(base_max_w, right_edge_max - 24.0))
+                else:
+                    max_w = max(160.0, base_max_w)
+                pad_x, pad_y = 42.0, 22.0
+                hero_sz = 50.0 if is_structured else 82.0
+                label_sz = 38.0 if is_structured else 40.0
+                min_hero = 32.0 if is_structured else 48.0
+                min_lbl = 26.0
+                div_gap_top, div_h, div_gap_bot = 14.0, 4.0, 16.0
+
             hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
             if hero_s.advance_px + 2.0 * pad_x > max_w and hero_s.advance_px > 0.0:
-                min_hero = 32.0 if is_structured else 48.0
                 hero_sz = max(min_hero, hero_sz * ((max_w - 2.0 * pad_x) / hero_s.advance_px))
                 hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
             shaped_labels = [
@@ -1302,36 +1567,30 @@ class _SkiaHarfBuzzShaper:
             ]
             widest_lbl = max(s.advance_px for s in shaped_labels)
             if widest_lbl + 2.0 * pad_x > max_w and widest_lbl > 0.0:
-                label_sz = max(26.0, label_sz * ((max_w - 2.0 * pad_x) / widest_lbl))
+                label_sz = max(min_lbl, label_sz * ((max_w - 2.0 * pad_x) / widest_lbl))
                 shaped_labels = [
                     self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
                 ]
                 widest_lbl = max(s.advance_px for s in shaped_labels)
-            widest = max(hero_s.advance_px, widest_lbl, 220.0)
+            min_inner = min(220.0, max(36.0, max_w - 2.0 * pad_x))
+            widest = min(max_w - 2.0 * pad_x, max(hero_s.advance_px, widest_lbl, min_inner))
             hero_h = hero_s.ink_bottom - hero_s.ink_top
-            div_gap_top, div_h, div_gap_bot = 14.0, 4.0, 16.0
             is_two_side_vs = card.kind == "vs" and len(shaped_labels) == 2
             lbl_step = label_sz * (1.55 if is_two_side_vs else 1.32 if is_structured else 1.28)
             lbl_top = min(s.ink_top for s in shaped_labels)
             lbl_bot = max(s.ink_bottom for s in shaped_labels)
             lbl_h = (len(shaped_labels) - 1) * lbl_step + (lbl_bot - lbl_top)
             box_h = pad_y + hero_h + div_gap_top + div_h + div_gap_bot + lbl_h + pad_y
-            target_y = (
-                float(VISUAL_INTERRUPT_TOP_Y_PX + 28)
-                if position == "top"
-                else float(VISUAL_INTERRUPT_CHEST_Y_PX)
-            )
-            if position == "chest" and y_center_px > 400:
-                target_y = min(target_y, float(y_center_px - 110) - box_h * 0.5)
-            box_top = max(72.0, min(float(height) - box_h - 72.0, target_y - box_h * 0.5))
+            box_left, box_right, box_cx = _horizontal_bounds(widest, pad_x)
+            box_top = _vertical_top(box_h, True)
             box_bottom = box_top + box_h
             hero_base = box_top + pad_y - hero_s.ink_top
             div_y = box_top + pad_y + hero_h + div_gap_top
             div_w = min(widest * 0.65, 220.0)
-            div_rect = ((width - div_w) * 0.5, div_y, (width + div_w) * 0.5, div_y + div_h)
+            div_rect = (box_cx - div_w * 0.5, div_y, box_cx + div_w * 0.5, div_y + div_h)
             first_lbl_base = div_y + div_h + div_gap_bot - lbl_top
             placed_lbl = tuple(
-                (s, (width - s.advance_px) * 0.5, first_lbl_base + idx * lbl_step)
+                (s, box_cx - s.advance_px * 0.5, first_lbl_base + idx * lbl_step)
                 for idx, s in enumerate(shaped_labels)
             )
             sec_div: tuple[float, float, float, float] | None = None
@@ -1341,7 +1600,7 @@ class _SkiaHarfBuzzShaper:
                     + (placed_lbl[1][2] + shaped_labels[1].ink_top)
                 ) * 0.5
                 sec_w = min(widest * 0.45, 160.0)
-                sec_div = ((width - sec_w) * 0.5, mid_y - 1.0, (width + sec_w) * 0.5, mid_y + 1.0)
+                sec_div = (box_cx - sec_w * 0.5, mid_y - 1.0, box_cx + sec_w * 0.5, mid_y + 1.0)
             dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
             return _VisualInterruptLayout(
                 start_ms=start_ms,
@@ -1349,14 +1608,14 @@ class _SkiaHarfBuzzShaper:
                 position=position,
                 border_rgb=border_rgb,
                 lines=placed_lbl,
-                box_left=(width - widest) * 0.5 - pad_x,
+                box_left=box_left,
                 box_top=box_top,
-                box_right=(width + widest) * 0.5 + pad_x,
+                box_right=box_right,
                 box_bottom=box_bottom,
-                center_x=width * 0.5,
+                center_x=box_cx,
                 center_y=(box_top + box_bottom) * 0.5,
                 dirty_band=dirty,
-                stat_hero=(hero_s, (width - hero_s.advance_px) * 0.5, hero_base),
+                stat_hero=(hero_s, box_cx - hero_s.advance_px * 0.5, hero_base),
                 divider_rect=div_rect,
                 secondary_divider_rect=sec_div,
             )
@@ -1364,33 +1623,42 @@ class _SkiaHarfBuzzShaper:
         lines_text = list(card.body_lines)
         if not lines_text:
             raise ValueError("visual_interrupt text_ckb has no renderable content")
-        max_w, pad_x, pad_y, size = float(width - 160), 34.0, 20.0, 48.0
+        if position == "upper_left":
+            max_w = max(80.0, 0.255 * float(width))
+            pad_x, pad_y, size, min_sz = min(18.0, max_w * 0.12), 11.0, 28.0, 18.0
+        elif position == "lower_chest":
+            max_w = max(
+                120.0,
+                min(0.76 * float(width), right_edge_max - 0.06 * float(width)),
+            )
+            pad_x, pad_y, size, min_sz = min(28.0, max_w * 0.12), 14.0, 38.0, 24.0
+        else:
+            base_max_w = float(width - 160)
+            max_w = (
+                max(160.0, min(base_max_w, right_edge_max - 24.0))
+                if position == "chest"
+                else max(160.0, base_max_w)
+            )
+            pad_x, pad_y, size, min_sz = 34.0, 20.0, 48.0, 32.0
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
         if widest + 2.0 * pad_x > max_w and widest > 0.0:
-            size = max(32.0, size * ((max_w - 2.0 * pad_x) / widest))
+            size = max(min_sz, size * ((max_w - 2.0 * pad_x) / widest))
             shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
             widest = max(s.advance_px for s in shaped)
+        widest = min(max_w - 2.0 * pad_x, widest)
         line_step = size * 1.30
         top_asc = min(s.ink_top for s in shaped)
         bot_desc = max(s.ink_bottom for s in shaped)
         content_h = (len(shaped) - 1) * line_step + (bot_desc - top_asc)
         box_h = content_h + 2.0 * pad_y
 
-        target_y = (
-            float(VISUAL_INTERRUPT_TOP_Y_PX)
-            if position == "top"
-            else float(VISUAL_INTERRUPT_CHEST_Y_PX)
-        )
-        # Keep chest badge strictly above bottom subtitle pill (zero overlap).
-        if position == "chest" and y_center_px > 400:
-            max_center = float(y_center_px - 110) - box_h * 0.5
-            target_y = min(target_y, max_center)
-        box_top = max(72.0, min(float(height) - box_h - 72.0, target_y - box_h * 0.5))
+        box_left, box_right, box_cx = _horizontal_bounds(widest, pad_x)
+        box_top = _vertical_top(box_h, False)
         box_bottom = box_top + box_h
         first_base = box_top + pad_y - top_asc
         placed = tuple(
-            (s, (width - s.advance_px) * 0.5, first_base + idx * line_step)
+            (s, box_cx - s.advance_px * 0.5, first_base + idx * line_step)
             for idx, s in enumerate(shaped)
         )
         dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
@@ -1400,11 +1668,11 @@ class _SkiaHarfBuzzShaper:
             position=position,
             border_rgb=border_rgb,
             lines=placed,
-            box_left=(width - widest) * 0.5 - pad_x,
+            box_left=box_left,
             box_top=box_top,
-            box_right=(width + widest) * 0.5 + pad_x,
+            box_right=box_right,
             box_bottom=box_bottom,
-            center_x=width * 0.5,
+            center_x=box_cx,
             center_y=(box_top + box_bottom) * 0.5,
             dirty_band=dirty,
         )
@@ -1885,9 +2153,10 @@ def _normalize_visual_interrupts(
         cleaned = " ".join(text_ckb.strip().split())
         if not cleaned:
             raise ValueError("visual_interrupt text_ckb must not be empty")
-        if position not in ("top", "chest"):
+        if position not in ("top", "chest", "lower_chest", "upper_left"):
             raise ValueError(
-                f"visual_interrupt position must be 'top' or 'chest', got {position!r}"
+                "visual_interrupt position must be 'top', 'chest', 'lower_chest', or "
+                f"'upper_left', got {position!r}"
             )
         eff_start = max(start_ms, VISUAL_INTERRUPT_MIN_START_MS)
         if end_ms <= eff_start:
@@ -1990,10 +2259,11 @@ def _draw_visual_interrupt(
     else:
         alpha = 1.0
 
+    corner_r = 16.0 if item.position in ("lower_chest", "upper_left") else 22.0
     rrect = skia.RRect.MakeRectXY(
         skia.Rect.MakeLTRB(item.box_left, item.box_top, item.box_right, item.box_bottom),
-        22.0,
-        22.0,
+        corner_r,
+        corner_r,
     )
     ir, ig, ib, ia = preset.interrupt_fill_rgba
     canvas.save()
@@ -2438,7 +2708,15 @@ def _render_single_surface(
     )
     interrupt_layouts = [
         shaper.layout_visual_interrupt(
-            s, e, txt, pos, width=width, height=height, y_center_px=y_center_px, preset=preset
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
         )
         for s, e, txt, pos in norm_interrupts
     ]
@@ -2688,7 +2966,15 @@ def render_tiktok_overlay_video(
     )
     interrupt_layouts = [
         shaper.layout_visual_interrupt(
-            s, e, txt, pos, width=width, height=height, y_center_px=y_center_px, preset=preset
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
         )
         for s, e, txt, pos in norm_interrupts
     ]
@@ -3039,8 +3325,8 @@ def build_viral_tiktok_ass(
         e_ms = clamp(i_end)
         if e_ms <= s_ms:
             continue
-        style_name = "InterruptTop" if i_pos == "top" else "InterruptChest"
-        int_accent = int_top_bgr if i_pos == "top" else int_chest_bgr
+        style_name = "InterruptTop" if i_pos in ("top", "upper_left") else "InterruptChest"
+        int_accent = int_top_bgr if i_pos in ("top", "upper_left") else int_chest_bgr
         card = _parse_visual_interrupt_card(i_text)
         body_lines = tuple(
             cleaned

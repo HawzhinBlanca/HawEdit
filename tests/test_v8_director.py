@@ -1083,3 +1083,134 @@ def test_r2_director_prompt_highlights_grounded_card_candidates_and_respects_sho
     assert "visual_interrupts: []" in prompt_off
     assert "Grounded visual_interrupts (cards): emit" not in prompt_off
     assert script_no_cards.visual_interrupts == ()
+
+
+def test_d415_gemini4_tiered_models_critique_fast_model_camera_emphasis_and_fast_wav(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """D-415: Carbon/Hydrogen routing, power-word camera_moves in [0.15, 0.88], normalize=False."""
+    from hawedit.ingest import LOUDNORM_FILTER, extract_audio
+    from hawedit.v8.director import (
+        DEFAULT_GEMINI_DIRECTOR_MODEL,
+        DEFAULT_GEMINI_FAST_MODEL,
+        DEFAULT_GEMINI_TEXT_TIMEOUT_S,
+    )
+
+    assert DEFAULT_GEMINI_DIRECTOR_MODEL == "gemini-4-carbon"
+    assert DEFAULT_GEMINI_FAST_MODEL == "gemini-4-hydrogen"
+    assert DEFAULT_GEMINI_TEXT_TIMEOUT_S == 90.0
+
+    # 1) GeminiVideoDirector / create_director_brain: direct -> Carbon, critique -> Hydrogen
+    dummy_mp4 = tmp_path / "proxy.mp4"
+    dummy_mp4.write_bytes(b"mp4-bytes")
+    words = _sample_kurdish_words()
+    called_urls: list[str] = []
+
+    def _tiered_tx(url: str, _body: bytes | None, _headers: Mapping[str, str]) -> tuple[int, str]:
+        called_urls.append(url)
+        if "approved" in url or len(called_urls) == 2:
+            return 200, _wrap_gemini_response(
+                {"approved": True, "score": 0.95, "issues": [], "patch": None}
+            )
+        return 200, _wrap_gemini_response(_valid_director_payload())
+
+    brain = create_director_brain("gemini", api_key="test-key", transport=_tiered_tx)
+    assert isinstance(brain, GeminiVideoDirector)
+    script = brain.direct_clip(
+        source_mp4=dummy_mp4,
+        clip_in_ms=0,
+        clip_out_ms=36_000,
+        clip_id="d415-tiered",
+        words=words,
+        video_proxy=dummy_mp4,
+    )
+    verdict = brain.critique_clip(
+        rendered_mp4=dummy_mp4,
+        script=script,
+        words=words,
+        preview_mp4=dummy_mp4,
+    )
+    assert verdict.approved is True
+    assert "models/gemini-4-carbon:generateContent" in called_urls[0]
+    assert "models/gemini-4-hydrogen:generateContent" in called_urls[1]
+
+    # Explicit fast_model override routes critique_clip to that model while keeping model_id.
+    override_urls: list[str] = []
+
+    def _override_tx(url: str, _b: bytes | None, _h: Mapping[str, str]) -> tuple[int, str]:
+        override_urls.append(url)
+        return 200, _wrap_gemini_response(
+            {"approved": True, "score": 0.95, "issues": [], "patch": None}
+        )
+
+    custom_brain = create_director_brain(
+        "gemini",
+        api_key="test-key",
+        model_id="gemini-4-carbon",
+        fast_model="gemini-4-hydrogen",
+        transport=_override_tx,
+    )
+    assert isinstance(custom_brain, GeminiVideoDirector)
+    custom_brain.critique_clip(
+        rendered_mp4=dummy_mp4, script=script, words=words, preview_mp4=dummy_mp4
+    )
+    assert "models/gemini-4-hydrogen:generateContent" in override_urls[0]
+
+    # 2) _plan_restrained_camera_moves emits subtle emphasis on early (< 0.45 * dur) caption_beats
+    # power words while honoring forbidden_windows_ms, cut alignment, and <= 25% moving budget.
+    clip_words = tuple(
+        Word(w=f"وشە{i}", start_ms=i * 500, end_ms=i * 500 + 420, conf=0.95) for i in range(60)
+    )
+    scores = [0.1] * len(clip_words)
+    scores[12] = 2.8  # 6,000 ms (0.20 of 30s — < 0.45 * dur!)
+    scores[22] = 2.4  # 11,000 ms (inside forbidden split-screen window -> must skip!)
+    beats = (
+        CaptionBeat(word_indices=(12,), power_word_index=12, accent_color="#B8FF2E"),
+        CaptionBeat(word_indices=(22,), power_word_index=22, accent_color="#B8FF2E"),
+    )
+    strict_moves = OfflineRestrainedDirector._plan_restrained_camera_moves(
+        words=clip_words,
+        energy_scores=scores,
+        duration_ms=30_000,
+        shot_cuts_ms=(9_500, 18_000),
+        jump_cuts_ms=(),
+        forbidden_windows_ms=((10_500, 14_000), (24_000, 30_000)),
+        strict_cut_aligned=True,
+        caption_beats=beats,
+    )
+    assert any(m.start_ms == 6_000 and m.end_ms == 9_500 for m in strict_moves)
+    for m in strict_moves:
+        assert not (m.start_ms < 14_000 and m.end_ms > 10_500)
+        assert m.scale_end <= 1.10
+
+    free_moves = OfflineRestrainedDirector._plan_restrained_camera_moves(
+        words=clip_words,
+        energy_scores=scores,
+        duration_ms=30_000,
+        shot_cuts_ms=(),
+        jump_cuts_ms=(),
+        forbidden_windows_ms=((10_500, 14_000), (20_000, 30_000)),
+        strict_cut_aligned=False,
+        caption_beats=beats,
+    )
+    assert any(m.start_ms == 6_000 and m.scale_end == pytest.approx(1.07) for m in free_moves)
+    moving_ms = sum(m.end_ms - m.start_ms for m in free_moves if m.is_moving)
+    assert moving_ms <= int(30_000 * 0.25)
+
+    # 3) ingest.extract_audio(normalize=False) omits -af loudnorm while default keeps it.
+    seen_cmds: list[list[str]] = []
+    src_media = tmp_path / "src.mp4"
+    src_media.write_bytes(b"fake-mp4-content")
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[bytes]:
+        seen_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"\x00" * 64)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr("hawedit.ingest._run", _fake_run)
+    monkeypatch.setattr("hawedit.ingest._assert_audio_format", lambda _p: None)
+
+    extract_audio(src_media, tmp_path / "fast.wav", ffmpeg=Path("/bin/ffmpeg"), normalize=False)
+    extract_audio(src_media, tmp_path / "asr.wav", ffmpeg=Path("/bin/ffmpeg"))
+    assert "-af" not in seen_cmds[0] and LOUDNORM_FILTER not in seen_cmds[0]
+    assert "-af" in seen_cmds[1] and LOUDNORM_FILTER in seen_cmds[1]

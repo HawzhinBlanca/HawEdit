@@ -468,6 +468,15 @@ _ARABIC_TO_ASCII_DIGITS: Final[dict[int, int]] = str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
 )
 _SORANI_NUMBER_WORDS: Final[dict[str, str]] = {
+    "یەک": "1",
+    "دوو": "2",
+    "سێ": "3",
+    "چوار": "4",
+    "پێنج": "5",
+    "شەش": "6",
+    "حەوت": "7",
+    "هەشت": "8",
+    "نۆ": "9",
     "دە": "10",
     "پازدە": "15",
     "بیست": "20",
@@ -486,11 +495,41 @@ _UNIT_WORDS_CKB: Final[dict[str, str]] = {
     "ساڵ": "ساڵ",
     "ساڵە": "ساڵ",
     "ساڵەی": "ساڵ",
+    "ساڵی": "ساڵ",
     "ملیۆن": "ملیۆن",
     "ملیار": "ملیار",
     "هەزار": "هەزار",
     "ئاست": "ئاست",
+    "گرام": "گرام",
+    "گرامی": "گرام",
+    "گرامە": "گرام",
+    "چرکە": "چرکە",
+    "چرکەی": "چرکە",
+    "دۆلار": "دۆلار",
+    "دۆلاری": "دۆلار",
+    "دۆلارە": "دۆلار",
+    "خولەک": "خولەک",
+    "کاتژمێر": "کاتژمێر",
+    "کیلۆ": "کیلۆ",
+    "لیتر": "لیتر",
+    "مەتر": "مەتر",
 }
+_SALIENT_ONE_UNITS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "گرام",
+        "چرکە",
+        "دۆلار",
+        "خولەک",
+        "کاتژمێر",
+        "ساڵ",
+        "کیلۆ",
+        "لیتر",
+        "مەتر",
+        "ملیۆن",
+        "ملیار",
+        "هەزار",
+    }
+)
 _STAT_STOP_CKB: Final[frozenset[str]] = frozenset(
     {
         "و",
@@ -551,6 +590,7 @@ def extract_kurdish_stat_interrupts(
     duration_ms: int,
     existing_interrupts: Sequence[VisualInterrupt] = (),
     occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    excluded_windows_ms: Sequence[tuple[int, int]] = (),
     max_cards: int = 2,
     min_spacing_ms: int = 8_000,
 ) -> tuple[VisualInterrupt, ...]:
@@ -558,6 +598,7 @@ def extract_kurdish_stat_interrupts(
     if not words or duration_ms < 8_000 or max_cards <= 0:
         return ()
 
+    excluded = tuple((int(s), int(e)) for s, e in excluded_windows_ms if int(e) > int(s))
     candidates: list[tuple[int, int, str]] = []  # (priority, anchor_ms, "HERO | LABEL")
     n = len(words)
     i = 0
@@ -619,7 +660,9 @@ def extract_kurdish_stat_interrupts(
             if i + 1 < n:
                 nxt_tok = words[i + 1].w.strip().strip(_STAT_STRIP)
                 unit = _UNIT_WORDS_CKB.get(nxt_tok)
-                if unit is not None and int_v >= 2:
+                if unit is not None and (
+                    int_v >= 2 or (int_v == 1 and unit in _SALIENT_ONE_UNITS_CKB)
+                ):
                     label = _stat_context_label(words, i, i + 1)
                     if label:
                         candidates.append((2, words[i].start_ms, f"{num_val} {unit} | {label}"))
@@ -639,6 +682,14 @@ def extract_kurdish_stat_interrupts(
             break
         s_ms = max(3_200, anchor_ms)
         e_ms = min(duration_ms - 2_600, s_ms + 2_800)
+        if excluded:
+            if any(ex_s <= s_ms < ex_e for ex_s, ex_e in excluded):
+                continue
+            for ex_s, _ex_e in excluded:
+                if s_ms < ex_s < e_ms:
+                    e_ms = min(e_ms, ex_s)
+            if any(ex_s < e_ms and ex_e > s_ms for ex_s, ex_e in excluded):
+                continue
         if e_ms - s_ms < 1_800:
             continue
         if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):
@@ -740,6 +791,7 @@ def extract_kurdish_insight_callouts(
     duration_ms: int,
     existing_interrupts: Sequence[VisualInterrupt] = (),
     occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    excluded_windows_ms: Sequence[tuple[int, int]] = (),
     max_cards: int = 1,
     min_spacing_ms: int = 9_500,
 ) -> tuple[VisualInterrupt, ...]:
@@ -754,6 +806,7 @@ def extract_kurdish_insight_callouts(
     if not words or duration_ms < 22_000 or max_cards <= 0:
         return ()
 
+    excluded = tuple((int(s), int(e)) for s, e in excluded_windows_ms if int(e) > int(s))
     occupied = [
         *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
         *occupied_broll_ms,
@@ -763,6 +816,8 @@ def extract_kurdish_insight_callouts(
     for idx, w in enumerate(words):
         t_ms = w.start_ms
         if t_ms < 11_000 or t_ms > duration_ms - 4_600:
+            continue
+        if excluded and any(ex_s <= t_ms < ex_e for ex_s, ex_e in excluded):
             continue
         tok = w.w.strip().strip(_STAT_STRIP)
         if not tok:
@@ -786,14 +841,23 @@ def extract_kurdish_insight_callouts(
                 fb_score = substantive * 10 + min(24, len(phrase))
                 fallback_candidates.append((fb_score, t_ms, f"خاڵی سەرەکی | {phrase}"))
 
-    ranked = candidates if candidates else fallback_candidates
-    ranked.sort(key=lambda item: (-item[0], item[1]))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    fallback_candidates.sort(key=lambda item: (-item[0], item[1]))
+    ranked = [*candidates, *fallback_candidates]
     chosen: list[VisualInterrupt] = []
     for _score, anchor_ms, text_ckb in ranked:
         if len(chosen) >= max_cards:
             break
         s_ms = max(11_000, anchor_ms)
         e_ms = min(duration_ms - 3_200, s_ms + 2_600)
+        if excluded:
+            if any(ex_s <= s_ms < ex_e for ex_s, ex_e in excluded):
+                continue
+            for ex_s, _ex_e in excluded:
+                if s_ms < ex_s < e_ms:
+                    e_ms = min(e_ms, ex_s)
+            if any(ex_s < e_ms and ex_e > s_ms for ex_s, ex_e in excluded):
+                continue
         if e_ms - s_ms < 1_800:
             continue
         if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):

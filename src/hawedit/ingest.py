@@ -325,14 +325,22 @@ def _threads_arg(threads: int) -> str:
 
 
 def extract_audio(
-    source: Path, dest: Path, ffmpeg: Path | None = None, *, threads: int = 1
+    source: Path,
+    dest: Path,
+    ffmpeg: Path | None = None,
+    *,
+    threads: int = 1,
+    normalize: bool = True,
 ) -> Path:
     """§3 Stage 0's audio pass: 16 kHz mono PCM, loudness-normalised.
 
     `-threads 1` is deliberate (§3 Stage 0 / §6): parallelism belongs across files, not
     inside one ffmpeg on a Zen 2 chip with modest single-thread speed.
+    `normalize=False` (D-415) skips the slow loudnorm pass for WAVs used only for RMS
+    cut-picking when a transcript already exists; ASR callers must keep the default.
     """
     binary = _ffmpeg(ffmpeg)
+    loudnorm = ["-af", LOUDNORM_FILTER] if normalize else []
     _extract_once(
         source,
         dest,
@@ -350,8 +358,7 @@ def extract_audio(
             "1",
             "-ar",
             str(TARGET_SAMPLE_RATE),
-            "-af",
-            LOUDNORM_FILTER,
+            *loudnorm,
             "-c:a",
             "pcm_s16le",
             "-y",

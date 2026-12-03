@@ -740,3 +740,253 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
     ec_dialogues = [line for line in ec_ass.splitlines() if line.startswith("Dialogue: 0,")]
     assert any(r"\an5\pos(540,960)" in line and "سەرەتا" in line for line in ec_dialogues)
     assert all(r"\an5\pos(540,960)" not in line for line in ec_dialogues if "کۆتایی" in line)
+
+
+def test_d415_atomic_numeral_unit_binding_and_display_split_fusions() -> None:
+    """D-415: Numbers stay bound to units across chunking/pacing, and ASR splits fuse cleanly."""
+    from hawedit.v8.tiktok_subs import _is_numeral_unit_pair, pace_viral_captions
+
+    assert _is_numeral_unit_pair("1", "گرام")
+    assert _is_numeral_unit_pair("١٠٠", "ساڵ")
+    assert _is_numeral_unit_pair("یەک", "گرامی")
+    assert _is_numeral_unit_pair("50", "%")
+    assert not _is_numeral_unit_pair("100.", "ساڵ")
+    assert not _is_numeral_unit_pair("کتێب", "گرام")
+
+    # 'پێویستە 100 ساڵ دوای' (> 14 chars for 3 words) must emit ['پێویستە', '100 ساڵ', 'دوای']
+    # and NEVER ['پێویستە 100', 'ساڵ دوای']!
+    raw_num_words = (
+        Word("پێویستە", 0, 260, 0.99),
+        Word("100", 280, 460, 0.99),
+        Word("ساڵ", 480, 700, 0.99),
+        Word("دوای", 720, 960, 0.99),
+        Word("تەنها", 1000, 1200, 0.99),
+        Word("1", 1220, 1340, 0.99),
+        Word("گرام", 1360, 1600, 0.99),
+        Word("ئاڵتوون", 1620, 1950, 0.99),
+    )
+    chunks = chunk_viral_kurdish_words(raw_num_words, power_word_indices={1})
+    texts = [c.text for c in chunks]
+    assert any("100 ساڵ" in t for t in texts), texts
+    assert any("1 گرام" in t for t in texts), texts
+
+    # Micro-orphan rebalancer in pace_viral_captions must never split numeral from unit.
+    rebalance_words = (
+        Word("ئێستا", 0, 420, 0.99),
+        Word("بە", 430, 560, 0.99),
+        Word("یەک", 570, 700, 0.99),
+        Word("گرام", 710, 790, 0.99),  # tiny tail window triggers micro-orphan pass
+    )
+    paced = pace_viral_captions(rebalance_words, duration_ms=850)
+    assert any("یەک گرام" in c.text for c in paced), [c.text for c in paced]
+
+    # Hard break between numeral and unit IS respected.
+    hb_words = (Word("100", 0, 300, 0.99), Word("ساڵ", 320, 620, 0.99))
+    hb_chunks = chunk_viral_kurdish_words(hb_words, hard_breaks_ms=(310,))
+    assert [c.text for c in hb_chunks] == ["100", "ساڵ"]
+
+    # Compound numeral+scale+unit chains ('دوو ملیۆن دۆلار', 'بە 1 سەد گرام') never split,
+    # verified across 5,000 seeded random fuzz trials with zero < 160 ms flash cues.
+    ws_comp1 = [
+        Word("دوو", 0, 240, 0.95),
+        Word("ملیۆن", 280, 520, 0.95),
+        Word("دۆلار", 560, 800, 0.95),
+        Word("بەردێکی", 840, 1100, 0.95),
+    ]
+    assert [c.text for c in chunk_viral_kurdish_words(ws_comp1)] == ["دوو ملیۆن دۆلار", "بەردێکی"]
+    ws_comp2 = [
+        Word("بە", 0, 180, 0.95),
+        Word("1", 220, 420, 0.95),
+        Word("سەد", 460, 680, 0.95),
+        Word("گرام", 720, 960, 0.95),
+    ]
+    assert [c.text for c in chunk_viral_kurdish_words(ws_comp2)] == ["بە", "1 سەد گرام"]
+
+    import random
+
+    rng = random.Random(20261203)
+    fuzz_pool = [
+        "1",
+        "2",
+        "100",
+        "١٠٠",
+        "یەک",
+        "دوو",
+        "سێ",
+        "سەد",
+        "هەزار",
+        "ملیۆن",
+        "ملیار",
+        "گرام",
+        "گرامی",
+        "ساڵ",
+        "دۆلار",
+        "چرکە",
+        "%",
+        "بە",
+        "لە",
+        "بۆ",
+        "بەردێکی",
+        "ژیریی",
+        "مادە",
+    ]
+    for _ in range(5_000):
+        k = rng.randint(1, 12)
+        cur = 0
+        f_words: list[Word] = []
+        for _ in range(k):
+            d_ms = rng.randint(100, 300)
+            g_ms = rng.choice([25, 60, 140, 320, 520])
+            f_words.append(Word(rng.choice(fuzz_pool), cur, cur + d_ms, 0.98))
+            cur += d_ms + g_ms
+        f_ch = chunk_viral_kurdish_words(f_words)
+        for c_a, c_b in pairwise(f_ch):
+            if c_b.start_ms - c_a.end_ms <= 450:
+                assert not _is_numeral_unit_pair(c_a.words[-1].text, c_b.words[0].text)
+        f_pc = pace_viral_captions(f_words, duration_ms=cur + 400)
+        for c_a, c_b in pairwise(f_pc):
+            if c_b.words[0].start_ms - c_a.words[-1].end_ms <= 450:
+                assert not _is_numeral_unit_pair(c_a.words[-1].text, c_b.words[0].text)
+        assert all(c.end_ms - c.start_ms >= 160 for c in f_pc)
+
+    # Display-only 2-to-1 fusions preserve prev.index, timestamps, hard_breaks, and context guard.
+    split_words = [
+        Word("مرۆڤ", 0, 250, 0.99),
+        Word("نەدۆزیوە", 270, 550, 0.99),
+        Word("تۆ،", 580, 740, 0.99),
+        Word("کاڵکوڵەی", 800, 1080, 0.99),
+        Word("شنی", 1120, 1300, 0.99),
+        Word("ژیریی", 1350, 1600, 0.99),
+        Word("دەست", 1630, 1810, 0.99),
+        Word("کرد", 1840, 2020, 0.99),
+        Word("بە", 2100, 2240, 0.99),
+        Word("دەست", 2260, 2440, 0.99),
+        Word("کرد", 2470, 2660, 0.99),
+    ]
+    fused_chunks = chunk_viral_kurdish_words(split_words)
+    flat_words = [w for c in fused_chunks for w in c.words]
+    flat_texts = [w.text for w in flat_words]
+    assert "نەدۆزیوەتەوە،" in flat_texts, flat_texts
+    assert "کاڵکوڵەیشنی" in flat_texts, flat_texts
+    assert "دەستکرد" in flat_texts, flat_texts
+    # Non-AI 'بە دەست کرد' stays separate ('دەست', 'کرد') and input Word objects are untouched.
+    assert flat_texts[-2:] == ["دەست", "کرد"]
+    assert split_words[1].w == "نەدۆزیوە" and split_words[2].w == "تۆ،"
+    fused_nadoz = next(w for w in flat_words if w.text == "نەدۆزیوەتەوە،")
+    assert (fused_nadoz.index, fused_nadoz.start_ms, fused_nadoz.end_ms) == (1, 270, 740)
+
+    # Gap > 220 ms or hard_breaks_ms prevents bogus fusion.
+    no_fuse = chunk_viral_kurdish_words((Word("دۆزیوە", 0, 300, 0.99), Word("تۆ", 560, 800, 0.99)))
+    assert [w.text for c in no_fuse for w in c.words] == ["دۆزیوە", "تۆ"]
+
+
+def test_d415_skia_card_safe_clamping_and_compact_slots() -> None:
+    """D-415: Skia clamps top/chest against platform UI and renders lower_chest & upper_left."""
+    from hawedit.v8.styles import resolve_client_style_preset
+    from hawedit.v8.tiktok_subs import _SkiaHarfBuzzShaper
+
+    shaper = _SkiaHarfBuzzShaper(VAZIRMATN_FONT)
+    preset = resolve_client_style_preset(None)
+
+    # 1. 'top' clamps >= platform_top_y_px + 6 on reels (211.2 + 6 = 217.2) & tiktok (236.4),
+    # while 'generic' allows 72.0+ without top-header shift.
+    lay_top_reels = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        "1 گرام | ئاڵتوونی پاک",
+        "top",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="reels",
+    )
+    lay_top_tiktok = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        "1 گرام | ئاڵتوونی پاک",
+        "top",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="tiktok",
+    )
+    lay_top_generic = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        "1 گرام | ئاڵتوونی پاک",
+        "top",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="generic",
+    )
+    assert lay_top_reels.box_top >= 0.11 * 1920 + 6.0 - 1e-3
+    assert lay_top_tiktok.box_top >= 0.12 * 1920 + 6.0 - 1e-3
+    assert lay_top_generic.box_top < lay_top_reels.box_top
+
+    # 2. Wide 'chest' & 'lower_chest' clamp box_right <= platform_right_x_px - 10 (897.2 on reels).
+    wide_text = "خاڵی سەرەکی | سنووردارکردنی مۆدێلە گەورەکانی ژیریی دەستکرد لە جیهاندا"
+    lay_chest = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        wide_text,
+        "chest",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="reels",
+    )
+    lay_lower = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        wide_text,
+        "lower_chest",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="reels",
+    )
+    assert lay_chest.box_right <= 0.84 * 1080 - 50.0 + 1e-3
+    assert lay_lower.box_right <= 0.84 * 1080 - 50.0 + 1e-3
+    assert (lay_lower.box_right - lay_lower.box_left) <= 0.76 * 1080 + 1e-3
+    assert abs(lay_lower.center_y - 0.58 * 1920) <= 65.0
+
+    # 3. 'upper_left' compact corner badge clears centered closeup face & top header shadow.
+    lay_ul = shaper.layout_visual_interrupt(
+        3000,
+        5000,
+        "1 گرام | ئاڵتوونی پاک",
+        "upper_left",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="reels",
+    )
+    assert lay_ul.box_left == pytest.approx(0.045 * 1080, abs=0.5)
+    assert lay_ul.box_right <= 0.305 * 1080 + 0.5
+    assert lay_ul.box_top >= 0.11 * 1920 + 34.0 - 0.5
+
+    # Strict alpha > 0 pixel bounds at BOTH pop-in peak (6080 ms) and hold (7000 ms) on Reels:
+    # min_y >= 211 px (reels_top_header), max_y < 1270 px (caption guard), max_x <= 907 px.
+    for slot in ("top", "chest", "lower_chest", "upper_left"):
+        for sample_ms in (6080, 7000):
+            rgba = render_tiktok_frame_rgba(
+                (),
+                t_ms=sample_ms,
+                font_path=VAZIRMATN_FONT,
+                visual_interrupts=[(6000, 8500, wide_text, slot)],
+                platform_profile="reels",
+            )
+            arr = np.frombuffer(rgba, dtype=np.uint8).reshape((1920, 1080, 4))
+            ys, xs = np.where(arr[:, :, 3] > 0)
+            assert ys.size > 2_000
+            assert int(ys.min()) >= 211, (slot, sample_ms, int(ys.min()))
+            assert int(ys.max()) < 1270, (slot, sample_ms, int(ys.max()))
+            if slot in ("chest", "lower_chest", "upper_left"):
+                assert int(xs.max()) <= 907, (slot, sample_ms, int(xs.max()))

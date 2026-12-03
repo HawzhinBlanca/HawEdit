@@ -176,14 +176,14 @@ _MIN_ASSEMBLY_SEAM_FADE_MS: Final = 12
 # Task T3.2 / D-264 / D-360 / D-364: Native speech conditioning and broadcast mastering chain.
 # Order: Highpass rumble cut (80 Hz) -> Adaptive FFT denoiser (-25 dB) ->
 # Sibilance de-esser (6 kHz) -> Presence EQ (+1.5 dB @ 3 kHz) ->
-# Natural-dynamics speech compressor (-18 dB, 2.2:1, +3.5 dB) -> Lookahead peak limiter (-5 dB).
+# Natural-dynamics speech compressor (-18 dB, 2.2:1, +3.5 dB) -> Lookahead peak limiter (-1.5 dB).
 SPEECH_CHAIN_FILTERS: Final = (
     "highpass=f=80:p=2,"
     "afftdn=nf=-25:tn=1,"
     "deesser=i=0.4:m=0.5:f=0.5:s=o,"
     "equalizer=f=3000:t=q:w=1.5:g=1.5,"
-    "acompressor=threshold=-18dB:ratio=2.2:attack=10:release=120:makeup=3.5,"
-    "alimiter=limit=-5dB:attack=5:release=50:level=disabled"
+    "acompressor=threshold=-18dB:ratio=2.2:attack=10:release=120:makeup=3.5dB,"
+    "alimiter=limit=-1.5dB:attack=5:release=50:level=disabled"
 )
 
 
@@ -1366,14 +1366,28 @@ def crop_filter(
         ph = max(2, int(base_h / factor)) // 2 * 2
         commands_dict[at_ms] = (pw, ph)
 
+    punch_factors: dict[int, float] = {at_ms: factor for at_ms, factor in punch_ins}
     if len(per_shot_boxes) > 1:
         for idx in range(1, len(per_shot_boxes)):
             raw_cut_ms = max(0, per_shot_boxes[idx][0] - clip_in_ms)
             # Snap 2 ms early matching _interpolated() and y_center_expr (D-360).
             cut_ms = max(0, raw_cut_ms - 2)
+            cut_factor = 1.0
+            if raw_cut_ms in punch_factors:
+                cut_factor = punch_factors[raw_cut_ms]
+                if cut_factor > 1.0:
+                    commands_dict.pop(raw_cut_ms, None)
+            elif cut_ms in punch_factors and (cut_ms + 1) not in punch_factors:
+                cut_factor = punch_factors[cut_ms]
             for stale_ms in [k for k in commands_dict if cut_ms <= k < raw_cut_ms]:
                 del commands_dict[stale_ms]
-            commands_dict[cut_ms] = (shot_dims[idx][0], shot_dims[idx][1])
+            base_w, base_h, _ = shot_dims[idx]
+            if cut_factor > 1.0:
+                cw = max(2, int(base_w / cut_factor)) // 2 * 2
+                ch = max(2, int(base_h / cut_factor)) // 2 * 2
+            else:
+                cw, ch = base_w, base_h
+            commands_dict[cut_ms] = (cw, ch)
 
     sorted_cmds = sorted(commands_dict.items(), key=lambda item: item[0])
     commands = ";".join(
@@ -2831,7 +2845,7 @@ def render_clip(
                 assert music_input_idx is not None
                 dur_s = effective_duration_ms / 1000.0
                 sc_filter = "sidechaincompress=threshold=0.03:ratio=6:attack=80:release=400"
-                mix_filter = "amix=inputs=2:weights=1.0 1.0:dropout_transition=2"
+                mix_filter = "amix=inputs=2:duration=first:dropout_transition=2:normalize=0"
                 a_chain = (
                     f"[{music_input_idx}:a]aloop=loop=-1:size=2e+09,atrim=0:{dur_s:.3f},"
                     f"asetpts=PTS-STARTPTS,volume={music_ducking_volume:.2f}[music_in];"

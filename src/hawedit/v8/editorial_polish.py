@@ -37,7 +37,8 @@ from hawedit.http_transport import (
 from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import CKB_WEAK_EDGE_WORDS
 from hawedit.v8.director import (
-    DEFAULT_GEMINI_DIRECTOR_MODEL,
+    DEFAULT_GEMINI_FAST_MODEL,
+    DEFAULT_GEMINI_TEXT_TIMEOUT_S,
     DEFAULT_GEMINI_THINKING_BUDGET,
     DEFAULT_GEMINI_TIMEOUT_S,
     DEFAULT_OMNI_TIMEOUT_S,
@@ -377,9 +378,11 @@ def _call_polish_llm(
         key = read_credential(GEMINI_API_KEY)
         if not key:
             raise EditorialPolishError(f"Missing {GEMINI_API_KEY} for Gemini editorial polish")
-        tx = transport or _default_transport(DEFAULT_GEMINI_TIMEOUT_S)
+        tx = transport or _default_transport(
+            DEFAULT_GEMINI_TEXT_TIMEOUT_S if audio_b64 is None else DEFAULT_GEMINI_TIMEOUT_S
+        )
         try:
-            mid = validate_model_id(model_id or DEFAULT_GEMINI_DIRECTOR_MODEL, label="model_id")
+            mid = validate_model_id(model_id or DEFAULT_GEMINI_FAST_MODEL, label="model_id")
         except ValueError as exc:
             raise EditorialPolishError(str(exc)) from exc
         url = f"{API_ROOT}/models/{mid}:generateContent"

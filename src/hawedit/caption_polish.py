@@ -153,6 +153,13 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "کۆمەڵایەتەکان": "کۆمەڵایەتییەکان",
     "کیلۆک": "کیلۆیەک",
     "ئارتمیز": "ئارتمیس",
+    # D-415: Sorani ل/ڵ loanword standardization for 'model' forms.
+    "مۆدێڵ": "مۆدێل",
+    "مۆدێڵە": "مۆدێلە",
+    "مۆدێڵێ": "مۆدێلێک",
+    "مۆدێڵێک": "مۆدێلێک",
+    "مۆدێڵەکان": "مۆدێلەکان",
+    "مۆدێڵی": "مۆدێلی",
 }
 
 # D-381: General Sorani double-yaa orthography rule for nouns ending in consonant + vowel `ی`
@@ -196,6 +203,11 @@ _SORANI_ONE_COLLOCATES: Final[tuple[str, ...]] = (
     "چرکە",
     "مەتر",
     "کیلۆ",
+    "گرام",
+    "گرامی",
+    "لیتر",
+    "سەنتیمەتر",
+    "کیلۆمەتر",
     "کێشە",
     "ڕێگە",
     "خاڵ",
@@ -220,6 +232,11 @@ _SORANI_TWO_COLLOCATES: Final[tuple[str, ...]] = (
     "دانە",
     "مەتر",
     "کیلۆ",
+    "گرام",
+    "گرامی",
+    "لیتر",
+    "سەنتیمەتر",
+    "کیلۆمەتر",
     "کەس",
     "شت",
     "جۆر",
