@@ -1086,11 +1086,28 @@ def test_c4_parse_director_script_json_normalizes_bare_hex6_and_rejects_invalid(
     )
     assert padded.caption_beats[0].accent_color == "#00e5ff"
 
-    for bad_color in ("gold", "#123", "12345", "GGGGGG", "#1234567"):
+    for sym_color, expected_hex in (
+        ("gold", "#FFE500"),
+        ("#123", "#FFE500"),
+        ("12345", "#FFE500"),
+        ("GGGGGG", "#FFE500"),
+        ("#1234567", "#FFE500"),
+    ):
+        coerced = _parse_director_script_json(
+            json.dumps(_minimal_director_payload(accent_color=sym_color), ensure_ascii=False),
+            clip_id="coerced-hex",
+            duration_ms=4_500,
+            words=words,
+        )
+        assert coerced.caption_beats[0].accent_color == expected_hex
+
+    for bad_non_str in (123, ["#FFE500"]):
+        bad_payload = _minimal_director_payload()
+        bad_payload["caption_beats"][0]["accent_color"] = bad_non_str
         with pytest.raises(DirectorUnavailable, match="strict validation"):
             _parse_director_script_json(
-                json.dumps(_minimal_director_payload(accent_color=bad_color), ensure_ascii=False),
-                clip_id="bad-hex",
+                json.dumps(bad_payload, ensure_ascii=False),
+                clip_id="bad-non-str",
                 duration_ms=4_500,
                 words=words,
             )

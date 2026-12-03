@@ -1373,12 +1373,12 @@ def test_semi_markov_micro_sliver_absorption_preserves_min_hold_and_zero_flash_c
     assert planned_crops[-1].end_ms == 8_039
     assert all((c.end_ms - c.start_ms) > 250 for c in planned_crops)
 
-    # Forced short (>= 300 ms, < 1500 ms) exclusive availability segment succeeds cleanly at
-    # global min_hold_ms=1500 without collapsing global min_hold or emitting <= 250 ms flashes.
+    # Forced short (>= 1000 ms, < 1500 ms) exclusive availability segment succeeds cleanly at
+    # global min_hold_ms=1500 without collapsing global min_hold or emitting < 1000 ms shots.
     forced_crops = (
         LockedCropWindow(0, 3_000, 480, 420, 220, active_track_id=1),
-        LockedCropWindow(3_000, 3_600, 1_450, 420, 220, active_track_id=2),
-        LockedCropWindow(3_600, 7_600, 480, 420, 220, active_track_id=1),
+        LockedCropWindow(3_000, 4_100, 1_450, 420, 220, active_track_id=2),
+        LockedCropWindow(4_100, 7_600, 480, 420, 220, active_track_id=1),
     )
     forced_plan, forced_out = _plan_semi_markov_camera_for_clip(
         duration_ms=7_600,
@@ -1387,10 +1387,10 @@ def test_semi_markov_micro_sliver_absorption_preserves_min_hold_and_zero_flash_c
     assert seen_min_holds == [1_500, 1_500]
     assert [(s.start_ms, s.end_ms) for s in forced_plan.shots] == [
         (0, 3_000),
-        (3_000, 3_600),
-        (3_600, 7_600),
+        (3_000, 4_100),
+        (4_100, 7_600),
     ]
-    assert all((c.end_ms - c.start_ms) >= 600 for c in forced_out)
+    assert all((c.end_ms - c.start_ms) >= 1_000 for c in forced_out)
 
     # Finding #4 (#258): an isolated < 300 ms window across a coverage gap must NOT stop
     # absorption of later contiguous < 300 ms slivers.
@@ -3252,6 +3252,7 @@ def test_r2_2_micro_chunk_absorption_pill_glide_snap_grill_srt_and_bit9(
     """Bug R2-2: Zero <160ms flash cues, fast-word pill snap, real SRT grill, & Bit 9 gate."""
     import importlib.util
     import subprocess
+    import sys
     from itertools import pairwise
 
     from hawedit.v8 import compiler as compiler_mod
@@ -3482,7 +3483,6 @@ def test_r2_2_micro_chunk_absorption_pill_glide_snap_grill_srt_and_bit9(
         / "scripts"
         / "hawedit_stress_monitor.py"
     )
-    import sys
 
     spec = importlib.util.spec_from_file_location("hawedit_stress_monitor_test", mon_path)
     assert spec is not None and spec.loader is not None
@@ -4726,3 +4726,595 @@ def test_d415_stress_monitor_require_cards_dangling_srt_and_true_peak_headroom(
     b5_good = mon_mod._check_bit_5_audio_craft(Path("ffmpeg"), mp4, grill_b5, words_meta)
     assert b5_good.passed is True
     assert -3.5 <= b5_good.details["true_peak_dbtp"] <= -0.5
+
+
+def test_d415_r5_cfr_split_inward_snap_and_cfr_camera_move_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-415 R5-1: split-screen snaps inward ONLY on CFR cuts; camera_moves ignore seam drift."""
+    import hawedit.v8.broll as broll_mod
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan
+    from hawedit.sentences import Sentence
+    from hawedit.v8.visual_aware import ShotVisualProfile
+    from hawedit.visual_saliency import VisualSaliencyTimeline
+
+    c_box = (100, 100, 600, 533)
+    # 1. Never pull start backward (38_560 -> 38_465) or push end forward (44_120 -> 44_220);
+    #    DO shrink inward when an interior CFR cut sits inside [s, s+400] or [e-400, e].
+    assert compiler_mod._snap_split_windows_to_seams(
+        ((38_560, 44_120, c_box, c_box),),
+        seam_cuts_ms=(38_465, 44_220),
+        duration_ms=80_000,
+    ) == ((38_560, 44_120, c_box, c_box),)
+    assert compiler_mod._snap_split_windows_to_seams(
+        ((26_880, 35_200, c_box, c_box),),
+        seam_cuts_ms=(27_160, 35_000),
+        duration_ms=80_000,
+    ) == ((27_160, 35_000, c_box, c_box),)
+
+    # 2. End-to-end compile_v8_clip: drifted assembly_spans (seam_cuts_ms = 29_320, 38_465,
+    #    44_010, 74_804) MUST NOT pull split-screen off CFR (38_560..44_120) or snap punch_cut!
+    src = tmp_path / "r5_cfr.mp4"
+    src.write_bytes(b"ftypmp42")
+    wav = tmp_path / "r5_cfr.wav"
+    _write_test_wav(wav, [1_600] * (16_000 * 80))
+    hook_toks = ("مۆدێلەکانی", "ژیری", "دەستکرد", "سنووردار", "دەکرێن.")
+    words_80s = tuple(
+        Word(hook_toks[i], i * 450 + 200, i * 450 + 600, 0.98)
+        if i < len(hook_toks)
+        else Word("تەکنەلۆژیایە", 3_500 + (i - 5) * 2_100, 3_500 + (i - 5) * 2_100 + 800, 0.98)
+        for i in range(40)
+    )
+    # Build spans whose raw duration sum hits drifted timestamps (29_320, 38_465, 44_010, 74_804).
+    drifted_spans = (
+        AssemblySpan(0, 0, 29_320, 29_320, (Sentence(words_80s[:12], True),)),
+        AssemblySpan(1, 30_000, 39_145, 9_145, (Sentence(words_80s[12:17], True),)),
+        AssemblySpan(2, 40_000, 45_545, 5_545, (Sentence(words_80s[17:20], True),)),
+        AssemblySpan(3, 46_000, 76_794, 30_794, (Sentence(words_80s[20:35], True),)),
+        AssemblySpan(4, 78_000, 83_196, 5_196, (Sentence(words_80s[35:], True),)),
+    )
+    cfr_cuts = (29_440, 38_560, 44_120, 74_960)
+    seen_splits: list[Any] = []
+
+    class _ZeroMoveDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="مۆدێلەکانی ژیری دەستکرد سنووردار دەکرێن",
+                camera_moves=(),
+                caption_beats=(
+                    CaptionBeat(word_indices=(15,), power_word_index=15, accent_color="#B8FF2E"),
+                    CaptionBeat(word_indices=(36,), power_word_index=36, accent_color="#B8FF2E"),
+                ),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    monkeypatch.setattr(compiler_mod, "extract_kurdish_stat_interrupts", lambda *_a, **_k: ())
+    monkeypatch.setattr(compiler_mod, "extract_kurdish_insight_callouts", lambda *_a, **_k: ())
+    monkeypatch.setattr(broll_mod, "extract_kurdish_stat_interrupts", lambda *_a, **_k: ())
+    monkeypatch.setattr(broll_mod, "extract_kurdish_insight_callouts", lambda *_a, **_k: ())
+    monkeypatch.setattr(compiler_mod, "detect_exact_assembled_cuts_ms", lambda *_a, **_k: cfr_cuts)
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=80_000,
+            effective_words=words_80s,
+            raw_shot_cuts_ms=cfr_cuts,
+            effective_shot_cuts_ms=cfr_cuts,
+            effective_jump_cuts_ms=(29_320, 74_804),
+            silence_plan=None,
+            assembly_spans=drifted_spans,
+            clip_wav_path=wav,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(compiler_mod, "create_director_brain", lambda *_a, **_k: _ZeroMoveDir())
+    monkeypatch.setattr(
+        compiler_mod,
+        "analyze_shot_visual_profiles",
+        lambda *_a, **_k: (
+            ShotVisualProfile(0, 38_560, "medium", (1,), False, 0.02, "top", None),
+            ShotVisualProfile(
+                38_560, 44_120, "wide_2shot", (1, 2), True, 0.02, "top", (c_box, c_box)
+            ),
+            ShotVisualProfile(44_120, 80_000, "medium", (1,), False, 0.02, "top", None),
+        ),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_k: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(compiler_mod, "preflight_asd_onnx", lambda *_a, **_k: None)
+
+    def _fake_r5_crops(self: Any, **_kw: Any) -> tuple[LockedCropWindow, ...]:
+        self.last_proxy_dims = (640, 360)
+        return (
+            LockedCropWindow(0, 38_560, 960, 380, 180, 1),
+            LockedCropWindow(38_560, 44_120, 960, 380, 160, 2),
+            LockedCropWindow(44_120, 80_000, 960, 380, 180, 1),
+        )
+
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ActiveSpeakerTracker,
+        "plan_locked_crops",
+        _fake_r5_crops,
+    )
+    orig_set_extras = compiler_mod.DefaultV8ClipRenderer.set_visual_extras
+
+    def _spy_extras(self: Any, **kw: Any) -> None:
+        seen_splits.append(kw.get("split_screen_windows"))
+        orig_set_extras(self, **kw)
+
+    monkeypatch.setattr(compiler_mod.DefaultV8ClipRenderer, "set_visual_extras", _spy_extras)
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (kw["output_mp4"].write_bytes(b"mp4"), kw["output_mp4"])[1],
+    )
+
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="d415-r5-cfr",
+        clip_in_ms=0,
+        clip_out_ms=80_000,
+        words=words_80s,
+        out_dir=tmp_path / "r5_out",
+        config=V8CompileConfig(
+            show_cards=False,
+            show_hook_banner=True,
+            enable_asd=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        subtitle_renderer=_StubSubtitles(),
+        semantic_assembly_spans=drifted_spans,
+        semantic_words=words_80s,
+        semantic_cut_times_ms=((29_320, 1_200), (74_804, 1_500)),
+    )
+    assert seen_splits == [((38_560, 44_120, c_box, c_box),)]
+    assert len(res.script.camera_moves) >= 1
+    for mv in res.script.camera_moves:
+        assert mv.end_ms not in (29_320, 38_465, 44_010, 74_804)
+        assert mv.end_ms in (*cfr_cuts, 80_000)
+
+
+def test_d415_r6_in_span_broadcast_camera_flash_eliminated_by_video_tpad_freeze(
+    tmp_path: Path,
+) -> None:
+    """D-415 R6-2: 320 ms in-span studio camera flash right before an editorial splice is detected
+    on proxy_mp4 and frozen via video-only tpad so grill_rendered_v8_video sees 0 double_cuts."""
+    import subprocess as sp_mod
+
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan, assembled_splice_filter
+    from hawedit.captions import find_ffmpeg
+    from hawedit.sentences import Sentence
+
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None
+    src = tmp_path / "studio_flash_src.mp4"
+    # 0.00..4.68s dark blue (cam1), 4.68..5.00s bright white (320ms cam3 flash before splice!),
+    # 5.00..10.00s dark green (cam2 after chapter jump to 6.00..9.00s).
+    sp_mod.run(
+        [
+            str(ffmpeg),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x102040:s=320x180:r=25:d=4.68",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xF0F0F0:s=320x180:r=25:d=0.32",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x205020:s=320x180:r=25:d=5.00",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=10.0",
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v];[3:a]volume=0.25[a]",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "25",
+            "-c:a",
+            "aac",
+            str(src),
+        ],
+        check=True,
+    )
+    raw_spans = (
+        AssemblySpan(
+            0,
+            0,
+            5_000,
+            5_000,
+            (
+                Sentence(
+                    (Word("تێستێکی", 400, 2_200, 0.98), Word("بکات", 4_200, 4_920, 0.98)), True
+                ),
+            ),
+        ),
+        AssemblySpan(
+            1,
+            6_000,
+            9_000,
+            3_000,
+            (
+                Sentence(
+                    (Word("ئەگەر", 6_100, 7_200, 0.98), Word("ماددە.", 7_300, 8_800, 0.98)), True
+                ),
+            ),
+        ),
+    )
+    proxy_mp4, clip_wav = compiler_mod._extract_assembled_proxy_and_wav(
+        src,
+        raw_spans,
+        tmp_path / "proxy_raw.mp4",
+        tmp_path / "raw_16k.wav",
+        ffmpeg=ffmpeg,
+        width=320,
+        fps=25.0,
+    )
+    assert clip_wav.is_file()
+    raw_mp4 = tmp_path / "rendered_raw.mp4"
+    raw_flt = assembled_splice_filter(raw_spans, crossfade_ms=24, fps=25.0)
+    sp_mod.run(
+        [
+            str(ffmpeg),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-filter_complex",
+            f"{raw_flt};[v_concat]fps=25[vf];[a_concat]aresample=48000[af]",
+            "-map",
+            "[vf]",
+            "-map",
+            "[af]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(raw_mp4),
+        ],
+        check=True,
+    )
+    raw_grill = compiler_mod.grill_rendered_v8_video(
+        raw_mp4, expected_duration_ms=8_000, double_cut_window_s=0.35, ffmpeg=ffmpeg
+    )
+    assert len(raw_grill.double_cuts) == 1  # un-stabilized has 4.68s->5.00s (0.32s <= 0.35s) flash!
+
+    stabilized = compiler_mod._detect_in_span_splice_flashes_ms(
+        proxy_mp4,
+        raw_spans,
+        fps=25.0,
+        source_mp4=src,
+        source_fps=25.0,
+        ffmpeg=ffmpeg,
+    )
+    assert stabilized[0].video_tail_freeze_ms == pytest.approx(320, abs=45)
+    assert stabilized[0].duration_ms == 5_000
+
+    fixed_mp4 = tmp_path / "rendered_stabilized.mp4"
+    splice_flt = assembled_splice_filter(stabilized, crossfade_ms=24, fps=25.0)
+    sp_mod.run(
+        [
+            str(ffmpeg),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-filter_complex",
+            f"{splice_flt};[v_concat]fps=25[vf];[a_concat]aresample=48000[af]",
+            "-map",
+            "[vf]",
+            "-map",
+            "[af]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(fixed_mp4),
+        ],
+        check=True,
+    )
+    fixed_grill = compiler_mod.grill_rendered_v8_video(
+        fixed_mp4, expected_duration_ms=8_000, double_cut_window_s=0.35, ffmpeg=ffmpeg
+    )
+    assert fixed_grill.double_cuts == ()
+    assert fixed_grill.passed is True
+    assert abs(fixed_grill.duration_ms - 8_000) <= 80
+
+
+def test_d416_r7_hyphen_revision_parity_split_hook_y_filler_strip_and_monitor_subseq(
+    tmp_path: Path,
+) -> None:
+    """D-416 (R7-1..4):
+    1. Kurdish hyphenated WordRepair ('بی-وای-دییەکەم' -> 'بی وای دییەکەم') stays 1:1 across
+       words.json, script.json, revision_history, and compile_editorial_plan.
+    2. Split-screen hook banner Y lands in bottom-pane chest zone (1310.0 on Reels, 1286.0 on
+       TikTok) without clamping into either speaker's face, and _source_quote_hook strips
+       trailing conversational fillers ('باشە', 'یەعنی', 'ئێستا', 'کاکە', 'یانی').
+    3. hawedit_stress_monitor splits multi-word repaired Word.w on whitespace, tolerates
+       tiktok_subs 2-to-1 fusions & phonological suffix absorptions without EOF cascade, and
+       still rejects missing or out-of-order words."""
+    import importlib.util
+    import sys
+
+    from hawedit.editorial import EditorialPlan, compile_editorial_plan, verify_editorial_plan
+    from hawedit.v8.compiler import (
+        V8CompileConfig,
+        _platform_clamp_hook_y_top_px,
+        compile_v8_clip,
+    )
+    from hawedit.v8.schema import CaptionBeat, DirectorScript, WordRepair
+    from hawedit.v8.story_editor import _source_quote_hook
+    from hawedit.v8.tiktok_subs import build_viral_tiktok_ass, chunk_viral_kurdish_words
+
+    # --- 1. Hyphenated WordRepair parity across compile_v8_clip -> export_otio / EditorialPlan ---
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"ftypmp42-synthetic-mp4-bytes")
+    clip_words = (
+        Word("ئێستا", 0, 500, 0.98),
+        Word("بیوای", 520, 1_100, 0.91),
+        Word("کڕیوە.", 1_120, 1_800, 0.99),
+    )
+    hyph_script = DirectorScript(
+        clip_id="r7-hyph",
+        hook_title_ckb="ئێستا بی وای دییەکەم کڕیوە.",
+        word_repairs=(
+            WordRepair(
+                word_index=1,
+                original="بیوای",
+                repaired="بی-وای-دییەکەم",
+                reason="asr_brand_fix",
+            ),
+        ),
+        cuts=(),
+        camera_moves=(),
+        caption_beats=(CaptionBeat(word_indices=(0, 1)), CaptionBeat(word_indices=(2,))),
+    )
+    res = compile_v8_clip(
+        source_mp4=src_mp4,
+        clip_in_ms=0,
+        clip_out_ms=2_000,
+        clip_id="r7-hyph",
+        words=clip_words,
+        out_dir=tmp_path,
+        config=V8CompileConfig(
+            sub_engine="libass",
+            enable_asd=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            export_otio=True,
+        ),
+        director=_StubDirector(hyph_script),
+        subtitle_renderer=_StubSubtitles(),
+        clip_renderer=_StubRenderer(),
+    )
+    assert res.script.word_repairs[0].repaired == "بی وای دییەکەم"
+    wmeta = json.loads((tmp_path / "r7-hyph.words.json").read_text(encoding="utf-8"))
+    assert wmeta["words"][1]["w"] == "بی وای دییەکەم"
+    assert wmeta["revision_history"][0]["repairs"][0]["repaired"] == "بی وای دییەکەم"
+    assert res.editorial_plan_path is not None and res.editorial_plan_path.is_file()
+    assert res.otio_path is not None and res.otio_path.is_file()
+    ep = EditorialPlan.from_json(res.editorial_plan_path.read_text(encoding="utf-8"))
+    assert verify_editorial_plan(ep).passed
+    compile_editorial_plan(ep)
+
+    # --- 2. Split-screen hook Y (1310.0) & _source_quote_hook trailing filler strip ---
+    assert _platform_clamp_hook_y_top_px(1310.0, "reels", 1920) == 1310.0
+    assert 1280.0 <= _platform_clamp_hook_y_top_px(1310.0, "tiktok", 1920) <= 1310.0
+    ass_split_lower = build_viral_tiktok_ass(
+        chunk_viral_kurdish_words(clip_words),
+        clip_duration_ms=2_000,
+        hook_title_ckb="ئێستا بی وای دییەکەم کڕیوە",
+        hook_y_top_px=1310.0,
+        split_screen_windows_ms=((0, 2_000),),
+    )
+    assert ",8,70,70,1310," in ass_split_lower
+
+    filler_words = (
+        *(
+            Word(tok, i * 300, i * 300 + 260, 0.98)
+            for i, tok in enumerate(
+                ("بەکاری", "نایەنێ", "ئەمە", "وەکو", "کۆمپیوتەر", "وایە", "باشە")
+            )
+        ),
+        Word("دواتر", 2_600, 2_900, 0.98),
+    )
+    quoted = _source_quote_hook(
+        "کۆمپیوتەری کاغەزی و مەترسییەکانی ئەی ئای",
+        filler_words,
+        retained_words=filler_words,
+    )
+    assert quoted == "بەکاری نایەنێ ئەمە وەکو کۆمپیوتەر وایە"
+
+    # --- 3. hawedit_stress_monitor multi-word canonical split & bounded SequenceMatcher ---
+    mon_path = (
+        Path(__file__).resolve().parents[1]
+        / ".agents"
+        / "skills"
+        / "hawedit-zarpodcast-stress-test"
+        / "scripts"
+        / "hawedit_stress_monitor.py"
+    )
+    spec = importlib.util.spec_from_file_location("hawedit_stress_monitor_test", mon_path)
+    assert spec is not None and spec.loader is not None
+    mon_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mon_mod
+    spec.loader.exec_module(mon_mod)
+
+    # Multi-word repaired Word.w ('دوو سێ') + phonological suffix absorption + 2-to-1 fusion:
+    canon = ["سڵاو", "دوو", "سێ", "20", "ی", "کۆمپیوتەرێکی", "ێکی", "ئارکای", "بی", "کۆتایی"]
+    srt_toks = ["سڵاو", "دوو", "سێ", "20ی", "کۆمپیوتەرێکی", "ئارکایڤی", "کۆتایی"]
+    assert mon_mod._tokens_ordered_subsequence(canon, srt_toks) == 0
+
+    # Single missing word does NOT cascade to EOF (marks 1, not trailing N):
+    assert (
+        mon_mod._tokens_ordered_subsequence(
+            ["یەک", "دوو", "سێ", "چوار", "پێنج"], ["یەک", "سێ", "چوار", "پێنج"]
+        )
+        == 1
+    )
+    # Out-of-order words fail (> 0):
+    assert mon_mod._tokens_ordered_subsequence(["یەک", "دوو", "سێ"], ["یەک", "سێ", "دوو"]) == 1
+
+
+def test_d416_proof_b_long_span_flash_freeze_camera_1000ms_floor_and_quotative_cold_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D-416 Proof-B closeout:
+    1) _detect_in_span_splice_flashes_ms freezes <= 650 ms pre/post-splice studio cuts on >= 1800 ms
+       spans while preserving the 380 ms cap on 900..1799 ms spans.
+    2) _plan_semi_markov_camera_for_clip absorbs < 1000 ms (599 ms) single-camera availability
+       slivers on clips >= 2000 ms (respecting mandatory split_windows_ms boundaries).
+    3) Cold-open selection rejects bare quotative endings ('ئەڵێن', 'دەڵێن', 'وتی', 'بڵێ').
+    """
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan
+    from hawedit.sentences import Sentence
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _closes_cold_open_clause,
+        _cold_open_subject_closure_ok,
+        synthesize_cold_open_span,
+    )
+
+    # 1. Long-span (5000 ms >= 1800 ms) catches 560 ms pre-splice studio camera cut; short-span
+    #    (1200 ms in 900..1799 ms) keeps 380 ms ceiling and leaves 560 ms untouched.
+    fake_proxy = tmp_path / "proxy_560.mp4"
+    fake_proxy.write_bytes(b"proxy")
+    monkeypatch.setattr(compiler_mod, "_resolve_ffmpeg", lambda _p=None: Path("ffmpeg"))
+    monkeypatch.setattr(
+        compiler_mod,
+        "_scan_gray_mad_cuts_ms",
+        lambda *_a, **_k: (4_440, 5_000),
+    )
+    long_spans = (
+        AssemblySpan(
+            0, 10_000, 15_000, 5_000, (Sentence((Word("باس", 10_100, 14_800, 0.99),), True),)
+        ),
+        AssemblySpan(
+            1, 20_000, 23_000, 3_000, (Sentence((Word("کۆتا.", 20_100, 22_800, 0.99),), True),)
+        ),
+    )
+    stab_long = compiler_mod._detect_in_span_splice_flashes_ms(fake_proxy, long_spans, fps=25.0)
+    assert stab_long[0].video_tail_freeze_ms == 560
+
+    monkeypatch.setattr(
+        compiler_mod,
+        "_scan_gray_mad_cuts_ms",
+        lambda *_a, **_k: (640, 1_200),
+    )
+    short_spans = (
+        AssemblySpan(
+            0, 10_000, 11_200, 1_200, (Sentence((Word("باس", 10_100, 11_100, 0.99),), True),)
+        ),
+        AssemblySpan(
+            1, 20_000, 21_400, 1_400, (Sentence((Word("کۆتا.", 20_100, 21_300, 0.99),), True),)
+        ),
+    )
+    stab_short = compiler_mod._detect_in_span_splice_flashes_ms(fake_proxy, short_spans, fps=25.0)
+    assert stab_short[0].video_tail_freeze_ms == 0
+
+    # 2. Proof-B exact 599 ms sliver [64000, 64599] is absorbed so min_shot_ms >= 1000 ms.
+    proof_b_crops = (
+        LockedCropWindow(0, 59_960, 960, 620, 420, active_track_id=1),
+        LockedCropWindow(59_960, 64_000, 1_120, 640, 440, active_track_id=1),
+        LockedCropWindow(64_000, 64_599, 2_680, 640, 430, active_track_id=2),
+        LockedCropWindow(64_599, 68_960, 1_120, 640, 440, active_track_id=1),
+    )
+    plan_b, crops_b = _plan_semi_markov_camera_for_clip(
+        duration_ms=68_960,
+        locked_crops=proof_b_crops,
+        source_width=3_840,
+        source_height=2_160,
+    )
+    assert min(s.duration_ms for s in plan_b.shots) >= 1_000
+    assert min(c.end_ms - c.start_ms for c in crops_b) >= 1_000
+
+    # Mandatory split-screen boundary is preserved when split_windows_ms bounds the window.
+    split_guarded, _ = _plan_semi_markov_camera_for_clip(
+        duration_ms=7_600,
+        locked_crops=(
+            LockedCropWindow(0, 3_000, 480, 420, 220, active_track_id=1),
+            LockedCropWindow(3_000, 3_750, 1_450, 420, 220, active_track_id=2),
+            LockedCropWindow(3_750, 7_600, 480, 420, 220, active_track_id=1),
+        ),
+        split_windows_ms=((3_000, 3_750),),
+    )
+    assert any((s.start_ms, s.end_ms) == (3_000, 3_750) for s in split_guarded.shots)
+
+    # 3. Bare quotative verbs ('ئەڵێن', 'وتی', etc.) cannot close a cold-open before the quote.
+    co_words = tuple(
+        Word(tok, i * 320, i * 320 + 280, 0.99)
+        for i, tok in enumerate(
+            (
+                "خواردنەکەیان",
+                "زۆر",
+                "خۆشە",
+                "بەڕاستی.",
+                "خەڵکەکە",
+                "لەسەر",
+                "ئەم",
+                "خواردنەکە",
+                "ئەڵێن",
+                "ئەمە",
+                "حەقە.",
+            )
+        )
+    )
+    assert not _closes_cold_open_clause(co_words, 8, 4)
+    assert _cold_open_subject_closure_ok(co_words, 4, 8, frozenset({"خواردن"}))[0] is False
+    assert _closes_cold_open_clause(co_words, 10, 4)
+    recipe = MultiCutStoryRecipe(
+        story_id="s_quot",
+        hook_title_ckb="بۆچی خواردنەکە وا بەناوبانگە؟",
+        keep_spans=(
+            WordSpan(0, 3, "hook"),
+            WordSpan(4, 10, "payoff"),
+        ),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.92,
+    )
+    co_sel = synthesize_cold_open_span(co_words, recipe)
+    assert co_sel is not None
+    assert co_words[co_sel.end_word_idx].w.strip(".؟!") == "حەقە"

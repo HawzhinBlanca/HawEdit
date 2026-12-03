@@ -164,6 +164,12 @@ _SORANI_UNIT_WORDS: Final[frozenset[str]] = frozenset(
         "دۆلار",
         "دۆلاری",
         "دۆلارە",
+        "یۆرۆ",
+        "سەنت",
+        "سەنتەکەش",
+        "سەنتی",
+        "دینار",
+        "دیناری",
         "چرکە",
         "چرکەی",
         "خولەک",
@@ -203,10 +209,42 @@ _DISPLAY_SPLIT_WORD_FUSIONS: Final[dict[tuple[str, str], str]] = {
     ("نەدۆزیوە", "تۆ"): "نەدۆزیوەتەوە",
     ("دۆزیوە", "تۆ"): "دۆزیوەتەوە",
     ("کاڵکوڵەی", "شنی"): "کاڵکوڵەیشنی",
+    ("کالکولەیشنی", "شنی"): "کالکولەیشنی",
+    ("کاڵکوڵەیشنی", "شنی"): "کاڵکوڵەیشنی",
 }
 _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS: Final[dict[tuple[str, str], tuple[frozenset[str], str]]] = {
     ("دەست", "کرد"): (frozenset({"ژیری", "ژیریی"}), "دەستکرد"),
 }
+_PHONOLOGICAL_DEDUP_STRIP_RE: Final = re.compile(r"[\u200c\u200d\u200e\u200f\u0640]")
+_PHONOLOGICAL_DEDUP_TRANS: Final = str.maketrans(
+    {"ڵ": "ل", "ڕ": "ر", "ك": "ک", "ي": "ی", "ھ": "ه", "ة": "ە"}
+)
+
+
+def _norm_phonological_dedup(raw_tok: str) -> str:
+    cleaned = _PHONOLOGICAL_DEDUP_STRIP_RE.sub("", _EDGE_PUNCT_RE.sub("", raw_tok.strip()))
+    return cleaned.translate(_PHONOLOGICAL_DEDUP_TRANS)
+
+
+_SUFFIX_DEDUP_STOPWORDS: Final[frozenset[str]] = frozenset(
+    _norm_phonological_dedup(tok)
+    for tok in (
+        "ئەوە",
+        "ئەمە",
+        "لەبەر",
+        "چونکە",
+        "بەڵام",
+        "هەموو",
+        "زۆر",
+        "بۆیە",
+        "بۆچی",
+        "کاتێک",
+        "لەسەر",
+        "لەناو",
+        "ئێستا",
+        "ئەگەر",
+    )
+)
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ASS_BRACE_RE: Final = re.compile(r"[{}]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
@@ -444,6 +482,29 @@ def chunk_viral_kurdish_words(
                     items[-1] = ViralCaptionWord(
                         prev.index,
                         f"{lead}{fused_core}{trail}",
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
+                norm_prev = _norm_phonological_dedup(prev_clean)
+                norm_next = _norm_phonological_dedup(cur_clean)
+                if (
+                    len(norm_next) >= 3
+                    and len(norm_prev) >= len(norm_next) + 3
+                    and norm_prev.endswith(norm_next)
+                    and norm_next not in _SUFFIX_DEDUP_STOPWORDS
+                ):
+                    trail_idx = raw.rfind(cur_clean) if cur_clean else -1
+                    trail = raw[trail_idx + len(cur_clean) :] if trail_idx >= 0 else ""
+                    merged_text = (
+                        f"{prev.text}{trail}"
+                        if trail and not prev.text.endswith(trail)
+                        else prev.text
+                    )
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        merged_text,
                         prev.start_ms,
                         max(prev.end_ms, w.end_ms),
                         prev.is_power_word or is_pw,
@@ -806,6 +867,10 @@ def pace_viral_captions(
         if not changed_pass:
             break
 
+    def _min_chunk_display_ms(ch: ViralCaptionChunk) -> int:
+        clean_vis = " ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split())
+        return max(280, math.ceil(len(clean_vis) * 43))
+
     paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
         prev_end = paced[-1].end_ms if paced else 0
@@ -825,14 +890,32 @@ def pace_viral_captions(
         # Never extend post-speech hold past an upcoming hard break (e.g. solo -> 50/50 split cut).
         next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
         hold_ceiling = max(base_end, min(ceiling, next_break))
+        # Reserve up to 80 ms of pre-speech lead-in headroom when next_chunk itself is CPS-tight.
+        if (
+            index + 1 < len(merged)
+            and hold_ceiling > base_end
+            and not _crosses_hard(chunk, merged[index + 1])
+        ):
+            nxt_chunk = merged[index + 1]
+            nxt_min_ms = _min_chunk_display_ms(nxt_chunk)
+            nxt_after_start = merged[index + 2].start_ms if index + 2 < len(merged) else duration_ms
+            nxt_break = min(
+                (br for br in hard_breaks_ms if br >= nxt_chunk.end_ms),
+                default=min(nxt_after_start, duration_ms),
+            )
+            nxt_ceil = max(nxt_chunk.end_ms, min(nxt_after_start, duration_ms, nxt_break))
+            nxt_avail_ms = nxt_ceil - nxt_chunk.start_ms
+            if nxt_avail_ms < nxt_min_ms:
+                needed_by_next = min(80, nxt_min_ms - nxt_avail_ms)
+                hold_ceiling = max(base_end, min(hold_ceiling, next_start - needed_by_next))
         std_end = max(
             base_end,
             min(start + target_ms, chunk.end_ms + 240, hold_ceiling),
         )
-        min_display_ms = max(280, len(chunk.text) * 42)
-        # Lift micro-duration chunks capped by +240 ms to a comfortable reading floor (~24 CPS)
-        # without ever overlapping the next chunk, hard break, or clip duration.
-        if std_end - start < target_ms and std_end - start < min_display_ms:
+        min_display_ms = _min_chunk_display_ms(chunk)
+        # Lift any chunk (including >= 16-char lines > target_ms) to a comfortable reading floor
+        # (<= 23.3 CPS) using available post-speech pause without crossing next_chunk or breaks.
+        if std_end - start < min_display_ms:
             end = max(std_end, min(start + min_display_ms, hold_ceiling))
         else:
             end = std_end
@@ -3259,7 +3342,9 @@ def build_viral_tiktok_ass(
     )
     effective_hook_margin = (
         min(round(hook_y_top_px), 56)
-        if hook_end_for_pos > 0 and _in_split(0, hook_end_for_pos)
+        if hook_end_for_pos > 0
+        and _in_split(0, hook_end_for_pos)
+        and hook_y_top_px < play_res_y * 0.45
         else round(hook_y_top_px)
     )
     lines = [

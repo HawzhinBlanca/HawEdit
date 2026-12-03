@@ -17,6 +17,7 @@ import uuid
 import wave
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
@@ -1135,7 +1136,7 @@ def _platform_clamp_hook_y_top_px(
     pad = max(8.0, round(height * 0.006))
     if hook_y_top_px < float(height) * 0.45:
         return min(float(height - 1), max(float(hook_y_top_px), float(top_px) + pad))
-    max_lower = max(float(top_px) + pad, float(bot_px) - max(120.0, float(height) * 0.18))
+    max_lower = max(float(top_px) + pad, float(bot_px) - max(120.0, float(height) * 0.10))
     return max(float(top_px) + pad, min(float(hook_y_top_px), max_lower))
 
 
@@ -2657,6 +2658,191 @@ def _snap_silence_plan_with_cut_picker(
     )
 
 
+def _scan_gray_mad_cuts_ms(
+    cmd: Sequence[str],
+    *,
+    fps: float,
+    timeout_s: float = 60.0,
+) -> tuple[int, ...]:
+    import numpy as np
+
+    proc = subprocess.run(cmd, capture_output=True, check=False, timeout=timeout_s)
+    if proc.returncode != 0 or not proc.stdout:
+        return ()
+    frame_bytes = _GRILL_SCAN_W * _GRILL_SCAN_H
+    frame_count = len(proc.stdout) // frame_bytes
+    if frame_count < 2:
+        return ()
+    frames = np.frombuffer(proc.stdout[: frame_count * frame_bytes], dtype=np.uint8).reshape(
+        (frame_count, _GRILL_SCAN_H, _GRILL_SCAN_W)
+    )
+    diffs = np.abs(frames[1:].astype(np.int16) - frames[:-1].astype(np.int16))
+    mads = np.mean(diffs, axis=(1, 2))
+    cut_indices = np.where(mads > _GRILL_CUT_MAD_THRESHOLD)[0]
+    return tuple(int(round(float(idx + 1) * 1000.0 / max(1.0, fps))) for idx in cut_indices)
+
+
+def _detect_in_span_splice_flashes_ms(
+    proxy_mp4: Path,
+    spans: Sequence[AssemblySpan],
+    *,
+    fps: float = 25.0,
+    source_mp4: Path | None = None,
+    source_fps: float | None = None,
+    ffmpeg: Path | None = None,
+    flash_window_ms: int = 380,
+    min_span_ms: int = 900,
+    long_span_flash_window_ms: int | None = None,
+    long_span_min_ms: int = 1_800,
+) -> tuple[AssemblySpan, ...]:
+    """Detect in-span studio camera flashes <= ``flash_window_ms`` (or ``long_span_flash_window_ms``
+    = 650 ms on spans >= ``long_span_min_ms``) from an editorial splice and attach video-only
+    ``tpad`` holds onto the affected ``AssemblySpan``s with zero audio or word-timestamp drift
+    (D-415 R6 / D-416).
+    """
+    if len(spans) < 2 or not proxy_mp4.is_file() or proxy_mp4.stat().st_size == 0:
+        return tuple(spans)
+    eff_long_win = (
+        long_span_flash_window_ms
+        if long_span_flash_window_ms is not None
+        else (max(flash_window_ms, 650) if flash_window_ms >= 380 else flash_window_ms)
+    )
+    max_scan_win = (
+        eff_long_win if any(sp.duration_ms >= long_span_min_ms for sp in spans) else flash_window_ms
+    )
+    binary = _resolve_ffmpeg(ffmpeg)
+    fps_val = max(1.0, float(fps))
+    total_s = sum(sp.duration_ms for sp in spans) / 1000.0
+    proxy_cuts_ms = _scan_gray_mad_cuts_ms(
+        [
+            str(binary),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(proxy_mp4),
+            "-vf",
+            f"fps={fps_val:g},scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "gray",
+            "-",
+        ],
+        fps=fps_val,
+        timeout_s=max(30.0, total_s * 2.0),
+    )
+    flash_pairs = [
+        (t_a, t_b) for t_a, t_b in pairwise(proxy_cuts_ms) if 0 < (t_b - t_a) <= max_scan_win
+    ]
+    if not flash_pairs:
+        return tuple(spans)
+
+    splice_est_ms: list[int] = []
+    acc_cfr_s = 0.0
+    for sp in spans[:-1]:
+        acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_val) / fps_val
+        splice_est_ms.append(int(round(acc_cfr_s * 1000.0)))
+
+    src_fps_val = max(1.0, float(source_fps if source_fps is not None else fps_val))
+    has_real_src = (
+        source_mp4 is not None and source_mp4.is_file() and source_mp4.stat().st_size > 16
+    )
+
+    def _source_window_cuts(win_in_ms: int, win_out_ms: int) -> tuple[int, ...]:
+        if not has_real_src or source_mp4 is None or win_out_ms <= win_in_ms:
+            return ()
+        seek_ms = win_in_ms - 1_000 if win_in_ms >= 2_000 else 0
+        rel_in_s = (win_in_ms - seek_ms) / 1000.0
+        rel_out_s = (win_out_ms - seek_ms) / 1000.0
+        dur_s = ((win_out_ms + 500) - seek_ms) / 1000.0
+        seek_args = ["-ss", f"{seek_ms / 1000.0:.3f}", "-t", f"{dur_s:.3f}"] if seek_ms > 0 else []
+        return _scan_gray_mad_cuts_ms(
+            [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *seek_args,
+                "-i",
+                str(source_mp4),
+                "-vf",
+                f"trim=start={rel_in_s:.3f}:end={rel_out_s:.3f},setpts=PTS-STARTPTS,"
+                f"fps={src_fps_val:g},scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            fps=src_fps_val,
+            timeout_s=20.0,
+        )
+
+    head_freeze: dict[int, int] = {}
+    tail_freeze: dict[int, int] = {}
+    checked_splices: set[int] = set()
+    for t_a, t_b in flash_pairs:
+        near_splices = [
+            k
+            for k, est_ms in enumerate(splice_est_ms)
+            if min(abs(est_ms - t_a), abs(est_ms - t_b)) <= max(500, max_scan_win + 120)
+        ]
+        for k in near_splices:
+            matched_src = False
+            left_sp = spans[k]
+            right_sp = spans[k + 1]
+            left_win = eff_long_win if left_sp.duration_ms >= long_span_min_ms else flash_window_ms
+            right_win = (
+                eff_long_win if right_sp.duration_ms >= long_span_min_ms else flash_window_ms
+            )
+            if k not in checked_splices and has_real_src:
+                checked_splices.add(k)
+                if left_sp.duration_ms >= min_span_ms:
+                    t_in = max(left_sp.source_in_ms, left_sp.source_out_ms - (left_win + 80))
+                    t_cuts = _source_window_cuts(t_in, left_sp.source_out_ms)
+                    t_dur = left_sp.source_out_ms - t_in
+                    valid_tails = [t_dur - rc for rc in t_cuts if 0 < (t_dur - rc) <= left_win]
+                    if valid_tails:
+                        tail_freeze[k] = max(tail_freeze.get(k, 0), max(valid_tails))
+                        matched_src = True
+                if right_sp.duration_ms >= min_span_ms:
+                    h_out = min(right_sp.source_out_ms, right_sp.source_in_ms + (right_win + 80))
+                    h_cuts = _source_window_cuts(right_sp.source_in_ms, h_out)
+                    valid_heads = [rc for rc in h_cuts if 0 < rc <= right_win]
+                    if valid_heads:
+                        head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), max(valid_heads))
+                        matched_src = True
+            if not matched_src:
+                est_ms = splice_est_ms[k]
+                delta = t_b - t_a
+                if (
+                    abs(t_b - est_ms) <= abs(t_a - est_ms)
+                    and left_sp.duration_ms >= min_span_ms
+                    and delta <= left_win
+                ):
+                    tail_freeze[k] = max(tail_freeze.get(k, 0), delta)
+                elif right_sp.duration_ms >= min_span_ms and delta <= right_win:
+                    head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), delta)
+
+    if not head_freeze and not tail_freeze:
+        return tuple(spans)
+
+    updated: list[AssemblySpan] = []
+    for idx, sp in enumerate(spans):
+        hf = max(sp.video_head_freeze_ms, head_freeze.get(idx, 0))
+        tf = max(sp.video_tail_freeze_ms, tail_freeze.get(idx, 0))
+        if (
+            (hf > 0 or tf > 0)
+            and hf + tf < sp.duration_ms - 80
+            and (hf != sp.video_head_freeze_ms or tf != sp.video_tail_freeze_ms)
+        ):
+            updated.append(replace(sp, video_head_freeze_ms=hf, video_tail_freeze_ms=tf))
+        else:
+            updated.append(sp)
+    return tuple(updated)
+
+
 def _prepare_real_timeline(
     *,
     source_mp4: Path,
@@ -2702,6 +2888,31 @@ def _prepare_real_timeline(
             fps=25.0,
         )
         has_proxy = proxy_mp4.is_file() and proxy_mp4.stat().st_size > 0
+        if has_proxy and len(spans_tuple) > 1:
+            stabilized_spans = _detect_in_span_splice_flashes_ms(
+                proxy_mp4,
+                spans_tuple,
+                fps=25.0,
+                source_mp4=source_mp4,
+                source_fps=src_fps,
+                ffmpeg=binary,
+            )
+            if stabilized_spans != spans_tuple:
+                spans_tuple = stabilized_spans
+                re_proxy = work_dir / "clip_track_proxy_stabilized.mp4"
+                re_wav = work_dir / "clip_16k_stabilized.wav"
+                _extract_assembled_proxy_and_wav(
+                    source_mp4,
+                    spans_tuple,
+                    re_proxy,
+                    re_wav,
+                    ffmpeg=binary,
+                    width=640,
+                    fps=25.0,
+                )
+                if re_proxy.is_file() and re_proxy.stat().st_size > 0:
+                    os.replace(re_proxy, proxy_mp4)
+                re_wav.unlink(missing_ok=True)
         has_wav = clip_wav.is_file() and clip_wav.stat().st_size > 0
         sem_eff_words = tuple(semantic_words) if semantic_words else clip_words
         cfr_cuts = (
@@ -2969,6 +3180,33 @@ def _prepare_real_timeline(
             out_mp4=work_dir / "director_spliced_proxy.mp4",
             ffmpeg=binary,
         )
+        if (
+            assembly_spans is not None
+            and len(assembly_spans) > 1
+            and director_proxy.is_file()
+            and director_proxy.stat().st_size > 0
+        ):
+            stabilized_nonsem = _detect_in_span_splice_flashes_ms(
+                director_proxy,
+                assembly_spans,
+                fps=25.0,
+                source_mp4=source_mp4,
+                source_fps=src_fps,
+                ffmpeg=binary,
+            )
+            if stabilized_nonsem != assembly_spans:
+                assembly_spans = stabilized_nonsem
+                re_dir_proxy = _build_spliced_director_proxy(
+                    source_mp4,
+                    clip_in_ms=clip_in_ms,
+                    clip_out_ms=clip_out_ms,
+                    silence_plan=silence_plan,
+                    assembly_spans=assembly_spans,
+                    out_mp4=work_dir / "director_spliced_proxy_stabilized.mp4",
+                    ffmpeg=binary,
+                )
+                if re_dir_proxy.is_file() and re_dir_proxy.stat().st_size > 0:
+                    os.replace(re_dir_proxy, director_proxy)
 
     eff_reactions: tuple[tuple[int, int, str], ...]
     if assembly_spans is not None:
@@ -3009,6 +3247,11 @@ def _sanitize_kurdish_repaired_token(text: str) -> str:
         return text
     cleaned = " ".join(text.replace("-", " ").split())
     return cleaned if cleaned else text
+
+
+def _sanitize_word_repair(repair: WordRepair) -> WordRepair:
+    cleaned = _sanitize_kurdish_repaired_token(repair.repaired)
+    return replace(repair, repaired=cleaned) if cleaned != repair.repaired else repair
 
 
 def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> tuple[Word, ...]:
@@ -3645,17 +3888,6 @@ _MIN_SPLIT_WINDOW_MS: Final[int] = 800
 _MEDIUM_CLOSEUP_MAX_CAMERA_SCALE: Final[float] = 1.09
 
 
-def _nearest_seam_within(t_ms: int, seams_ms: Sequence[int], window_ms: int) -> int | None:
-    best: int | None = None
-    best_dist = window_ms + 1
-    for seam in seams_ms:
-        dist = abs(seam - t_ms)
-        if dist <= window_ms and dist < best_dist:
-            best = seam
-            best_dist = dist
-    return best
-
-
 def _snap_split_windows_to_seams(
     split_windows: Sequence[tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]]],
     seam_cuts_ms: Sequence[int],
@@ -3664,7 +3896,11 @@ def _snap_split_windows_to_seams(
     snap_ms: int = _SPLIT_SEAM_SNAP_MS,
     min_window_ms: int = _MIN_SPLIT_WINDOW_MS,
 ) -> tuple[tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]], ...]:
-    """Snap split-screen boundaries within ``snap_ms`` of an assembly splice (D-415)."""
+    """Snap split-screen boundaries inward onto CFR-exact visual cuts within ``snap_ms`` (D-415).
+
+    Only shrinks inward (``new_s >= old_s``, ``new_e <= old_e``) so split-screen never turns on
+    early over a preceding solo closeup or lingers past a cut onto a following solo shot.
+    """
     if not split_windows or duration_ms <= 0:
         return ()
     seams = sorted({int(t) for t in seam_cuts_ms if 0 < int(t) < duration_ms})
@@ -3676,10 +3912,14 @@ def _snap_split_windows_to_seams(
         if e <= s:
             continue
         if seams:
-            if 0 < s < duration_ms and (near_s := _nearest_seam_within(s, seams, snap_ms)):
-                s = near_s
-            if 0 < e < duration_ms and (near_e := _nearest_seam_within(e, seams, snap_ms)):
-                e = near_e
+            if 0 < s < duration_ms:
+                near_s = next((c for c in seams if s <= c <= s + snap_ms), None)
+                if near_s is not None:
+                    s = near_s
+            if 0 < e < duration_ms:
+                near_e = next((c for c in reversed(seams) if e - snap_ms <= c <= e), None)
+                if near_e is not None:
+                    e = near_e
         s = max(prev_end, s)
         if e - s < min_window_ms:
             continue
@@ -3840,17 +4080,19 @@ def _median_float(values: Sequence[float]) -> float:
 
 
 _SEMI_MARKOV_MIN_SLIVER_MS: Final[int] = 300
+_SEMI_MARKOV_MIN_AVAILABILITY_MS: Final[int] = 1_000
 
 
 def _absorb_crop_micro_slivers(
     windows: Sequence[LockedCropWindow],
     *,
     min_sliver_ms: int = _SEMI_MARKOV_MIN_SLIVER_MS,
+    protected_boundaries_ms: AbstractSet[int] = frozenset(),
 ) -> list[LockedCropWindow]:
     """Absorb contiguous < min_sliver_ms micro-slivers into adjacent locked crop windows.
 
-    Preserves >= min_sliver_ms shot boundaries (so multi-track visibility stops cleanly at real
-    shot cuts) while preventing silence-trim micro-slivers from triggering <= 200 ms flash cuts.
+    Preserves >= min_sliver_ms shot boundaries (and any mandatory ``protected_boundaries_ms``)
+    while preventing pre/post-splice camera slivers from emitting sub-floor shots.
     """
     items = list(windows)
     while len(items) > 1:
@@ -3860,8 +4102,16 @@ def _absorb_crop_micro_slivers(
             dur = win.end_ms - win.start_ms
             if dur >= sliver_dur:
                 continue
-            cand_left = idx > 0 and items[idx - 1].end_ms == win.start_ms
-            cand_right = idx + 1 < len(items) and win.end_ms == items[idx + 1].start_ms
+            cand_left = (
+                idx > 0
+                and items[idx - 1].end_ms == win.start_ms
+                and win.start_ms not in protected_boundaries_ms
+            )
+            cand_right = (
+                idx + 1 < len(items)
+                and win.end_ms == items[idx + 1].start_ms
+                and win.end_ms not in protected_boundaries_ms
+            )
             if not cand_left and not cand_right:
                 continue
             sliver_dur = dur
@@ -3869,8 +4119,16 @@ def _absorb_crop_micro_slivers(
         if sliver_idx < 0:
             break
         sliver = items[sliver_idx]
-        can_left = sliver_idx > 0 and items[sliver_idx - 1].end_ms == sliver.start_ms
-        can_right = sliver_idx + 1 < len(items) and sliver.end_ms == items[sliver_idx + 1].start_ms
+        can_left = (
+            sliver_idx > 0
+            and items[sliver_idx - 1].end_ms == sliver.start_ms
+            and sliver.start_ms not in protected_boundaries_ms
+        )
+        can_right = (
+            sliver_idx + 1 < len(items)
+            and sliver.end_ms == items[sliver_idx + 1].start_ms
+            and sliver.end_ms not in protected_boundaries_ms
+        )
         if can_left and can_right:
             left = items[sliver_idx - 1]
             right = items[sliver_idx + 1]
@@ -3922,6 +4180,7 @@ def _plan_semi_markov_camera_for_clip(
     source_height: int = 1080,
     proxy_width: int | None = None,
     proxy_height: int | None = None,
+    split_windows_ms: Sequence[tuple[int, int]] = (),
 ) -> tuple[Any, tuple[LockedCropWindow, ...]]:
     """Run opt-in Semi-Markov DP virtual camera planning over measured V8 ASD/reaction evidence."""
     from hawedit.editorial_camera import (
@@ -3956,7 +4215,21 @@ def _plan_semi_markov_camera_for_clip(
                 )
             )
 
-    clamped = _absorb_crop_micro_slivers(clamped)
+    split_bounds = frozenset(
+        pt
+        for s_ms, e_ms in split_windows_ms
+        if int(e_ms) > int(s_ms)
+        for pt in (int(s_ms), int(e_ms))
+        if 0 < pt < duration_ms
+    )
+    eff_sliver_floor = (
+        _SEMI_MARKOV_MIN_AVAILABILITY_MS if duration_ms >= 2_000 else _SEMI_MARKOV_MIN_SLIVER_MS
+    )
+    clamped = _absorb_crop_micro_slivers(
+        clamped,
+        min_sliver_ms=eff_sliver_floor,
+        protected_boundaries_ms=split_bounds,
+    )
 
     pw = float(proxy_width if proxy_width and proxy_width > 0 else source_width)
     ph = float(proxy_height if proxy_height and proxy_height > 0 else source_height)
@@ -5249,6 +5522,25 @@ def compile_v8_clip(
         elif prepared is not None and prepared.silence_plan is not None:
             seam_cuts_set.update(t for t in prepared.silence_plan.cut_points_ms if t > 0)
         seam_cuts_ms = tuple(sorted(seam_cuts_set))
+        # CFR-exact visual cuts on [v_concat]fps=effective_fps (never un-quantized seam_cuts_ms,
+        # which can drift 80-170 ms behind 25 fps CFR across multi-span trims).
+        cfr_visual_cuts_set: set[int] = {
+            int(c) for c in effective_shot_cuts if 0 < int(c) < effective_duration_ms
+        }
+        if (
+            not cfr_visual_cuts_set
+            and prepared is not None
+            and prepared.assembly_spans
+            and len(prepared.assembly_spans) > 1
+        ):
+            acc_cfr_s = 0.0
+            fps_q = max(1.0, float(effective_fps))
+            for sp in prepared.assembly_spans[:-1]:
+                acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_q) / fps_q
+                cfr_ms = int(round(acc_cfr_s * 1000.0))
+                if 0 < cfr_ms < effective_duration_ms:
+                    cfr_visual_cuts_set.add(cfr_ms)
+        cfr_visual_cuts_ms = tuple(sorted(cfr_visual_cuts_set))
 
         # render_clip only composites split_screen_windows when not framed_before_silence
         # (non-assembly silence_plan frames before trim); keep subtitle split_windows in lockstep
@@ -5271,7 +5563,7 @@ def compile_v8_clip(
             else ()
         )
         split_windows = _snap_split_windows_to_seams(
-            raw_split_windows, seam_cuts_ms, effective_duration_ms
+            raw_split_windows, cfr_visual_cuts_ms, effective_duration_ms
         )
         if resolved_broll and (shot_profiles or split_windows):
             banter_ranges = tuple((s, e) for s, e, _, _ in split_windows)
@@ -5327,7 +5619,7 @@ def compile_v8_clip(
                     )
                 )
             if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
-                raw_hook_y = 76.0
+                raw_hook_y = 1310.0
             elif (
                 effective_locked_crops
                 and effective_locked_crops[0].face_height_px > 0
@@ -5715,8 +6007,8 @@ def compile_v8_clip(
             if pre_moves:
                 pre_moves = snap_camera_moves_to_cuts(
                     pre_moves,
-                    effective_shot_cuts,
-                    effective_jump_cuts,
+                    cfr_visual_cuts_ms,
+                    (),
                     effective_duration_ms,
                     forbidden_windows_ms=forbidden_zoom_windows,
                     require_cut_aligned_exit=True,
@@ -5740,18 +6032,13 @@ def compile_v8_clip(
                 effective_words,
                 _get_effective_wav(),
             )
-            jump_pairs = (
-                tuple(semantic_cut_times_ms)
-                if semantic_cut_times_ms
-                else tuple((t, 800) for t in effective_jump_cuts)
-            )
             earned_moves = _clamp_medium_closeup_camera_moves(
                 OfflineRestrainedDirector._plan_restrained_camera_moves(
                     words=effective_words,
                     energy_scores=energy_z,
                     duration_ms=effective_duration_ms,
-                    shot_cuts_ms=effective_shot_cuts,
-                    jump_cuts_ms=jump_pairs,
+                    shot_cuts_ms=cfr_visual_cuts_ms,
+                    jump_cuts_ms=(),
                     forbidden_windows_ms=forbidden_zoom_windows,
                     strict_cut_aligned=True,
                     caption_beats=script.caption_beats,
@@ -5785,14 +6072,16 @@ def compile_v8_clip(
             effective_script = cur
             auto_cinema_guards = use_real_media and director is None
             active_forbidden = forbidden_zoom_windows if auto_cinema_guards else ()
+            cam_shot_cuts = cfr_visual_cuts_ms if use_real_media else effective_shot_cuts
+            cam_jump_cuts = () if use_real_media else effective_jump_cuts
             styled_moves = _enforce_style_camera_restraint(cur.camera_moves, resolved_style)
             if styled_moves and (
-                effective_shot_cuts or effective_jump_cuts or active_forbidden or auto_cinema_guards
+                cam_shot_cuts or cam_jump_cuts or active_forbidden or auto_cinema_guards
             ):
                 styled_moves = snap_camera_moves_to_cuts(
                     styled_moves,
-                    effective_shot_cuts,
-                    effective_jump_cuts,
+                    cam_shot_cuts,
+                    cam_jump_cuts,
                     effective_duration_ms,
                     forbidden_windows_ms=active_forbidden,
                     require_cut_aligned_exit=auto_cinema_guards,
@@ -5871,6 +6160,12 @@ def compile_v8_clip(
                         visual_interrupts=placed_vis,
                         cold_open_span_ms=effective_script.cold_open_span_ms,
                     )
+            if effective_script.word_repairs:
+                sanitized_repairs = tuple(
+                    _sanitize_word_repair(r) for r in effective_script.word_repairs
+                )
+                if sanitized_repairs != effective_script.word_repairs:
+                    effective_script = replace(effective_script, word_repairs=sanitized_repairs)
             repaired = apply_word_repairs(effective_words, effective_script.word_repairs)
             if active_cfg.show_cards and effective_script.visual_interrupts:
                 grounded_vis = _validate_grounded_cards(
@@ -6009,8 +6304,8 @@ def compile_v8_clip(
                     height=active_cfg.height,
                     anchor_y=eff_anchor_y,
                     cinema_grade=active_cfg.cinema_grade,
-                    shot_cuts_ms=effective_shot_cuts,
-                    jump_cuts_ms=effective_jump_cuts,
+                    shot_cuts_ms=cam_shot_cuts,
+                    jump_cuts_ms=cam_jump_cuts,
                     forbidden_windows_ms=active_forbidden,
                     require_cut_aligned_exit=auto_cinema_guards,
                     supersample=True,
@@ -6039,8 +6334,8 @@ def compile_v8_clip(
                     height=active_cfg.height,
                     anchor_y=eff_anchor_y,
                     cinema_grade=active_cfg.cinema_grade,
-                    shot_cuts_ms=effective_shot_cuts,
-                    jump_cuts_ms=effective_jump_cuts,
+                    shot_cuts_ms=cam_shot_cuts,
+                    jump_cuts_ms=cam_jump_cuts,
                     forbidden_windows_ms=active_forbidden,
                     require_cut_aligned_exit=auto_cinema_guards,
                     supersample=use_real_media,
@@ -6088,10 +6383,11 @@ def compile_v8_clip(
             if video_griller is not None:
                 report = video_griller(cur_mp4)
             elif use_real_media:
+                base_max_sil = 1.50 if semantic_assembly_spans else 0.48
                 max_sil = (
-                    max(0.48, active_cfg.silence_threshold_ms / 1000.0)
+                    max(base_max_sil, active_cfg.silence_threshold_ms / 1000.0)
                     if active_cfg.silence_threshold_ms > 0
-                    else 0.48
+                    else base_max_sil
                 )
                 sub_chunks: tuple[Any, ...] = ()
                 if cur_subs is not None and cur_subs.chunks:
@@ -6382,7 +6678,7 @@ def compile_v8_clip(
                     "reason": "; ".join(
                         f"tok_{r.word_index}:{r.reason}" for r in script.word_repairs
                     ),
-                    "repairs": [r.to_dict() for r in script.word_repairs],
+                    "repairs": [_sanitize_word_repair(r).to_dict() for r in script.word_repairs],
                 }
             )
 
@@ -6396,6 +6692,15 @@ def compile_v8_clip(
             "clip_out_ms": int(clip_out_ms),
             "retained_intervals_ms": [[int(s), int(e)] for s, e in retained_intervals_ms],
             "seam_cuts_ms": list(seam_cuts_ms),
+            "max_silence_s": round(
+                max(
+                    1.50 if semantic_assembly_spans else 0.48,
+                    active_cfg.silence_threshold_ms / 1000.0
+                    if active_cfg.silence_threshold_ms > 0
+                    else 0.0,
+                ),
+                3,
+            ),
             "duration_ms": effective_duration_ms,
             "fps": active_cfg.fps,
             "width": active_cfg.width,
@@ -6912,7 +7217,7 @@ def remux_v8_clip_subtitles(
             WordRepair(
                 word_index=idx,
                 original=cur_tok,
-                repaired=repaired_tok,
+                repaired=_sanitize_kurdish_repaired_token(repaired_tok),
                 reason=rep.reason or "human_fix",
             )
         )
@@ -7230,9 +7535,13 @@ def remux_v8_clip_subtitles(
             )
 
             if enable_grill:
+                remux_max_sil = _parse_finite_float_meta(
+                    meta, "max_silence_s", 0.48, words_json_path
+                )
                 grill_report = grill_rendered_v8_video(
                     staged_mp4,
                     expected_duration_ms=duration_ms,
+                    max_silence_s=remux_max_sil,
                     ffmpeg=ffmpeg,
                     cut_times_ms=seam_cuts_ms,
                     locked_crops=locked_crops,
@@ -7397,14 +7706,14 @@ def remux_v8_clip_subtitles(
             {
                 "author": "v8_director",
                 "reason": "; ".join(f"tok_{r.word_index}:{r.reason}" for r in prior_script_repairs),
-                "repairs": [r.to_dict() for r in prior_script_repairs],
+                "repairs": [_sanitize_word_repair(r).to_dict() for r in prior_script_repairs],
             }
         )
     revision_history.append(
         {
             "author": "remux_subs",
             "reason": "; ".join(f"tok_{r.word_index}:{r.reason}" for r in validated_repairs),
-            "repairs": [r.to_dict() for r in validated_repairs],
+            "repairs": [_sanitize_word_repair(r).to_dict() for r in validated_repairs],
         }
     )
 

@@ -701,7 +701,7 @@ def test_paced_captions_keep_highlights_and_respect_speech_and_clip_boundaries()
     )
     chunks = pace_viral_captions(words, duration_ms=1300, power_word_indices={0})
     assert [c.text for c in chunks] == ["دەستپێکەکە باشە زۆرە.", "کۆتایی"]
-    assert [c.end_ms for c in chunks] == [650, 1300]
+    assert [c.end_ms for c in chunks] == [900, 1300]
     assert [(w.start_ms, w.end_ms) for c in chunks for w in c.words] == [
         (w.start_ms, w.end_ms) for w in words
     ]
@@ -990,3 +990,92 @@ def test_d415_skia_card_safe_clamping_and_compact_slots() -> None:
             assert int(ys.max()) < 1270, (slot, sample_ms, int(ys.max()))
             if slot in ("chest", "lower_chest", "upper_left"):
                 assert int(xs.max()) <= 907, (slot, sample_ms, int(xs.max()))
+
+
+def test_d415_r5_repaired_split_loanword_fusion_kalkuleyshni() -> None:
+    """D-415 R5-3d: when Director repairs token 1 to full 'کالکولەیشنی'/'کاڵکوڵەیشنی', orphan
+    split suffix 'شنی' fuses cleanly instead of rendering 'کالکولەیشنی شنی'."""
+    from hawedit.v8.tiktok_subs import pace_viral_captions
+
+    for repaired_tok in ("کالکولەیشنی", "کاڵکوڵەیشنی"):
+        words = (
+            Word("لە", 1_000, 1_180, 0.99),
+            Word(repaired_tok, 1_200, 1_650, 0.95),
+            Word("شنی", 1_660, 1_890, 0.92),
+            Word("بۆ", 2_050, 2_250, 0.99),
+            Word("مرۆڤ", 2_270, 2_650, 0.99),
+        )
+        chunks = pace_viral_captions(words, duration_ms=3_000)
+        rendered_toks = [cw.text for ch in chunks for cw in ch.words]
+        assert "شنی" not in rendered_toks
+        assert repaired_tok in rendered_toks
+
+
+def test_d415_r6_long_chunk_p95_cps_lift_and_phonological_suffix_dedup() -> None:
+    """D-415 R6-3 & R6-4: >=16-char chunks lift past 650ms target_ms into post-speech silence
+    (reserving <=80ms lead-in for a CPS-tight follower), and general phonological suffix dedup
+    absorbs 'کاڵکولەیشنی + شنی' & 'بی‌وای‌دییەکە + دییەکە' without touching stopwords."""
+    from hawedit.v8.compiler import measure_subtitle_cps
+    from hawedit.v8.tiktok_subs import pace_viral_captions
+
+    # 1. R6-3: >=16-char chunk spoken in 620 ms (33.9 CPS) followed by 520 ms silence lifts cleanly
+    #    above 650 ms target_ms to <= 24 CPS, while leaving lead-in headroom for a fast follower!
+    fast_words = (
+        Word("مۆدێلەکانی", 1_000, 1_320, 0.99),
+        Word("ئاییندەمان", 1_340, 1_620, 0.99),  # 21 chars in 620 ms; 520 ms gap before 2_140!
+        Word("پێشکەوتوون", 2_140, 2_420, 0.99),
+        Word("بەتەواوی،", 2_430, 2_720, 0.99),  # 20 chars in 580 ms, blocked at 2_820 -> CPS-tight!
+        Word("بەڕاستی.", 2_820, 3_300, 0.99),
+    )
+    paced = pace_viral_captions(fast_words, duration_ms=3_600)
+    assert len(paced) == 3
+    assert paced[0].end_ms - paced[0].start_ms >= 850  # lifted well past 650ms target_ms!
+    assert paced[0].end_ms <= 2_140 - 80  # reserved 80ms lead-in headroom for CPS-tight chunk[1]!
+    assert paced[1].start_ms == 2_060  # chunk[1] borrowed full 80ms pre-speech lead-in!
+    p95_cps, max_cps = measure_subtitle_cps(subtitle_chunks=paced)
+    assert p95_cps is not None and p95_cps <= 28.0
+    assert max_cps is not None and max_cps <= 31.0
+
+    # 2. R6-4: Phonological suffix dedup ('ڵ -> ل' + ZWNJ strip) handles 'کاڵکولەیشنی + شنی'
+    #    and 'بی‌وای‌دییەکە + دییەکە', while preserving stopwords & reduplications ('زۆر زۆر').
+    dedup_words = (
+        Word("لە", 0, 180, 0.99),
+        Word("کاڵکولەیشنی", 200, 620, 0.95),  # mixed ڵ + ل!
+        Word("شنی", 640, 820, 0.92),
+        Word("بی\u200cوای\u200cدییەکە", 1_000, 1_450, 0.96),
+        Word("دییەکە", 1_470, 1_680, 0.91),
+        Word("زۆر", 1_900, 2_120, 0.99),
+        Word("زۆر", 2_150, 2_380, 0.99),
+        Word("خێرایە.", 2_410, 2_850, 0.99),
+    )
+    dedup_chunks = pace_viral_captions(dedup_words, duration_ms=3_200)
+    toks = [cw.text for ch in dedup_chunks for cw in ch.words]
+    assert "شنی" not in toks
+    assert "دییەکە" not in toks
+    assert "کاڵکولەیشنی" in toks
+    assert "بی\u200cوای\u200cدییەکە" in toks
+    assert toks.count("زۆر") == 2
+
+
+def test_d416_sorani_currency_units_stay_atomic_in_chunks() -> None:
+    """D-416 Proof-B: '1 یۆرۆ', '60 سەنتەکەش', and '25 دینار' never split across chunks."""
+    from hawedit.v8.tiktok_subs import pace_viral_captions
+
+    words = (
+        Word("نرخەکەی", 0, 260, 0.99),
+        Word("تەنها", 280, 520, 0.99),
+        Word("1", 540, 700, 0.99),
+        Word("یۆرۆ", 720, 980, 0.99),
+        Word("و", 1_000, 1_120, 0.99),
+        Word("60", 1_140, 1_320, 0.99),
+        Word("سەنتەکەش", 1_340, 1_720, 0.99),
+        Word("لەگەڵ", 1_750, 1_980, 0.99),
+        Word("25", 2_000, 2_180, 0.99),
+        Word("دینار", 2_200, 2_520, 0.99),
+        Word("ماوەتەوە.", 2_550, 2_980, 0.99),
+    )
+    chunks = pace_viral_captions(words, duration_ms=3_200)
+    chunk_texts = [" ".join(cw.text for cw in ch.words) for ch in chunks]
+    assert any("1 یۆرۆ" in ct for ct in chunk_texts), chunk_texts
+    assert any("60 سەنتەکەش" in ct for ct in chunk_texts), chunk_texts
+    assert any("25 دینار" in ct for ct in chunk_texts), chunk_texts

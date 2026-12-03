@@ -430,7 +430,11 @@ def _build_overlay_payload(
             min(duration_ms, max(2_800, co_end + 1_100)) if co_end else min(duration_ms, 3_000)
         )
         hook_env = _face_envelope_in_window(face_boxes_ms, 0, hook_end_ms)
-        if hook_env is not None:
+        if hook_y_top_px >= height * 0.5 and any(
+            s < hook_end_ms and e > 0 for s, e in split_screen_windows_ms
+        ):
+            resolved_hook_y = int(min(hook_y_top_px, max(76.0, bot_norm * height - 180.0)))
+        elif hook_env is not None:
             resolved_hook_y = _compute_face_safe_card_y(
                 face_envelope=hook_env,
                 card_height_px=132,

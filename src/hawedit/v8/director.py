@@ -703,6 +703,31 @@ def _sanitize_local_visual_interrupts(
     return accepted
 
 
+_SYMBOLIC_ACCENT_COLORS: Final[dict[str, str]] = {
+    "yellow": "#FFE500",
+    "gold": "#FFE500",
+    "highlight": "#FFE500",
+    "primary": "#FFE500",
+    "lime": "#B8FF2E",
+    "green": "#B8FF2E",
+    "accent": "#B8FF2E",
+    "power": "#B8FF2E",
+    "cyan": "#00F0FF",
+    "blue": "#00F0FF",
+    "red": "#FF3355",
+    "crimson": "#FF3355",
+}
+
+
+def _normalize_beat_accent_color(color: str) -> str:
+    stripped = color.strip()
+    if len(stripped) == 7 and stripped.startswith("#") and _BARE_HEX6_RE.fullmatch(stripped[1:]):
+        return stripped
+    if _BARE_HEX6_RE.fullmatch(stripped):
+        return f"#{stripped}"
+    return _SYMBOLIC_ACCENT_COLORS.get(stripped.lower(), "#FFE500")
+
+
 def _parse_director_script_json(
     raw_text: str,
     *,
@@ -733,9 +758,7 @@ def _parse_director_script_json(
             if isinstance(beat, Mapping):
                 color = beat.get("accent_color")
                 if isinstance(color, str):
-                    stripped = color.strip()
-                    if _BARE_HEX6_RE.fullmatch(stripped):
-                        beat = {**beat, "accent_color": f"#{stripped}"}
+                    beat = {**beat, "accent_color": _normalize_beat_accent_color(color)}
             norm_beats.append(beat)
         merged["caption_beats"] = norm_beats
     try:

@@ -2241,6 +2241,8 @@ def solve_overlay_card_placements(
                 face_tag = f"tracked_face_{c_idx:02d}"
                 if _boxes_intersect(top_card_box, fbox):
                     top_hazards.append(face_tag)
+                elif crop_wh is not None and platform_profile != "generic" and fy0 < 0.31:
+                    top_hazards.append("top_hair_clearance")
                 if _boxes_intersect(chest_card_box, fbox):
                     chest_hazards.append(face_tag)
                 if _boxes_intersect(lower_chest_box, fbox):

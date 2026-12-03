@@ -1482,3 +1482,26 @@ clean-runner CI checks remain required before marking CI-done):
   `ruff format --check`, `ruff check`, and `mypy` pass on all `524` files across `src tests scripts .agents`;
   VEX re-pinned and in sync (`source_sha256=dfcbf4f3a51cea4524bf618f5e896a7fe2aa21331f8da6ae21f508080240d640`,
   reviewed `2026-11-25`, expires `2026-12-25`).
+
+
+# D-416 — Live 4K R5-R8 Multi-Episode Hardening (WIP, 2026-12-04)
+
+Branch `antigravity/overnight-perfection` (`D-416`; local full-suite `scripts/verify.sh` and required
+clean-runner CI checks remain required before marking CI-done):
+
+- **CFR Split/Camera Alignment, In-Span Studio Flash `tpad` Stabilization & `1,000 ms` Shot Floor (`assembly.py`, `render.py`, `v8/compiler.py`):**
+  Synchronized `assembled_splice_filter`, `detect_exact_assembled_cuts_ms`, `_snap_split_windows_to_seams`,
+  and `render_clip` on CFR-quantized splice timestamps; added video-only `tpad` head/tail holds via
+  `_detect_in_span_splice_flashes_ms` (`380 ms` on `900..1,799 ms` spans, `650 ms` on `>= 1,800 ms` spans)
+  plus `1,000 ms` single-camera availability sliver absorption in `_plan_semi_markov_camera_for_clip`
+  (clips `>= 2,000 ms`, preserving mandatory `split_windows_ms` boundaries).
+- **Sorani Quotative Cold-Open Guard, CPS/Phonological Suffix Dedup, Currency Units, Symbolic Hex & Top-Card Hair Clearance (`story_context_graph.py`, `v8/story_editor.py`, `v8/tiktok_subs.py`, `v8/director.py`, `v8/hyperframes_subs.py`, `visual_saliency.py`, `hawedit_stress_monitor.py`):**
+  Closed symbolic Gemini color coercion, split-screen lower-band hook placement, `fy0 >= 0.31` 9:16 top-card
+  hair clearance (`upper_left` routing on gesturing medium shots), bare quotative cold-open rejection
+  (`ئەڵێن`, `دەڵێن`, `وتی`, `بڵێ`), CPS gap/lead-in pacing, `ڵ -> ل` + ZWNJ suffix dedup, atomic currency
+  units (`یۆرۆ`, `سەنت`, `سەنتەکەش`, `دینار`), hyphenated `TokenRevision` parity, and bounded
+  `SequenceMatcher` stress-monitor alignment (10/10 skill files SHA-256 synced). Measured on live 4K
+  ZARPODCAST R8 Proof A (`7.0 s` fast WAV, `533.9 s` total, `14/14` primary + `14/14` `remux-subs` in
+  `57.3 s`) and Proof B (`344.1 s` total, `tiktok`); VEX re-pinned and in sync
+  (`source_sha256=a177a6961806d1bc8f8a1939558769f8d9ce8b4caa5a2f5c0d614a248952c990`, reviewed `2026-11-25`,
+  expires `2026-12-25`).

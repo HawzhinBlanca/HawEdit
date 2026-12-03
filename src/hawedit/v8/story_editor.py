@@ -1843,10 +1843,7 @@ def _cure_local_story_boundaries_word_level(
             and (co_e - co_s + 1) >= 4
             and not co_has_meta
             and not _cold_open_has_broken_subject(words, co_s)
-            and (
-                _is_kurdish_clause_closer(words[co_e].w)
-                or _closes_with_copula_complement(words, co_e, co_s)
-            )
+            and _closes_cold_open_clause(words, co_e, co_s)
             and _ends_on_unclosed_conditional(words, co_s, co_e) is None
         ):
             co_span = WordSpan(co_s, co_e, "cold_open")
@@ -2267,23 +2264,16 @@ def plan_local_block_multicut_stories(
                 ce -= 1
             # Extend up to +3 words within the story if needed to reach the closing Sorani verb.
             story_max_idx = keeps[-1].end_word_idx
-            if not (
-                _is_kurdish_clause_closer(words[ce].w)
-                or _closes_with_copula_complement(words, ce, cs)
-            ):
+            if not _closes_cold_open_clause(words, ce, cs):
                 for fwd in range(1, min(4, story_max_idx - ce + 1)):
                     cand = ce + fwd
                     if words[cand].start_ms - words[cand - 1].end_ms > 450:
                         break
-                    if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
-                        words, cand, cs
-                    ):
+                    if _closes_cold_open_clause(words, cand, cs):
                         ce = cand
                         break
             co_dur = words[ce].end_ms - words[cs].start_ms
-            co_clean_end = _is_kurdish_clause_closer(words[ce].w) or _closes_with_copula_complement(
-                words, ce, cs
-            )
+            co_clean_end = _closes_cold_open_clause(words, ce, cs)
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in range(cs, ce + 1)]
             co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
                 len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
@@ -2564,6 +2554,9 @@ _DANGLING_HOOK_WORDS: Final[frozenset[str]] = (
     | DANGLING_CONJUNCTIONS_CKB
 )
 _HOOK_FILLER = frozenset({"یانی", "یەعنی", "ئا", "ئێ", "ها", "ئەها", "وەڵا"})
+_TRAILING_HOOK_FILLERS: Final[frozenset[str]] = frozenset(
+    {"باشە", "یەعنی", "ئێستا", "کاکە", "یانی"}
+)
 _HOOK_TERMINAL = ".!?؟۔"
 _HOOK_PREDICATES = frozenset(
     {
@@ -2578,6 +2571,7 @@ _HOOK_PREDICATES = frozenset(
         "نییە",
         "نیە",
         "چییە",
+        "وایە",
         "تیایە",
         "تێدایە",
         "هات",
@@ -2708,8 +2702,16 @@ def _source_quote_hook(
             if allow_verb_breaks:
                 while seg_start < end and words[seg_start].w.strip(_HOOK_EDGE) in edge_blocked:
                     seg_start += 1
-            if 3 <= end - seg_start + 1 <= max_words:
-                phrase = " ".join(w.w for w in words[seg_start : end + 1])
+            seg_end = end
+            while (
+                seg_end > seg_start and words[seg_end].w.strip(_HOOK_EDGE) in _TRAILING_HOOK_FILLERS
+            ):
+                seg_end -= 1
+            eff_explicit_end, eff_closes_clause = closes(words[seg_end].w)
+            if not eff_closes_clause and _closes_with_copula_complement(words, seg_end, seg_start):
+                eff_closes_clause = True
+            if 3 <= seg_end - seg_start + 1 <= max_words:
+                phrase = " ".join(w.w for w in words[seg_start : seg_end + 1])
                 tokens = phrase.split()
                 first, last = tokens[0].strip(_HOOK_EDGE), tokens[-1].strip(_HOOK_EDGE)
                 overlap = len(wanted & terms(phrase))
@@ -2723,12 +2725,18 @@ def _source_quote_hook(
                         and words[seg_start - 1].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
                     )
                     and not (first.endswith("ەوە") and not _is_kurdish_clause_closer(tokens[0]))
-                    and last not in edge_blocked
-                    and closes_clause
+                    and last not in (edge_blocked | _TRAILING_HOOK_FILLERS)
+                    and eff_closes_clause
                     and (spoken is None or f" {phrase.casefold()} " in spoken)
                 ):
                     found.append(
-                        (not _has_stutter(tokens), overlap, explicit_end, -seg_start, phrase)
+                        (
+                            not _has_stutter(tokens),
+                            overlap,
+                            eff_explicit_end,
+                            -seg_start,
+                            phrase.rstrip("،,؛;:"),
+                        )
                     )
             start = end + 1
         return found
@@ -3804,6 +3812,11 @@ def _sorani_subject_stem(raw_token: str) -> str:
     return tok
 
 
+_GENERIC_LIGHT_VERB_SUBJECT_STEMS: Final[frozenset[str]] = frozenset(
+    {"حساب", "ئیش", "کار", "شت", "باس", "قسە", "کردن", "بوون", "نموون", "نموونە"}
+)
+
+
 def _beat0_stems(
     words: Sequence[Word],
     recipe_keep_spans: Sequence[WordSpan],
@@ -3818,7 +3831,7 @@ def _beat0_stems(
         for i in range(max(0, sp.start_word_idx), min(len(words), sp.end_word_idx + 1))
         if i not in dropped
     }
-    return frozenset(s for s in stems if len(s) >= 4)
+    return frozenset(s for s in stems if len(s) >= 4 and s not in _GENERIC_LIGHT_VERB_SUBJECT_STEMS)
 
 
 def _extract_story_subject_stems(
@@ -3833,6 +3846,7 @@ def _extract_story_subject_stems(
         | _PREPOSITION_OBJECT_INTROS
         | _COPULA_PREDICATES_CKB
         | _CKB_BARE_3SG_LIGHT_VERBS
+        | _GENERIC_LIGHT_VERB_SUBJECT_STEMS
         | frozenset({"دەبێتە", "ئەبێتە", "بۆچی", "چۆن", "چییە", "کێ", "زۆر", "کەم", "وەکو", "وەک"})
     )
     hook_stems: set[str] = set()
@@ -3870,6 +3884,11 @@ def _is_definite_or_explicit_subject(raw_tok: str, hook_stems: frozenset[str]) -
     return bool(stem and stem in hook_stems)
 
 
+_COLD_OPEN_DANGLING_QUOTATIVES: Final[frozenset[str]] = frozenset(
+    {"ئەڵێن", "دەڵێن", "ئەڵێ", "دەڵێ", "وتی", "وتیان", "بڵێ", "بڵێن"}
+)
+
+
 def _closes_cold_open_clause(
     words: Sequence[Word],
     e_idx: int,
@@ -3878,6 +3897,8 @@ def _closes_cold_open_clause(
     dropped: AbstractSet[int] = frozenset(),
 ) -> bool:
     """True when ``words[s_idx..e_idx]`` ends on a closed Sorani verb or copula complement."""
+    if words[e_idx].w.strip(_HOOK_EDGE) in _COLD_OPEN_DANGLING_QUOTATIVES:
+        return False
     if _is_kurdish_clause_closer(words[e_idx].w) or _closes_with_copula_complement(
         words, e_idx, s_idx, dropped=dropped
     ):
@@ -3919,7 +3940,7 @@ def _cold_open_subject_closure_ok(
         return False, -10
     slice_toks = [t for k in kept_indices if (t := words[k].w.strip(_HOOK_EDGE))]
     slice_text = " ".join(slice_toks)
-    if not slice_text:
+    if not slice_text or slice_toks[-1] in _COLD_OPEN_DANGLING_QUOTATIVES:
         return False, -10
     # Lazy import breaks cycle: story_context_graph -> v8.ckb_lexicon -> v8.__init__ -> story_editor
     from hawedit.story_context_graph import detect_discourse_cues
@@ -3937,7 +3958,9 @@ def _cold_open_subject_closure_ok(
         return False, -10
 
     # Reject unresolved anaphoric clitics ('پێوەی', 'لێی', 'پێی') lacking a prior explicit subject.
-    slice_stems = {_sorani_subject_stem(t) for t in slice_toks} - {""}
+    slice_stems = {_sorani_subject_stem(t) for t in slice_toks} - (
+        {""} | _GENERIC_LIGHT_VERB_SUBJECT_STEMS
+    )
     hook_hits = len(slice_stems & hook_stems)
     body_hits = len(slice_stems & body_stems)
     clitic_positions = [i for i, t in enumerate(slice_toks) if t in _COLD_OPEN_ANAPHORIC_CLITICS]
@@ -4527,6 +4550,34 @@ _SORANI_FINITE_ENDINGS: Final[tuple[str, ...]] = (
 )
 
 
+_SORANI_COLLOQUIAL_TAM_ENDINGS: Final[tuple[str, ...]] = (
+    "توانی",
+    "توانێ",
+    "زانی",
+    "زانێ",
+    "بینی",
+    "بینێ",
+    "هێنی",
+    "هێنێ",
+    "ڵێی",
+    "ڵێ",
+    "کەی",
+    "کەیت",
+    "دەی",
+    "دەیت",
+    "بەی",
+    "بەیت",
+    "خۆی",
+    "خۆیت",
+    "ڕۆی",
+    "ڕۆیت",
+    "چی",
+    "چیت",
+    "کڕی",
+    "کڕیت",
+)
+
+
 def _is_sorani_finite_verb(raw_word: str) -> bool:
     """D-415: detect Sorani finite verbs (unpunctuated TAM, preverbs, subjunctives, past stems)."""
     if _is_kurdish_clause_closer(raw_word):
@@ -4535,7 +4586,18 @@ def _is_sorani_finite_verb(raw_word: str) -> bool:
     if len(tok) < 2 or tok in _DANGLING_ENDING_TAILS:
         return False
     if tok.endswith(("ەکەم", "ەکەی", "ەکان", "ەکانی", "انی")) and not tok.endswith(
-        ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
+        (
+            "دەکەم",
+            "ئەکەم",
+            "نەکەم",
+            "بکەم",
+            "دەکەی",
+            "ئەکەی",
+            "نەکەی",
+            "بکەی",
+            "توانی",
+            "زانی",
+        )
     ):
         return False
     if tok in _SORANI_EXACT_FINITE_VERBS:
@@ -4554,6 +4616,7 @@ def _is_sorani_finite_verb(raw_word: str) -> bool:
             and cand not in {"ئەوان", "ئەمان", "دەوران", "ئەڵمان"}
             and (
                 cand.endswith(_SORANI_FINITE_ENDINGS)
+                or cand.endswith(_SORANI_COLLOQUIAL_TAM_ENDINGS)
                 or (cand.endswith("ن") and not cand.endswith("ان"))
             )
         ):
@@ -4564,6 +4627,7 @@ def _is_sorani_finite_verb(raw_word: str) -> bool:
             and not cand.startswith("بە")
             and (
                 cand.endswith(_SORANI_FINITE_ENDINGS)
+                or cand.endswith(_SORANI_COLLOQUIAL_TAM_ENDINGS)
                 or (cand.endswith("ن") and not cand.endswith(("ان", "بن", "ژن")))
             )
         ):
@@ -4734,6 +4798,41 @@ def _deterministic_clause_restore(
         if not content:
             continue  # pure hesitation / slip removal never breaks a clause
         content_of[di] = content
+        left_k = dr.start_word_idx - 1
+        while left_k in dropped:
+            left_k -= 1
+        right_k = dr.end_word_idx + 1
+        while right_k in dropped:
+            right_k += 1
+        if left_k in kept and right_k in kept:
+            left_tok = words[left_k].w.strip(_HOOK_EDGE)
+            right_word = words[right_k].w
+            # A single false-start 'لە' spoken directly before a finite verb + 'لە'
+            # ('کە [لە] ئەتوانی لە کۆمپیوتەرەکەی') must stay dropped.
+            is_false_start_prep = (
+                len(content) == 1
+                and words[next(iter(content))].w.strip(_HOOK_EDGE) == "لە"
+                and _is_sorani_finite_verb(right_word)
+                and any(
+                    words[k].w.strip(_HOOK_EDGE) == "لە"
+                    for k in range(right_k + 1, min(n, right_k + 4))
+                )
+            )
+            if is_false_start_prep:
+                continue
+            # Never let any drop leave 'کە لە' or 'لە' immediately before a finite verb
+            # (e.g. 'کە لە [ماڵەوە] ئەتوانی' -> restore dropped intervening NP).
+            leaves_prep_before_verb = _is_sorani_finite_verb(right_word) and (
+                left_tok == "لە"
+                or (
+                    left_tok == "کە"
+                    and len(content) >= 2
+                    and words[min(content)].w.strip(_HOOK_EDGE) == "لە"
+                )
+            )
+            if leaves_prep_before_verb:
+                restore.add(di)
+                continue
         # A stumble restart ('لە ئەو... لە ماڵەوە') is re-spoken right after the cut.
         first_tok = words[min(content)].w.strip(_HOOK_EDGE)
         after = [i for i in range(dr.end_word_idx + 1, min(n, dr.end_word_idx + 4))]
@@ -5268,6 +5367,14 @@ def _detect_spoken_filler_indices(
                     if matched_chars / len(tok) >= 0.65:
                         found.add(i)
                 elif (
+                    tok == "لە"
+                    and i + 2 <= e_idx
+                    and _is_sorani_finite_verb(words[i + 1].w)
+                    and words[i + 2].w.strip().strip(_STRIP_PUNCT_FILLER) == "لە"
+                ):
+                    # False-start preposition before finite verb ('کە لە ئەتوانی لە کۆمپیوتەرەکەی').
+                    found.add(i)
+                elif (
                     nxt
                     and len(nxt) >= 2
                     and nxt not in _NON_STUMBLE_FUNC_WORDS
@@ -5375,6 +5482,8 @@ def _split_span_on_pcm_silences(
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
     offset_ms: int = 0,
     cut_picker_mode: CutPickerMode = "stock",
+    min_fragment_ms: int = 500,
+    max_extra_splits: int | None = None,
 ) -> list[tuple[int, int]]:
     """Split a source span across any measured 16 kHz silent trough >= ``max_silence_ms``."""
     if cut_picker_mode not in ("stock", "guarded", "unrestricted"):
@@ -5429,12 +5538,21 @@ def _split_span_on_pcm_silences(
             )
         ]
 
-    if not silent_runs:
+    if not silent_runs or (max_extra_splits is not None and max_extra_splits <= 0):
         return [(span_in, span_out)]
+
+    if max_extra_splits is not None and len(silent_runs) > max_extra_splits:
+        ranked_runs = sorted(
+            silent_runs,
+            key=lambda pair: (-(pair[1] - pair[0]), pair[0]),
+        )
+        silent_runs = sorted(ranked_runs[:max_extra_splits], key=lambda pair: pair[0])
 
     sub_spans: list[tuple[int, int]] = []
     cursor = span_in
     for s_start, s_end in silent_runs:
+        if max_extra_splits is not None and len(sub_spans) >= max_extra_splits:
+            break
         raw_cut_out = min(s_end, s_start + keep_edge_ms)
         raw_next_cursor = max(raw_cut_out, s_end - keep_edge_ms)
         if cut_picker_mode != "stock" and s_end > s_start:
@@ -5473,10 +5591,11 @@ def _split_span_on_pcm_silences(
         else:
             cut_out = raw_cut_out
             next_cursor = raw_next_cursor
-        if cut_out > cursor + 80:
-            sub_spans.append((cursor, cut_out))
+        if cut_out - cursor < min_fragment_ms or span_out - next_cursor < min_fragment_ms:
+            continue
+        sub_spans.append((cursor, cut_out))
         cursor = max(cut_out, next_cursor)
-    if span_out > cursor + 80:
+    if span_out - cursor >= min_fragment_ms or not sub_spans:
         sub_spans.append((cursor, span_out))
     return sub_spans or [(span_in, span_out)]
 
@@ -5489,10 +5608,10 @@ def _is_island_before_chapter_jump(
     dropped: AbstractSet[int],
     gap_ms: int,
 ) -> bool:
-    """D-415: True when splitting at ``idx`` over a modest 500-750 ms pause would strand a
-    < 600 ms single word right before a >= 3 s source skip (a ~280 ms micro-cut on screen)."""
+    """D-415: True when splitting at ``idx`` over a < 1.5 s pause would strand a < 600 ms single
+    word right before a >= 1.5 s jump (preventing < 450 ms micro-cut flashes on screen)."""
     w = words[idx]
-    if not 500 <= gap_ms <= 750 or (w.end_ms - w.start_ms) >= 600:
+    if not 500 <= gap_ms < 1_500 or (w.end_ms - w.start_ms) >= 600:
         return False
     sp = keep_spans[sp_pos]
     nxt = next((j for j in range(idx + 1, sp.end_word_idx + 1) if j not in dropped), None)
@@ -5517,7 +5636,7 @@ def _is_island_before_chapter_jump(
         nxt_ms = words[first_later].start_ms if first_later is not None else None
     if nxt_ms is None:
         return False
-    return nxt_ms - w.end_ms >= 3_000 or nxt_ms < w.start_ms
+    return nxt_ms - w.end_ms >= 1_500 or nxt_ms < w.start_ms
 
 
 def compile_story_to_assembly_spans(
@@ -5531,7 +5650,7 @@ def compile_story_to_assembly_spans(
     voice_clearance_ms: int = 25,
     source_duration_ms: int | None = None,
     auto_prune_fillers: bool = True,
-    max_internal_pause_ms: int = 500,
+    max_internal_pause_ms: int = 750,
     target_pause_ms: int = 120,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
     cut_picker_mode: CutPickerMode = "stock",
@@ -5846,7 +5965,11 @@ def compile_story_to_assembly_spans(
             filler_seam = all(
                 eff_src_words[i].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
                 for i in omitted
-            )  # speech continues straight across a pure filler excision
+            ) or (
+                len(omitted) == 1
+                and eff_src_words[omitted[0]].w.strip(_HOOK_EDGE) == "لە"
+                and _is_sorani_finite_verb(eff_src_words[right_run[0]].w)
+            )  # speech continues straight across a pure filler / false-start 'لە' excision
             if len(omitted) >= 1 and not filler_seam:
                 # A 1-2 word island made only of connectors ('کە لە') is dropped whole.
                 if len(left_run) <= 2 and all(
@@ -5903,8 +6026,20 @@ def compile_story_to_assembly_spans(
             return True
         if _ends_on_unclosed_conditional(eff_src_words, r_first, r_last) is not None:
             return True
+        tail_window = run_ids[-8:]
+        last_verb_pos = -1
+        for pos_w, wi in enumerate(tail_window):
+            if _is_sorani_finite_verb(eff_src_words[wi].w) or _is_kurdish_clause_closer(
+                eff_src_words[wi].w
+            ):
+                last_verb_pos = pos_w
+        tail_has_closed_finite_verb = last_verb_pos >= 0 and not any(
+            eff_src_words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
+            in {"کە", "چونکە", "بەڵام", "ئەگەر", "کاتێک"}
+            for wi in tail_window[last_verb_pos + 1 :]
+        )
         return not (
-            _is_kurdish_clause_closer(r_word)
+            tail_has_closed_finite_verb
             or _closes_with_copula_complement(eff_src_words, r_last, r_first)
         )
 
@@ -5936,6 +6071,73 @@ def compile_story_to_assembly_spans(
             while len(raw_runs) - 1 > snap_idx:
                 dropped_word_count += len(raw_runs[-1][0])
                 raw_runs.pop()
+
+    # D-415 R5: Coalesce any interior < 450 ms run back into its closer adjacent same-beat span
+    # whenever separated by a pause (< 1,500 ms) with zero dropped words or voiced hesitations.
+    word_beat_owner: dict[int, int] = {}
+    for b_idx, b_sp in enumerate(effective_keep_spans):
+        for w_i in range(
+            max(0, b_sp.start_word_idx), min(len(eff_src_words), b_sp.end_word_idx + 1)
+        ):
+            word_beat_owner.setdefault(w_i, b_idx)
+
+    def _clean_pause_gap_ms(left_ids: Sequence[int], right_ids: Sequence[int]) -> int | None:
+        if not left_ids or not right_ids:
+            return None
+        l_end_i, r_start_i = left_ids[-1], right_ids[0]
+        if l_end_i + 1 != r_start_i:
+            return None
+        if word_beat_owner.get(l_end_i) != word_beat_owner.get(r_start_i):
+            return None
+        g_s = eff_src_words[l_end_i].end_ms
+        g_e = eff_src_words[r_start_i].start_ms
+        g_ms = g_e - g_s
+        if not (0 <= g_ms < 1_500):
+            return None
+        if any(hs >= g_s and he <= g_e for hs, he in hesitation_spans):
+            return None
+        return g_ms
+
+    coalesced_any = True
+    while coalesced_any and len(raw_runs) >= 3:
+        coalesced_any = False
+        for ri in range(1, len(raw_runs) - 1):
+            r_ids, r_role = raw_runs[ri]
+            if r_role == "cold_open" or not r_ids:
+                continue
+            r_speech_ms = eff_src_words[r_ids[-1]].end_ms - eff_src_words[r_ids[0]].start_ms
+            if r_speech_ms >= 450:
+                continue
+            l_ids, l_role = raw_runs[ri - 1]
+            rt_ids, rt_role = raw_runs[ri + 1]
+            gap_l = _clean_pause_gap_ms(l_ids, r_ids) if l_role != "cold_open" else None
+            gap_r = _clean_pause_gap_ms(r_ids, rt_ids) if rt_role != "cold_open" else None
+            if gap_l is not None and (gap_r is None or gap_l <= gap_r):
+                all_protected.append(
+                    (eff_src_words[l_ids[-1]].end_ms, eff_src_words[r_ids[0]].start_ms)
+                )
+                l_ids.extend(r_ids)
+                raw_runs.pop(ri)
+                coalesced_any = True
+                break
+            if gap_r is not None:
+                all_protected.append(
+                    (eff_src_words[r_ids[-1]].end_ms, eff_src_words[rt_ids[0]].start_ms)
+                )
+                raw_runs[ri + 1] = ([*r_ids, *rt_ids], rt_role)
+                raw_runs.pop(ri)
+                coalesced_any = True
+                break
+
+    kept_est_s = (
+        sum(
+            max(0, eff_src_words[r_ids[-1]].end_ms - eff_src_words[r_ids[0]].start_ms)
+            for r_ids, _ in raw_runs
+            if r_ids
+        )
+        / 1000.0
+    )
+    max_total_spans = max(8, int(round(kept_est_s / 5.0)))
 
     assembly_spans: list[AssemblySpan] = []
     span_src_indices: list[list[int]] = []  # source word indices per assembly span
@@ -6124,12 +6326,34 @@ def compile_story_to_assembly_spans(
         span_out = max(span_out, last_w.end_ms)
         span_dur = span_out - span_in
 
-        # Skip ultra-tiny orphan micro-fragments (< min_micro_span_ms) when multiple runs exist.
+        # Skip ultra-tiny orphan micro-fragments (< min_micro_span_ms) and any un-coalesceable
+        # < 450 ms interior or chapter-jump-flanked flash span when multiple spans exist (D-415 R5).
         if span_dur < min_micro_span_ms and len(raw_runs) > 1 and len(run_indices) == 1:
+            dropped_word_count += len(run_indices)
             continue
+        if span_dur < 450 and len(raw_runs) > 1:
+            has_other_span = bool(assembly_spans) or (run_pos + 1 < len(raw_runs))
+            is_interior_span = bool(assembly_spans) and (run_pos + 1 < len(raw_runs))
+            left_jump_ms = (
+                abs(first_w.start_ms - eff_src_words[raw_runs[run_pos - 1][0][-1]].end_ms)
+                if run_pos > 0 and raw_runs[run_pos - 1][0]
+                else 99_999
+            )
+            right_jump_ms = (
+                abs(eff_src_words[raw_runs[run_pos + 1][0][0]].start_ms - last_w.end_ms)
+                if run_pos + 1 < len(raw_runs) and raw_runs[run_pos + 1][0]
+                else 99_999
+            )
+            flanked_by_jumps = left_jump_ms >= 1_500 and right_jump_ms >= 1_500
+            if has_other_span and (is_interior_span or flanked_by_jumps):
+                dropped_word_count += len(run_indices)
+                continue
+
+        remaining_runs = len(raw_runs) - run_pos
+        extra_split_budget = max(0, max_total_spans - (len(assembly_spans) + remaining_runs))
 
         # Split across any real 16 kHz silent trough >= max_internal_pause_ms (including troughs
-        # trapped inside smeared single words) so forensic grill long_silences stays strictly 0.
+        # inside smeared single words) without creating < 500 ms fragments or over-splitting.
         sub_windows = (
             _split_span_on_pcm_silences(
                 span_in,
@@ -6141,6 +6365,8 @@ def compile_story_to_assembly_spans(
                 protected_intervals_ms=all_protected,
                 offset_ms=pcm[2],
                 cut_picker_mode=cut_picker_mode,
+                min_fragment_ms=500,
+                max_extra_splits=extra_split_budget,
             )
             if pcm is not None and max_internal_pause_ms > 0
             else [(span_in, span_out)]
@@ -6225,9 +6451,12 @@ def compile_story_to_assembly_spans(
 
     while len(assembly_spans) >= 2 and assembly_spans[-1].duration_ms < 900:
         last_src, prev_src = span_src_indices[-1], span_src_indices[-2]
-        if _is_clean_clause_end(eff_src_words, last_src[-1], min(prev_src[0], last_src[0])):
-            break
         exposed = prev_src[-1]
+        tail_gap_ms = eff_src_words[last_src[0]].start_ms - eff_src_words[exposed].end_ms
+        if 0 <= tail_gap_ms < 1_500 and _is_clean_clause_end(
+            eff_src_words, last_src[-1], min(prev_src[0], last_src[0])
+        ):
+            break
         if (
             not _is_clean_clause_end(eff_src_words, exposed, prev_src[0])
             or _tail_tok(exposed) in _CONTINUATION_AFTER_CLIP

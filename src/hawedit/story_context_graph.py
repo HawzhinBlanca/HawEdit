@@ -653,7 +653,7 @@ def detect_discourse_cues(text: str, *, dialect: str = "ckb") -> DiscourseCueAna
         leading_referent = tokens[ref_scan_idx]
         matched.append(f"referent:{leading_referent}")
     else:
-        ref_phrase = _contains_phrase(tokens, _REFERENT_PHRASES)
+        ref_phrase = _contains_phrase(tokens[ref_scan_idx : ref_scan_idx + 5], _REFERENT_PHRASES)
         if ref_phrase is not None:
             leading_referent = ref_phrase
             matched.append(f"referent:{ref_phrase}")

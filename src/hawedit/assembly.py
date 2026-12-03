@@ -118,6 +118,8 @@ class AssemblySpan:
     duration_ms: int
     sentences: tuple[Sentence, ...]
     role: str = "body"
+    video_head_freeze_ms: int = 0
+    video_tail_freeze_ms: int = 0
 
     def __post_init__(self) -> None:
         if self.span_index < 0:
@@ -133,6 +135,18 @@ class AssemblySpan:
             raise ValueError("AssemblySpan must contain at least one sentence")
         if self.role not in ("body", "cold_open"):
             raise ValueError(f"AssemblySpan.role must be 'body' or 'cold_open', got {self.role!r}")
+        if self.video_head_freeze_ms < 0 or self.video_tail_freeze_ms < 0:
+            raise ValueError(
+                "video_head_freeze_ms and video_tail_freeze_ms must be non-negative, "
+                f"got ({self.video_head_freeze_ms}, {self.video_tail_freeze_ms})"
+            )
+        if (
+            self.video_head_freeze_ms > 0 or self.video_tail_freeze_ms > 0
+        ) and self.video_head_freeze_ms + self.video_tail_freeze_ms >= self.duration_ms:
+            raise ValueError(
+                f"video freeze ({self.video_head_freeze_ms} + {self.video_tail_freeze_ms} ms) "
+                f"must be < duration_ms ({self.duration_ms} ms)"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +392,7 @@ def assembled_splice_filter(
     crossfade_ms: int = 0,
     input_offset_ms: int = 0,
     input_offsets_ms: Sequence[int] | None = None,
+    fps: float = 25.0,
 ) -> str:
     """Generate the FFmpeg filtergraph splicing participating spans in order (Task T4.9, D-394).
 
@@ -430,9 +445,36 @@ def assembled_splice_filter(
                 )
             )
         a_chain = ",".join(["asetpts=PTS-STARTPTS", *fades])
-        v_trims.append(
-            f"[{src_idx}:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{i}]"
-        )
+        if span.video_head_freeze_ms > 0 or span.video_tail_freeze_ms > 0:
+            span_dur_s = span_dur_ms / 1000.0
+            frame_s = 1.0 / max(1.0, float(fps))
+            head_cut_s = (
+                span.video_head_freeze_ms / 1000.0 + frame_s
+                if span.video_head_freeze_ms > 0
+                else 0.0
+            )
+            tail_cut_s = (
+                span.video_tail_freeze_ms / 1000.0 + frame_s
+                if span.video_tail_freeze_ms > 0
+                else 0.0
+            )
+            v_in_s = min(out_s - 2.0 * frame_s, in_s + head_cut_s)
+            v_out_s = max(v_in_s + 2.0 * frame_s, out_s - tail_cut_s)
+            tpads: list[str] = []
+            if span.video_head_freeze_ms > 0:
+                start_pad_s = max(frame_s, v_in_s - in_s)
+                tpads.append(f"tpad=start_mode=clone:start_duration={start_pad_s:.3f}")
+            if span.video_tail_freeze_ms > 0:
+                stop_pad_s = max(frame_s, (out_s - v_out_s) + 2.0 * frame_s)
+                tpads.append(f"tpad=stop_mode=clone:stop_duration={stop_pad_s:.3f}")
+            v_trims.append(
+                f"[{src_idx}:v]trim=start={v_in_s:.3f}:end={v_out_s:.3f},setpts=PTS-STARTPTS,"
+                f"{','.join(tpads)},trim=duration={span_dur_s:.3f},setpts=PTS-STARTPTS[v{i}]"
+            )
+        else:
+            v_trims.append(
+                f"[{src_idx}:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{i}]"
+            )
         a_trims.append(f"[{src_idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},{a_chain}[a{i}]")
         concat_inputs.append(f"[v{i}][a{i}]")
 

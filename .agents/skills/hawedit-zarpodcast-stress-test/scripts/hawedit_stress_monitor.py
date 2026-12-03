@@ -14,6 +14,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import difflib
 import hmac
 import json
 import math
@@ -49,6 +50,12 @@ from hawedit.story_context_graph import (
 )
 from hawedit.transcripts import Word
 from hawedit.v8.schema import DirectorScript
+from hawedit.v8.tiktok_subs import (
+    _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS,
+    _DISPLAY_SPLIT_WORD_FUSIONS,
+    _SUFFIX_DEDUP_STOPWORDS,
+    _norm_phonological_dedup,
+)
 
 _ARABIC_ONLY_REGRESSIONS: Final[tuple[str, str]] = ("\u064a", "\u0643")  # Arabic ي, ك
 _KURDISH_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF]")
@@ -393,23 +400,57 @@ def _extract_ass_default_tokens(ass_path: Path) -> tuple[int, list[str], list[st
     return cue_count, tokens, bad_arabic
 
 
+def _is_display_fusion(prev_tok: str, cur_tok: str, fused_tok: str) -> bool:
+    if cur_tok == "ی" and fused_tok == f"{prev_tok}ی":
+        return True
+    if _DISPLAY_SPLIT_WORD_FUSIONS.get((prev_tok, cur_tok)) == fused_tok:
+        return True
+    ctx_entry = _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS.get((prev_tok, cur_tok))
+    return ctx_entry is not None and ctx_entry[1] == fused_tok
+
+
+def _is_phonological_suffix_absorption(prev_tok: str, cur_tok: str) -> bool:
+    if _DISPLAY_SPLIT_WORD_FUSIONS.get((prev_tok, cur_tok)) == prev_tok:
+        return True
+    norm_prev = _norm_phonological_dedup(prev_tok)
+    norm_next = _norm_phonological_dedup(cur_tok)
+    return (
+        len(norm_next) >= 3
+        and len(norm_prev) >= len(norm_next) + 3
+        and norm_prev.endswith(norm_next)
+        and norm_next not in _SUFFIX_DEDUP_STOPWORDS
+    )
+
+
 def _tokens_ordered_subsequence(canonical: Sequence[str], subtitle_tokens: Sequence[str]) -> int:
     """Count how many canonical tokens fail to appear in order inside subtitle_tokens."""
     if not canonical:
         return 0
-    sub_idx = 0
+    if not subtitle_tokens:
+        return len(canonical)
+    matcher = difflib.SequenceMatcher(a=canonical, b=subtitle_tokens, autojunk=False)
     missing = 0
-    n_sub = len(subtitle_tokens)
-    for tok in canonical:
-        found = False
-        while sub_idx < n_sub:
-            if subtitle_tokens[sub_idx] == tok:
-                sub_idx += 1
-                found = True
-                break
-            sub_idx += 1
-        if not found:
-            missing += 1
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("equal", "insert"):
+            continue
+        ci = i1
+        sj = j1
+        while ci < i2:
+            if sj < j2 and canonical[ci] == subtitle_tokens[sj]:
+                ci += 1
+                sj += 1
+            elif (
+                ci + 1 < i2
+                and sj < j2
+                and _is_display_fusion(canonical[ci], canonical[ci + 1], subtitle_tokens[sj])
+            ):
+                ci += 2
+                sj += 1
+            elif ci > 0 and _is_phonological_suffix_absorption(canonical[ci - 1], canonical[ci]):
+                ci += 1
+            else:
+                missing += 1
+                ci += 1
     return missing
 
 
@@ -735,7 +776,9 @@ def _check_bit_3_kurdish_sorani(
     if non_monotonic_indices:
         issues.append(f"non-monotonic word timestamps at indices {non_monotonic_indices[:5]}")
 
-    canonical_tokens = [_clean_token(w.w) for w in word_objs if _clean_token(w.w)]
+    canonical_tokens = [
+        tok for w in word_objs for part in w.w.split() if (tok := _clean_token(part))
+    ]
     subtitle_source = "none"
     subtitle_missing_count: int | None = None
     subtitle_arabic_bad: list[str] = []

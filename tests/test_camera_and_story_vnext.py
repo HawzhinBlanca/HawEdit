@@ -2104,3 +2104,29 @@ class TestSemiMarkovCameraPlanner:
         )
         assert all(s.duration_ms >= 1_500 for s in plan_no_short.shots)
         assert all(s.camera_id != "camA" for s in plan_no_short.shots)
+
+
+def test_d416_mid_sentence_referent_phrase_does_not_flag_leading_referent() -> None:
+    """D-416 (R7-3): Mid-sentence referent phrase ('بۆ ئەوە' at token #12) refers to an
+    in-sentence antecedent and must NOT set leading_referent, whereas an opening referent
+    phrase within the first 5 tokens still flags leading_referent."""
+    mid_sent = (
+        "دەفتەرێکی و کتێبێکی کۆنی هەڵگرتووە لە ژوورەکەیدا "
+        "و کابرا ئەڵێ کاکە گیان ناگەڕێمەوە بۆ ئەوە."
+    )
+    cue_mid = detect_discourse_cues(mid_sent, dialect="ckb")
+    assert cue_mid.leading_referent is None
+
+    n0 = _node("sent_0", mid_sent, 0, 12_000)
+    n1 = _node("sent_1", "داهاتووی کۆمپیوتەرەکان بە تەواوی دەگۆڕێت.", 12_200, 18_000)
+    graph = StoryContextGraph((n0, n1), dialect="ckb")
+    closure = verify_context_closure(("sent_0", "sent_1"), graph)
+    assert closure.is_closed
+    assert closure.unresolved_referents == ()
+
+    # Opening referent phrase within leading 5-token window still fails closure on sent_0.
+    opening_ref = "بەڵام لەبەر ئەوە پڕۆژەکە ڕاوەستا."
+    cue_open = detect_discourse_cues(opening_ref, dialect="ckb")
+    assert cue_open.leading_referent == "لەبەر ئەوە"
+    graph_open = StoryContextGraph((_node("sent_0", opening_ref, 0, 5_000), n1), dialect="ckb")
+    assert not verify_context_closure(("sent_0",), graph_open).is_closed

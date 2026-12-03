@@ -1214,3 +1214,50 @@ def test_d415_gemini4_tiered_models_critique_fast_model_camera_emphasis_and_fast
     extract_audio(src_media, tmp_path / "asr.wav", ffmpeg=Path("/bin/ffmpeg"))
     assert "-af" not in seen_cmds[0] and LOUDNORM_FILTER not in seen_cmds[0]
     assert "-af" in seen_cmds[1] and LOUDNORM_FILTER in seen_cmds[1]
+
+
+def test_d415_r6_symbolic_accent_color_normalization() -> None:
+    """D-415 R6-1: Gemini 4 symbolic color names map cleanly to #RRGGBB before strict validation."""
+    from hawedit.v8.director import _parse_director_script_json
+
+    words = (
+        Word("ژیری", 0, 500, 0.99),
+        Word("دەستکرد", 550, 1_100, 0.99),
+        Word("گۆڕانکاری", 1_150, 1_800, 0.99),
+        Word("دروست", 1_850, 2_400, 0.99),
+        Word("دەکات.", 2_450, 3_000, 0.99),
+    )
+    cases = (
+        ("yellow", "#FFE500"),
+        ("gold", "#FFE500"),
+        ("highlight", "#FFE500"),
+        ("primary", "#FFE500"),
+        ("lime", "#B8FF2E"),
+        ("green", "#B8FF2E"),
+        ("accent", "#B8FF2E"),
+        ("power", "#B8FF2E"),
+        ("cyan", "#00F0FF"),
+        ("blue", "#00F0FF"),
+        ("red", "#FF3355"),
+        ("crimson", "#FF3355"),
+        ("", "#FFE500"),
+        ("neon-orange", "#FFE500"),
+    )
+    for raw_color, expected in cases:
+        payload = json.dumps(
+            {
+                "hook_title_ckb": "ژیری دەستکرد گۆڕانکاری دروست دەکات",
+                "word_repairs": [],
+                "cuts": [],
+                "camera_moves": [],
+                "caption_beats": [
+                    {"word_indices": [0, 1], "power_word_index": 1, "accent_color": raw_color}
+                ],
+                "visual_interrupts": [],
+            },
+            ensure_ascii=False,
+        )
+        script = _parse_director_script_json(
+            payload, clip_id="r6-sym-color", duration_ms=3_500, words=words
+        )
+        assert script.caption_beats[0].accent_color == expected, raw_color

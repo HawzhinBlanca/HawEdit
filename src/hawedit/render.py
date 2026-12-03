@@ -2600,6 +2600,7 @@ def render_clip(
                         assembly_spans,
                         crossfade_ms=effective_crossfade_ms,
                         input_offsets_ms=span_offsets,
+                        fps=clip_fps,
                     )
                 else:
                     assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
@@ -2607,6 +2608,7 @@ def render_clip(
                         assembly_spans,
                         crossfade_ms=effective_crossfade_ms,
                         input_offset_ms=assembly_offset_ms,
+                        fps=clip_fps,
                     )
                 # Resample concatenated audio to DELIVERY_AUDIO_RATE before loudnorm so
                 # FFmpeg's loudnorm does not truncate non-48kHz spliced streams.

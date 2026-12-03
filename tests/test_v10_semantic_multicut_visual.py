@@ -2694,3 +2694,234 @@ def test_d415_seam_tail_stripping_chapter_jump_island_and_900ms_closing_verb() -
     # Trailing < 900 ms span carrying closing verb 'دەگۆڕێت.' is preserved!
     assert comp_jump.remapped_words[-1].w == "دەگۆڕێت."
     assert comp_jump.assembly_spans[-1].duration_ms < 900
+
+
+def test_d415_r5_micro_span_coalesce_pcm_fragment_floor_and_sorani_craft() -> None:
+    """D-415 R5-2 & R5-3: 750ms default pause, >=500ms PCM split guard, <450ms coalesce/drop,
+    light-verb cold-open filter, 'کە لە' + finite-verb restore, and right-dislocated payoff."""
+    from hawedit.v8.story_editor import (
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        _beat0_stems,
+        _deterministic_clause_restore,
+        _extract_story_subject_stems,
+        _split_span_on_pcm_silences,
+        compile_story_to_assembly_spans,
+        synthesize_cold_open_span,
+    )
+
+    # 1) R5-2a: Default max_internal_pause_ms=750 keeps 620 ms natural Kurdish breathing pauses
+    #    in a single span, and _split_span_on_pcm_silences skips sub-splits leaving < 500 ms
+    #    fragments or exceeding max_extra_splits.
+    w_breath = [
+        Word("ئێمە", 0, 420, 0.95),
+        Word("ئەمڕۆ", 450, 920, 0.95),
+        # 620 ms natural breathing pause (< 750 ms default) -> stays 1 span!
+        Word("باسی", 1_540, 2_000, 0.95),
+        Word("ژیری", 2_030, 2_500, 0.95),
+        Word("دەستکرد", 2_530, 3_050, 0.95),
+        Word("دەکەین.", 3_080, 3_620, 0.95),
+    ]
+    rec_breath = MultiCutStoryRecipe(
+        story_id="r5-breath",
+        hook_title_ckb="ژیری دەستکرد",
+        keep_spans=(WordSpan(0, 5, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp_breath = compile_story_to_assembly_spans(w_breath, rec_breath)
+    assert len(comp_breath.assembly_spans) == 1
+
+    sr = 1_000
+    loud = int(32768 * (10.0 ** (-24.0 / 20.0)))
+    # Trough at 280..1100 ms would leave a 335 ms (< 500 ms) left fragment -> MUST NOT split!
+    pcm_short_head = [loud] * 280 + [0] * 820 + [loud] * 1_900
+    assert _split_span_on_pcm_silences(0, 3_000, pcm_short_head, sr, max_silence_ms=750) == [
+        (0, 3_000)
+    ]
+    # max_extra_splits=1 caps 3 silent troughs to only the single longest silence!
+    pcm_three_gaps = (
+        [loud] * 800
+        + [0] * 800
+        + [loud] * 800
+        + [0] * 1_200
+        + [loud] * 800
+        + [0] * 850
+        + [loud] * 800
+    )
+    capped_sub = _split_span_on_pcm_silences(
+        0, 6_050, pcm_three_gaps, sr, max_silence_ms=750, max_extra_splits=1
+    )
+    assert len(capped_sub) == 2
+    assert all(e - s >= 500 for s, e in capped_sub)
+
+    # 2) R5-2b: Interior < 450 ms run coalesces across a < 1,500 ms pause into its closer
+    #    same-beat neighbor, while an isolated < 450 ms span flanked by >= 1,500 ms chapter jumps
+    #    is dropped so ZERO < 450 ms flash spans survive!
+    w_micro = [
+        # Beat 0: [0..1] (0..1200ms), 1100ms pause, [2] (320ms micro-run!), 820ms pause, [3..4]
+        Word("مۆدێلەکان", 0, 580, 0.95),
+        Word("ئێستا", 610, 1_200, 0.95),
+        Word("بەڵێ", 2_300, 2_620, 0.95),  # 320 ms interior run -> closer to right (820 < 1100)!
+        Word("هەموشتێک", 3_440, 4_050, 0.95),
+        Word("دەگۆڕن.", 4_080, 4_700, 0.95),
+        # Beat 1 (isolated 280ms orphan flanked by >= 1500ms chapter jumps on both sides -> DROP!)
+        Word("تەواو", 8_000, 8_240, 0.95),
+        # Beat 2 (real closing beat after chapter jump)
+        Word("ئاییندە", 12_000, 12_600, 0.95),
+        Word("دروست", 12_630, 13_150, 0.95),
+        Word("دەکات.", 13_180, 13_800, 0.95),
+    ]
+    rec_micro = MultiCutStoryRecipe(
+        story_id="r5-micro",
+        hook_title_ckb="مۆدێلەکان هەموشتێک دەگۆڕن",
+        keep_spans=(
+            WordSpan(0, 4, "hook"),
+            WordSpan(5, 5, "escalation"),
+            WordSpan(6, 8, "payoff"),
+        ),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp_micro = compile_story_to_assembly_spans(
+        w_micro, rec_micro, auto_prune_fillers=False, max_internal_pause_ms=750
+    )
+    assert all(sp.duration_ms >= 450 for sp in comp_micro.assembly_spans)
+    micro_toks = [w.w for w in comp_micro.remapped_words]
+    assert "بەڵێ" in micro_toks  # coalesced into closer neighbor!
+    assert "تەواو" not in micro_toks  # isolated <450ms chapter-jump flash dropped!
+    assert len(comp_micro.assembly_spans) == 3
+
+    # 3) R5-3a: Generic Sorani light-verb stems ('حساب', 'نموون', ...) never let an unrelated
+    #    privacy aside pass cold-open Beat-0 topic matching!
+    co_words = _make_words(
+        [
+            "زانیارییەکان",
+            "ناچێتە",
+            "دەرەوە",
+            "لەناو",
+            "کۆمپیوتەرەکەی",
+            "خۆت",
+            "حسابی",
+            "ئەکا.",  # 0..7 unrelated privacy aside sharing ONLY 'حساب'
+            "بۆ",
+            "نموونە",
+            "حسابی",
+            "کە",
+            "یەک",
+            "گرام",
+            "ماددە",
+            "سەد",
+            "ساڵ",
+            "سەیارە",
+            "دەبات.",  # 8..18 Beat 0
+        ],
+        step_ms=420,
+        gap_ms=50,
+    )
+    co_rec = MultiCutStoryRecipe(
+        story_id="r5-lightverb-co",
+        hook_title_ckb="نهێنی سنووردارکردنی مۆدێلەکان",
+        keep_spans=(WordSpan(8, 18, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    h_stems, b_stems = _extract_story_subject_stems(
+        co_rec.hook_title_ckb, co_words, co_rec.keep_spans
+    )
+    b0 = _beat0_stems(co_words, co_rec.keep_spans)
+    assert "حساب" not in h_stems and "حساب" not in b_stems and "حساب" not in b0
+    assert "نموون" not in b0
+    assert synthesize_cold_open_span(co_words, co_rec) is None
+
+    # 4) R5-3b: Dropping an intervening NP between 'کە لە' and finite verb 'ئەتوانی' is restored
+    #    (even when tagged 'stumble' with 'لە' appearing after the verb), while a spoken 1-word
+    #    false-start 'لە' directly before 'ئەتوانی لە ...' is pruned cleanly!
+    w_np_drop = _make_words(
+        ["بڵاو", "بنەوە", "کە", "لە", "لە", "ماڵەوە", "ئەتوانی", "لە", "کۆمپیوتەرەکەی", "بیکەیت."],
+        step_ms=420,
+        gap_ms=40,
+    )
+    rec_np_drop = MultiCutStoryRecipe(
+        story_id="r5-prep-np",
+        hook_title_ckb="مۆدێلەکانی ژیری",
+        keep_spans=(WordSpan(0, 9, "setup"),),
+        drop_ranges=(DropRange(4, 5, "stumble", "dropped intervening NP before verb"),),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert 0 in _deterministic_clause_restore(w_np_drop, rec_np_drop)
+
+    w_false_le = _make_words(
+        ["بڵاو", "بنەوە", "کە", "لە", "ئەتوانی", "لە", "کۆمپیوتەرەکەی", "دایبەزێنیت."],
+        step_ms=450,
+        gap_ms=40,
+    )
+    rec_false_le = MultiCutStoryRecipe(
+        story_id="r5-false-le",
+        hook_title_ckb="مۆدێلەکانی ژیری",
+        keep_spans=(WordSpan(0, 7, "setup"),),
+        drop_ranges=(DropRange(3, 3, "filler", "drop false-start لە before ئەتوانی"),),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert 0 not in _deterministic_clause_restore(w_false_le, rec_false_le)
+    comp_false_le = compile_story_to_assembly_spans(w_false_le, rec_false_le)
+    assert [w.w for w in comp_false_le.remapped_words[:5]] == [
+        "بڵاو",
+        "بنەوە",
+        "کە",
+        "ئەتوانی",
+        "لە",
+    ]
+
+    # 5) R5-3c: Spoken Sorani right-dislocated subject after a finite verb ('... بدۆزێتەوە ئەو
+    #    ژیریی دەستکرد') is NEVER popped as an incomplete trailing run!
+    payoff_head = _make_words(
+        ["لەبەر", "ئەوە", "هەر", "ئیش", "ئەوە", "نییە"],
+        step_ms=420,
+        gap_ms=50,
+    )
+    tail_start = payoff_head[-1].end_ms + 950  # >= 750 ms pause creates separate trailing run
+    payoff_tail = [
+        Word(tok, tail_start + i * 460, tail_start + i * 460 + 410, 0.96)
+        for i, tok in enumerate(
+            [
+                "جێگەی",
+                "موەزەفێکی",
+                "بەسیت",
+                "بگرێتەوە",
+                "شتی",
+                "زۆر",
+                "زۆر",
+                "گەورە",
+                "بدۆزێتەوە",
+                "ئەو",
+                "ژیریی",
+                "دەستکرد",
+            ]
+        )
+    ]
+    w_payoff = [*payoff_head, *payoff_tail]
+    rec_payoff = MultiCutStoryRecipe(
+        story_id="r5-right-disloc",
+        hook_title_ckb="ژیری دەستکرد شتی گەورە دەدۆزێتەوە",
+        keep_spans=(WordSpan(0, len(w_payoff) - 1, "payoff"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    comp_payoff = compile_story_to_assembly_spans(w_payoff, rec_payoff)
+    out_payoff = [w.w for w in comp_payoff.remapped_words]
+    assert "بدۆزێتەوە" in out_payoff
+    assert out_payoff[-1] == "دەستکرد"

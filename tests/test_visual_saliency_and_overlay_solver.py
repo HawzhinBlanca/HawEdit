@@ -2363,3 +2363,61 @@ def test_d415_closeup_compact_card_fallbacks_and_broll_excluded_windows() -> Non
     )
     assert len(ins_cards) == 1
     assert ins_cards[0].start_ms >= 21_000
+
+
+def test_d416_top_card_hair_clearance_routes_medium_shot_to_upper_left() -> None:
+    """D-416 Proof-B: centered 'top' card requires fy0 >= 0.31 on non-generic profiles so 4K medium
+    shots with fy0 ~ 0.24..0.30 and gesturing chest route cleanly to hair-free 'upper_left'."""
+    vi_top = VisualInterrupt(
+        start_ms=26_000, end_ms=28_500, text_ckb="1 یۆرۆ | نرخی سەرەکی", position="top"
+    )
+    # 3840x2160 medium shot: face_height=370 (0.171 < 0.22), face_center_y=760 -> vertical_framing
+    # projects fy0 ~ 0.27 (> 0.255 top_card_box y1, but < 0.31 hair clearance!).
+    med_4k_crop = (
+        LockedShotCrop(
+            start_ms=0,
+            end_ms=35_000,
+            focus_x_px=1_920,
+            face_center_y_px=760,
+            face_height_px=370,
+            active_track_id=1,
+        ),
+    )
+    gesturing_med_prof = (
+        ShotVisualProfile(
+            start_ms=0,
+            end_ms=35_000,
+            shot_scale="medium",
+            track_ids=(1,),
+            dual_active_banter=False,
+            hand_motion_energy=0.19,
+            safe_overlay_zone="top",
+        ),
+    )
+    placed_tt, dec_tt = solve_overlay_card_placements(
+        (vi_top,),
+        (),
+        shot_profiles=gesturing_med_prof,
+        locked_crops=med_4k_crop,
+        source_height=2_160,
+        source_width=3_840,
+        platform_profile="tiktok",
+        hook_window_ms=(0, 3_000),
+    )
+    assert len(placed_tt) == 1 and placed_tt[0].position == "upper_left"
+    assert dec_tt[0].action == "relocated"
+    assert "top_hair_clearance" in dec_tt[0].colliding_regions
+
+    # Generic profile has no top platform header pushing top_card_box down -> keeps 'top'.
+    placed_gen, dec_gen = solve_overlay_card_placements(
+        (vi_top,),
+        (),
+        shot_profiles=gesturing_med_prof,
+        locked_crops=med_4k_crop,
+        source_height=2_160,
+        source_width=3_840,
+        platform_profile="generic",
+        hook_window_ms=(0, 3_000),
+    )
+    assert len(placed_gen) == 1 and placed_gen[0].position == "top"
+    assert dec_gen[0].action == "kept"
