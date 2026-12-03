@@ -155,12 +155,11 @@ run_step() {
   "$@"
 }
 
-# `scripts` joined `src tests` in D-161. It had been checked by nothing: measured, `ruff` and
-# `mypy` both saw 0 of the directory's Python while `README.md` calls this step "lint +
-# typecheck + format + tests" without qualification. Adding it cost nothing — both pass on the
-# wider scope today — and `tests/test_gate.py` now derives the scope from these lines, so a
-# directory of Python that no step reads fails rather than going quietly unchecked.
-run_step "lint"      "$PY" -m ruff check src tests scripts
+# `scripts` joined `src tests` in D-161, and `.agents` joined in D-413 so every git-tracked
+# skill helper script is checked by ruff and mypy too. `tests/test_gate.py` derives the scope
+# from these lines, so a directory of Python that no step reads fails rather than going quietly
+# unchecked.
+run_step "lint"      "$PY" -m ruff check src tests scripts .agents
 run_step "typecheck" "$PY" -m mypy
 
 if [[ "$FAST" == "--fast" ]]; then
@@ -168,7 +167,7 @@ if [[ "$FAST" == "--fast" ]]; then
   exit 0
 fi
 
-run_step "format"    "$PY" -m ruff format --check src tests scripts
+run_step "format"    "$PY" -m ruff format --check src tests scripts .agents
 
 # Layer 3 (audit finding #5). Refusing overrides closes the *deliberate* bypass. It does not
 # close the accidental one: a testpaths typo, a stray -k in addopts, or a collection error a

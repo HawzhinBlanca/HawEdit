@@ -31,6 +31,7 @@ from hawedit.captions import (
     assert_font_covers_kurdish,
     find_ffmpeg,
 )
+from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.transcripts import Word
 from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
 
@@ -699,6 +700,32 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
     )
 
 
+def _platform_bottom_chrome_norm(platform_profile: PlatformProfile) -> float:
+    exclusions = PLATFORM_UI_EXCLUSIONS.get(platform_profile)
+    if exclusions is None:
+        raise ValueError(f"Unsupported platform_profile: {platform_profile!r}")
+    return min(
+        (float(e.box[1]) for e in exclusions if float(e.box[3]) >= 0.99 and float(e.box[1]) > 0.5),
+        default=0.80,
+    )
+
+
+def _platform_default_y_center_px(platform_profile: PlatformProfile, height: int) -> int:
+    """Compute platform-safe vertical caption center directly from PLATFORM_UI_EXCLUSIONS."""
+    bot_norm = _platform_bottom_chrome_norm(platform_profile)
+    # 0.08125 * 1920 = 156 px clearance above bottom UI chrome -> 1380 px on Reels (0.80).
+    raw = int(round((bot_norm - 0.08125) * float(height)))
+    return max(1, min(height - 1, raw))
+
+
+def _platform_default_ass_margin_v(platform_profile: PlatformProfile, play_res_y: int) -> int:
+    """Compute platform-safe ASS MarginV anchored to 480 px on 1920p Reels."""
+    y_reels = _platform_default_y_center_px("reels", play_res_y)
+    y_plat = _platform_default_y_center_px(platform_profile, play_res_y)
+    base_margin = int(round(480.0 * (float(play_res_y) / 1920.0)))
+    return max(40, min(play_res_y - 40, base_margin + (y_reels - y_plat)))
+
+
 def _resolve_chunk_y_center(
     chunk: ViralCaptionChunk,
     *,
@@ -709,6 +736,7 @@ def _resolve_chunk_y_center(
     split_screen_windows_ms: Sequence[tuple[int, int]],
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    platform_profile: PlatformProfile = "reels",
 ) -> int:
     if protected_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
@@ -722,6 +750,7 @@ def _resolve_chunk_y_center(
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
             avoid_boxes_ms=face_boxes_ms,
+            platform_profile=platform_profile,
         )[0]
     if split_screen_windows_ms:
         mid = (chunk.start_ms + chunk.end_ms) // 2
@@ -2104,6 +2133,7 @@ def _render_single_surface(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    platform_profile: PlatformProfile = "reels",
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid frame dimensions {width}x{height}")
@@ -2136,6 +2166,7 @@ def _render_single_surface(
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
             avoid_boxes_ms=avoid_boxes,
+            platform_profile=platform_profile,
         )
     else:
         chunk_y_centers = tuple(
@@ -2146,6 +2177,7 @@ def _render_single_surface(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                platform_profile=platform_profile,
             )
             for c in chunks
         )
@@ -2220,11 +2252,17 @@ def render_tiktok_frame_rgba(
     duration_ms: int | None = None,
     width: int = 1080,
     height: int = 1920,
-    y_center_px: int = DEFAULT_Y_CENTER_PX,
+    y_center_px: int | None = None,
     background_rgba: tuple[int, int, int, int] = (0, 0, 0, 0),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    platform_profile: PlatformProfile = "reels",
 ) -> bytes:
     """Render one 1080×1920 straight-RGBA frame at ``t_ms``."""
+    eff_y = (
+        int(y_center_px)
+        if y_center_px is not None
+        else _platform_default_y_center_px(platform_profile, height)
+    )
     skia, surface = _render_single_surface(
         chunks,
         t_ms=t_ms,
@@ -2237,9 +2275,10 @@ def render_tiktok_frame_rgba(
         duration_ms=duration_ms,
         width=width,
         height=height,
-        y_center_px=y_center_px,
+        y_center_px=eff_y,
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
+        platform_profile=platform_profile,
     )
     out = bytearray(width * height * 4)
     unpremul = skia.ImageInfo.Make(
@@ -2264,13 +2303,19 @@ def render_tiktok_preview_png(
     duration_ms: int | None = None,
     width: int = 1080,
     height: int = 1920,
-    y_center_px: int = DEFAULT_Y_CENTER_PX,
+    y_center_px: int | None = None,
     background_rgba: tuple[int, int, int, int] = (18, 20, 28, 255),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    platform_profile: PlatformProfile = "reels",
 ) -> Path:
     """Render one 1080×1920 PNG preview frame directly via Skia."""
+    eff_y = (
+        int(y_center_px)
+        if y_center_px is not None
+        else _platform_default_y_center_px(platform_profile, height)
+    )
     skia, surface = _render_single_surface(
         chunks,
         t_ms=t_ms,
@@ -2283,11 +2328,12 @@ def render_tiktok_preview_png(
         duration_ms=duration_ms,
         width=width,
         height=height,
-        y_center_px=y_center_px,
+        y_center_px=eff_y,
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
         protected_boxes_ms=protected_boxes_ms,
         face_boxes_ms=face_boxes_ms,
+        platform_profile=platform_profile,
     )
     encoded = surface.makeImageSnapshot().encodeToData(skia.kPNG, 100)
     if encoded is None:
@@ -2311,18 +2357,25 @@ def render_tiktok_overlay_video(
     fps: float = 25.0,
     width: int = 1080,
     height: int = 1920,
-    y_center_px: int = DEFAULT_Y_CENTER_PX,
+    y_center_px: int | None = None,
     hook_y_top_px: float = 250.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
+    platform_profile: PlatformProfile = "reels",
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
     if duration_ms <= 0 or fps <= 0.0 or not math.isfinite(fps) or width <= 0 or height <= 0:
         raise ValueError("duration_ms, fps, width, and height must be finite and > 0")
-    if not 0 < y_center_px < height:
-        raise ValueError(f"y_center_px={y_center_px} must lie inside 1..{height - 1}")
+    eff_y_center = (
+        int(y_center_px)
+        if y_center_px is not None
+        else _platform_default_y_center_px(platform_profile, height)
+    )
+    if not 0 < eff_y_center < height:
+        raise ValueError(f"y_center_px={eff_y_center} must lie inside 1..{height - 1}")
+    y_center_px = eff_y_center
     preset = resolve_client_style_preset(style_preset)
     norm_interrupts = _normalize_visual_interrupts(visual_interrupts)
     norm_bio = _normalize_speaker_bio(speaker_bio)
@@ -2363,6 +2416,7 @@ def render_tiktok_overlay_video(
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
             avoid_boxes_ms=avoid_boxes,
+            platform_profile=platform_profile,
         )
     else:
         chunk_y_centers = tuple(
@@ -2373,6 +2427,7 @@ def render_tiktok_overlay_video(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                platform_profile=platform_profile,
             )
             for c in chunks
         )
@@ -2600,7 +2655,7 @@ def build_viral_tiktok_ass(
     font_size: int = 114,
     play_res_x: int = 1080,
     play_res_y: int = 1920,
-    margin_v: int = 480,
+    margin_v: int | None = None,
     hook_title_ckb: str | None = None,
     hook_y_top_px: float = 210.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
@@ -2610,6 +2665,7 @@ def build_viral_tiktok_ass(
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
     end_card: tuple[str, str | None, str | None] | None = None,
+    platform_profile: PlatformProfile = "reels",
 ) -> str:
     """Zero-dependency ``libass`` viral TikTok subtitle fallback (0.00 px ghosting)."""
     if clip_in_ms < 0:
@@ -2620,6 +2676,12 @@ def build_viral_tiktok_ass(
         raise ValueError(f"font_size must be > 0, got {font_size}")
     if not math.isfinite(hook_y_top_px) or not 0 <= hook_y_top_px < play_res_y:
         raise ValueError("Hook top must lie within the output frame")
+    eff_margin_v = (
+        int(margin_v)
+        if margin_v is not None
+        else _platform_default_ass_margin_v(platform_profile, play_res_y)
+    )
+    margin_v = eff_margin_v
     preset = resolve_client_style_preset(style_preset)
     norm_interrupts = _normalize_visual_interrupts(visual_interrupts)
     norm_bio = _normalize_speaker_bio(speaker_bio)
@@ -2834,6 +2896,7 @@ def build_viral_tiktok_ass(
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
             avoid_boxes_ms=ass_avoid,
+            platform_profile=platform_profile,
         )
 
     for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):

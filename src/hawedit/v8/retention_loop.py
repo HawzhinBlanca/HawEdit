@@ -32,6 +32,7 @@ __all__ = [
     "RetentionLoopError",
     "RetentionOutcomeRecord",
     "append_outcome_records",
+    "evaluate_retention_policy_dr",
     "extract_manifest_features",
     "fit_bounded_calibration_profile",
     "ingest_blind_ballots",
@@ -610,4 +611,41 @@ def fit_bounded_calibration_profile(
         multipliers=multipliers,
         source_clip_shas=tuple(distinct_shas),
         generated_at=_now_iso(),
+    )
+
+
+def evaluate_retention_policy_dr(
+    logs: Sequence[Any],
+    target_policy_probs: Any,
+    outcome_model: Any,
+    *,
+    train_show_ids: Sequence[str] | None = None,
+    holdout_show_ids: Sequence[str] | None = None,
+    min_propensity: float = 0.05,
+    min_ess: float = 20.0,
+    bootstrap_rounds: int = 500,
+    seed: int = 0,
+    cluster_by: Literal["show", "episode"] = "show",
+    ablate_learned_term: bool = False,
+    baseline_policy_probs: Any | None = None,
+) -> Any:
+    """Evaluate a retention ranking policy off-policy via ``hawedit.causal_taste`` DR estimator."""
+    from hawedit.causal_taste import (
+        evaluate_policy_doubly_robust,
+        validate_disjoint_show_split,
+    )
+
+    if train_show_ids is not None or holdout_show_ids is not None:
+        validate_disjoint_show_split(train_show_ids or (), holdout_show_ids or ())
+    return evaluate_policy_doubly_robust(
+        logs,
+        target_policy_probs,
+        outcome_model,
+        min_propensity=min_propensity,
+        min_ess=min_ess,
+        bootstrap_rounds=bootstrap_rounds,
+        seed=seed,
+        cluster_by=cluster_by,
+        ablate_learned_term=ablate_learned_term,
+        baseline_policy_probs=baseline_policy_probs,
     )

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
 import subprocess
@@ -808,21 +808,86 @@ def test_r5_14_otio_marker_origin_resolve_sibling_and_card_wire_post(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_r5_15_omni_assets_cleans_readonly_staging_on_failure(tmp_path: Path) -> None:
+def test_r5_15_omni_assets_cleans_readonly_staging_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     staging = tmp_path / ".tmp-asset"
     staging.mkdir()
     ro_file = staging / "weights.bin"
     ro_file.write_bytes(b"1234")
     os.chmod(ro_file, stat.S_IREAD)
+    atomic_fs.rmtree_readonly_safe(staging)
+    assert not staging.exists()
+
+    payload = b"1234"
+    asset = omni_assets.OmniAsset(
+        name="test weights",
+        url="https://example.invalid/weights.bin",
+        filename="weights.bin",
+        size=len(payload),
+        sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+
+    class _FakeResponse:
+        status = 200
+        headers: Mapping[str, str] = {"Content-Length": str(len(payload))}
+
+        def __init__(self) -> None:
+            self._sent = False
+
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def geturl(self) -> str:
+            return asset.url
+
+        def read(self, _size: int = -1) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return payload
+
+    staged_dirs: list[Path] = []
+    rmtree_calls: list[Path] = []
+    real_rmtree = atomic_fs.rmtree_readonly_safe
+
+    def _fail_publish(src: Path, _dst: Path) -> None:
+        staged_dirs.append(src)
+        staged_file = src / asset.filename
+        assert staged_file.is_file()
+        assert not (os.stat(staged_file).st_mode & stat.S_IWRITE)
+        raise FileExistsError("simulated concurrent publish race")
+
+    def _spy_rmtree(path: Path, *, ignore_errors: bool = False) -> None:
+        rmtree_calls.append(path)
+        real_rmtree(path, ignore_errors=ignore_errors)
+
+    monkeypatch.setattr(omni_assets, "rename_directory_noreplace", _fail_publish)
+    monkeypatch.setattr(atomic_fs, "rmtree_readonly_safe", _spy_rmtree)
+
+    with pytest.raises(omni_assets.OmniAssetError):
+        omni_assets._download_one(
+            asset,
+            cache_dir,
+            opener=lambda _req, _timeout: _FakeResponse(),
+            progress=False,
+        )
+
+    assert len(staged_dirs) == 1
+    assert rmtree_calls == staged_dirs
+    assert not staged_dirs[0].exists()
+    assert list(cache_dir.iterdir()) == []
 
     omni_src = Path(omni_assets.__file__).read_text(encoding="utf-8")
     assert "rename_directory_noreplace" in omni_src
-    assert "stat.S_IWRITE | stat.S_IREAD" in omni_src
-
-    for entry in staging.rglob("*"):
-        os.chmod(entry, stat.S_IWRITE | stat.S_IREAD)
-    shutil.rmtree(staging)
-    assert not staging.exists()
+    assert "rmtree_readonly_safe" in omni_src
+    atomic_src = Path(atomic_fs.__file__).read_text(encoding="utf-8")
+    assert "stat.S_IWRITE | stat.S_IREAD" in atomic_src
 
 
 # ---------------------------------------------------------------------------

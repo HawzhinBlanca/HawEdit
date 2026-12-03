@@ -1437,6 +1437,14 @@ def test_local_omni_director_fail_stops_by_default_and_compiler_uses_effective_m
     monkeypatch.setattr(compiler, "choreograph_cut_covers", lambda *_a, **_kw: ())
     monkeypatch.setattr(compiler, "protect_visual_gestures_in_cuts", lambda a, _g: a)
     monkeypatch.setattr(compiler, "_probe_video_dims", lambda *_a, **_kw: (1920, 1080))
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            protected_regions=(),
+            reaction_spans=(),
+            to_dict=lambda: {"protected_regions": [], "reaction_spans": [], "backends_used": []},
+        ),
+    )
 
     class _DummySub:
         def render_subtitles(self, **_kw: Any) -> SubtitleArtifact:

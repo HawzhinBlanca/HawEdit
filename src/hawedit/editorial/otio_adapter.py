@@ -290,43 +290,36 @@ def _build_track_children(
 
         src = plan.source_by_id(su.source_id)
         origin = src.timebase.start_pts if src.timebase is not None else RationalSeconds.zero()
+        quantized_dst_dur = RationalSeconds(dur_ticks, 1) / rate_rat
+        rel_src_start = su.src_range.start - origin
+        rel_src_end = su.src_range.end - origin
+        is_unit_speed = su.speed_ratio == RationalSeconds(1, 1)
+        if is_unit_speed:
+            # Midpoint between src_start and (src_end - quantized_dst_dur) guarantees BOTH
+            # src_start and src_end roundtrip within <= 1 tick for every 1x-speed clip.
+            target_rel_src_start = (rel_src_start + (rel_src_end - quantized_dst_dur)) / 2
+            if not rel_src_start.is_negative and target_rel_src_start.is_negative:
+                target_rel_src_start = RationalSeconds.zero()
+        else:
+            target_rel_src_start = rel_src_start
+
         if is_audio:
             sr = rate_rat.num // rate_rat.den
-            if src.timebase is not None and src.timebase.sample_rate == sr:
-                src_map = map_rational_endpoints_to_samples(
-                    [su.src_range.start],
-                    timebase=src.timebase,
-                    include_encoder_delay=False,
-                )
-            else:
-                src_map = map_rational_endpoints_to_samples(
-                    [su.src_range.start - origin],
-                    sample_rate=sr,
-                )
-            src_s_tick = src_map.endpoints[0]
+            src_s_tick = target_rel_src_start.to_ticks_rounded(sr)
         else:
-            if src.timebase is not None and src.timebase.cfr_fps == rate_rat:
-                src_map = map_rational_endpoints_to_frames(
-                    [su.src_range.start],
-                    timebase=src.timebase,
-                )
-            else:
-                src_map = map_rational_endpoints_to_frames(
-                    [su.src_range.start - origin],
-                    fps=rate_rat,
-                )
-            src_s_tick = src_map.endpoints[0]
+            src_s_tick = target_rel_src_start.to_ticks_rounded(rate_rat)
 
         effects: list[dict[str, Any]] = []
-        if su.speed_ratio != RationalSeconds(1, 1):
+        if not is_unit_speed:
+            effective_speed = su.src_range.duration / quantized_dst_dur
             effects.append(
                 {
                     "OTIO_SCHEMA": "LinearTimeWarp.1",
                     "name": f"speed_{su.id}",
                     "effect_name": "LinearTimeWarp",
-                    "time_scalar": su.speed_ratio.to_float(),
+                    "time_scalar": effective_speed.to_float(),
                     "metadata": {
-                        "hawedit": {"speed_ratio": su.speed_ratio.to_dict()},
+                        "hawedit": {"speed_ratio": effective_speed.to_dict()},
                     },
                 }
             )
@@ -597,6 +590,7 @@ def export_plan_to_otio_json(
                 "plan_digest": plan.plan_digest(),
                 "constraints_version": plan.constraints_version,
                 "target_profile": plan.to_dict()["target_profile"],
+                "sources": [s.to_dict() for s in plan.sources],
                 "tokens": [t.to_dict() for t in plan.tokens],
                 "revisions": [r.to_dict() for r in plan.revisions],
                 "observations": [o.to_dict() for o in plan.observations],
@@ -817,7 +811,7 @@ def import_otio_json(payload: Mapping[str, Any] | str | Path) -> OtioImportResul
                     hw_eff = eff_meta.get("hawedit", {}) if isinstance(eff_meta, Mapping) else {}
                     if isinstance(hw_eff, Mapping) and "speed_ratio" in hw_eff:
                         try:
-                            speed_ratio = RationalSeconds.from_dict(hw_eff["speed_ratio"])
+                            eff_ratio = RationalSeconds.from_dict(hw_eff["speed_ratio"])
                         except (ValueError, TypeError) as exc:
                             raise OtioAdapterError(
                                 f"Clip[{c_idx}].effects[{e_idx}] invalid speed_ratio: {exc}"
@@ -835,14 +829,15 @@ def import_otio_json(payload: Mapping[str, Any] | str | Path) -> OtioImportResul
                                 f"Clip[{c_idx}].effects[{e_idx}].time_scalar must be positive "
                                 f"finite, got {raw_scalar!r}"
                             )
-                        speed_ratio = RationalSeconds.from_fraction(
+                        eff_ratio = RationalSeconds.from_fraction(
                             Fraction(scalar).limit_denominator(10_000)
                         )
-                    if not speed_ratio.is_positive:
+                    if not eff_ratio.is_positive:
                         raise OtioAdapterError(
                             f"Clip[{c_idx}].effects[{e_idx}] speed_ratio must be positive, "
-                            f"got {speed_ratio}"
+                            f"got {eff_ratio}"
                         )
+                    speed_ratio = speed_ratio * eff_ratio
                 else:
                     losses.append(
                         OtioLossDeclaration(
@@ -937,7 +932,13 @@ def import_otio_json(payload: Mapping[str, Any] | str | Path) -> OtioImportResul
 
             span_id = str(hw_clip.get("span_use_id") or item.get("name") or f"clip_{clip_counter}")
             role = str(hw_clip.get("role") or ("body" if track_kind == "video" else "dialogue"))
-            is_repeat = bool(hw_clip.get("is_repeat", False))
+            raw_is_repeat = hw_clip.get("is_repeat", False)
+            if type(raw_is_repeat) is not bool:
+                raise OtioAdapterError(
+                    f"Clip[{c_idx}] metadata.hawedit.is_repeat must be bool, "
+                    f"got {type(raw_is_repeat).__name__} ({raw_is_repeat!r})"
+                )
+            is_repeat = raw_is_repeat
             span_meta = hw_clip.get("span_metadata", {})
             if not isinstance(span_meta, Mapping):
                 span_meta = {}
@@ -959,9 +960,6 @@ def import_otio_json(payload: Mapping[str, Any] | str | Path) -> OtioImportResul
                 raise OtioAdapterError(f"Invalid imported SpanUse {span_id!r}: {exc}") from exc
             clip_counter += 1
 
-    if not sources_by_id:
-        raise OtioAdapterError("OTIO Timeline contains zero imported clips/sources")
-
     def _parse_hw_list(field: str, parser: Callable[[Mapping[str, Any]], _T]) -> tuple[_T, ...]:
         raw_seq = hw_root.get(field, ())
         if not isinstance(raw_seq, list | tuple):
@@ -975,6 +973,15 @@ def import_otio_json(payload: Mapping[str, Any] | str | Path) -> OtioImportResul
             except (ValueError, TypeError, KeyError) as exc:
                 raise OtioAdapterError(f"Invalid metadata.hawedit.{field}[{idx}]: {exc}") from exc
         return tuple(out)
+
+    # Restore any unclipped sources (e.g. token/observation/marker-only streams) preserved in
+    # metadata.hawedit.sources without overriding clip ExternalReference.1 provenance.
+    for meta_src in _parse_hw_list("sources", Source.from_dict):
+        if meta_src.stream_id not in sources_by_id:
+            sources_by_id[meta_src.stream_id] = meta_src
+
+    if not sources_by_id:
+        raise OtioAdapterError("OTIO Timeline contains zero imported clips/sources")
 
     tokens = _parse_hw_list("tokens", Token.from_dict)
     revisions = _parse_hw_list("revisions", TokenRevision.from_dict)

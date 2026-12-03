@@ -279,6 +279,27 @@ class TestStoryContextClosure:
         assert rep_n2_card.is_closed
         assert "n1" in rep_n2_card.satisfied_by_on_screen_context
 
+    def test_episode_initial_detected_leading_referent_fails_closure_without_manual_field(
+        self,
+    ) -> None:
+        # Regression test for #271 #18: episode-initial node with detected leading_referent
+        # ("بۆیە ئەوە ڕاست نییە.") must fail verify_context_closure even when unresolved_referents
+        # is not manually populated.
+        n0 = _node("n0", "بۆیە ئەوە ڕاست نییە.", 0, 5_000)
+        n1 = _node("n1", "داهاتووی پڕۆژەکە ڕوونە.", 5_100, 10_000)
+        graph = StoryContextGraph((n0, n1), dialect="ckb")
+        assert graph.cue_analysis("n0").leading_referent == "بۆیە"
+
+        rep_fail = verify_context_closure(("n0",), graph)
+        assert not rep_fail.is_closed
+        assert any(v.kind == "unresolved_referent" for v in rep_fail.violations)
+        assert "n0:بۆیە" in rep_fail.unresolved_referents
+
+        # Satisfying the detected referent via on-screen context closes cleanly.
+        rep_ok = verify_context_closure(("n0",), graph, on_screen_context_ids=("بۆیە",))
+        assert rep_ok.is_closed
+        assert "referent:بۆیە" in rep_ok.satisfied_by_on_screen_context
+
     def test_explicit_edges_and_fail_stop_validation(self) -> None:
         n1 = _node("n1", "سەرەتای چیرۆکەکە لێرەوە دەست پێ دەکات.", 0, 5_000, claim_kind="setup")
         n2 = _node(
@@ -1878,3 +1899,208 @@ class TestSemiMarkovCameraPlanner:
             ("cam_2", 2_500, 3_100),
             ("cam_3", 3_100, 8_000),
         ]
+
+    def test_solo_camera_stretch_over_max_hold_succeeds_while_multi_cam_infeasible_still_fails(
+        self,
+    ) -> None:
+        # Regression test for #271 #6a: cam1 is the sole valid camera across [2000, 8500]
+        # (6500ms > max_hold_ms=6000). Holding cam1 across the solo gap must succeed instead of
+        # crashing EditorialCameraError("infeasible").
+        cam1 = CameraSourceOption("cam1", "host", "closeup", 0, 12_000, 0.95, 0.95, "right", False)
+        cam2_a = CameraSourceOption("cam2", "guest", "closeup", 0, 2_000, 0.95, 0.95, "left", True)
+        cam2_b = CameraSourceOption(
+            "cam2", "guest", "closeup", 8_500, 12_000, 0.95, 0.95, "left", True
+        )
+        turns = (
+            SpeakerTurnSpan(0, 2_000, "guest"),
+            SpeakerTurnSpan(2_000, 8_500, "host"),
+            SpeakerTurnSpan(8_500, 12_000, "guest"),
+        )
+        plan = plan_camera_semi_markov(
+            12_000,
+            (cam1, cam2_a, cam2_b),
+            turns,
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan.shots] == [
+            ("cam2", 0, 2_000),
+            ("cam1", 2_000, 8_500),
+            ("cam2", 8_500, 12_000),
+        ]
+
+        # Even when host speaks the entire 12s, non-solo regions still honor [min_hold, max_hold]
+        # while holding cam1 across the solo gap [2000, 8500].
+        plan_host_all = plan_camera_semi_markov(
+            12_000,
+            (cam1, cam2_a, cam2_b),
+            (SpeakerTurnSpan(0, 12_000, "host"),),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert plan_host_all.shots[0].start_ms == 0 and plan_host_all.shots[-1].end_ms == 12_000
+        assert any(
+            s.camera_id == "cam1" and s.start_ms == 2_000 and s.end_ms == 8_500
+            for s in plan_host_all.shots
+        )
+        for shot in plan_host_all.shots:
+            if not (shot.camera_id == "cam1" and shot.start_ms == 2_000 and shot.end_ms == 8_500):
+                assert 1_500 <= shot.duration_ms <= 6_000
+
+        # Infeasible full-span multi-cam hold bounds (6000ms under [4000, 5000]) MUST still fail!
+        with pytest.raises(EditorialCameraError, match="infeasible"):
+            plan_camera_semi_markov(
+                6_000,
+                _two_cam_setup(6_000),
+                (SpeakerTurnSpan(0, 6_000, "host"),),
+                min_hold_ms=4_000,
+                max_hold_ms=5_000,
+            )
+
+    def test_same_speaker_multi_cam_scale_cut_preserves_eyeline_and_flags_reversal(self) -> None:
+        # Regression test for #280 item 1: across source multi-cam cuts of the SAME speaker
+        # (different track_id, equal non-empty speaker_id), preserving eyeline_dir="right" is
+        # NOT a 180-degree violation, whereas reversing left <-> right IS a violation.
+        cam_s1 = CameraSourceOption(
+            "cam_track_1_med",
+            "track_1",
+            "medium",
+            0,
+            4_000,
+            0.95,
+            0.95,
+            "right",
+            False,
+            speaker_id="host_zar",
+        )
+        cam_s2_same_dir = CameraSourceOption(
+            "cam_track_3_cu_right",
+            "track_3",
+            "closeup",
+            4_000,
+            8_000,
+            0.95,
+            0.95,
+            "right",
+            True,
+            speaker_id="host_zar",
+        )
+        cam_s2_flipped = CameraSourceOption(
+            "cam_track_4_cu_left",
+            "track_4",
+            "closeup",
+            4_000,
+            8_000,
+            0.95,
+            0.95,
+            "left",
+            True,
+            speaker_id="host_zar",
+        )
+        turns = (SpeakerTurnSpan(0, 4_000, "track_1"), SpeakerTurnSpan(4_000, 8_000, "track_3"))
+
+        # Preserving eyeline_dir="right" on same speaker_id reports 0 eyeline violations.
+        plan_same = plan_camera_semi_markov(
+            8_000,
+            (cam_s1, cam_s2_same_dir),
+            turns,
+            allow_anticipatory_cuts=False,
+        )
+        assert plan_same.eyeline_violation_count == 0
+        assert [s.camera_id for s in plan_same.shots] == [
+            "cam_track_1_med",
+            "cam_track_3_cu_right",
+        ]
+
+        # Reversing eyeline_dir (right -> left) on the SAME speaker_id IS flagged as a violation.
+        plan_flip = plan_camera_semi_markov(
+            8_000,
+            (cam_s1, cam_s2_flipped),
+            (SpeakerTurnSpan(0, 4_000, "track_1"), SpeakerTurnSpan(4_000, 8_000, "track_4")),
+            allow_anticipatory_cuts=False,
+        )
+        assert plan_flip.eyeline_violation_count == 1
+
+        # When both options compete on equal speaker visibility, planner prefers preserved eyeline.
+        plan_choose = plan_camera_semi_markov(
+            8_000,
+            (cam_s1, cam_s2_same_dir, cam_s2_flipped),
+            (SpeakerTurnSpan(0, 8_000, "track_1"),),
+            allow_anticipatory_cuts=False,
+        )
+        assert plan_choose.eyeline_violation_count == 0
+        assert [s.camera_id for s in plan_choose.shots] == [
+            "cam_track_1_med",
+            "cam_track_3_cu_right",
+        ]
+
+        # Opposite speakers (distinct speaker_id) still enforce opposite reverse-angle eyeline!
+        cam_other_same_dir = CameraSourceOption(
+            "cam_guest_right",
+            "track_9",
+            "closeup",
+            4_000,
+            8_000,
+            0.95,
+            0.95,
+            "right",
+            True,
+            speaker_id="guest_b",
+        )
+        plan_diff_spk = plan_camera_semi_markov(
+            8_000,
+            (cam_s1, cam_other_same_dir),
+            (SpeakerTurnSpan(0, 4_000, "track_1"), SpeakerTurnSpan(4_000, 8_000, "track_9")),
+            allow_anticipatory_cuts=False,
+        )
+        assert plan_diff_spk.eyeline_violation_count == 1
+
+    def test_forced_boundary_short_edge_ending_at_other_camera_run_start(self) -> None:
+        # Regression test for #271 #6b: camB=[0,7000], camA=[500,1000], camC=[6500,8000] requires
+        # opening forced short shot [0, 500] on camB ending at camA's run start (j == other_r0).
+        cam_b = CameraSourceOption("camB", "host", "closeup", 0, 7_000, 0.95, 0.95, "right", False)
+        cam_a = CameraSourceOption("camA", "guest", "closeup", 500, 1_000, 0.95, 0.95, "left", True)
+        cam_c = CameraSourceOption(
+            "camC", "guest2", "medium", 6_500, 8_000, 0.95, 0.95, "left", True
+        )
+        turns = (
+            SpeakerTurnSpan(0, 500, "host"),
+            SpeakerTurnSpan(500, 1_000, "guest"),
+            SpeakerTurnSpan(1_000, 6_500, "host"),
+            SpeakerTurnSpan(6_500, 8_000, "guest2"),
+        )
+        plan = plan_camera_semi_markov(
+            8_000,
+            (cam_b, cam_a, cam_c),
+            turns,
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan.shots] == [
+            ("camB", 0, 500),
+            ("camA", 500, 1_000),
+            ("camB", 1_000, 6_500),
+            ("camC", 6_500, 8_000),
+        ]
+
+        # When a short_count=0 tiling exists, boundary short edges ending at other_r0 must still
+        # be strictly dominated (zero unforced flashes!).
+        cam_b_long = CameraSourceOption(
+            "camB", "host", "closeup", 0, 7_000, 0.95, 0.95, "right", False
+        )
+        cam_c_early = CameraSourceOption(
+            "camC", "guest2", "medium", 4_000, 8_000, 0.95, 0.95, "left", True
+        )
+        plan_no_short = plan_camera_semi_markov(
+            8_000,
+            (cam_b_long, cam_a, cam_c_early),
+            turns,
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert all(s.duration_ms >= 1_500 for s in plan_no_short.shots)
+        assert all(s.camera_id != "camA" for s in plan_no_short.shots)

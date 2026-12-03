@@ -179,6 +179,12 @@ class DoctorReport:
             "vram_headroom": (
                 self.vram_headroom.to_dict() if self.vram_headroom is not None else None
             ),
+            "gpu_schedule": (
+                dict(self.vram_headroom.details["gpu_schedule"])
+                if self.vram_headroom is not None
+                and isinstance(self.vram_headroom.details.get("gpu_schedule"), Mapping)
+                else None
+            ),
         }
 
 
@@ -883,6 +889,87 @@ def probe_hyperframes_readiness() -> DoctorCheck:
     )
 
 
+def _summarize_gpu_schedule(
+    gpus: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute a read-only 3 GiB reserve GPU schedule summary via ``hawedit.gpu_scheduler``."""
+    from hawedit.gpu_scheduler import (
+        DEFAULT_GPU_RESERVE_MIB,
+        GpuDeviceState,
+        GpuJobSpec,
+        GpuScheduleError,
+        schedule_gpu_jobs,
+    )
+
+    devices: list[GpuDeviceState] = []
+    for gpu in gpus:
+        try:
+            total_mib = int(gpu.get("memory_total_mib", 0))
+            free_mib = int(gpu.get("memory_free_mib", 0))
+            if total_mib <= 0:
+                continue
+            devices.append(
+                GpuDeviceState(
+                    device_id=int(gpu.get("index", len(devices))),
+                    total_mib=total_mib,
+                    free_mib=max(0, min(total_mib, free_mib)),
+                    name=str(gpu.get("name") or f"GPU {len(devices)}"),
+                )
+            )
+        except (GpuScheduleError, TypeError, ValueError):
+            continue
+
+    usable_by_device = {
+        str(dev.device_id): dev.usable_mib(DEFAULT_GPU_RESERVE_MIB) for dev in devices
+    }
+    if not devices:
+        return {
+            "reserve_mib": DEFAULT_GPU_RESERVE_MIB,
+            "device_usable_mib": usable_by_device,
+            "schedulable": False,
+            "wave_count": 0,
+            "serialized": False,
+            "assignments": [],
+            "reason": "no_nvidia_gpu_detected",
+        }
+
+    probe_jobs = (
+        GpuJobSpec(job_id="speech_asr", role="speech", cap_mib=4096, min_required_mib=1024),
+        GpuJobSpec(job_id="nvenc_render", role="render", cap_mib=2048, min_required_mib=512),
+        GpuJobSpec(job_id="yunet_asd", role="cpu_detector", cap_mib=0, min_required_mib=0),
+    )
+    try:
+        plan = schedule_gpu_jobs(devices, probe_jobs, reserve_mib=DEFAULT_GPU_RESERVE_MIB)
+        return {
+            "reserve_mib": plan.reserve_mib,
+            "device_usable_mib": {str(k): int(v) for k, v in plan.device_usable_mib.items()},
+            "schedulable": True,
+            "wave_count": plan.wave_count,
+            "serialized": plan.serialized,
+            "assignments": [
+                {
+                    "job_id": a.job_id,
+                    "role": a.role,
+                    "wave": a.wave,
+                    "device_id": a.device_id,
+                    "allocated_mib": a.allocated_mib,
+                }
+                for a in plan.assignments
+            ],
+            "reason": None,
+        }
+    except GpuScheduleError as exc:
+        return {
+            "reserve_mib": DEFAULT_GPU_RESERVE_MIB,
+            "device_usable_mib": usable_by_device,
+            "schedulable": False,
+            "wave_count": 0,
+            "serialized": False,
+            "assignments": [],
+            "reason": _bounded_text(str(exc)),
+        }
+
+
 def _check_vram_headroom(
     gpus: Sequence[Mapping[str, Any]],
     *,
@@ -890,6 +977,7 @@ def _check_vram_headroom(
 ) -> DoctorCheck:
     """Report combined free VRAM from already-probed GPU telemetry (zero extra nvidia-smi)."""
     t0 = time.perf_counter()
+    gpu_schedule = _summarize_gpu_schedule(gpus)
     if not gpus:
         return DoctorCheck(
             name="vram_headroom",
@@ -907,6 +995,7 @@ def _check_vram_headroom(
                 "combined_total_mib": 0,
                 "min_primary_free_mib": min_primary_free_mib,
                 "recommend_no_local_vlm": True,
+                "gpu_schedule": gpu_schedule,
             },
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
@@ -937,6 +1026,7 @@ def _check_vram_headroom(
         "combined_total_mib": combined_total_mib,
         "min_primary_free_mib": min_primary_free_mib,
         "recommend_no_local_vlm": low_headroom,
+        "gpu_schedule": gpu_schedule,
     }
     elapsed = (time.perf_counter() - t0) * 1000.0
     if low_headroom:

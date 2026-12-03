@@ -10,9 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from hawedit.atomic_fs import write_text_atomic
+from hawedit.audio_craft import AudioCraftError
+from hawedit.blind_eval_protocol import BlindEvalError
 from hawedit.captions import find_ffmpeg
+from hawedit.causal_taste import CausalTasteError
 from hawedit.cli import machine_readable_stdout, use_utf8_streams
 from hawedit.delivery import DeliveryError
+from hawedit.editorial import EditorialVerificationError, OtioAdapterError
+from hawedit.gpu_scheduler import GpuScheduleError, ReleaseBomError
 from hawedit.ingest import IngestError, probe_duration_ms
 from hawedit.render import RenderError
 from hawedit.sentences import Sentence, segment_sentences
@@ -56,8 +61,10 @@ from hawedit.v8.styles import CLIENT_STYLE_PRESETS
 from hawedit.v8.tiktok_subs import TikTokSubtitleError
 from hawedit.v8.visual_aware import VisualAwareError
 from hawedit.v8.youtube import resolve_youtube_source
+from hawedit.visual_saliency import VisualSaliencyError
 
 __all__ = [
+    "build_bom_audit_parser",
     "build_calibrate_parser",
     "build_doctor_parser",
     "build_episode_parser",
@@ -75,15 +82,22 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     OSError,
     ValueError,
     ActiveSpeakerError,
+    AudioCraftError,
     BRollError,
+    BlindEvalError,
+    CausalTasteError,
     DeliveryError,
     DeliveryPackError,
     DirectorScriptError,
     DirectorUnavailable,
     EditorialPolishError,
+    EditorialVerificationError,
+    GpuScheduleError,
     IngestError,
     OmniHttpAsrError,
+    OtioAdapterError,
     ReelQualityError,
+    ReleaseBomError,
     RenderError,
     RetentionLoopError,
     StoryEditorError,
@@ -91,6 +105,7 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     V8CompileError,
     V8EpisodeError,
     VisualAwareError,
+    VisualSaliencyError,
 )
 
 
@@ -555,9 +570,12 @@ def _resolve_otio_export_paths(
 ) -> tuple[str, Path, Path, Path, Path, Path, Path]:
     name = target.name
     for suffix in (
+        ".editorial_plan.json",
+        ".camera_plan.json",
         ".director.json",
         ".words.json",
         ".saliency.json",
+        ".v8.otio",
         ".v8.clean.mp4",
         ".v8.mp4",
     ):
@@ -599,7 +617,7 @@ def _run_otio_export_cli(argv: Sequence[str]) -> int:
     with machine_readable_stdout() as report_stream:
         try:
             (
-                _clip_id,
+                clip_id,
                 director_json,
                 words_json,
                 saliency_json,
@@ -612,6 +630,7 @@ def _run_otio_export_cli(argv: Sequence[str]) -> int:
                 out_otio=args.out_otio,
                 out_plan=args.out_plan,
             )
+            camera_plan_json = director_json.parent / f"{clip_id}.camera_plan.json"
             summary = export_v8_editorial_artifacts(
                 director_json_path=director_json,
                 words_json_path=words_json,
@@ -619,12 +638,189 @@ def _run_otio_export_cli(argv: Sequence[str]) -> int:
                 out_plan_path=out_plan,
                 out_otio_path=out_otio,
                 saliency_json_path=saliency_json if saliency_json.is_file() else None,
+                camera_plan_json_path=(camera_plan_json if camera_plan_json.is_file() else None),
             )
         except _V8_CLI_ERRORS as exc:
             print(f"hawedit.v8 otio-export error: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(summary, ensure_ascii=False), file=report_stream)
     return 0
+
+
+def build_bom_audit_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 bom-audit`` release licence BOM auditor parser."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 bom-audit",
+        description="Audit HawEdit release asset/licence BOM under a redistribution profile.",
+    )
+    p.add_argument(
+        "--profile",
+        choices=("studio-installation", "redistributed", "redistributed-software"),
+        default="studio-installation",
+        help="Target redistribution profile (default: studio-installation).",
+    )
+    p.add_argument(
+        "--manifest",
+        type=Path,
+        default=None,
+        help="Optional JSON ReleaseBomManifest path (defaults to HawEdit built-in stack BOM).",
+    )
+    return p
+
+
+def _default_hawedit_bom_manifest(
+    profile: Any,
+) -> Any:
+    import hashlib
+
+    from hawedit.gpu_scheduler import BomAsset, ReleaseBomManifest
+
+    def _id_sha(label: str) -> str:
+        return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+    return ReleaseBomManifest(
+        release_id="hawedit-vnext",
+        profile=profile,
+        assets=(
+            BomAsset(
+                name="hawedit",
+                version="1.1.0",
+                category="code",
+                license_spdx="Apache-2.0",
+                sha256=_id_sha("code:hawedit:1.1.0"),
+                source_commit="hawedit-vnext",
+                training_data_cleared=True,
+                redistribution_profile="redistributed-software",
+            ),
+            BomAsset(
+                name="uharfbuzz",
+                version="pinned",
+                category="code",
+                license_spdx="Apache-2.0",
+                sha256=_id_sha("code:uharfbuzz:pinned"),
+                source_commit="pyproject-pin",
+                training_data_cleared=True,
+                redistribution_profile="redistributed-software",
+            ),
+            BomAsset(
+                name="skia-python",
+                version="pinned",
+                category="code",
+                license_spdx="BSD-3-Clause",
+                sha256=_id_sha("code:skia-python:pinned"),
+                source_commit="pyproject-pin",
+                training_data_cleared=True,
+                redistribution_profile="redistributed-software",
+            ),
+            BomAsset(
+                name="vazirmatn-font",
+                version="33.003",
+                category="fonts",
+                license_spdx="OFL-1.1",
+                sha256=_id_sha("fonts:vazirmatn:33.003"),
+                source_commit="v33.003",
+                training_data_cleared=True,
+                redistribution_profile="studio-installation",
+            ),
+            BomAsset(
+                name="ffmpeg-libass",
+                version="7.1",
+                category="codecs",
+                license_spdx="LGPL-2.1-or-later",
+                sha256=_id_sha("codecs:ffmpeg:7.1"),
+                source_commit="ffmpeg-7.1",
+                training_data_cleared=True,
+                redistribution_profile="studio-installation",
+            ),
+        ),
+    )
+
+
+def _run_bom_audit_cli(argv: Sequence[str]) -> int:
+    from hawedit.gpu_scheduler import (
+        BomAsset,
+        RedistributionProfile,
+        ReleaseBomManifest,
+        audit_release_bom,
+    )
+
+    args = build_bom_audit_parser().parse_args(list(argv))
+    resolved_profile: RedistributionProfile = (
+        "redistributed-software"
+        if args.profile in ("redistributed", "redistributed-software")
+        else "studio-installation"
+    )
+    with machine_readable_stdout() as report_stream:
+        try:
+            if args.manifest is not None:
+                raw = json.loads(args.manifest.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    raise ReleaseBomError(f"BOM manifest must be a JSON object: {args.manifest}")
+                raw_assets = raw.get("assets")
+                if not isinstance(raw_assets, list):
+                    raise ReleaseBomError(f"BOM manifest missing 'assets' list: {args.manifest}")
+                assets = tuple(
+                    BomAsset(
+                        name=str(item["name"]),
+                        version=str(item["version"]),
+                        category=item["category"],
+                        license_spdx=str(item["license_spdx"]),
+                        sha256=str(item["sha256"]),
+                        source_commit=(
+                            str(item["source_commit"]) if "source_commit" in item else "manifest"
+                        ),
+                        training_data_cleared=bool(item.get("training_data_cleared", True)),
+                        redistribution_profile=item.get("redistribution_profile", resolved_profile),
+                    )
+                    for item in raw_assets
+                )
+                manifest = ReleaseBomManifest(
+                    release_id=str(raw.get("release_id") or args.manifest.stem),
+                    profile=resolved_profile,
+                    assets=assets,
+                )
+            else:
+                manifest = _default_hawedit_bom_manifest(resolved_profile)
+
+            report = audit_release_bom(manifest, raise_on_blocking=False)
+            payload: dict[str, Any] = {
+                "release_id": report.release_id,
+                "profile": report.profile,
+                "manifest_sha256": report.manifest_sha256,
+                "total_assets": report.total_assets,
+                "categories_present": sorted(report.categories_present),
+                "strict_allowlist_compliant": report.strict_allowlist_compliant,
+                "release_allowed": report.release_allowed,
+                "blocking_conflicts": [
+                    {
+                        "asset_name": c.asset_name,
+                        "asset_version": c.asset_version,
+                        "category": c.category,
+                        "license_spdx": c.license_spdx,
+                        "code": c.code,
+                        "severity": c.severity,
+                        "message": c.message,
+                    }
+                    for c in report.blocking_conflicts
+                ],
+                "documented_obligations": [
+                    {
+                        "asset_name": c.asset_name,
+                        "asset_version": c.asset_version,
+                        "category": c.category,
+                        "license_spdx": c.license_spdx,
+                        "code": c.code,
+                        "severity": c.severity,
+                        "message": c.message,
+                    }
+                    for c in report.documented_obligations
+                ],
+            }
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 bom-audit error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(payload, ensure_ascii=False), file=report_stream)
+    return 0 if report.release_allowed else 2
 
 
 def build_calibrate_parser() -> argparse.ArgumentParser:
@@ -897,6 +1093,8 @@ def main(
         return _run_remux_subs_cli(argv_list[1:])
     if argv_list and argv_list[0] == "otio-export":
         return _run_otio_export_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "bom-audit":
+        return _run_bom_audit_cli(argv_list[1:])
     if argv_list and argv_list[0] == "calibrate":
         return _run_calibrate_cli(argv_list[1:])
     if argv_list and argv_list[0] == "episode":
@@ -1033,14 +1231,9 @@ def main(
             pack_dict: dict[str, Any] | None = None
             review_html: Path | None = None
             if args.client_pack:
-                compile_otio_path = getattr(result, "otio_path", None)
                 vnext_otio_text = (
-                    compile_otio_path.read_text(encoding="utf-8")
-                    if (
-                        args.export_otio
-                        and isinstance(compile_otio_path, Path)
-                        and compile_otio_path.is_file()
-                    )
+                    result.otio_path.read_text(encoding="utf-8")
+                    if result.otio_path is not None and result.otio_path.is_file()
                     else None
                 )
                 pack = write_client_delivery_pack(
@@ -1055,9 +1248,16 @@ def main(
                     post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
                     retained_intervals_ms=result.retained_intervals_ms,
                     keep_overlay=args.keep_overlay,
+                    platform_profile=args.platform_profile,
                 )
                 if vnext_otio_text is not None:
-                    write_text_atomic(pack.otio_path, vnext_otio_text)
+                    written_otio = (
+                        pack.otio_path.read_text(encoding="utf-8")
+                        if pack.otio_path.is_file()
+                        else ""
+                    )
+                    if '"otio_target_version"' not in written_otio:
+                        write_text_atomic(pack.otio_path, vnext_otio_text)
                 review_html = write_client_review_html(
                     [pack],
                     args.out_dir / "client-review.html",
@@ -1078,6 +1278,7 @@ def main(
             "director_backend": result.director_backend,
             "sub_engine": result.sub_engine,
             "style_preset": args.style_preset,
+            "platform_profile": args.platform_profile,
             "camera_moves": len(result.script.camera_moves),
             "word_repairs": len(result.script.word_repairs),
             "subtitle_chunks": result.subtitles.chunk_count,
@@ -1088,10 +1289,13 @@ def main(
         }
         editorial_plan_path = getattr(result, "editorial_plan_path", None)
         otio_path = getattr(result, "otio_path", None)
+        camera_plan_path = getattr(result, "camera_plan_path", None)
         if editorial_plan_path is not None:
             payload["editorial_plan_path"] = str(editorial_plan_path)
         if otio_path is not None:
             payload["otio_path"] = str(otio_path)
+        if camera_plan_path is not None:
+            payload["camera_plan_path"] = str(camera_plan_path)
         if pack_dict is not None:
             payload["delivery_pack"] = pack_dict
             payload["review_html"] = str(review_html)

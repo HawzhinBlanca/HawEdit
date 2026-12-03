@@ -704,6 +704,279 @@ class TestTemporalCouplingAndCropRecovery:
         with pytest.raises(ValueError, match="positive area"):
             project_polygon_to_crop(((0.1, 0.1), (0.5, 0.5), (0.9, 0.9)), crop)
 
+    def test_self_intersecting_figure8_and_bowtie_polygons_never_return_positive_clearance(
+        self,
+    ) -> None:
+        # Regression test for #271 #5: asymmetric figure-8 and symmetric bowtie polygons whose
+        # signed Shoelace area cancels to zero must still report negative clearance and prevent
+        # overlays from being placed over them.
+        from hawedit.placement_optimizer import _rect_polygon_signed_clearance
+
+        figure8 = (
+            (0.2, 0.3),
+            (0.8, 0.7),
+            (0.8, 0.3),
+            (0.2, 0.7),
+            (0.1, 0.7),
+            (0.1, 0.75),
+            (0.2, 0.75),
+        )
+        bowtie = ((0.2, 0.2), (0.8, 0.8), (0.8, 0.2), (0.2, 0.8))
+        pinched = ((0.2, 0.2), (0.5, 0.5), (0.8, 0.2), (0.8, 0.8), (0.5, 0.5), (0.2, 0.8))
+
+        assert _rect_polygon_signed_clearance((0.3, 0.3, 0.7, 0.7), figure8) < 0.0
+        assert _rect_polygon_signed_clearance((0.1, 0.1, 0.9, 0.9), bowtie) < 0.0
+        assert _rect_polygon_signed_clearance((0.3, 0.3, 0.7, 0.7), pinched) < 0.0
+        # Clearly disjoint box still returns positive clearance.
+        assert _rect_polygon_signed_clearance((0.0, 0.0, 0.1, 0.1), bowtie) > 0.0
+
+        # End-to-end optimizer: mandatory overlay spanning the entire clear band blocked by a
+        # figure-8 obstacle covering y in [0.11, 0.80] MUST NOT be placed over the obstacle!
+        crop = CandidateCrop("full", 0.0, 0.0, 1.0, 1.0)
+        blocking_fig8 = TrackedPolygonObstacle(
+            "fig8_block",
+            "graphic_or_chart",
+            0,
+            4000,
+            (
+                (0.05, 0.11),
+                (0.95, 0.80),
+                (0.95, 0.11),
+                (0.05, 0.80),
+                (0.01, 0.80),
+                (0.01, 0.82),
+                (0.05, 0.82),
+            ),
+            tracking_error_norm=0.0,
+        )
+        big_sub = OverlayRequest(
+            overlay_id="sub_fig8",
+            kind="subtitle",
+            start_ms=0,
+            end_ms=4000,
+            width_norm=0.60,
+            height_norm=0.50,
+            mandatory=True,
+            canonical_text="تاقیکردنەوە",
+        )
+        res = optimize_spatial_temporal_placement(
+            [big_sub],
+            [blocking_fig8],
+            [crop],
+            platform="reels",
+            dilate_uncertainty=False,
+        )
+        dec = res.decision_for("sub_fig8")
+        assert dec.status == "needs_review"
+        assert "fig8_block" in dec.colliding_obstacle_ids
+        assert dec.clearance_margin < 0.0
+
+    def test_pentagram_and_double_wound_square_match_editorial_verify_nonzero_winding(self) -> None:
+        # Regression test for #294: nonzero-winding parity between placement_optimizer and
+        # editorial.verify on winding=2 cores (pentagram and double-wound square).
+        from hawedit.editorial import (
+            EditorialPlan,
+            Observation,
+            PlacementEnvelope,
+            RationalInterval,
+            RationalSeconds,
+            Source,
+            SpanUse,
+            StreamTimebase,
+            verify_editorial_plan,
+        )
+        from hawedit.placement_optimizer import _rect_polygon_signed_clearance
+
+        star = tuple(
+            (
+                0.5 + 0.42 * math.cos(math.radians(90 + 144 * k)),
+                0.5 + 0.42 * math.sin(math.radians(90 + 144 * k)),
+            )
+            for k in range(5)
+        )
+        double_sq = (
+            (0.2, 0.2),
+            (0.8, 0.2),
+            (0.8, 0.8),
+            (0.2, 0.8),
+            (0.2, 0.2),
+            (0.8, 0.2),
+            (0.8, 0.8),
+            (0.2, 0.8),
+        )
+        core_box = (0.47, 0.47, 0.53, 0.53)
+        assert _rect_polygon_signed_clearance(core_box, star) < 0.0
+        assert _rect_polygon_signed_clearance(core_box, double_sq) < 0.0
+        assert _rect_polygon_signed_clearance((0.0, 0.0, 0.05, 0.05), star) > 0.0
+        assert _rect_polygon_signed_clearance((0.0, 0.0, 0.1, 0.1), double_sq) > 0.0
+
+        # Optimizer must NOT place a small overlay inside the pentagram's winding=2 core
+        # when 4 outer walls leave only [0.38, 0.62]^2 unblocked by the walls.
+        crop = CandidateCrop("full", 0.0, 0.0, 1.0, 1.0)
+        obstacles = [
+            TrackedPolygonObstacle("star_core", "graphic_or_chart", 0, 4000, star, 0.0),
+            TrackedPolygonObstacle.from_box(
+                "wall_top", "graphic_or_chart", 0, 4000, (0.0, 0.0, 1.0, 0.38)
+            ),
+            TrackedPolygonObstacle.from_box(
+                "wall_bot", "graphic_or_chart", 0, 4000, (0.0, 0.62, 1.0, 1.0)
+            ),
+            TrackedPolygonObstacle.from_box(
+                "wall_left", "graphic_or_chart", 0, 4000, (0.0, 0.38, 0.38, 0.62)
+            ),
+            TrackedPolygonObstacle.from_box(
+                "wall_right", "graphic_or_chart", 0, 4000, (0.62, 0.38, 1.0, 0.62)
+            ),
+        ]
+        tiny_sub = OverlayRequest(
+            overlay_id="sub_core",
+            kind="subtitle",
+            start_ms=0,
+            end_ms=4000,
+            width_norm=0.06,
+            height_norm=0.06,
+            mandatory=True,
+            canonical_text="تاقی",
+        )
+        res = optimize_spatial_temporal_placement(
+            [tiny_sub],
+            obstacles,
+            [crop],
+            platform="generic",
+            dilate_uncertainty=False,
+        )
+        dec = res.decision_for("sub_core")
+        assert dec.status == "needs_review"
+        assert "star_core" in dec.colliding_obstacle_ids
+        assert dec.clearance_margin < 0.0
+
+        # Double-wound square with outer walls leaving only its center open also refuses placement.
+        res_dsq = optimize_spatial_temporal_placement(
+            [tiny_sub],
+            [
+                TrackedPolygonObstacle("double_sq", "graphic_or_chart", 0, 4000, double_sq, 0.0),
+                *obstacles[1:],
+            ],
+            [crop],
+            platform="generic",
+            dilate_uncertainty=False,
+        )
+        dec_dsq = res_dsq.decision_for("sub_core")
+        assert dec_dsq.status == "needs_review"
+        assert "double_sq" in dec_dsq.colliding_obstacle_ids
+        assert dec_dsq.clearance_margin < 0.0
+
+        # Cross-module agreement: verify_editorial_plan agrees both core placements collide,
+        # while a genuinely placed box outside the star passes verify_editorial_plan!
+        tb_v = StreamTimebase(
+            stream_id="cam:v0",
+            pts_timebase=RationalSeconds(1, 1000),
+            start_pts=RationalSeconds.zero(),
+            cfr_fps=RationalSeconds(25, 1),
+        )
+        tb_a = StreamTimebase(
+            stream_id="cam:a0",
+            pts_timebase=RationalSeconds(1, 48000),
+            start_pts=RationalSeconds.zero(),
+            sample_rate=48000,
+        )
+        src_v = Source(
+            asset_hash="sha256:" + "a" * 64,
+            stream_id="cam:v0",
+            pts_map_hash=tb_v.pts_map_hash(),
+            rights_id="rights:studio",
+            uri="file://cam.mp4",
+            timebase=tb_v,
+        )
+        src_a = Source(
+            asset_hash="sha256:" + "a" * 64,
+            stream_id="cam:a0",
+            pts_map_hash=tb_a.pts_map_hash(),
+            rights_id="rights:studio",
+            uri="file://cam.mp4",
+            timebase=tb_a,
+        )
+        spans = (
+            SpanUse(
+                "v0",
+                "cam:v0",
+                RationalInterval.from_ms(0, 4000),
+                RationalInterval.from_ms(0, 4000),
+                "video",
+                "body",
+            ),
+            SpanUse(
+                "a0",
+                "cam:a0",
+                RationalInterval.from_ms(0, 4000),
+                RationalInterval.from_ms(0, 4000),
+                "audio",
+                "body",
+            ),
+        )
+        for obs_id, poly in (("star_core", star), ("double_sq", double_sq)):
+            plan = EditorialPlan(
+                plan_version="1.0",
+                sources=(src_v, src_a),
+                tokens=(),
+                revisions=(),
+                observations=(
+                    Observation(
+                        id=obs_id,
+                        kind="graphic_or_chart",
+                        interval=RationalInterval.from_ms(0, 4000),
+                        polygon=poly,
+                        coordinate_space="output_norm",
+                        confidence=0.95,
+                        model_digest="det:v1",
+                        source_id="cam:v0",
+                    ),
+                ),
+                span_uses=spans,
+                beats=(),
+                decisions=(),
+                target_profile={"platform": "generic"},
+                constraints_version="vnext.1",
+            )
+            rep_core = verify_editorial_plan(
+                plan,
+                placement_envelopes=(
+                    PlacementEnvelope(
+                        envelope_id="env_core",
+                        kind="subtitle",
+                        dst_interval=RationalInterval.from_ms(0, 4000),
+                        box_norm=core_box,
+                        mandatory=True,
+                    ),
+                ),
+            )
+            assert not rep_core.passed
+            assert obs_id in rep_core.placement_results[0].colliding_region_ids
+
+            # Without walls, optimizer places tiny_sub clear of polygon and verify passes.
+            res_free = optimize_spatial_temporal_placement(
+                [tiny_sub],
+                [TrackedPolygonObstacle(obs_id, "graphic_or_chart", 0, 4000, poly, 0.0)],
+                [crop],
+                platform="generic",
+                dilate_uncertainty=False,
+            )
+            dec_free = res_free.decision_for("sub_core")
+            assert dec_free.status == "placed" and dec_free.box_norm is not None
+            rep_free = verify_editorial_plan(
+                plan,
+                placement_envelopes=(
+                    PlacementEnvelope(
+                        envelope_id="env_free",
+                        kind="subtitle",
+                        dst_interval=RationalInterval.from_ms(0, 4000),
+                        box_norm=dec_free.box_norm,
+                        mandatory=True,
+                    ),
+                ),
+            )
+            assert rep_free.passed
+
 
 # =============================================================================
 # Section 3D — Typed Source-Grounded Motion-Graphic Grammar Tests
@@ -1319,3 +1592,78 @@ class TestPointerQuoteRtlAndPairedArms:
         assert 5_000.0 in p_vals
         assert 3_000_000.0 in p_vals
         assert 2_000_000_000.0 in p_vals
+
+    def test_extract_source_numbers_scientific_leading_dot_unicode_minus_zwnj_and_overflow(
+        self,
+    ) -> None:
+        # Regression test for #271 #10.
+        toks_sci = (
+            SourceToken("s1", "1e-3", 0, 500, "sp"),
+            SourceToken("s2", "1.5e6", 500, 1000, "sp"),
+            SourceToken("s3", ".5%", 1000, 1500, "sp"),
+            SourceToken("s4", "\u221242", 1500, 2000, "sp"),
+            SourceToken("s5", "٥ ه\u200cزار", 2000, 2500, "sp"),
+            SourceToken("s6", "7", 2500, 2700, "sp"),
+            SourceToken("s7", "هه\u200cزار", 2700, 3000, "sp"),
+            SourceToken("s8", "1" + "0" * 305 + " million", 3000, 3500, "sp"),
+        )
+        vals = extract_source_numbers(toks_sci)
+        assert math.isclose(vals[0], 0.001, rel_tol=1e-12)
+        assert -3.0 not in vals
+        assert 1_500_000.0 in vals
+        assert 6.0 not in vals
+        assert 0.5 in vals
+        assert -42.0 in vals
+        assert 42.0 not in vals
+        assert 5_000.0 in vals
+        assert 7_000.0 in vals
+        assert all(math.isfinite(v) for v in vals)
+
+    def test_bare_str_span_ids_rejected_and_quote_immutability_checked_before_rights(
+        self,
+    ) -> None:
+        # Regression test for #271 #19.
+        from hawedit.grounded_graphics import _validate_span_ids
+
+        with pytest.raises(GroundedGraphicsError, match="not bare str"):
+            _validate_span_ids("s")
+
+        toks = (
+            SourceToken("t1", "سڵاو", 0, 500, span_id="s"),
+            SourceToken("t2", "42", 500, 1000, span_id="s"),
+        )
+        bad_span_chart = NumericChartSpec(
+            graphic_id="chart_bare_str",
+            title_ckb="ڕێژە",
+            value=42.0,
+            unit="%",
+            denominator="کۆ",
+            comparison_period="2024",
+            source_span_ids="s",  # type: ignore[arg-type]
+            source_citation="سەرچاوە",
+            rights_cleared=True,
+        )
+        with pytest.raises(GroundedGraphicsError, match="not bare str"):
+            compile_grounded_graphics(
+                [bad_span_chart],
+                source_tokens=toks,
+                tracked_objects=(),
+                palette=_valid_palette(),
+            )
+
+        # QuoteHighlightSpec with tampered canonical_quote AND rights_cleared=False MUST still
+        # raise QuoteImmutabilityError (Invariant #1) instead of silently suppressing!
+        tampered_no_rights = QuoteHighlightSpec(
+            graphic_id="q_tamper_norights",
+            token_ids=("t1", "t2"),
+            canonical_quote="سڵاو 99",
+            source_span_ids=("s",),
+            rights_cleared=False,
+        )
+        with pytest.raises(QuoteImmutabilityError, match="Invariant #1"):
+            compile_grounded_graphics(
+                [tampered_no_rights],
+                source_tokens=toks,
+                tracked_objects=(),
+                palette=_valid_palette(),
+            )

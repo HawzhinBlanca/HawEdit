@@ -141,10 +141,131 @@ PLATFORM_UI_EXCLUSIONS: Final[dict[PlatformProfile, tuple[PlatformUiExclusion, .
 }
 
 
+def _proper_edge_intersection_y(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    d: tuple[float, float],
+) -> float | None:
+    """Return Y-coordinate if segments ``a->b`` and ``c->d`` cross strictly in their interiors."""
+    rx = b[0] - a[0]
+    ry = b[1] - a[1]
+    sx = d[0] - c[0]
+    sy = d[1] - c[1]
+    denom = rx * sy - ry * sx
+    if abs(denom) <= 1e-15:
+        return None
+    qpx = c[0] - a[0]
+    qpy = c[1] - a[1]
+    t = (qpx * sy - qpy * sx) / denom
+    u = (qpx * ry - qpy * rx) / denom
+    if 1e-12 < t < 1.0 - 1e-12 and 1e-12 < u < 1.0 - 1e-12:
+        return a[1] + t * ry
+    return None
+
+
+def _polygon_edge_intersection_ys(poly: Sequence[tuple[float, float]]) -> list[float]:
+    """Collect Y-coordinates of all proper self-intersections between non-adjacent edges."""
+    n = len(poly)
+    if n < 4:
+        return []
+    ys: list[float] = []
+    for i in range(n):
+        a = poly[i]
+        b = poly[(i + 1) % n]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            iy = _proper_edge_intersection_y(a, b, poly[j], poly[(j + 1) % n])
+            if iy is not None:
+                ys.append(iy)
+    return ys
+
+
+def _polygon_unsigned_area(
+    poly: Sequence[tuple[float, float]],
+    *,
+    rect: tuple[float, float, float, float] | None = None,
+) -> float:
+    """Compute exact unsigned nonzero-winding area of ``poly`` (optionally clipped to ``rect``).
+
+    Exact for simple, concave, pinched, bowtie/figure-8, pentagram (winding=2 core), and
+    double-wound polygons; matches ``hawedit.editorial.verify`` nonzero-winding semantics and
+    is immune to signed Shoelace cancellation.
+    """
+    n = len(poly)
+    if n < 3:
+        return 0.0
+
+    if rect is not None:
+        rx0, ry0, rx1, ry1 = rect
+        if rx1 <= rx0 + 1e-12 or ry1 <= ry0 + 1e-12:
+            return 0.0
+        crit_set: set[float] = {ry0, ry1}
+        for _, vy in poly:
+            if ry0 + 1e-12 < vy < ry1 - 1e-12:
+                crit_set.add(vy)
+        for iy in _polygon_edge_intersection_ys(poly):
+            if ry0 + 1e-12 < iy < ry1 - 1e-12:
+                crit_set.add(iy)
+        # Include Y-coordinates where any polygon edge crosses x=rx0 or x=rx1 so clamped widths
+        # are exactly linear across every slab (ya, yb).
+        for idx in range(n):
+            ax, ay = poly[idx]
+            bx, by = poly[(idx + 1) % n]
+            dx = bx - ax
+            if abs(dx) <= 1e-15:
+                continue
+            for bound_x in (rx0, rx1):
+                t = (bound_x - ax) / dx
+                if 0.0 < t < 1.0:
+                    cy = ay + t * (by - ay)
+                    if ry0 + 1e-12 < cy < ry1 - 1e-12:
+                        crit_set.add(cy)
+    else:
+        rx0 = -math.inf
+        rx1 = math.inf
+        crit_set = {vy for _, vy in poly}
+        crit_set.update(_polygon_edge_intersection_ys(poly))
+
+    crit_ys = sorted(crit_set)
+    area = 0.0
+    for ya, yb in pairwise(crit_ys):
+        slab_h = yb - ya
+        if slab_h <= 1e-12:
+            continue
+        ym = (ya + yb) * 0.5
+        crossings: list[tuple[float, int]] = []
+        for idx in range(n):
+            ax, ay = poly[idx]
+            bx, by = poly[(idx + 1) % n]
+            lo_y, hi_y = (ay, by) if ay <= by else (by, ay)
+            if not (lo_y < ym < hi_y):
+                continue
+            xm = ax + ((ym - ay) / (by - ay)) * (bx - ax)
+            crossings.append((xm, 1 if by > ay else -1))
+        if len(crossings) < 2:
+            continue
+        crossings.sort(key=lambda item: item[0])
+        winding = 0
+        for c_idx in range(len(crossings) - 1):
+            xm_curr, delta = crossings[c_idx]
+            xm_next, _ = crossings[c_idx + 1]
+            winding += delta
+            if winding != 0 and xm_next > xm_curr:
+                lo_x = max(rx0, xm_curr)
+                hi_x = min(rx1, xm_next)
+                if hi_x > lo_x:
+                    area += slab_h * (hi_x - lo_x)
+    return area
+
+
 def _polygon_area(poly: Sequence[tuple[float, float]]) -> float:
     n = len(poly)
     if n < 3:
         return 0.0
+    if n >= 4:
+        return _polygon_unsigned_area(poly)
     total = 0.0
     for idx in range(n):
         x0, y0 = poly[idx]
@@ -267,14 +388,21 @@ def _polygon_strip_x_intervals(
     n = len(poly)
     if n < 3 or y1 <= y0 + 1e-12:
         return ()
-    crit_ys = sorted({y0, y1, *(vy for _, vy in poly if y0 + 1e-12 < vy < y1 - 1e-12)})
+    crit_ys = sorted(
+        {
+            y0,
+            y1,
+            *(vy for _, vy in poly if y0 + 1e-12 < vy < y1 - 1e-12),
+            *(iy for iy in _polygon_edge_intersection_ys(poly) if y0 + 1e-12 < iy < y1 - 1e-12),
+        }
+    )
     raw_intervals: list[tuple[float, float]] = []
 
     for ya, yb in pairwise(crit_ys):
         if yb - ya <= 1e-12:
             continue
         ym = (ya + yb) * 0.5
-        crossings: list[tuple[float, float, float]] = []
+        crossings: list[tuple[float, float, float, int]] = []
         for idx in range(n):
             ax, ay = poly[idx]
             bx, by = poly[(idx + 1) % n]
@@ -286,15 +414,18 @@ def _polygon_strip_x_intervals(
             xm = ax + ((ym - ay) / dy) * dx
             xa = ax + ((ya - ay) / dy) * dx
             xb = ax + ((yb - ay) / dy) * dx
-            crossings.append((xm, xa, xb))
-        crossings.sort()
-        for pair_idx in range(0, len(crossings) - 1, 2):
-            _, xa_l, xb_l = crossings[pair_idx]
-            _, xa_r, xb_r = crossings[pair_idx + 1]
-            span_lo = max(0.0, min(xa_l, xb_l))
-            span_hi = min(1.0, max(xa_r, xb_r))
-            if span_hi > span_lo + 1e-12:
-                raw_intervals.append((span_lo, span_hi))
+            crossings.append((xm, xa, xb, 1 if by > ay else -1))
+        crossings.sort(key=lambda item: item[0])
+        winding = 0
+        for c_idx in range(len(crossings) - 1):
+            _, xa_l, xb_l, delta = crossings[c_idx]
+            _, xa_r, xb_r, _ = crossings[c_idx + 1]
+            winding += delta
+            if winding != 0:
+                span_lo = max(0.0, min(xa_l, xb_l))
+                span_hi = min(1.0, max(xa_r, xb_r))
+                if span_hi > span_lo + 1e-12:
+                    raw_intervals.append((span_lo, span_hi))
 
     return tuple(_merge_intervals_float(raw_intervals))
 
@@ -329,6 +460,65 @@ def _point_to_segment_dist(
     return math.hypot(px - proj_x, py - proj_y)
 
 
+def _segment_crosses_rect_interior(
+    a: tuple[float, float],
+    b: tuple[float, float],
+    rect: tuple[float, float, float, float],
+) -> bool:
+    """Return True iff segment ``a->b`` passes through the open interior of ``rect``."""
+    rx0, ry0, rx1, ry1 = rect
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    t0 = 0.0
+    t1 = 1.0
+    for p, q in (
+        (-dx, a[0] - rx0),
+        (dx, rx1 - a[0]),
+        (-dy, a[1] - ry0),
+        (dy, ry1 - a[1]),
+    ):
+        if abs(p) <= 1e-15:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    if t1 <= t0 + 1e-12:
+        return False
+    tm = 0.5 * (t0 + t1)
+    mx = a[0] + tm * dx
+    my = a[1] + tm * dy
+    return rx0 + 1e-12 < mx < rx1 - 1e-12 and ry0 + 1e-12 < my < ry1 - 1e-12
+
+
+def _point_in_polygon_nonzero(
+    pt: tuple[float, float],
+    poly: Sequence[tuple[float, float]],
+) -> bool:
+    """Return True iff ``pt`` lies inside ``poly`` under the nonzero-winding rule."""
+    px, py = pt
+    winding = 0
+    n = len(poly)
+    for idx in range(n):
+        ax, ay = poly[idx]
+        bx, by = poly[(idx + 1) % n]
+        if ay <= py:
+            if by > py and ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) > 0.0:
+                winding += 1
+        elif by <= py and ((bx - ax) * (py - ay) - (px - ax) * (by - ay)) < 0.0:
+            winding -= 1
+    return winding != 0
+
+
 def _rect_polygon_signed_clearance(
     rect: tuple[float, float, float, float],
     poly: Sequence[tuple[float, float]],
@@ -336,12 +526,29 @@ def _rect_polygon_signed_clearance(
     """Return signed clearance between ``rect`` and ``poly`` (<0 on overlap, >=0 when clear)."""
     if len(poly) < 3:
         return 1.0
-    inter = _clip_polygon_to_rect(poly, rect)
-    inter_area = _polygon_area(inter)
-    if inter_area > _AREA_EPS:
-        return -math.sqrt(inter_area)
-
     rx0, ry0, rx1, ry1 = rect
+    # Fast AABB disjoint check before exact nonzero-winding scanline intersection.
+    px_min = min(p[0] for p in poly)
+    px_max = max(p[0] for p in poly)
+    py_min = min(p[1] for p in poly)
+    py_max = max(p[1] for p in poly)
+    if (
+        px_max > rx0 + 1e-12
+        and px_min < rx1 - 1e-12
+        and py_max > ry0 + 1e-12
+        and py_min < ry1 - 1e-12
+    ):
+        inter_area = _polygon_unsigned_area(poly, rect=rect)
+        if inter_area > _AREA_EPS:
+            return -math.sqrt(inter_area)
+        # Catch zero-width degenerate spikes or edges slicing across the open interior of rect.
+        n_poly = len(poly)
+        if _point_in_polygon_nonzero(((rx0 + rx1) * 0.5, (ry0 + ry1) * 0.5), poly) or any(
+            _segment_crosses_rect_interior(poly[i], poly[(i + 1) % n_poly], rect)
+            for i in range(n_poly)
+        ):
+            return -1e-6
+
     corners = ((rx0, ry0), (rx1, ry0), (rx1, ry1), (rx0, ry1))
     best = min(_point_to_rect_dist(pt, rect) for pt in poly)
     n = len(poly)

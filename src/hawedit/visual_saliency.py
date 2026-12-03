@@ -61,6 +61,7 @@ from hawedit.captions import (
     POPUP_MAX_WORDS,
     chunk_caption_events,
 )
+from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
 from hawedit.transcripts import Word
 from hawedit.v8.schema import VisualInterrupt, VisualInterruptPosition
@@ -177,12 +178,19 @@ class TextGraphicBox:
     score: float
 
     def __post_init__(self) -> None:
-        x0, y0, x1, y1 = self.box
-        if not all(math.isfinite(c) for c in self.box):
+        if len(self.box) != 4:
+            raise ValueError(f"TextGraphicBox box must have 4 coordinates: {self.box!r}")
+        if any(isinstance(c, bool) or not isinstance(c, int | float) for c in self.box):
+            raise TypeError(f"TextGraphicBox coordinates must be numeric (not bool): {self.box!r}")
+        if isinstance(self.score, bool) or not isinstance(self.score, int | float):
+            raise TypeError(f"TextGraphicBox score must be numeric (not bool): {self.score!r}")
+        x0, y0, x1, y1 = (float(c) for c in self.box)
+        score_f = float(self.score)
+        if not all(math.isfinite(c) for c in (x0, y0, x1, y1)):
             raise ValueError(f"TextGraphicBox coordinates must be finite: {self.box!r}")
         if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
             raise ValueError(f"Invalid normalized TextGraphicBox coordinates: {self.box!r}")
-        if not math.isfinite(self.score) or not (0.0 <= self.score <= 1.0):
+        if not math.isfinite(score_f) or not (0.0 <= score_f <= 1.0):
             raise ValueError(f"TextGraphicBox score must be in [0, 1], got {self.score!r}")
 
 
@@ -1268,7 +1276,24 @@ def compute_landmark_reaction_energy(
     by_track: dict[int, list[_FaceDetectionLike]] = defaultdict(list)
     for det in detections:
         lm = det.landmarks
-        if lm is not None and len(lm) == 10 and all(math.isfinite(v) for v in lm):
+        if (
+            isinstance(det.w, bool)
+            or isinstance(det.h, bool)
+            or not isinstance(det.w, int | float)
+            or not isinstance(det.h, int | float)
+        ):
+            continue
+        w_val = float(det.w)
+        h_val = float(det.h)
+        if (
+            lm is not None
+            and len(lm) == 10
+            and math.isfinite(w_val)
+            and math.isfinite(h_val)
+            and w_val > 0.0
+            and h_val > 0.0
+            and all(math.isfinite(v) for v in lm)
+        ):
             by_track[det.track_id].append(det)
 
     spans: list[LandmarkReactionSpan] = []
@@ -1859,6 +1884,44 @@ def solve_caption_band_layout(
     )
 
 
+def _platform_ui_bounds(platform_profile: PlatformProfile) -> tuple[float, float, float]:
+    """Return ``(top_header_y1, bottom_chrome_y0, right_rail_x0)`` from UI exclusions."""
+    if not isinstance(platform_profile, str) or platform_profile not in PLATFORM_UI_EXCLUSIONS:
+        raise ValueError(
+            f"Unsupported platform_profile {platform_profile!r}; "
+            f"expected one of {sorted(PLATFORM_UI_EXCLUSIONS)}"
+        )
+    zones = PLATFORM_UI_EXCLUSIONS[platform_profile]
+    top_y1 = max(
+        (z.box[3] for z in zones if z.box[0] <= 0.1 and z.box[2] >= 0.9 and z.box[1] <= 0.05),
+        default=0.0,
+    )
+    bot_y0 = min(
+        (z.box[1] for z in zones if z.box[0] <= 0.1 and z.box[2] >= 0.9 and z.box[3] >= 0.95),
+        default=1.0,
+    )
+    right_x0 = min(
+        (z.box[0] for z in zones if z.box[0] >= 0.5 and z.box[2] >= 0.95),
+        default=1.0,
+    )
+    return top_y1, bot_y0, right_x0
+
+
+def _platform_card_zone_boxes(
+    platform_profile: PlatformProfile,
+) -> tuple[tuple[float, float, float, float], tuple[float, float, float, float]]:
+    """Derive platform-safe normalized ``(top_card_box, chest_card_box)`` from UI exclusions."""
+    top_y1, bot_y0, right_x0 = _platform_ui_bounds(platform_profile)
+    card_x0 = CARD_TOP_ZONE_BOX[0]
+    card_x1 = min(CARD_TOP_ZONE_BOX[2], right_x0)
+    top_card_y0 = top_y1
+    top_card_y1 = min(bot_y0, top_card_y0 + 0.135)
+    chest_h = CARD_CHEST_ZONE_BOX[3] - CARD_CHEST_ZONE_BOX[1]
+    chest_y1 = min(bot_y0 - 0.16, 0.72)
+    chest_y0 = max(top_card_y1, chest_y1 - chest_h)
+    return (card_x0, top_card_y0, card_x1, top_card_y1), (card_x0, chest_y0, card_x1, chest_y1)
+
+
 def resolve_chunk_safe_y_centers(
     chunks: Sequence[_ChunkLike],
     *,
@@ -1870,9 +1933,11 @@ def resolve_chunk_safe_y_centers(
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     hysteresis_ms: int = DEFAULT_HYSTERESIS_MS,
+    platform_profile: PlatformProfile = "reels",
 ) -> tuple[int, ...]:
     """Compute hysteresis-stabilized safe Y pixel centers for V8 Skia & HyperFrames chunks.
 
+    Enforces ``PLATFORM_UI_EXCLUSIONS[platform_profile]`` top-header and bottom-chrome safe bounds.
     ``protected_boxes_ms`` triggers escape away from ``y_center_px``; ``avoid_boxes_ms`` (e.g.
     tracked speaker faces and active HookTitle banners) prevents escaped captions from landing on
     faces or top banners, preferring wide clear gaps between obstacles.
@@ -1882,12 +1947,17 @@ def resolve_chunk_safe_y_centers(
     if hysteresis_ms < 0:
         raise ValueError(f"hysteresis_ms must be >= 0, got {hysteresis_ms}")
 
+    top_excl_y1, bot_excl_y0, _right_excl_x0 = _platform_ui_bounds(platform_profile)
+
     scale_y = height / 1920.0
     half_band = int(round(115 * scale_y))
-    top_candidate = int(round(height * 0.22))
-    mid_candidate = int(round(height * 0.36))
-    min_y = int(round(height * 0.14))
-    max_y = int(round(height * 0.86))
+    chrome_margin = int(round(96 * scale_y))
+    escape_pad = int(round(32 * scale_y))
+    min_y = min(height // 2, int(math.ceil(top_excl_y1 * height)) + chrome_margin)
+    max_y = max(min_y, int(round(bot_excl_y0 * height)) - chrome_margin)
+    top_candidate = max(min_y, min(max_y, int(round((top_excl_y1 + 0.11) * height))))
+    mid_candidate = max(min_y, min(max_y, int(round((top_excl_y1 + 0.25) * height))))
+    safe_default_y = max(min_y, min(max_y, y_center_px))
 
     def _band_overlap(cy: int, obstacles: Sequence[tuple[int, int]]) -> int:
         c_top = cy - half_band
@@ -1949,7 +2019,7 @@ def resolve_chunk_safe_y_centers(
             continue
 
         if not protected_boxes_ms:
-            resolved.append(y_center_px)
+            resolved.append(safe_default_y)
             continue
 
         active_obs = [
@@ -1963,7 +2033,7 @@ def resolve_chunk_safe_y_centers(
             if a_e > chunk.start_ms and a_s < chunk.end_ms and abot > atop
         ]
         all_obstacles = [*active_obs, *active_avoid]
-        default_ov = _band_overlap(y_center_px, active_obs)
+        default_ov = _band_overlap(safe_default_y, active_obs)
         if default_ov == 0:
             if (
                 held_y is not None
@@ -1974,15 +2044,15 @@ def resolve_chunk_safe_y_centers(
                 resolved.append(held_y)
             else:
                 held_y = None
-                resolved.append(y_center_px)
+                resolved.append(safe_default_y)
             continue
 
         last_collision_end_ms = max(last_collision_end_ms, chunk.end_ms)
         colliding_lower = [
-            o_top for o_top, o_bot in active_obs if o_bot > (y_center_px - half_band)
+            o_top for o_top, o_bot in active_obs if o_bot > (safe_default_y - half_band)
         ]
         ref_top = min(colliding_lower) if colliding_lower else min(t for t, _ in active_obs)
-        above_obs = max(min_y, min(max_y, ref_top - half_band - int(round(32 * scale_y))))
+        above_obs = max(min_y, min(max_y, ref_top - half_band - escape_pad))
         candidates: list[int] = []
         if held_y is not None:
             candidates.append(held_y)
@@ -1991,14 +2061,14 @@ def resolve_chunk_safe_y_centers(
             mid_candidate,
             *_gap_midpoints(all_obstacles),
             above_obs,
-            y_center_px,
+            safe_default_y,
         ):
             clamped = max(min_y, min(max_y, cand))
             if clamped not in candidates:
                 candidates.append(clamped)
 
         best_y = min(candidates, key=lambda cy: _band_overlap(cy, all_obstacles))
-        held_y = best_y if best_y != y_center_px else None
+        held_y = best_y if best_y != safe_default_y else None
         resolved.append(best_y)
 
     return tuple(resolved)
@@ -2017,17 +2087,23 @@ def solve_overlay_card_placements(
     split_windows_ms: Sequence[tuple[int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
+    platform_profile: PlatformProfile = "reels",
 ) -> tuple[tuple[VisualInterrupt, ...], tuple[OverlayCardDecision, ...]]:
     """Jointly place or suppress ``VisualInterrupt`` cards against all visual hazards.
 
-    Checks faces (projected into exact 9:16 ``vertical_framing`` coordinates when ``source_width``
-    is provided), active hand demonstrations, burned-in text/slides/charts, hand-gesture
-    ``safe_overlay_zone``, dual-speaker split-screen windows, HookTitle banners, and End Cards.
+    Enforces ``PLATFORM_UI_EXCLUSIONS[platform_profile]`` (top header, right engagement rail,
+    bottom chrome) and checks faces (projected into exact 9:16 ``vertical_framing`` coordinates
+    when ``source_width`` is provided), active hand demonstrations, burned-in text/slides/charts,
+    hand-gesture ``safe_overlay_zone``, dual-speaker split-screen windows, HookTitle banners, and
+    End Cards.
     """
     if source_height <= 0:
         raise ValueError(f"source_height must be > 0, got {source_height}")
     if source_width is not None and source_width <= 0:
         raise ValueError(f"source_width must be > 0, got {source_width}")
+
+    top_card_box, chest_card_box = _platform_card_zone_boxes(platform_profile)
+    ui_zones = PLATFORM_UI_EXCLUSIONS[platform_profile]
 
     placed: list[VisualInterrupt] = []
     decisions: list[OverlayCardDecision] = []
@@ -2070,6 +2146,12 @@ def solve_overlay_card_placements(
         top_hazards: list[str] = []
         chest_hazards: list[str] = []
 
+        for ui_zone in ui_zones:
+            if _boxes_intersect(top_card_box, ui_zone.box):
+                top_hazards.append(f"platform_ui:{ui_zone.zone_id}")
+            if _boxes_intersect(chest_card_box, ui_zone.box):
+                chest_hazards.append(f"platform_ui:{ui_zone.zone_id}")
+
         if (
             hook_window_ms is not None
             and hook_window_ms[0] < vi.end_ms
@@ -2082,9 +2164,9 @@ def solve_overlay_card_placements(
                 continue
             if reg.end_ms is not None and reg.end_ms <= vi.start_ms:
                 continue
-            if _boxes_intersect(CARD_TOP_ZONE_BOX, reg.box):
+            if _boxes_intersect(top_card_box, reg.box):
                 top_hazards.append(reg.region_id)
-            if _boxes_intersect(CARD_CHEST_ZONE_BOX, reg.box):
+            if _boxes_intersect(chest_card_box, reg.box):
                 chest_hazards.append(reg.region_id)
 
         overlapping_profs = [
@@ -2113,9 +2195,9 @@ def solve_overlay_card_placements(
             fy1 = min(1.0, (crop.face_center_y_px + crop.face_height_px * 0.50 - y_off) / denom_h)
             if fy1 > fy0:
                 fbox = (0.20, fy0, 0.80, fy1)
-                if _boxes_intersect(CARD_TOP_ZONE_BOX, fbox):
+                if _boxes_intersect(top_card_box, fbox):
                     top_hazards.append(f"tracked_face_{c_idx:02d}")
-                if _boxes_intersect(CARD_CHEST_ZONE_BOX, fbox):
+                if _boxes_intersect(chest_card_box, fbox):
                     chest_hazards.append(f"tracked_face_{c_idx:02d}")
 
         is_closeup = any(

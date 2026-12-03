@@ -36,9 +36,25 @@ def _require_int(value: object, label: str) -> int:
 def _require_non_empty_str(value: object, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
+    if "\x00" in value:
+        raise ValueError(f"{label} must not contain NUL bytes")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValueError(f"{label} must not contain lone UTF-16 surrogates")
     if value.splitlines() != [value]:
         raise ValueError(f"{label} must be a single line")
     return value
+
+
+def _require_positive_rate(rate: RationalSeconds | int) -> RationalSeconds | int:
+    if isinstance(rate, RationalSeconds):
+        if not rate.is_positive:
+            raise ValueError(f"rate must be positive, got {rate}")
+        return rate
+    if isinstance(rate, bool) or not isinstance(rate, int):
+        raise TypeError(f"rate must be RationalSeconds or int, got {type(rate).__name__}")
+    if rate <= 0:
+        raise ValueError(f"rate must be positive, got {rate}")
+    return rate
 
 
 def _round_fraction(num: int, den: int, rounding: RoundingMode) -> int:
@@ -170,7 +186,8 @@ class RationalSeconds:
 
     def to_ticks_exact(self, rate: RationalSeconds | int) -> int:
         """Return exact integer ticks at ``rate`` ticks/sec, or fail if non-integral."""
-        scaled = self * rate
+        pos_rate = _require_positive_rate(rate)
+        scaled = self * pos_rate
         if scaled.den != 1:
             raise ValueError(f"{self} s is not an exact integer number of ticks at rate {rate}")
         return scaled.num
@@ -182,7 +199,8 @@ class RationalSeconds:
         rounding: RoundingMode = "nearest_even",
     ) -> int:
         """Round ``self * rate`` to an integer tick count using exact integer arithmetic."""
-        scaled = self * rate
+        pos_rate = _require_positive_rate(rate)
+        scaled = self * pos_rate
         return _round_fraction(scaled.num, scaled.den, rounding)
 
     def format_display(self, *, decimals: int = 6) -> str:
@@ -465,12 +483,41 @@ class DiscreteBoundaryMap:
     def __post_init__(self) -> None:
         if self.unit not in ("samples", "frames"):
             raise ValueError(f"Invalid DiscreteBoundaryMap unit: {self.unit!r}")
+        if not isinstance(self.endpoints, tuple):
+            raise TypeError(
+                f"DiscreteBoundaryMap.endpoints must be a tuple[int, ...], "
+                f"got {type(self.endpoints).__name__}"
+            )
+        if not isinstance(self.durations, tuple):
+            raise TypeError(
+                f"DiscreteBoundaryMap.durations must be a tuple[int, ...], "
+                f"got {type(self.durations).__name__}"
+            )
+        if self.stream_id is not None:
+            _require_non_empty_str(self.stream_id, "DiscreteBoundaryMap.stream_id")
+        prev_ep: int | None = None
+        for idx, ep in enumerate(self.endpoints):
+            ep_val = _require_int(ep, f"DiscreteBoundaryMap.endpoints[{idx}]")
+            if prev_ep is not None and ep_val < prev_ep:
+                raise ValueError(
+                    f"DiscreteBoundaryMap.endpoints must be monotonically non-decreasing "
+                    f"(index {idx}: {ep_val} < {prev_ep})"
+                )
+            prev_ep = ep_val
         expected_len = max(0, len(self.endpoints) - 1)
         if len(self.durations) != expected_len:
             raise ValueError(
                 f"DiscreteBoundaryMap durations length ({len(self.durations)}) "
                 f"must equal {expected_len}"
             )
+        for idx, dur in enumerate(self.durations):
+            dur_val = _require_int(dur, f"DiscreteBoundaryMap.durations[{idx}]")
+            expected_dur = self.endpoints[idx + 1] - self.endpoints[idx]
+            if dur_val != expected_dur:
+                raise ValueError(
+                    f"DiscreteBoundaryMap.durations[{idx}] ({dur_val}) does not match "
+                    f"endpoints[{idx + 1}] - endpoints[{idx}] ({expected_dur})"
+                )
 
     @property
     def total_ticks(self) -> int:
@@ -627,7 +674,7 @@ def map_rational_endpoints_to_frames(
                 raise ValueError(
                     "Cannot pass explicit CFR fps when StreamTimebase defines vfr_pts_ms"
                 )
-            pts_table = tuple(RationalSeconds.from_ms(ms) for ms in timebase.vfr_pts_ms)
+            pts_table = tuple(origin + RationalSeconds.from_ms(ms) for ms in timebase.vfr_pts_ms)
             tail_end: RationalSeconds | None = None
             if len(pts_table) >= 2:
                 tail_end = pts_table[-1] + (pts_table[-1] - pts_table[-2])

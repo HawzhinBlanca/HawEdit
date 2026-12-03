@@ -2292,3 +2292,730 @@ def test_audit_compile_strictness_otio_error_wrapping_and_otio_cache_key(tmp_pat
     assert good_plan.content_addressed_cache_key("otio_export", "style_a") == (
         good_plan.content_addressed_cache_key("otio_export", "style_b")
     )
+
+
+# ---------------------------------------------------------------------------
+# 10. Deep Audit #270/#271/#280 Regression Suite
+# ---------------------------------------------------------------------------
+
+
+def test_audit271_signature_malformed_and_uppercase_schemes_rejected() -> None:
+    """#271 #1 (CRITICAL): Any non-sha256: / malformed / uppercase SHA256: signature must fail."""
+    sources = _make_base_sources(fps=RationalSeconds(25, 1))
+    base = EditorialPlan(
+        plan_version="1.0",
+        sources=sources,
+        tokens=(),
+        revisions=(),
+        observations=(),
+        span_uses=(
+            SpanUse(
+                id="v0",
+                source_id="cam_a:v0",
+                src_range=RationalInterval.from_ms(0, 2_000),
+                dst_range=RationalInterval.from_ms(0, 2_000),
+                track="video",
+                role="body",
+            ),
+            SpanUse(
+                id="a0",
+                source_id="cam_a:a0",
+                src_range=RationalInterval.from_ms(0, 2_000),
+                dst_range=RationalInterval.from_ms(0, 2_000),
+                track="audio",
+                role="dialogue",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+        constraints_version="vnext.1",
+    )
+    digest = base.plan_digest()
+
+    def _with_sig(sig: str) -> EditorialPlan:
+        return EditorialPlan(
+            plan_version=base.plan_version,
+            sources=base.sources,
+            tokens=base.tokens,
+            revisions=base.revisions,
+            observations=base.observations,
+            span_uses=base.span_uses,
+            beats=base.beats,
+            decisions=base.decisions,
+            target_profile=base.target_profile,
+            constraints_version=base.constraints_version,
+            signature=sig,
+        )
+
+    for bad_sig in (
+        "forged",
+        "SHA256:" + "0" * 64,
+        "SHA256:" + digest,
+        "sha256:" + "0" * 64,
+        "sha256:short",
+        "md5:" + "a" * 32,
+        "0" * 64,
+    ):
+        rep = verify_editorial_plan(_with_sig(bad_sig))
+        assert not rep.passed, f"Signature {bad_sig!r} must be rejected"
+        assert any(i.code == "invalid_plan_signature" for i in rep.errors), bad_sig
+
+    assert verify_editorial_plan(_with_sig(f"sha256:{digest}")).passed
+    assert verify_editorial_plan(_with_sig(digest)).passed
+
+
+def test_audit271_otio_roundtrip_unaligned_1x_warps_and_50_random_multitrack_fuzz() -> None:
+    """#271 #3 (HIGH): Unaligned 1x/warped clips and 50/50 randomized plans stay <= 1 tick."""
+    import random
+
+    # Exact minimal repro #1: video 25fps src=[21ms,103ms), dst=[19ms,101ms) (previously 1.425f).
+    src_25 = _make_base_sources(fps=RationalSeconds(25, 1), sample_rate=48_000)
+    plan_v = EditorialPlan(
+        plan_version="1.0",
+        sources=src_25,
+        tokens=(),
+        revisions=(),
+        observations=(),
+        span_uses=(
+            SpanUse(
+                id="v_unaligned",
+                source_id="cam_a:v0",
+                src_range=RationalInterval.from_ms(21, 103),
+                dst_range=RationalInterval.from_ms(19, 101),
+                track="video",
+                role="body",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+        constraints_version="vnext.1",
+    )
+    rt_v = verify_otio_roundtrip(plan_v, export_plan_to_otio_json(plan_v))
+    assert rt_v.passed, rt_v.issues
+    assert rt_v.max_video_dst_error_frames <= 1.0
+    assert rt_v.max_video_src_error_frames <= 1.0
+
+    # Exact minimal repro #2: audio 44.1kHz src=[6ms,18ms), dst=[4ms,16ms) (previously 1.200 smp).
+    src_441 = _make_base_sources(fps=RationalSeconds(25, 1), sample_rate=44_100)
+    plan_a = EditorialPlan(
+        plan_version="1.0",
+        sources=src_441,
+        tokens=(),
+        revisions=(),
+        observations=(),
+        span_uses=(
+            SpanUse(
+                id="a_unaligned",
+                source_id="cam_a:a0",
+                src_range=RationalInterval.from_ms(6, 18),
+                dst_range=RationalInterval.from_ms(4, 16),
+                track="audio",
+                role="dialogue",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 44_100},
+        constraints_version="vnext.1",
+    )
+    rt_a = verify_otio_roundtrip(plan_a, export_plan_to_otio_json(plan_a))
+    assert rt_a.passed, rt_a.issues
+    assert rt_a.max_audio_dst_error_samples <= 1.0
+    assert rt_a.max_audio_src_error_samples <= 1.0
+
+    # 50/50 randomized multi-track plans (mixed fps, sample rates, gaps, warps, unaligned ms).
+    rng = random.Random(20260271)
+    fps_choices = (
+        RationalSeconds(24, 1),
+        RationalSeconds(25, 1),
+        RationalSeconds(30_000, 1_001),
+        RationalSeconds(30, 1),
+        RationalSeconds(60, 1),
+    )
+    sr_choices = (44_100, 48_000)
+
+    for trial in range(50):
+        fps = fps_choices[trial % len(fps_choices)]
+        sr = sr_choices[trial % len(sr_choices)]
+        start_pts_ms = rng.choice((0, 0, 1_500, 10_000))
+        v_tb = StreamTimebase(
+            stream_id="cam_a:v0",
+            pts_timebase=RationalSeconds(1, 90_000),
+            start_pts=RationalSeconds.from_ms(start_pts_ms),
+            cfr_fps=fps,
+        )
+        a_tb = StreamTimebase(
+            stream_id="cam_a:a0",
+            pts_timebase=RationalSeconds(1, sr),
+            start_pts=RationalSeconds.from_ms(start_pts_ms),
+            sample_rate=sr,
+        )
+        sources = (
+            Source(_ASSET_A, "cam_a:v0", v_tb.pts_map_hash(), "studio:fuzz", timebase=v_tb),
+            Source(_ASSET_A, "cam_a:a0", a_tb.pts_map_hash(), "studio:fuzz", timebase=a_tb),
+        )
+        spans: list[SpanUse] = []
+        v_cursor = rng.randint(0, 150)
+        a_cursor = rng.randint(0, 150)
+        for k in range(rng.randint(2, 5)):
+            dur_ms = rng.randint(85, 1_500)
+            src_s = start_pts_ms + rng.randint(0, 10_000)
+            warp_mult = rng.choice((1, 1, 1, 2)) if k % 2 == 1 else 1
+            spans.append(
+                SpanUse(
+                    id=f"v_{trial}_{k}",
+                    source_id="cam_a:v0",
+                    src_range=RationalInterval.from_ms(src_s, src_s + dur_ms * warp_mult),
+                    dst_range=RationalInterval.from_ms(v_cursor, v_cursor + dur_ms),
+                    track="video",
+                    role="broll" if warp_mult != 1 else "body",
+                )
+            )
+            v_cursor += dur_ms + rng.randint(0, 120)
+
+            a_dur_ms = rng.randint(15, 1_500)
+            a_src_s = start_pts_ms + rng.randint(0, 10_000)
+            spans.append(
+                SpanUse(
+                    id=f"a_{trial}_{k}",
+                    source_id="cam_a:a0",
+                    src_range=RationalInterval.from_ms(a_src_s, a_src_s + a_dur_ms),
+                    dst_range=RationalInterval.from_ms(a_cursor, a_cursor + a_dur_ms),
+                    track="audio",
+                    role="dialogue",
+                )
+            )
+            a_cursor += a_dur_ms + rng.randint(0, 80)
+
+        fuzz_plan = EditorialPlan(
+            plan_version="1.0",
+            sources=sources,
+            tokens=(),
+            revisions=(),
+            observations=(),
+            span_uses=tuple(spans),
+            beats=(),
+            decisions=(),
+            target_profile={"fps": fps.to_dict(), "sample_rate": sr},
+            constraints_version="vnext.1",
+        )
+        rt = verify_otio_roundtrip(fuzz_plan, export_plan_to_otio_json(fuzz_plan))
+        assert rt.passed, f"Fuzz trial {trial} failed: {rt.issues}"
+        assert rt.max_video_dst_error_frames <= 1.0
+        assert rt.max_video_src_error_frames <= 1.0
+        assert rt.max_audio_dst_error_samples <= 1.0
+        assert rt.max_audio_src_error_samples <= 1.0
+
+
+def test_audit271_otio_unclipped_sources_stacked_warps_and_nonbool_is_repeat() -> None:
+    """#271 #4 (HIGH) & #14 (MEDIUM): unclipped sources, stacked warps, strict bool is_repeat."""
+    sources = _make_base_sources(fps=RationalSeconds(25, 1), sample_rate=48_000)
+    # Token references cam_a:a0, while only cam_a:v0 has a Clip.2 SpanUse.
+    unclipped_plan = EditorialPlan(
+        plan_version="1.0",
+        sources=sources,
+        tokens=(
+            Token(
+                id="t0",
+                transcript_version="raw_v1",
+                text="سڵاو",
+                speaker="HOST",
+                source_interval=RationalInterval.from_ms(0, 500),
+                source_id="cam_a:a0",
+            ),
+        ),
+        revisions=(),
+        observations=(),
+        span_uses=(
+            SpanUse(
+                id="v_only",
+                source_id="cam_a:v0",
+                src_range=RationalInterval.from_ms(0, 2_000),
+                dst_range=RationalInterval.from_ms(0, 2_000),
+                track="video",
+                role="body",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+        constraints_version="vnext.1",
+    )
+    otio = export_plan_to_otio_json(unclipped_plan)
+    imported = import_otio_json(otio)
+    assert {s.stream_id for s in imported.plan.sources} == {"cam_a:v0", "cam_a:a0"}
+    assert imported.plan.tokens[0].source_id == "cam_a:a0"
+
+    # #271 #14a: Stacked LinearTimeWarp.1 effects multiply (2x * 2x = 4x) instead of overwriting.
+    stacked = copy.deepcopy(otio)
+    stacked["tracks"]["children"][0]["children"][0]["effects"] = [
+        {"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "w1", "time_scalar": 2.0},
+        {"OTIO_SCHEMA": "LinearTimeWarp.1", "name": "w2", "time_scalar": 2.0},
+    ]
+    imp_stacked = import_otio_json(stacked)
+    assert imp_stacked.plan.span_uses[0].speed_ratio == RationalSeconds(4, 1)
+
+    # #271 #14b: String "false" in is_repeat fails loudly with OtioAdapterError (never -> True).
+    bad_rep = copy.deepcopy(otio)
+    bad_rep["tracks"]["children"][0]["children"][0]["metadata"]["hawedit"]["is_repeat"] = "false"
+    with pytest.raises(OtioAdapterError, match="is_repeat"):
+        import_otio_json(bad_rep)
+
+
+def test_audit271_bowtie_polygon_collision_and_surrogates_and_timebase_validation() -> None:
+    """#271 #5, #12, #13, #23, #24 regressions across verify, compile, source, plan, time."""
+    from hawedit.editorial.time import DiscreteBoundaryMap
+
+    # #271 #5 (HIGH): Self-intersecting bowtie & figure-8 polygons inside box MUST collide!
+    sources = _make_base_sources(fps=RationalSeconds(25, 1))
+    bowtie = Observation(
+        id="obs_bowtie",
+        kind="graphic_or_chart",
+        interval=RationalInterval.from_ms(0, 2_000),
+        polygon=((0.2, 0.2), (0.8, 0.8), (0.8, 0.2), (0.2, 0.8)),
+        coordinate_space="output_norm",
+        confidence=0.9,
+        model_digest="det:v1",
+        source_id="cam_a:v0",
+    )
+    fig8 = Observation(
+        id="obs_fig8",
+        kind="graphic_or_chart",
+        interval=RationalInterval.from_ms(0, 2_000),
+        polygon=(
+            (0.2, 0.3),
+            (0.8, 0.7),
+            (0.8, 0.3),
+            (0.2, 0.7),
+            (0.1, 0.7),
+            (0.1, 0.75),
+            (0.2, 0.75),
+        ),
+        coordinate_space="output_norm",
+        confidence=0.9,
+        model_digest="det:v1",
+        source_id="cam_a:v0",
+    )
+    plan_poly = EditorialPlan(
+        plan_version="1.0",
+        sources=sources,
+        tokens=(),
+        revisions=(),
+        observations=(bowtie, fig8),
+        span_uses=(
+            SpanUse(
+                id="v0",
+                source_id="cam_a:v0",
+                src_range=RationalInterval.from_ms(0, 2_000),
+                dst_range=RationalInterval.from_ms(0, 2_000),
+                track="video",
+                role="body",
+            ),
+            SpanUse(
+                id="a0",
+                source_id="cam_a:a0",
+                src_range=RationalInterval.from_ms(0, 2_000),
+                dst_range=RationalInterval.from_ms(0, 2_000),
+                track="audio",
+                role="dialogue",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+        constraints_version="vnext.1",
+    )
+    rep_bowtie = verify_editorial_plan(
+        plan_poly,
+        placement_envelopes=(
+            PlacementEnvelope(
+                envelope_id="env_full",
+                kind="subtitle",
+                dst_interval=RationalInterval.from_ms(0, 2_000),
+                box_norm=(0.1, 0.1, 0.9, 0.9),
+                mandatory=True,
+            ),
+        ),
+    )
+    assert not rep_bowtie.passed
+    assert set(rep_bowtie.placement_results[0].colliding_region_ids) == {"obs_bowtie", "obs_fig8"}
+
+    # Box strictly in the hollow top gap of the bowtie must stay clear!
+    plan_bowtie_only = EditorialPlan(
+        plan_version="1.0",
+        sources=sources,
+        tokens=(),
+        revisions=(),
+        observations=(bowtie,),
+        span_uses=plan_poly.span_uses,
+        beats=(),
+        decisions=(),
+        target_profile=plan_poly.target_profile,
+        constraints_version="vnext.1",
+    )
+    rep_hollow = verify_editorial_plan(
+        plan_bowtie_only,
+        placement_envelopes=(
+            PlacementEnvelope(
+                envelope_id="env_hollow",
+                kind="subtitle",
+                dst_interval=RationalInterval.from_ms(0, 2_000),
+                box_norm=(0.42, 0.21, 0.58, 0.28),
+                mandatory=True,
+            ),
+        ),
+    )
+    assert rep_hollow.passed
+
+    # #271 #12 (MEDIUM): compile_editorial_plan preserves start_pts & encoder_delay_samples
+    # even when Source.timebase.sample_rate is None.
+    no_sr_tb = StreamTimebase(
+        stream_id="cam_a:a0",
+        pts_timebase=RationalSeconds(1, 90_000),
+        start_pts=RationalSeconds(1, 1),
+        sample_rate=None,
+        encoder_delay_samples=1_024,
+    )
+    src_no_sr = (
+        sources[0],
+        Source(_ASSET_A, "cam_a:a0", no_sr_tb.pts_map_hash(), "studio:ep01", timebase=no_sr_tb),
+    )
+    plan_delay = EditorialPlan(
+        plan_version="1.0",
+        sources=src_no_sr,
+        tokens=(),
+        revisions=(),
+        observations=(),
+        span_uses=(
+            SpanUse(
+                id="a_delay",
+                source_id="cam_a:a0",
+                src_range=RationalInterval.from_ms(1_000, 2_000),
+                dst_range=RationalInterval.from_ms(0, 1_000),
+                track="audio",
+                role="dialogue",
+            ),
+        ),
+        beats=(),
+        decisions=(),
+        target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+        constraints_version="vnext.1",
+    )
+    bundle_delay = compile_editorial_plan(plan_delay, require_contemporaneous_video=False)
+    assert bundle_delay.dsp_splices[0].src_start_sample == 1_024
+    assert bundle_delay.dsp_splices[0].src_end_sample == 49_024
+
+    # #271 #13 (MEDIUM): Lone UTF-16 surrogates rejected across Token, DisplayNormalizationView,
+    # SpanUse.metadata, and EditorialPlan.target_profile.
+    with pytest.raises(ValueError, match="surrogate"):
+        Token(
+            id="t_bad",
+            transcript_version="raw",
+            text="\ud800",
+            speaker=None,
+            source_interval=RationalInterval.from_ms(0, 500),
+        )
+    with pytest.raises(ValueError, match="surrogate"):
+        DisplayNormalizationView("\ud800", "\ud800", ((0, 1),))
+    with pytest.raises(ValueError, match="surrogate"):
+        DisplayNormalizationView.from_sorani_canonical("سڵاو\udfff")
+    with pytest.raises(ValueError, match="surrogate"):
+        SpanUse(
+            id="v_sur",
+            source_id="cam_a:v0",
+            src_range=RationalInterval.from_ms(0, 1_000),
+            dst_range=RationalInterval.from_ms(0, 1_000),
+            track="video",
+            role="body",
+            metadata={"note": "\ud800"},
+        )
+
+    # #271 #23 (LOW): time.py rejects rate <= 0, NUL in stream_id, honors start_pts in VFR,
+    # validates DiscreteBoundaryMap monotonicity/consistency.
+    with pytest.raises(ValueError, match="positive"):
+        RationalSeconds(1, 1).to_ticks_exact(0)
+    with pytest.raises(ValueError, match="positive"):
+        RationalSeconds(1, 1).to_ticks_rounded(-25)
+    with pytest.raises(ValueError, match="positive"):
+        RationalSeconds(1, 1).to_ticks_rounded(RationalSeconds(-1, 1))
+    with pytest.raises(TypeError, match="rate"):
+        RationalSeconds(1, 1).to_ticks_exact(True)
+    with pytest.raises(ValueError, match="NUL"):
+        StreamTimebase(
+            stream_id="cam\x00a",
+            pts_timebase=RationalSeconds(1, 1_000),
+            start_pts=RationalSeconds.zero(),
+        )
+    vfr_offset_tb = StreamTimebase(
+        stream_id="vfr_off",
+        pts_timebase=RationalSeconds(1, 1_000),
+        start_pts=RationalSeconds(10, 1),
+        vfr_pts_ms=(0, 33, 67, 130),
+    )
+    vfr_res = map_rational_endpoints_to_frames(
+        [RationalSeconds.from_ms(10_000), RationalSeconds.from_ms(10_067)],
+        timebase=vfr_offset_tb,
+    )
+    assert vfr_res.endpoints == (0, 2)
+    with pytest.raises(ValueError, match="precedes VFR PTS table"):
+        map_rational_endpoints_to_frames([RationalSeconds.from_ms(9_999)], timebase=vfr_offset_tb)
+    with pytest.raises(ValueError, match="monotonically non-decreasing"):
+        DiscreteBoundaryMap(endpoints=(10, 5), durations=(-5,), unit="frames")
+    with pytest.raises(ValueError, match="does not match"):
+        DiscreteBoundaryMap(endpoints=(0, 10), durations=(9,), unit="frames")
+
+    # #271 #24 (LOW): _extract_box_norm rejects inverted / OOB / bool box_norm.
+    for bad_box in ([0.9, 0.9, 0.1, 0.1], [0.0, 0.0, 1.5, 0.5], [False, 0.1, 0.5, 0.5]):
+        bad_box_plan = EditorialPlan(
+            plan_version="1.0",
+            sources=sources,
+            tokens=(),
+            revisions=(),
+            observations=(),
+            span_uses=(
+                SpanUse(
+                    id="gfx_bad",
+                    source_id="cam_a:v0",
+                    src_range=RationalInterval.from_ms(0, 1_000),
+                    dst_range=RationalInterval.from_ms(0, 1_000),
+                    track="graphic",
+                    role="callout",
+                    metadata={"text_ckb": "خاڵ", "box_norm": bad_box},
+                ),
+            ),
+            beats=(),
+            decisions=(),
+            target_profile={"fps": {"num": 25, "den": 1}, "sample_rate": 48_000},
+            constraints_version="vnext.1",
+        )
+        with pytest.raises(ValueError, match="box_norm"):
+            compile_editorial_plan(bad_box_plan, require_contemporaneous_video=False)
+
+
+def test_audit270_and_280_v8_artifacts_platform_revisions_conform_camera_context_confidential(
+    tmp_path: Path,
+) -> None:
+    """#270 #1/#2/#3/#9 & #280 #2: platform, chained revisions, conform, camera_plan, deps, conf."""
+    source_mp4 = tmp_path / "secret_episode_09.mp4"
+    source_mp4.write_bytes(b"RAW-EPISODE-MP4-BYTES")
+
+    script = DirectorScript(
+        clip_id="clip_vnext",
+        hook_title_ckb="گرنگترین خاڵ",
+        caption_beats=(
+            CaptionBeat(word_indices=(0, 1), power_word_index=1, accent_color="#FFE500"),
+            CaptionBeat(word_indices=(2,), power_word_index=2, accent_color="#00E5FF"),
+        ),
+    )
+    director_path = tmp_path / "clip_vnext.director.json"
+    director_path.write_text(script.to_json(indent=2), encoding="utf-8")
+
+    # Conformed multi-span clip from raw episode [60s..65s] + [70s..76s] (11s total), with
+    # platform_profile="tiktok", chained revision_history (v8_director -> remux_subs), and speakers.
+    words_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "clip_id": "clip_vnext",
+        "duration_ms": 11_000,
+        "clip_in_ms": 60_000,
+        "clip_out_ms": 76_000,
+        "source_duration_ms": 120_000,
+        "retained_intervals_ms": [[60_000, 65_000], [70_000, 76_000]],
+        "source_name": "secret_episode_09.mp4",
+        "platform_profile": "tiktok",
+        "fps": 25.0,
+        "width": 1080,
+        "height": 1920,
+        "revision_history": [
+            {
+                "author": "v8_director",
+                "reason": "orthography pass",
+                "repairs": [
+                    {
+                        "word_index": 1,
+                        "original": "تكنلۆجیا",
+                        "repaired": "تەکنەلۆژیا",
+                        "reason": "loanword",
+                    }
+                ],
+            },
+            {
+                "author": "remux_subs",
+                "reason": "human editor correction",
+                "repairs": [
+                    {
+                        "word_index": 1,
+                        "original": "تەکنەلۆژیا",
+                        "repaired": "تەکنۆلۆژیا",
+                        "reason": "human_fix",
+                    },
+                    {
+                        "word_index": 2,
+                        "original": "گەورە",
+                        "repaired": "مەزن",
+                        "reason": "human_fix",
+                    },
+                ],
+            },
+        ],
+        "words": [
+            {
+                "idx": 0,
+                "w": "ئەمڕۆ",
+                "start_ms": 500,
+                "end_ms": 1_200,
+                "conf": 0.98,
+                "speaker": "HOST",
+            },
+            {
+                "idx": 1,
+                "w": "تەکنۆلۆژیا",
+                "start_ms": 1_400,
+                "end_ms": 2_200,
+                "conf": 0.96,
+                "speaker": "HOST",
+            },
+            {
+                "idx": 2,
+                "w": "مەزن",
+                "start_ms": 6_000,
+                "end_ms": 7_000,
+                "conf": 0.99,
+                "speaker": "GUEST",
+            },
+        ],
+    }
+    words_path = tmp_path / "clip_vnext.words.json"
+    words_path.write_text(json.dumps(words_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    saliency_path = tmp_path / "clip_vnext.saliency.json"
+    saliency_path.write_text(
+        json.dumps(
+            {
+                "backends_used": ["tier0"],
+                "protected_regions": [],
+                "reaction_spans": [
+                    {
+                        "start_ms": 5_200,
+                        "end_ms": 6_800,
+                        "track_id": 2,
+                        "peak_energy": 0.88,
+                        "kind": "smile_reaction",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    camera_plan_path = tmp_path / "clip_vnext.camera_plan.json"
+    camera_plan_path.write_text(
+        json.dumps(
+            {
+                "duration_ms": 11_000,
+                "decision_log": [
+                    {
+                        "shot_index": 0,
+                        "start_ms": 0,
+                        "end_ms": 5_000,
+                        "chosen_camera_id": "cam_host_cu",
+                        "chosen_track_id": "1",
+                        "chosen_scale": "closeup",
+                        "cut_type": "straight",
+                        "feasible_alternatives": [
+                            {"camera_id": "cam_host_cu", "track_id": "1", "scale": "closeup"},
+                            {"camera_id": "cam_wide", "track_id": "wide", "scale": "wide"},
+                        ],
+                    },
+                    {
+                        "shot_index": 1,
+                        "start_ms": 5_000,
+                        "end_ms": 11_000,
+                        "chosen_camera_id": "cam_guest_rx",
+                        "chosen_track_id": "2",
+                        "chosen_scale": "medium",
+                        "cut_type": "j_cut",
+                        "feasible_alternatives": [
+                            {"camera_id": "cam_guest_rx", "track_id": "2", "scale": "medium"},
+                            {"camera_id": "cam_host_cu", "track_id": "1", "scale": "closeup"},
+                        ],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    plan = plan_from_v8_artifacts(
+        director_path,
+        words_path,
+        source_mp4,
+        saliency_json_path=saliency_path,
+        camera_plan_json_path=camera_plan_path,
+        context_dependencies_by_beat={"beat_1": ("beat_0",)},
+        confidential=True,
+    )
+
+    # 1. Platform profile honored directly.
+    assert plan.target_profile["platform"] == "tiktok"
+
+    # 2. Confidential mode strips host directory paths from all source URIs (and OTIO!).
+    for src in plan.sources:
+        assert src.uri == "file://secret_episode_09.mp4"
+        assert str(tmp_path) not in (src.uri or "")
+
+    # 3. Chained TokenRevision keeps canonical tokens immutable, authors distinct, & display view.
+    assert len(plan.revisions) == 2
+    assert plan.revisions[0].author == "v8_director"
+    assert plan.revisions[0].base_version == "v8_raw"
+    assert plan.revisions[1].author == "remux_subs"
+    assert plan.revisions[1].base_version == plan.revisions[0].new_version
+    assert [t.text for t in plan.tokens] == ["ئەمڕۆ", "تكنلۆجیا", "گەورە"]
+    assert [t.speaker for t in plan.tokens] == ["HOST", "HOST", "GUEST"]
+    assert [t.text for t in plan.effective_tokens()] == ["ئەمڕۆ", "تەکنۆلۆژیا", "مەزن"]
+    assert plan.display_views[0].canonical_text == "ئەمڕۆ تكنلۆجیا گەورە"
+    assert plan.display_views[0].display_text == "ئەمڕۆ تەکنۆلۆژیا مەزن"
+
+    # 4. Conformed multi-span source timecodes map to real raw episode clock [60..65s], [70..76s]!
+    v_spans = [su for su in plan.span_uses if su.track == "video"]
+    assert len(v_spans) == 2
+    assert v_spans[0].src_range == RationalInterval.from_ms(60_000, 65_000)
+    assert v_spans[0].dst_range == RationalInterval.from_ms(0, 5_000)
+    assert v_spans[1].src_range == RationalInterval.from_ms(70_000, 76_000)
+    assert v_spans[1].dst_range == RationalInterval.from_ms(5_000, 11_000)
+    # Token 2 (clip dst 6000..7000) conforms to raw episode 71000..72000!
+    assert plan.tokens[2].source_interval == RationalInterval.from_ms(71_000, 72_000)
+
+    # 5. Camera plan decisions & context dependencies populated and verified!
+    dec_by_id = {d.id: d for d in plan.decisions}
+    assert "camera_shot_0" in dec_by_id and "camera_shot_1" in dec_by_id
+    assert dec_by_id["camera_shot_1"].actual_choice == "cam_guest_rx"
+    assert set(dec_by_id["camera_shot_1"].permitted_alternatives) == {"cam_guest_rx", "cam_host_cu"}
+    assert "reaction_0" in dec_by_id["camera_shot_1"].evidence_ids
+    assert plan.beats[1].context_dependencies == ("beat_0",)
+
+    rep = verify_editorial_plan(plan)
+    assert rep.passed, rep.issues
+    otio = export_plan_to_otio_json(plan)
+    assert str(tmp_path) not in json.dumps(otio, ensure_ascii=False)
+    rt = verify_otio_roundtrip(plan, otio)
+    assert rt.passed, rt.issues
+
+    # Unsatisfied context dependency triggers missing_context_dependency in verify_editorial_plan!
+    plan_missing_dep = plan_from_v8_artifacts(
+        director_path,
+        words_path,
+        source_mp4,
+        context_dependencies_by_beat={"beat_1": ("unspoken_premise_id",)},
+    )
+    rep_missing = verify_editorial_plan(plan_missing_dep)
+    assert not rep_missing.passed
+    assert any(i.code == "missing_context_dependency" for i in rep_missing.errors)
+
+    # Invalid platform_profile in words.json fails fast!
+    bad_plat_path = tmp_path / "bad_plat.words.json"
+    bad_plat_payload = dict(words_payload, platform_profile="snapchat_invalid")
+    bad_plat_path.write_text(json.dumps(bad_plat_payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="platform_profile"):
+        plan_from_v8_artifacts(director_path, bad_plat_path, source_mp4)

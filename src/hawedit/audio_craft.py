@@ -187,6 +187,22 @@ class NarrativeBeat:
     def __post_init__(self) -> None:
         if self.kind not in _VALID_BEAT_KINDS:
             raise AudioCraftError(f"Unsupported narrative beat kind: {self.kind!r}")
+        if isinstance(self.start_ms, bool) or not isinstance(self.start_ms, int):
+            raise AudioCraftError(
+                f"NarrativeBeat.start_ms must be an int (not bool), got {self.start_ms!r}"
+            )
+        if isinstance(self.end_ms, bool) or not isinstance(self.end_ms, int):
+            raise AudioCraftError(
+                f"NarrativeBeat.end_ms must be an int (not bool), got {self.end_ms!r}"
+            )
+        if isinstance(self.intensity, bool) or not isinstance(self.intensity, int | float):
+            raise AudioCraftError(
+                f"NarrativeBeat.intensity must be numeric (not bool), got {self.intensity!r}"
+            )
+        if type(self.speech_active) is not bool:
+            raise AudioCraftError(
+                f"NarrativeBeat.speech_active must be bool, got {type(self.speech_active).__name__}"
+            )
         if self.start_ms < 0:
             raise AudioCraftError(f"NarrativeBeat.start_ms must be >= 0, got {self.start_ms}")
         if self.end_ms <= self.start_ms:
@@ -292,6 +308,14 @@ def snap_cut_guarded(
         raise AudioCraftError("snap_cut_guarded requires non-empty PCM samples")
 
     duration_ms = (total_n * 1000) // sample_rate
+    if min_ms is not None and (
+        isinstance(min_ms, bool) or not isinstance(min_ms, int) or min_ms < 0
+    ):
+        raise AudioCraftError(f"min_ms must be an int >= 0, got {min_ms!r}")
+    if max_ms is not None and (
+        isinstance(max_ms, bool) or not isinstance(max_ms, int) or max_ms < 0
+    ):
+        raise AudioCraftError(f"max_ms must be an int >= 0, got {max_ms!r}")
     eff_min = 0 if min_ms is None else min_ms
     eff_max = duration_ms if max_ms is None else max_ms
     if eff_min > eff_max:
@@ -323,7 +347,11 @@ def snap_cut_guarded(
             if not math.isfinite(fv):
                 raise AudioCraftError(f"Non-finite sample encountered near {t} ms")
             sq += fv * fv
+            if not math.isfinite(sq):
+                raise AudioCraftError(f"Local RMS squared sum overflowed near {t} ms")
         rms = math.sqrt(sq / (i1 - i0))
+        if not math.isfinite(rms):
+            raise AudioCraftError(f"Local RMS overflowed near {t} ms")
         pre_idx = 0 if center <= 0 else min(center - 1, total_n - 1)
         pre_val = float(samples[pre_idx])
         if not math.isfinite(pre_val):
@@ -368,10 +396,12 @@ def snap_cut_guarded(
                     best = cand
                     best_score = score
 
-    if min_local_rms == 0.0:
-        rms_ratio = 1.0 if best.rms == 0.0 else math.inf
+    if min_local_rms <= 1e-12:
+        rms_ratio = 1.0 if best.rms <= 1e-12 else (best.rms / 1e-12)
     else:
         rms_ratio = best.rms / min_local_rms
+    if not math.isfinite(rms_ratio):
+        raise AudioCraftError(f"Non-finite rms_ratio computed ({rms_ratio!r})")
 
     return CutSnapResult(
         snapped_ms=best.t_ms,
@@ -383,6 +413,26 @@ def snap_cut_guarded(
         candidate_count=len(candidates),
         feasible_count=feasible_count,
     )
+
+
+def _handle_samples(handle_ms: float, sample_rate: int) -> int:
+    """Shared handle sample floor between ``solve_audio_splice`` and ``blend_audio_splice``."""
+    return max(4, int(round(handle_ms * sample_rate / 1000.0)))
+
+
+def _round_gain_clamped(gain_db: float, *, low: float, high: float) -> float:
+    """Round gain to 3 decimals without ever exceeding ``high`` or dropping below ``low``."""
+    clamped = max(low, min(high, gain_db))
+    rounded = round(clamped, 3)
+    if rounded > high:
+        rounded = math.floor(high * 1_000.0) / 1_000.0
+        if rounded > high:
+            rounded = math.nextafter(high, -math.inf)
+    if rounded < low:
+        rounded = math.ceil(low * 1_000.0) / 1_000.0
+        if rounded < low or rounded > high:
+            rounded = clamped
+    return rounded
 
 
 def _as_pcm_2d(pcm: ArrayLike, *, name: str) -> tuple[NDArray[np.float64], bool]:
@@ -562,7 +612,7 @@ def solve_audio_splice(
 
     left_dur_ms = (left.shape[0] * 1000.0) / sample_rate
     right_dur_ms = (right.shape[0] * 1000.0) / sample_rate
-    min_h_samples = max(4, int(round(min_handle_ms * sample_rate / 1000.0)))
+    min_h_samples = _handle_samples(min_handle_ms, sample_rate)
     if left.shape[0] < min_h_samples or right.shape[0] < min_h_samples:
         raise AudioCraftError(
             f"Audio buffer too short for min_handle_ms={min_handle_ms:.1f} ms "
@@ -603,7 +653,7 @@ def solve_audio_splice(
     # (total_cost, nominal_dist, l_idx, r_idx, h_samples, h_ms, jump_e, spec_d, nf_db)
 
     for h_ms in handle_grid:
-        h_samples = max(4, int(round(h_ms * sample_rate / 1000.0)))
+        h_samples = _handle_samples(h_ms, sample_rate)
         half_h = h_samples // 2
         if h_samples > left.shape[0] or h_samples > right.shape[0]:
             continue
@@ -1058,7 +1108,7 @@ def blend_audio_splice(
         )
     was_1d = left_was_1d and right_was_1d
 
-    h_samples = max(2, int(round(eff_handle_ms * sample_rate / 1000.0)))
+    h_samples = _handle_samples(eff_handle_ms, sample_rate)
     half_h = h_samples // 2
 
     if eff_left_cut_ms is None:
@@ -1277,6 +1327,8 @@ def wpe_dereverb_numpy(
     frames = padded[frame_idx]  # (T, fft_size, C)
     spec = np.fft.rfft(frames * win[np.newaxis, :, np.newaxis], axis=1)  # (T, F, C)
     y_stft = np.transpose(spec, (1, 2, 0)).astype(np.complex128, copy=False)  # (F, C, T)
+    if not bool(np.all(np.isfinite(y_stft))):
+        raise AudioCraftError("WPE STFT overflowed to non-finite values")
 
     n_freq = y_stft.shape[0]
     kc = taps * channels
@@ -1296,15 +1348,21 @@ def wpe_dereverb_numpy(
     y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (F, Ta, KC)
     y_act_h = np.swapaxes(y_act.conj(), -1, -2)  # (F, Ta, C)
 
-    obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (F, Ta)
-    obs_mean = np.mean(obs_power, axis=1, keepdims=True)
+    with np.errstate(over="ignore", invalid="ignore"):
+        obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (F, Ta)
+        obs_mean = np.mean(obs_power, axis=1, keepdims=True)
+    if not bool(np.all(np.isfinite(obs_power))) or not bool(np.all(np.isfinite(obs_mean))):
+        raise AudioCraftError("WPE observation power overflowed to non-finite values")
     obs_active = (obs_power > np.maximum(1e-12, 1e-6 * obs_mean)).astype(np.float64)
 
     x_stft = y_stft.copy()
 
     for _ in range(iterations):
         x_act = x_stft[:, :, active_mask]
-        power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (F, Ta)
+        with np.errstate(over="ignore", invalid="ignore"):
+            power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (F, Ta)
+        if not bool(np.all(np.isfinite(power))):
+            raise AudioCraftError("WPE iteration power overflowed to non-finite values")
         if psd_context > 0:
             kernel_len = 2 * psd_context + 1
             pad_p = np.pad(power, ((0, 0), (psd_context, psd_context)), mode="edge")
@@ -1318,9 +1376,12 @@ def wpe_dereverb_numpy(
         floor = np.maximum(1e-10, psd_floor_ratio * mean_pow)
         inv_power = obs_active / np.maximum(power, floor)  # (F, Ta)
 
-        y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (F, KC, Ta)
-        corr_r = y_tilde_w @ y_tilde_act_h  # (F, KC, KC)
-        corr_p = y_tilde_w @ y_act_h  # (F, KC, C)
+        with np.errstate(over="ignore", invalid="ignore"):
+            y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (F, KC, Ta)
+            corr_r = y_tilde_w @ y_tilde_act_h  # (F, KC, KC)
+            corr_p = y_tilde_w @ y_act_h  # (F, KC, C)
+        if not bool(np.all(np.isfinite(corr_r))) or not bool(np.all(np.isfinite(corr_p))):
+            raise AudioCraftError("WPE correlation matrices overflowed to non-finite values")
 
         trace_scale = np.maximum(
             np.real(np.trace(corr_r, axis1=-2, axis2=-1)) / float(kc),
@@ -1455,7 +1516,7 @@ def plan_stem_beat_breakpoints(
         )
         blended = base_gain_db + beat.intensity * (raw_target - base_gain_db)
         cap = effective_speech_ceiling if has_speech else max_gain_db
-        return round(max(min_gain_db, min(cap, blended)), 3)
+        return _round_gain_clamped(blended, low=min_gain_db, high=cap)
 
     points: dict[int, StemGainBreakpoint] = {}
 
@@ -1467,7 +1528,7 @@ def plan_stem_beat_breakpoints(
     ) -> None:
         clamped_t = max(0, min(duration_ms, at_ms))
         cap = effective_speech_ceiling if _in_speech(clamped_t) else max_gain_db
-        clamped_g = round(max(min_gain_db, min(cap, gain_db)), 3)
+        clamped_g = _round_gain_clamped(gain_db, low=min_gain_db, high=cap)
         existing = points.get(clamped_t)
         if existing is None:
             points[clamped_t] = StemGainBreakpoint(
@@ -1479,7 +1540,7 @@ def plan_stem_beat_breakpoints(
                 chosen_g = min(existing.gain_db, clamped_g) if _in_speech(clamped_t) else clamped_g
                 points[clamped_t] = StemGainBreakpoint(
                     at_ms=clamped_t,
-                    gain_db=round(max(min_gain_db, min(cap, chosen_g)), 3),
+                    gain_db=_round_gain_clamped(chosen_g, low=min_gain_db, high=cap),
                     beat_kind=beat_kind,
                     reason=reason,
                 )
@@ -1539,8 +1600,12 @@ def plan_stem_beat_breakpoints(
 
         boundary_targets: list[tuple[int, float, str]] = []
         for cs, ce in clipped_speech:
-            g_s = round(max(min_gain_db, min(effective_speech_ceiling, _interp_curve(cs))), 3)
-            g_e = round(max(min_gain_db, min(effective_speech_ceiling, _interp_curve(ce))), 3)
+            g_s = _round_gain_clamped(
+                _interp_curve(cs), low=min_gain_db, high=effective_speech_ceiling
+            )
+            g_e = _round_gain_clamped(
+                _interp_curve(ce), low=min_gain_db, high=effective_speech_ceiling
+            )
             boundary_targets.append((cs, g_s, "speech_onset_duck"))
             boundary_targets.append((ce, g_e, "speech_offset_hold"))
         for b_t, b_g, b_reason in boundary_targets:
@@ -1552,7 +1617,9 @@ def plan_stem_beat_breakpoints(
             elif existing.gain_db > effective_speech_ceiling:
                 points[b_t] = StemGainBreakpoint(
                     at_ms=b_t,
-                    gain_db=round(effective_speech_ceiling, 3),
+                    gain_db=_round_gain_clamped(
+                        effective_speech_ceiling, low=min_gain_db, high=effective_speech_ceiling
+                    ),
                     beat_kind=existing.beat_kind,
                     reason=f"{existing.reason}:speech_floor_clamped",
                 )
@@ -1567,7 +1634,9 @@ def plan_stem_beat_breakpoints(
         if (beat_covering_speech or _in_speech(t_ms)) and bp.gain_db > effective_speech_ceiling:
             bp = StemGainBreakpoint(
                 at_ms=bp.at_ms,
-                gain_db=round(effective_speech_ceiling, 3),
+                gain_db=_round_gain_clamped(
+                    effective_speech_ceiling, low=min_gain_db, high=effective_speech_ceiling
+                ),
                 beat_kind=bp.beat_kind,
                 reason=f"{bp.reason}:speech_floor_clamped",
             )

@@ -8,10 +8,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.delivery import ms_to_srt_time, parse_srt_times
+from hawedit.http_transport import validate_local_endpoint_url
 from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
 from hawedit.v8.story_editor import _call_structured_llm, _ContextLimit
 
@@ -84,9 +84,10 @@ def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
         },
         "required": ["cues"],
     }
-    base_url = os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL
-    if urlparse(base_url).hostname not in {"127.0.0.1", "localhost", "::1"}:
-        raise ValueError("Local subtitle translation requires a loopback model URL")
+    raw_base_url = os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL
+    base_url = validate_local_endpoint_url(
+        raw_base_url, label="localization.omni_url", require_loopback=True
+    )
     arabic_guard = (
         " Write ONLY Modern Standard Arabic (العربية الفصحى). Translate EVERY Sorani Kurdish word "
         "into Arabic—never copy Sorani Kurdish words or Kurdish-only letters "

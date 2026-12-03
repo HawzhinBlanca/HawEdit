@@ -1919,7 +1919,7 @@ def _resolve_camera(
             if span_remapped:
                 if remapped_focus and offset_ms > 0 and remapped_focus[-1].at_ms < offset_ms - 1:
                     remapped_focus.append(replace(remapped_focus[-1], at_ms=offset_ms - 1))
-                if span_remapped[0].at_ms > offset_ms:
+                if remapped_focus and span_remapped[0].at_ms > offset_ms:
                     span_remapped.insert(0, replace(span_remapped[0], at_ms=offset_ms))
                 remapped_focus.extend(span_remapped)
             for b_start, b_end, fy, fh in span_cam.per_shot_boxes:

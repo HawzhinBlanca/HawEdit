@@ -1,0 +1,47 @@
+{
+  "skill_name": "hawedit-zarpodcast-stress-test",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "Run a full end-to-end stress test of HawEdit on the 40-minute AI ZARPODCAST episode in D:\\HawEdit-media\\sources\\zar-ai-half-episode-lamo-2026-07-08__RO1PmSoqmCM.mp4. Find the best self-contained story and let its length adapt naturally between 30 seconds and 3 minutes based on the topic depth. Turn on every HawEdit feature (semi-Markov camera, guarded cut picker, ASD, saliency, cards, hook banner, OTIO, client pack, and a live remux-subs Kurdish word fix), check all 14 bits, inspect the frames yourself, and don't show me the video until every single bit is 10/10.",
+      "expected_output": "A verified 1080x1920 Sorani Kurdish reel (30-180s) with complete ClientDeliveryPack (.v8.mp4, .v8.clean.mp4, .v8.srt, .v8.cover.png, .v8.social.zip, client-review.html, signed .editorial_plan.json, .v8.otio), proven live remux-subs chained TokenRevision, exit-0 14/14 hawedit_stress_monitor.py JSON scorecard, visually inspected 3x2 contact sheet + hook/mid full-res grabs via read_file, and a structured final summary with clickable paths.",
+      "files": [],
+      "expectations": [
+        "Ran python -m hawedit.v8 doctor preflight before compiling media",
+        "Compiled with adaptive duration bounds --min-duration-ms 30000 --max-duration-ms 180000 (not capped at 58s)",
+        "Enabled --cut-picker-mode guarded, --camera-planner semi-markov, --platform-profile reels, --show-hook-banner, --show-cards, --keep-clean-base, and --export-otio without --no-asd/--no-critique/--no-grill",
+        "Executed a live 1:1 Sorani word fix via python -m hawedit.v8 remux-subs and verified refreshed .editorial_plan.json signature and chained TokenRevision",
+        "Ran scripts/hawedit_stress_monitor.py with --require-client-pack and achieved exit code 0 (14/14 bits PASS)",
+        "Visually inspected the generated 3x2 contact sheet and hook/mid full-res frame grabs using read_file",
+        "Reported the full 14-bit measured scorecard, clickable artifact links, and an honest skipped/residual-risk closing note"
+      ]
+    },
+    {
+      "id": 2,
+      "prompt": "I want to stress-test HawEdit's face tracking and subtitles on the hard sunglasses ZARPODCAST cooking episode (https://www.youtube.com/watch?v=k_jxP903t5w, cached in D:\\HawEdit-media\\sources) targeting TikTok safe zones. Pick one strong 30s-3min story, verify story context closure, audio true peak, semi-Markov camera J/L-cuts, signed EditorialPlan + OTIO 0.18.1 roundtrip, and visually check the contact sheet and closeups. If anything fails — even a subtle glyph glitch or crop jitter — fix the root cause in HawEdit, add a regression test, and re-run from scratch until all 14 bits pass.",
+      "expected_output": "An end-to-end TikTok-profile 9:16 Kurdish reel compiled from the sunglasses ZARPODCAST cooking episode, with any discovered real-media defect fixed at root cause in src/hawedit/** + regression test + passing static/unit gates + clean-slate re-run, concluding with exit-0 14/14 monitor output and visual pixel verification.",
+      "files": [],
+      "expectations": [
+        "Resolved the sunglasses ZARPODCAST cooking episode cleanly from D:\\HawEdit-media\\sources without mutating or deleting source files",
+        "Targeted --platform-profile tiktok and verified platform_profile + protected_boxes_ms persisted in .words.json (Bit 8)",
+        "Verified ASD crop_jitter_px_rms <= 1.0, eye_line_y_ratio in [0.20, 0.45], and non-empty locked_crops under sunglasses conditions (Bit 7)",
+        "Verified story_context_graph.verify_context_closure with 0 meaning-reversal violations (Bit 4) and true peak <= -0.5 dBTP (Bit 5)",
+        "Verified signed .editorial_plan.json and OTIO 0.18.1 roundtrip with max_audio_dst_error_samples <= 1.0 and source_hashes_preserved == true (Bits 11-12)",
+        "Followed strict fail-stop discipline: halted on any failing bit or visual defect, fixed root cause + regression test + gates, and re-ran from scratch rather than weakening thresholds"
+      ]
+    },
+    {
+      "id": 3,
+      "prompt": "Stress-test our latest HawEdit branch on D:\\HawEdit-media\\excerpts\\zar-ai-lamo__RO1PmSoqmCM__05m00-10m00.mp4 targeting YouTube Shorts with Skia Kurdish subtitles, grounded cards, guarded cut picker, semi-Markov camera, and full delivery pack. Test a real 1:1 Sorani spelling fix with remux-subs to make sure .editorial_plan.json and .v8.otio stay valid and signed, run the 14-bit stress monitor, and inspect the 3x2 contact sheet plus hook/mid frames before giving me the scorecard.",
+      "expected_output": "A full-feature YouTube Shorts vertical reel compiled from the 5-minute 4K ZARPODCAST excerpt, verified after a live remux-subs 1:1 Sorani word fix via scripts/hawedit_stress_monitor.py --require-client-pack (14/14 PASS, exit 0) and visual read_file pixel inspection of the contact sheet and full-res hook/mid grabs.",
+      "files": [],
+      "expectations": [
+        "Compiled D:\\HawEdit-media\\excerpts\\zar-ai-lamo__RO1PmSoqmCM__05m00-10m00.mp4 with --platform-profile shorts, --sub-engine skia, --show-cards, --show-hook-banner, --cut-picker-mode guarded, --camera-planner semi-markov, --keep-clean-base, --export-otio, and --client-pack",
+        "Ran python -m hawedit.v8 remux-subs with a 1:1 Kurdish word fix and proved .v8.clean.mp4 reuse, Invariant #1 preservation, chained TokenRevision, and refreshed .editorial_plan.json + .v8.otio",
+        "Ran scripts/hawedit_stress_monitor.py --require-client-pack --json and obtained exit code 0 with all 14 bits passing",
+        "Called read_file on the generated 3x2 contact sheet, hook full-res frame, and mid-clip full-res frame to verify Kurdish RTL shaping and safe-zone clearance",
+        "Did not emit a final PASS verdict until both automated 14/14 and manual visual checks passed"
+      ]
+    }
+  ]
+}

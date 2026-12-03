@@ -322,15 +322,20 @@ class PairwisePreferenceModel:
         valid_ids = [arm_id for arm_id in arm_features if arm_id not in veto_set]
         if not valid_ids:
             raise CausalTasteError("All candidate arms triggered semantic_veto")
-        scores = np.array(
+        raw_scores = np.array(
             [
-                self.score_arm(arm_features[arm_id], ablate_learned_term=ablate_learned_term) / temp
+                self.score_arm(arm_features[arm_id], ablate_learned_term=ablate_learned_term)
                 for arm_id in valid_ids
             ],
             dtype=np.float64,
         )
-        shifted = scores - float(np.max(scores))
-        exp_scores = np.exp(shifted)
+        if not np.all(np.isfinite(raw_scores)):
+            raise CausalTasteError("Non-finite arm score encountered in softmax_policy")
+        max_raw = float(np.max(raw_scores))
+        with np.errstate(over="ignore", under="ignore"):
+            shifted = raw_scores - max_raw
+            scaled = np.clip(shifted / temp, -745.0, 0.0)
+        exp_scores = np.exp(scaled)
         probs = exp_scores / float(np.sum(exp_scores))
         result = {arm_id: 0.0 for arm_id in arm_features}
         for arm_id, p in zip(valid_ids, probs, strict=True):
@@ -429,45 +434,129 @@ def fit_pairwise_preference_model(
         x_mat[i, d + n_shows + rater_idx[b.rater_id]] = 1.0
         y_vec[i] = 1.0 if b.winner == "a" else (0.0 if b.winner == "b" else 0.5)
 
-    theta: NDArray[np.float64] = np.zeros(p_dim, dtype=np.float64)
+    # Scale feature columns internally so |z_mat[:, j]| <= 1 while preserving the exact original
+    # L2 objective: 0.5 * reg * ||theta||_2^2 == 0.5 * sum((reg / s_j^2) * theta_s_j^2).
+    col_scale = np.ones(p_dim, dtype=np.float64)
+    if d > 0:
+        feat_max = np.max(np.abs(x_mat[:, :d]), axis=0)
+        col_scale[:d] = np.where(feat_max > 0.0, feat_max, 1.0)
+    inv_scale = 1.0 / col_scale
+    z_mat = x_mat * inv_scale
+    with np.errstate(under="ignore"):
+        reg_diag = reg * inv_scale * inv_scale
+
+    theta_s: NDArray[np.float64] = np.zeros(p_dim, dtype=np.float64)
     eye = np.eye(p_dim, dtype=np.float64)
+    grad_tol = 1e-9
+    grad_norm_denom = np.maximum(1.0, col_scale)
 
-    def _objective(vec: NDArray[np.float64]) -> float:
-        eta = x_mat @ vec
+    def _residual(eta: NDArray[np.float64]) -> NDArray[np.float64]:
+        # Exact (sigmoid(eta) - y) without catastrophic cancellation at large |eta|.
+        pos_res = -_sigmoid_array(-eta)
+        neg_res = _sigmoid_array(eta)
+        tie_res = np.asarray(0.5 * np.tanh(0.5 * np.clip(eta, -500.0, 500.0)), dtype=np.float64)
+        return np.asarray(
+            np.where(y_vec == 1.0, pos_res, np.where(y_vec == 0.0, neg_res, tie_res)),
+            dtype=np.float64,
+        )
+
+    def _is_grad_converged(
+        grad_s: NDArray[np.float64],
+        grad_u: NDArray[np.float64],
+    ) -> bool:
+        return bool(
+            np.all(np.isfinite(grad_s))
+            and np.all(np.isfinite(grad_u))
+            and float(np.max(np.abs(grad_s))) <= grad_tol
+            and float(np.max(np.abs(grad_u / grad_norm_denom))) <= grad_tol
+        )
+
+    def _objective(vec_s: NDArray[np.float64]) -> float:
+        eta = z_mat @ vec_s
         nll = float(np.sum(np.logaddexp(0.0, eta) - y_vec * eta))
-        return nll + 0.5 * reg * float(np.dot(vec, vec))
+        theta_u = vec_s * inv_scale
+        return nll + 0.5 * reg * float(np.dot(theta_u, theta_u))
 
-    converged = False
+    def _solve_damped_step(
+        hess: NDArray[np.float64],
+        grad_s: NDArray[np.float64],
+    ) -> NDArray[np.float64]:
+        diag_scale = max(1.0, float(np.max(np.abs(np.diag(hess)))))
+        for damp in (0.0, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2, 1.0):
+            cand_h = hess if damp == 0.0 else (hess + (damp * diag_scale) * eye)
+            try:
+                cand_step = np.linalg.solve(cand_h, grad_s)
+            except np.linalg.LinAlgError:
+                continue
+            if np.all(np.isfinite(cand_step)) and float(np.dot(grad_s, cand_step)) > 0.0:
+                return np.asarray(cand_step, dtype=np.float64)
+        try:
+            u_mat, s_vals, vt_mat = np.linalg.svd(hess, full_matrices=False)
+            if s_vals.size > 0 and math.isfinite(float(s_vals[0])) and float(s_vals[0]) > 0.0:
+                cutoff = float(s_vals[0]) * 1e-12
+                safe_s = np.where(s_vals > cutoff, s_vals, 1.0)
+                inv_s = np.where(s_vals > cutoff, 1.0 / safe_s, 0.0)
+                svd_step = (vt_mat.T * inv_s) @ (u_mat.T @ grad_s)
+                if np.all(np.isfinite(svd_step)) and float(np.dot(grad_s, svd_step)) > 0.0:
+                    return np.asarray(svd_step, dtype=np.float64)
+        except np.linalg.LinAlgError:
+            pass
+        g_norm = float(np.linalg.norm(grad_s))
+        if g_norm > 0.0 and math.isfinite(g_norm):
+            return np.asarray(grad_s / max(1.0, g_norm), dtype=np.float64)
+        return np.zeros_like(grad_s)
+
     iters_used = 0
     for it in range(1, iters_cap + 1):
         iters_used = it
-        eta = x_mat @ theta
-        probs = _sigmoid_array(eta)
-        grad = x_mat.T @ (probs - y_vec) + reg * theta
-        if float(np.max(np.abs(grad))) < 1e-9:
-            converged = True
-            break
-        weights = np.clip(probs * (1.0 - probs), 1e-12, 0.25)
-        hess = (x_mat.T * weights) @ x_mat + reg * eye
-        step = np.linalg.solve(hess, grad)
-
-        cur_obj = _objective(theta)
-        directional = float(np.dot(grad, step))
-        alpha = 1.0
-        while alpha > 1e-8:
-            candidate = theta - alpha * step
-            if _objective(candidate) <= cur_obj - 1e-4 * alpha * directional:
-                theta = candidate
-                break
-            alpha *= 0.5
-        else:
-            theta = theta - alpha * step
-
-        if float(np.max(np.abs(alpha * step))) < 1e-10:
-            converged = True
+        eta = z_mat @ theta_s
+        res = _residual(eta)
+        theta_u = theta_s * inv_scale
+        grad_u = x_mat.T @ res + reg * theta_u
+        grad_s = z_mat.T @ res + reg_diag * theta_s
+        if _is_grad_converged(grad_s, grad_u):
             break
 
+        weights = np.clip(_sigmoid_array(eta) * _sigmoid_array(-eta), 1e-12, 0.25)
+        hess = (z_mat.T * weights) @ z_mat + np.diag(reg_diag)
+        step = _solve_damped_step(hess, grad_s)
+
+        cur_obj = _objective(theta_s)
+        directional = float(np.dot(grad_s, step))
+        accepted = False
+        if directional > 0.0 and math.isfinite(directional):
+            alpha = 1.0
+            while alpha >= 1e-12:
+                candidate = theta_s - alpha * step
+                cand_obj = _objective(candidate)
+                if math.isfinite(cand_obj) and cand_obj <= cur_obj - 1e-4 * alpha * directional:
+                    theta_s = candidate
+                    accepted = True
+                    break
+                alpha *= 0.5
+        if not accepted:
+            g_norm = float(np.linalg.norm(grad_s))
+            if g_norm > 0.0 and math.isfinite(g_norm):
+                sd_step = grad_s / max(1.0, g_norm)
+                alpha = 1.0
+                while alpha >= 1e-12:
+                    candidate = theta_s - alpha * sd_step
+                    cand_obj = _objective(candidate)
+                    if math.isfinite(cand_obj) and cand_obj < cur_obj:
+                        theta_s = candidate
+                        accepted = True
+                        break
+                    alpha *= 0.5
+        if not accepted:
+            # Never apply an unverified step on line-search failure.
+            break
+
+    theta = theta_s * inv_scale
     final_eta = x_mat @ theta
+    final_res = _residual(final_eta)
+    final_grad_u = x_mat.T @ final_res + reg * theta
+    final_grad_s = z_mat.T @ final_res + reg_diag * theta_s
+    converged = _is_grad_converged(final_grad_s, final_grad_u)
     log_loss = float(np.mean(np.logaddexp(0.0, final_eta) - y_vec * final_eta))
 
     feat_weights = {fname: float(theta[j]) for j, fname in enumerate(feature_names)}
@@ -731,10 +820,24 @@ def evaluate_policy_doubly_robust(
         ips_terms[idx] = ips_i
         dr_terms[idx] = dr_i
 
-    sum_w = float(np.sum(iw_weights))
-    sum_w2 = float(np.sum(iw_weights * iw_weights))
-    ess = (sum_w * sum_w / sum_w2) if sum_w2 > 0.0 else 0.0
-    if ess < ess_floor:
+    if not (
+        np.all(np.isfinite(iw_weights))
+        and np.all(np.isfinite(dr_terms))
+        and np.all(np.isfinite(dm_terms))
+        and np.all(np.isfinite(ips_terms))
+    ):
+        raise CausalTasteError(
+            "Non-finite importance weight or DR estimator term encountered (propensity overflow)"
+        )
+    max_w = float(np.max(iw_weights))
+    if max_w > 0.0:
+        scaled_w = iw_weights / max_w
+        sum_u = float(np.sum(scaled_w))
+        sum_u2 = float(np.sum(scaled_w * scaled_w))
+        ess = (sum_u * sum_u / sum_u2) if sum_u2 > 0.0 else 0.0
+    else:
+        ess = 0.0
+    if not math.isfinite(ess) or ess < ess_floor:
         raise CausalTasteError(
             f"Effective sample size ESS={ess:.4f} is below required min_ess={ess_floor:.4f}"
         )

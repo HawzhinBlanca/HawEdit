@@ -210,55 +210,104 @@ def _extract_handle_seconds(su: SpanUse, key_base: str) -> RationalSeconds | Non
     return None
 
 
-def _clip_polygon_half_plane(
-    poly: Sequence[tuple[float, float]],
-    *,
-    axis: int,
-    bound: float,
-    keep_greater_equal: bool,
-) -> list[tuple[float, float]]:
-    """Sutherland-Hodgman clip of a 2D polygon against an axis-aligned half-plane."""
-    if not poly:
-        return []
+def _polygon_box_overlap_area(
+    poly: tuple[tuple[float, float], ...],
+    box: tuple[float, float, float, float],
+) -> float:
+    """Exact 2D overlap area between ``poly`` (nonzero winding, any topology) and ``box``.
 
-    def _inside(pt: tuple[float, float]) -> bool:
-        return pt[axis] >= bound if keep_greater_equal else pt[axis] <= bound
-
-    def _intersect(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
-        da = a[axis] - bound
-        db = b[axis] - bound
-        denom = da - db
-        if abs(denom) <= 1e-15:
-            return b
-        t = da / denom
-        return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
-
-    out: list[tuple[float, float]] = []
-    prev = poly[-1]
-    prev_in = _inside(prev)
-    for curr in poly:
-        curr_in = _inside(curr)
-        if curr_in:
-            if not prev_in:
-                out.append(_intersect(prev, curr))
-            out.append(curr)
-        elif prev_in:
-            out.append(_intersect(prev, curr))
-        prev, prev_in = curr, curr_in
-    return out
-
-
-def _polygon_area(poly: Sequence[tuple[float, float]]) -> float:
-    """Return unsigned 2D Shoelace area of a simple polygon."""
+    Partitions ``[by0, by1]`` into horizontal slabs at all polygon vertices, edge-edge
+    intersections, and edge-vertical-box intersections so every slab has linear non-crossing
+    edge segments and exact midpoint trapezoidal integration (immune to signed Shoelace
+    cancellation on bowties/figure-8 polygons while keeping 0-area boundary touches at 0.0).
+    """
     n = len(poly)
     if n < 3:
         return 0.0
-    acc = 0.0
+    bx0, by0, bx1, by1 = box
+    if bx1 <= bx0 or by1 <= by0:
+        return 0.0
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    if max(xs) <= bx0 or min(xs) >= bx1 or max(ys) <= by0 or min(ys) >= by1:
+        return 0.0
+
+    edges: list[tuple[float, float, float, float]] = [
+        (poly[i][0], poly[i][1], poly[(i + 1) % n][0], poly[(i + 1) % n][1]) for i in range(n)
+    ]
+
+    crit_ys: list[float] = [by0, by1]
+    for _ax, ay, _bx, _by in edges:
+        if by0 < ay < by1:
+            crit_ys.append(ay)
+
+    # Edge crossings against box vertical lines x = bx0, bx1.
+    for ax, ay, bx, by in edges:
+        dx = bx - ax
+        if abs(dx) > 1e-15:
+            for xb in (bx0, bx1):
+                t = (xb - ax) / dx
+                if 0.0 < t < 1.0:
+                    iy = ay + t * (by - ay)
+                    if by0 < iy < by1:
+                        crit_ys.append(iy)
+
+    # Pairwise edge-edge intersections (resolves bowties / self-intersecting loops exactly).
     for i in range(n):
-        x1, y1 = poly[i]
-        x2, y2 = poly[(i + 1) % n]
-        acc += x1 * y2 - x2 * y1
-    return 0.5 * abs(acc)
+        p1x, p1y, p2x, p2y = edges[i]
+        d1x = p2x - p1x
+        d1y = p2y - p1y
+        for j in range(i + 1, n):
+            p3x, p3y, p4x, p4y = edges[j]
+            d2x = p4x - p3x
+            d2y = p4y - p3y
+            denom = d1x * d2y - d1y * d2x
+            if abs(denom) <= 1e-15:
+                continue
+            rx = p3x - p1x
+            ry = p3y - p1y
+            t = (rx * d2y - ry * d2x) / denom
+            u = (rx * d1y - ry * d1x) / denom
+            if 0.0 < t < 1.0 and 0.0 < u < 1.0:
+                iy = p1y + t * d1y
+                if by0 < iy < by1:
+                    crit_ys.append(iy)
+
+    crit_ys.sort()
+    area = 0.0
+    for k in range(len(crit_ys) - 1):
+        y_lo = crit_ys[k]
+        y_hi = crit_ys[k + 1]
+        h = y_hi - y_lo
+        if h <= 1e-15:
+            continue
+        ym = 0.5 * (y_lo + y_hi)
+        crossings: list[tuple[float, int]] = []
+        for ax, ay, bx, by in edges:
+            if ay == by:
+                continue
+            lo_ey = ay if ay < by else by
+            hi_ey = by if ay < by else ay
+            if lo_ey < ym < hi_ey:
+                t = (ym - ay) / (by - ay)
+                x_cross = ax + t * (bx - ax)
+                crossings.append((x_cross, 1 if by > ay else -1))
+        if len(crossings) < 2:
+            continue
+        crossings.sort(key=lambda item: item[0])
+        winding = 0
+        slab_width = 0.0
+        for idx in range(len(crossings) - 1):
+            winding += crossings[idx][1]
+            if winding != 0:
+                seg_lo = crossings[idx][0]
+                seg_hi = crossings[idx + 1][0]
+                clipped_lo = seg_lo if seg_lo > bx0 else bx0
+                clipped_hi = seg_hi if seg_hi < bx1 else bx1
+                if clipped_hi > clipped_lo:
+                    slab_width += clipped_hi - clipped_lo
+        area += h * slab_width
+    return area
 
 
 def _polygon_intersects_box(
@@ -266,19 +315,7 @@ def _polygon_intersects_box(
     box: tuple[float, float, float, float],
 ) -> bool:
     """Return True iff polygon and box share positive interior area (boundary touch is False)."""
-    if len(poly) < 3:
-        return False
-    bx0, by0, bx1, by1 = box
-    xs = [p[0] for p in poly]
-    ys = [p[1] for p in poly]
-    if max(xs) <= bx0 or min(xs) >= bx1 or max(ys) <= by0 or min(ys) >= by1:
-        return False
-    clipped: list[tuple[float, float]] = list(poly)
-    clipped = _clip_polygon_half_plane(clipped, axis=0, bound=bx0, keep_greater_equal=True)
-    clipped = _clip_polygon_half_plane(clipped, axis=0, bound=bx1, keep_greater_equal=False)
-    clipped = _clip_polygon_half_plane(clipped, axis=1, bound=by0, keep_greater_equal=True)
-    clipped = _clip_polygon_half_plane(clipped, axis=1, bound=by1, keep_greater_equal=False)
-    return _polygon_area(clipped) > 1e-12
+    return _polygon_box_overlap_area(poly, box) > 1e-12
 
 
 def _observation_dst_intervals(
@@ -346,18 +383,26 @@ def verify_editorial_plan(
                         ),
                     )
                 )
-        elif (
-            len(sig) == 64
-            and all(ch in "0123456789abcdefABCDEF" for ch in sig)
-            and not hmac.compare_digest(sig.lower(), plan_digest)
-        ):
+        elif len(sig) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in sig):
+            if not hmac.compare_digest(sig.lower(), plan_digest):
+                issues.append(
+                    VerificationIssue(
+                        severity="error",
+                        code="invalid_plan_signature",
+                        message=(
+                            f"EditorialPlan digest signature mismatch: got {sig!r}, "
+                            f"expected {plan_digest!r}"
+                        ),
+                    )
+                )
+        else:
             issues.append(
                 VerificationIssue(
                     severity="error",
                     code="invalid_plan_signature",
                     message=(
-                        f"EditorialPlan digest signature mismatch: got {sig!r}, "
-                        f"expected {plan_digest!r}"
+                        f"EditorialPlan signature has unsupported or malformed format: "
+                        f"got {sig!r}, expected {expected_sig!r}"
                     ),
                 )
             )

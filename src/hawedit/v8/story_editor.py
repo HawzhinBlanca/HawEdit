@@ -41,6 +41,7 @@ from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
     TRANSIENT_HTTP_STATUSES,
     call_with_transient_retry,
+    validate_local_endpoint_url,
 )
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence
 from hawedit.transcripts import Word
@@ -702,11 +703,17 @@ def _call_structured_llm(
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise StoryEditorError(f"Gemini {resolved_model} returned no content: {exc}") from exc
     elif backend == "local-omni":
-        resolved_url = (
+        raw_url = (
             base_url.strip()
             if base_url and base_url.strip()
             else os.environ.get(OMNI_URL_ENV, DEFAULT_OMNI_URL).strip() or DEFAULT_OMNI_URL
-        ).rstrip("/")
+        )
+        try:
+            resolved_url = validate_local_endpoint_url(
+                raw_url, label="story_editor.local_omni_url"
+            ).rstrip("/")
+        except ValueError as exc:
+            raise StoryEditorError(str(exc)) from exc
         tx = transport or _make_story_transport(DEFAULT_OMNI_TIMEOUT_S)
         resolved_model = _resolve_local_model(
             resolved_url, model_id, tx, use_cache=transport is None
@@ -3139,6 +3146,12 @@ def snap_cut_to_rms_valley(
     """Snap a cut timestamp into the lowest-energy 10 ms RMS valley within ``±search_radius_ms``."""
     if cut_picker_mode not in ("stock", "guarded", "unrestricted"):
         raise AudioCraftError(f"Unsupported cut_picker_mode: {cut_picker_mode!r}")
+    if cut_picker_mode != "stock" and (not samples or sample_rate <= 0):
+        raise AudioCraftError(
+            f"cut_picker_mode={cut_picker_mode!r} requires non-empty PCM samples and "
+            f"sample_rate > 0 (got len={len(samples)}, sample_rate={sample_rate}; "
+            "zero silent fallback)"
+        )
     lo = max(min_ms, target_ms - search_radius_ms)
     hi = min(max_ms, target_ms + search_radius_ms)
     if hi <= lo or not samples or sample_rate <= 0:
@@ -4298,8 +4311,16 @@ def _split_span_on_pcm_silences(
     floor_db: float = -34.0,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
     offset_ms: int = 0,
+    cut_picker_mode: CutPickerMode = "stock",
 ) -> list[tuple[int, int]]:
     """Split a source span across any measured 16 kHz silent trough >= ``max_silence_ms``."""
+    if cut_picker_mode not in ("stock", "guarded", "unrestricted"):
+        raise AudioCraftError(f"Unsupported cut_picker_mode: {cut_picker_mode!r}")
+    if cut_picker_mode != "stock" and (not samples or sr <= 0):
+        raise AudioCraftError(
+            f"cut_picker_mode={cut_picker_mode!r} requires non-empty PCM samples and sr > 0 "
+            f"for interior silence splits (got len={len(samples)}, sr={sr}; zero silent fallback)"
+        )
     if span_out - span_in <= max_silence_ms or not samples or sr <= 0:
         return [(span_in, span_out)]
     frame_ms = 20
@@ -4351,10 +4372,47 @@ def _split_span_on_pcm_silences(
     sub_spans: list[tuple[int, int]] = []
     cursor = span_in
     for s_start, s_end in silent_runs:
-        cut_out = min(s_end, s_start + keep_edge_ms)
+        raw_cut_out = min(s_end, s_start + keep_edge_ms)
+        raw_next_cursor = max(raw_cut_out, s_end - keep_edge_ms)
+        if cut_picker_mode != "stock" and s_end > s_start:
+            lo_out = max(cursor + 80, s_start)
+            hi_out = min(s_end, raw_cut_out + 40)
+            if hi_out > lo_out and lo_out >= offset_ms:
+                cut_out = (
+                    snap_cut_to_rms_valley(
+                        samples,
+                        sr,
+                        raw_cut_out - offset_ms,
+                        min_ms=lo_out - offset_ms,
+                        max_ms=hi_out - offset_ms,
+                        cut_picker_mode=cut_picker_mode,
+                    )
+                    + offset_ms
+                )
+            else:
+                cut_out = raw_cut_out
+            lo_in = max(cut_out, raw_next_cursor - 40)
+            hi_in = min(span_out, s_end)
+            if hi_in > lo_in and lo_in >= offset_ms:
+                next_cursor = (
+                    snap_cut_to_rms_valley(
+                        samples,
+                        sr,
+                        raw_next_cursor - offset_ms,
+                        min_ms=lo_in - offset_ms,
+                        max_ms=hi_in - offset_ms,
+                        cut_picker_mode=cut_picker_mode,
+                    )
+                    + offset_ms
+                )
+            else:
+                next_cursor = raw_next_cursor
+        else:
+            cut_out = raw_cut_out
+            next_cursor = raw_next_cursor
         if cut_out > cursor + 80:
             sub_spans.append((cursor, cut_out))
-        cursor = max(cut_out, s_end - keep_edge_ms)
+        cursor = max(cut_out, next_cursor)
     if span_out > cursor + 80:
         sub_spans.append((cursor, span_out))
     return sub_spans or [(span_in, span_out)]
@@ -4926,6 +4984,7 @@ def compile_story_to_assembly_spans(
                 keep_edge_ms=max(40, target_pause_ms // 2),
                 protected_intervals_ms=all_protected,
                 offset_ms=pcm[2],
+                cut_picker_mode=cut_picker_mode,
             )
             if pcm is not None and max_internal_pause_ms > 0
             else [(span_in, span_out)]

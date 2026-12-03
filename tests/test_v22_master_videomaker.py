@@ -2293,6 +2293,22 @@ def test_non_semantic_reaction_span_remapping_and_spliced_audio_proofread(
 
     monkeypatch.setattr("hawedit.v8.compiler._prepare_real_timeline", lambda **_kw: fake_prepared)
     monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: type(
+            "_StubSal",
+            (),
+            {
+                "protected_regions": (),
+                "reaction_spans": (),
+                "to_dict": lambda self: {
+                    "protected_regions": [],
+                    "reaction_spans": [],
+                    "backends_used": [],
+                },
+            },
+        )(),
+    )
+    monkeypatch.setattr(
         "hawedit.v8.compiler.detect_laughter_and_reaction_spans",
         lambda *_a, **_kw: (_ for _ in ()).throw(
             AssertionError("compile_v8_clip must not re-run laughter detection on raw clip_wav")

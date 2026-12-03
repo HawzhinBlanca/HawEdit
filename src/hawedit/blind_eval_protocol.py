@@ -706,16 +706,13 @@ def holm_bonferroni(
     m = len(ordered)
     results: dict[str, HolmBonferroniResult] = {}
     running_max = 0.0
-    still_rejecting = True
     for idx, (name, raw_p) in enumerate(ordered):
         mult = m - idx
         adj = min(1.0, max(running_max, mult * raw_p))
         running_max = adj
-        if still_rejecting and raw_p <= a / mult:
-            rejected = True
-        else:
-            still_rejecting = False
-            rejected = False
+        # Because `adj` is monotonically non-decreasing across ranks, `adj <= a` is exact
+        # step-down Holm-Bonferroni and guarantees `rejected == (adjusted_p_value <= alpha)`.
+        rejected = adj <= a
         results[name] = HolmBonferroniResult(
             name=name,
             raw_p_value=raw_p,
@@ -738,10 +735,11 @@ class LanguageEvalInterval:
     failed_or_killed: int
     win_rate: float
     score_0_10: float
-    ci_low: float
-    ci_high: float
+    ci_low: float | None
+    ci_high: float | None
     beats_parity: bool
     meets_strict_superiority: bool
+    insufficient_clusters: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1004,6 +1002,27 @@ def score_blind_evaluation(
             lt += t
             ll += lo
             lfk += fk
+        lang_clusters = {
+            item.show_id if cluster_by == "show" else item.episode_id for item in lang_items
+        }
+        if len(lang_clusters) < 2:
+            l_rate = (lw + 0.5 * lt) / len(lang_items)
+            per_language[lang] = LanguageEvalInterval(
+                language=lang,
+                total=len(lang_items),
+                wins=lw,
+                ties=lt,
+                losses=ll,
+                failed_or_killed=lfk,
+                win_rate=l_rate,
+                score_0_10=10.0 * l_rate,
+                ci_low=None,
+                ci_high=None,
+                beats_parity=False,
+                meets_strict_superiority=False,
+                insufficient_clusters=True,
+            )
+            continue
         l_rate, l_lo, l_hi, _ = _cluster_bootstrap_win_rate(
             lang_items,
             cluster_by=cluster_by,
@@ -1024,6 +1043,7 @@ def score_blind_evaluation(
             ci_high=l_hi,
             beats_parity=l_lo > 0.50,
             meets_strict_superiority=l_lo > thresh,
+            insufficient_clusters=False,
         )
 
     hard_kill = len(kill_counts) > 0
@@ -1031,6 +1051,7 @@ def score_blind_evaluation(
         primary_res.meets_strict_superiority
         and not hard_kill
         and not integrity.blinding_compromised
+        and not integrity.control_bias_detected
     )
     return BlindEvalReport(
         primary=primary_res,

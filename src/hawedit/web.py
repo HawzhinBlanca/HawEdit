@@ -54,6 +54,9 @@ _V8_SUB_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperfram
 _V8_MUSIC_MOODS: Final[frozenset[str]] = frozenset({"none", "curious", "cinematic", "energetic"})
 _V8_LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
 _V8_STORY_MODES: Final[frozenset[str]] = frozenset({"auto", "semantic-multicut", "legacy"})
+_V8_CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
+_V8_CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
+_V8_PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _SOURCE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{32}\Z")
 _CLIENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}\Z")
@@ -85,6 +88,11 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "use_omni_asr",
         "music_mood",
         "enable_local_vlm",
+        "cut_picker_mode",
+        "camera_planner",
+        "platform_profile",
+        "export_otio",
+        "confidential",
     }
 )
 _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
@@ -101,6 +109,15 @@ _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
     "grill": ("grill_json", "application/json; charset=utf-8"),
     "grill_json": ("grill_json", "application/json; charset=utf-8"),
     "grill.json": ("grill_json", "application/json; charset=utf-8"),
+    "editorial_plan": ("editorial_plan", "application/json; charset=utf-8"),
+    "editorial_plan_json": ("editorial_plan", "application/json; charset=utf-8"),
+    "editorial_plan.json": ("editorial_plan", "application/json; charset=utf-8"),
+    "camera_plan": ("camera_plan", "application/json; charset=utf-8"),
+    "camera_plan_json": ("camera_plan", "application/json; charset=utf-8"),
+    "camera_plan.json": ("camera_plan", "application/json; charset=utf-8"),
+    "saliency": ("saliency", "application/json; charset=utf-8"),
+    "saliency_json": ("saliency", "application/json; charset=utf-8"),
+    "saliency.json": ("saliency", "application/json; charset=utf-8"),
 }
 _V8_ALLOWED_FILE_SUFFIXES: Final[tuple[tuple[str, str], ...]] = (
     (".v8.mp4", "video/mp4"),
@@ -111,6 +128,9 @@ _V8_ALLOWED_FILE_SUFFIXES: Final[tuple[tuple[str, str], ...]] = (
     (".v8.cover.png", "image/png"),
     (".grill.json", "application/json; charset=utf-8"),
     (".director.json", "application/json; charset=utf-8"),
+    (".editorial_plan.json", "application/json; charset=utf-8"),
+    (".camera_plan.json", "application/json; charset=utf-8"),
+    (".saliency.json", "application/json; charset=utf-8"),
     ("blind-review.html", "text/html; charset=utf-8"),
     ("client-review.html", "text/html; charset=utf-8"),
 )
@@ -338,6 +358,38 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
             raise ValueError("enable_local_vlm must be a boolean")
         enable_local_vlm_opt = raw_vlm
 
+    cut_picker_mode = merged.get("cut_picker_mode", "stock")
+    if not isinstance(cut_picker_mode, str) or cut_picker_mode not in _V8_CUT_PICKER_MODES:
+        raise ValueError(
+            f"Unsupported cut_picker_mode {cut_picker_mode!r}; "
+            f"choose one of {sorted(_V8_CUT_PICKER_MODES)}"
+        )
+    camera_planner = merged.get("camera_planner", "locked")
+    if not isinstance(camera_planner, str) or camera_planner not in _V8_CAMERA_PLANNERS:
+        raise ValueError(
+            f"Unsupported camera_planner {camera_planner!r}; "
+            f"choose one of {sorted(_V8_CAMERA_PLANNERS)}"
+        )
+    platform_profile = merged.get("platform_profile", "reels")
+    if not isinstance(platform_profile, str) or platform_profile not in _V8_PLATFORM_PROFILES:
+        raise ValueError(
+            f"Unsupported platform_profile {platform_profile!r}; "
+            f"choose one of {sorted(_V8_PLATFORM_PROFILES)}"
+        )
+    export_otio = merged.get("export_otio", False)
+    if type(export_otio) is not bool:
+        raise ValueError("export_otio must be a boolean")
+    confidential = merged.get("confidential", False)
+    if type(confidential) is not bool:
+        raise ValueError("confidential must be a boolean")
+    if confidential:
+        if director == "gemini":
+            raise ValueError(
+                "confidential mode refuses Gemini cloud director; use 'offline' or 'local-omni'"
+            )
+        if allow_web_stock:
+            raise ValueError("confidential mode refuses allow_web_stock=True external egress")
+
     normalized: dict[str, Any] = {
         "engine": "v8",
         "style_preset": style_preset,
@@ -353,6 +405,11 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         "end_card_title_ckb": end_card_title_ckb,
         "end_card_handle": end_card_handle,
         "use_omni_asr": use_omni_asr,
+        "cut_picker_mode": cut_picker_mode,
+        "camera_planner": camera_planner,
+        "platform_profile": platform_profile,
+        "export_otio": export_otio,
+        "confidential": confidential,
     }
     if director_model is not None:
         normalized["director_model"] = director_model
@@ -540,6 +597,11 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "show_cards": bool(opts.get("show_cards", False)),
         # Studio Web defaults local 4B CUDA VLMs off so CPU/Gemini hosts do not fail preflight.
         "enable_local_vlm": bool(opts.get("enable_local_vlm", False)),
+        "cut_picker_mode": str(opts.get("cut_picker_mode", "stock")),
+        "camera_planner": str(opts.get("camera_planner", "locked")),
+        "platform_profile": str(opts.get("platform_profile", "reels")),
+        "export_otio": bool(opts.get("export_otio", False)),
+        "confidential": bool(opts.get("confidential", False)),
     }
     if opts.get("director") == "local-omni":
         from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
@@ -1738,6 +1800,25 @@ class JobManager:
                 validate_media_id(cid)
                 encoded_cid = quote(cid, safe="")
 
+                mp4_parent = (
+                    Path(str(pack.mp4_path)).parent if getattr(pack, "mp4_path", None) else None
+                )
+                editorial_plan_src = getattr(pack, "editorial_plan_path", None)
+                if editorial_plan_src is None and mp4_parent is not None:
+                    cand_ep = mp4_parent / f"{cid}.editorial_plan.json"
+                    if cand_ep.is_file():
+                        editorial_plan_src = cand_ep
+                camera_plan_src = getattr(pack, "camera_plan_path", None)
+                if camera_plan_src is None and mp4_parent is not None:
+                    cand_cp = mp4_parent / f"{cid}.camera_plan.json"
+                    if cand_cp.is_file():
+                        camera_plan_src = cand_cp
+                saliency_src: Path | None = None
+                if mp4_parent is not None:
+                    cand_sal = mp4_parent / f"{cid}.saliency.json"
+                    if cand_sal.is_file():
+                        saliency_src = cand_sal
+
                 artifact_sources: dict[str, object] = {
                     "mp4": getattr(pack, "mp4_path", None),
                     "srt": getattr(pack, "srt_path", None),
@@ -1747,6 +1828,9 @@ class JobManager:
                     "cover": getattr(pack, "cover_png_path", None),
                     "director_json": getattr(pack, "director_json_path", None),
                     "grill_json": getattr(pack, "grill_json_path", None),
+                    "editorial_plan": editorial_plan_src,
+                    "camera_plan": camera_plan_src,
+                    "saliency": saliency_src,
                 }
                 rel_map: dict[str, str] = {}
                 for kind, raw_path in artifact_sources.items():
@@ -1813,6 +1897,9 @@ class JobManager:
                     "otio",
                     "director_json",
                     "grill_json",
+                    "editorial_plan",
+                    "camera_plan",
+                    "saliency",
                 ):
                     if dl_kind in rel_map:
                         download_urls[dl_kind] = (

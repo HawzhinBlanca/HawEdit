@@ -25,7 +25,7 @@ already handle either layout; hardcode neither.
 
 `verify.sh` runs, in order: `ruff check` → `mypy` → (stop here on `--fast`) →
 `ruff format --check` → `pytest --junitxml=.gate/last-test-run.xml` → `hawedit.gate` grading
-that report for freshness and count. All three scoped to `src tests scripts`.
+that report for freshness and count. All three scoped to `src tests scripts .agents`.
 
 **The gate's steps are not configurable.** `LINT_CMD`, `FORMAT_CMD`, `TYPECHECK_CMD`,
 `TEST_CMD` and `PY` are refused, not honoured (exits 3 and 5). Do not try to route around

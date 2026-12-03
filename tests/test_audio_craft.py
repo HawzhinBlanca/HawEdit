@@ -913,3 +913,87 @@ class TestStemBeatBreakpoints:
             plan_stem_beat_breakpoints((), duration_ms=5_000, speech_intelligibility_margin_db=6.0)
         with pytest.raises(AudioCraftError, match="max_gain_db"):
             plan_stem_beat_breakpoints((), duration_ms=5_000, max_gain_db=1.0)
+
+    def test_audit271_audio_craft_numerical_and_validation_regressions(self) -> None:
+        """#271 #15, #16, #17, #25 regressions across snap_cut, stem plan, splice floor, WPE."""
+        # #271 #15a: stock 5e-7 tie within 1e-6 of 0.0 valley yields finite rms_ratio (never inf).
+        sr = 1_000
+        samples = [0.0] * sr
+        samples[500] = 5e-7 * math.sqrt(10.0)  # window rms ~ 5e-7 <= 1e-6 tie at target_ms=500
+        res_stock = snap_cut_guarded(
+            samples, sr, 500, min_ms=480, max_ms=520, window_ms=20, rms_window_ms=10, mode="stock"
+        )
+        assert res_stock.min_local_rms == 0.0
+        assert math.isfinite(res_stock.rms_ratio)
+
+        # #271 #15b: unrestricted with win_n=1 silent valley + loud pre-cut yields finite rms_ratio.
+        samples_unr = [0.0] * 100
+        samples_unr[48] = 10.0  # pre-cut for idx=49 (490ms) -> rms=0, pre_cut_abs=10 -> score=10
+        samples_unr[50] = 1.0  # idx=50 (500ms) -> rms=1, pre_cut_abs=0 -> score=1 < 10
+        res_unr = snap_cut_guarded(
+            samples_unr,
+            100,
+            500,
+            min_ms=480,
+            max_ms=520,
+            window_ms=20,
+            rms_window_ms=10,
+            step_ms=10,
+            mode="unrestricted",
+        )
+        assert res_unr.min_local_rms == 0.0
+        assert math.isfinite(res_unr.rms_ratio)
+
+        # #271 #15c: 1e200 overflow raises AudioCraftError (never leaks inf/nan).
+        with pytest.raises(AudioCraftError, match="overflow"):
+            snap_cut_guarded([1e200] * 1_000, 1_000, 500, min_ms=480, max_ms=520)
+
+        # #271 #15d: negative min_ms / max_ms rejected fail-fast with AudioCraftError.
+        with pytest.raises(AudioCraftError, match="min_ms"):
+            snap_cut_guarded([0.0] * 1_000, 1_000, 0, min_ms=-100, max_ms=-50)
+        with pytest.raises(AudioCraftError, match="max_ms"):
+            snap_cut_guarded([0.0] * 1_000, 1_000, 0, min_ms=0, max_ms=-10)
+
+        # #271 #16: plan_stem_beat_breakpoints NEVER rounds UP past effective_speech_ceiling!
+        ceil_db = -18.6004
+        plan = plan_stem_beat_breakpoints(
+            (NarrativeBeat(kind="payoff", start_ms=1_000, end_ms=3_000, speech_active=True),),
+            duration_ms=5_000,
+            speech_bed_ceiling_db=ceil_db,
+            speech_intelligibility_margin_db=18.0,
+            speech_intervals_ms=((1_000, 3_000),),
+        )
+        for bp in plan.breakpoints:
+            if 1_000 <= bp.at_ms <= 3_000:
+                assert bp.gain_db <= ceil_db, f"Breakpoint {bp} exceeded hard ceiling {ceil_db}"
+
+        # #271 #17: solve_audio_splice & blend_audio_splice share unified max(4, round(...)) floor.
+        tiny_buf = np.zeros(3, dtype=np.float64)
+        with pytest.raises(AudioCraftError, match="shorter than handle"):
+            blend_audio_splice(tiny_buf, tiny_buf, 1_000, handle_ms=2.0)
+        buf_a = np.linspace(0.0, 0.05, 40, dtype=np.float64)
+        buf_b = np.linspace(0.05, 0.0, 40, dtype=np.float64)
+        sol_tiny = solve_audio_splice(
+            buf_a,
+            buf_b,
+            1_000,
+            left_cut_ms=20.0,
+            right_cut_ms=20.0,
+            min_handle_ms=2.0,
+            max_handle_ms=2.0,
+        )
+        assert not sol_tiny.refused
+        blended_tiny = blend_audio_splice(buf_a, buf_b, 1_000, solution=sol_tiny)
+        assert blended_tiny.pcm.shape[0] > 0
+
+        # #271 #25a: NarrativeBeat rejects bool start_ms / end_ms / intensity.
+        with pytest.raises(AudioCraftError, match="start_ms"):
+            NarrativeBeat(kind="hook", start_ms=False, end_ms=1_000)
+        with pytest.raises(AudioCraftError, match="end_ms"):
+            NarrativeBeat(kind="hook", start_ms=0, end_ms=True)
+        with pytest.raises(AudioCraftError, match="intensity"):
+            NarrativeBeat(kind="hook", start_ms=0, end_ms=1_000, intensity=True)
+
+        # #271 #25b: wpe_dereverb_numpy fails loudly on 1e160 obs_power overflow.
+        with pytest.raises(AudioCraftError, match="overflow"):
+            wpe_dereverb_numpy(np.full(4_096, 1e160, dtype=np.float64), 16_000)

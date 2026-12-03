@@ -27,6 +27,7 @@ from typing import Any, Final
 
 from hawedit.atomic_fs import exclusive_file_lock
 from hawedit.captions import assert_font_covers_kurdish
+from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -324,7 +325,16 @@ def _build_overlay_payload(
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None,
     progress_bar: bool = True,
+    platform_profile: PlatformProfile = "reels",
 ) -> dict[str, Any]:
+    exclusions = PLATFORM_UI_EXCLUSIONS.get(platform_profile)
+    if exclusions is None:
+        raise TikTokSubtitleError(f"Unsupported platform_profile: {platform_profile!r}")
+    bot_norm = min(
+        (float(e.box[1]) for e in exclusions if float(e.box[3]) >= 0.99 and float(e.box[1]) > 0.5),
+        default=0.80,
+    )
+    platform_shift_norm = bot_norm - 0.80
     chunk_safe_ys: tuple[int, ...] = ()
     if protected_boxes_ms and chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
@@ -356,6 +366,7 @@ def _build_overlay_payload(
             split_screen_windows_ms=(),
             protected_boxes_ms=protected_boxes_ms,
             avoid_boxes_ms=hf_avoid,
+            platform_profile=platform_profile,
         )
     chunk_items: list[dict[str, Any]] = []
     for idx, ch in enumerate(chunks):
@@ -501,6 +512,8 @@ def _build_overlay_payload(
         "width": int(width),
         "height": int(height),
         "y_center_px": int(y_center_px),
+        "platform_profile": platform_profile,
+        "platform_y_shift_px": int(round(platform_shift_norm * float(height))),
         "pill_bg_hex": pill_bg_hex,
         "accent_hex": accent_hex,
         "accent_ink_hex": accent_ink_hex,
@@ -560,6 +573,7 @@ def build_hyperframes_overlay_html(
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
+    platform_profile: PlatformProfile = "reels",
 ) -> str:
     """Build a self-contained deterministic HyperFrames HTML/CSS/JS Kurdish overlay document."""
     if duration_ms <= 0:
@@ -588,6 +602,7 @@ def build_hyperframes_overlay_html(
         protected_boxes_ms=protected_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
+        platform_profile=platform_profile,
     )
     duration_s = f"{duration_ms / 1000.0:.3f}"
     # Escape closing script tag sequence inside embedded JSON safely.
@@ -1566,13 +1581,14 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
 
       function resolveCaptionY(tMs, isSplit) {{
         if (isSplit) return Math.round(DATA.height * 0.5);
-        // Platform-UI-safe sweet spot (~1340 px on 1920h, well above TikTok/Reels bottom chrome)
+        // Platform-UI-safe sweet spot (~1340 px on 1920h Reels, shifted per platform chrome)
         // while dynamically respecting the speaker's chin envelope when faces sit low.
         const yScale = DATA.height / 1920.0;
-        const minY = Math.round(1290 * yScale);
-        const maxY = Math.round(1360 * yScale);
+        const pShift = typeof DATA.platform_y_shift_px === "number" ? DATA.platform_y_shift_px : 0;
+        const minY = Math.round(1290 * yScale) + pShift;
+        const maxY = Math.round(1360 * yScale) + pShift;
         const chinPad = Math.round(90 * yScale);
-        const chinCap = Math.round(1410 * yScale);
+        const chinCap = Math.round(1410 * yScale) + pShift;
         let baseY = Math.min(maxY, Math.max(minY, DATA.y_center_px - Math.round(40 * yScale)));
         const fboxes = DATA.face_boxes || [];
         let maxChin = 0;
@@ -1980,6 +1996,7 @@ def render_hyperframes_overlay_video(
     progress_bar: bool = True,
     cli_path: Path | None = None,
     timeout_s: float = DEFAULT_HYPERFRAMES_TIMEOUT_S,
+    platform_profile: PlatformProfile = "reels",
 ) -> Path:
     """Render transparent alpha motion-graphics overlay via pinned Apache-2.0 HyperFrames CLI."""
     if not font_path.is_file():
@@ -2028,6 +2045,7 @@ def render_hyperframes_overlay_video(
         protected_boxes_ms=protected_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
+        platform_profile=platform_profile,
     )
 
     tmp_output = output_mov_or_webm.with_name(

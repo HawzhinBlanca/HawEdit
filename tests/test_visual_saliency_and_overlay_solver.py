@@ -2023,3 +2023,147 @@ def test_round5_sampled_frames_float64_ulp_fast_to_slow_vfr_and_low_fps_unique(
         )
     )
     assert [int(fr[0, 0, 0]) for _, fr in broken5] == list(range(10))
+
+
+def test_audit271_and_270_visual_saliency_nan_dims_bool_box_and_platform_safe_zones() -> None:
+    """#271 #22 (NaN det.w/h), #271 #27 (TextGraphicBox bool), #270 #1 (platform_profile)."""
+    from dataclasses import dataclass
+
+    from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
+    from hawedit.visual_saliency import TextGraphicBox
+
+    # #271 #22: Non-finite or non-positive det.w/det.h must be skipped (never max(8.0, nan)==8.0).
+    @dataclass(frozen=True)
+    class _RawDet:
+        at_ms: int
+        track_id: int
+        cx: float
+        cy: float
+        w: float
+        h: float
+        landmarks: tuple[float, ...] | None
+
+    calm_lm = (80.0, 90.0, 120.0, 90.0, 100.0, 106.0, 91.0, 122.0, 109.0, 122.0)
+    nan_h_dets = (
+        _RawDet(0, 1, 100.0, 105.0, 70.0, 85.0, calm_lm),
+        _RawDet(500, 1, 100.0, 105.0, 70.0, 85.0, calm_lm),
+        _RawDet(1_000, 1, 100.0, 105.0, 70.0, float("nan"), calm_lm),
+        _RawDet(1_500, 1, 100.0, 105.0, 70.0, float("nan"), calm_lm),
+        _RawDet(2_000, 1, 100.0, 105.0, float("inf"), 85.0, calm_lm),
+        _RawDet(2_500, 1, 100.0, 105.0, 70.0, 0.0, calm_lm),
+    )
+    assert compute_landmark_reaction_energy(nan_h_dets) == ()
+
+    # #271 #27: TextGraphicBox rejects bool coordinates and bool score.
+    with pytest.raises(TypeError, match="not bool"):
+        TextGraphicBox((False, 0.1, True, 0.9), 0.8)
+    with pytest.raises(TypeError, match="not bool"):
+        TextGraphicBox((0.1, 0.1, 0.8, 0.8), True)
+
+    # #270 #1: platform_profile enforces PLATFORM_UI_EXCLUSIONS with 4 distinct safe zones.
+    profiles: tuple[PlatformProfile, ...] = ("reels", "tiktok", "shorts", "generic")
+    chunks = (
+        ViralCaptionChunk(
+            words=(ViralCaptionWord(0, "نەخشە", 100, 900),), start_ms=100, end_ms=900
+        ),
+    )
+
+    # Invalid platform_profile fails fast in both functions.
+    with pytest.raises(ValueError, match="platform_profile"):
+        resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=2_000,
+            has_end_card=False,
+            platform_profile="invalid",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="platform_profile"):
+        solve_overlay_card_placements(
+            (),
+            (),
+            platform_profile="invalid",  # type: ignore[arg-type]
+        )
+
+    # Escaped top Y and clamped bottom Y are all genuinely distinct across the 4 profiles.
+    escaped_top_ys: dict[PlatformProfile, int] = {}
+    clamped_bot_ys: dict[PlatformProfile, int] = {}
+    for prof in profiles:
+        top_y = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=2_000,
+            has_end_card=False,
+            protected_boxes_ms=((0, 1_000, 1250, 1650),),
+            platform_profile=prof,
+        )[0]
+        bot_y = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=1620,
+            height=1920,
+            duration_ms=2_000,
+            has_end_card=False,
+            platform_profile=prof,
+        )[0]
+        escaped_top_ys[prof] = top_y
+        clamped_bot_ys[prof] = bot_y
+
+        # Verify strict clearance from PLATFORM_UI_EXCLUSIONS top header and bottom chrome.
+        top_hdr_px = max(
+            z.box[3] * 1920.0
+            for z in PLATFORM_UI_EXCLUSIONS[prof]
+            if z.box[0] <= 0.1 and z.box[2] >= 0.9 and z.box[1] <= 0.05
+        )
+        bot_chr_px = min(
+            z.box[1] * 1920.0
+            for z in PLATFORM_UI_EXCLUSIONS[prof]
+            if z.box[0] <= 0.1 and z.box[2] >= 0.9 and z.box[3] >= 0.95
+        )
+        assert top_y > top_hdr_px
+        assert bot_y < bot_chr_px
+
+    assert len(set(escaped_top_ys.values())) == 4, escaped_top_ys
+    assert len(set(clamped_bot_ys.values())) == 4, clamped_bot_ys
+    assert clamped_bot_ys["tiktok"] < clamped_bot_ys["reels"] < clamped_bot_ys["shorts"]
+    assert clamped_bot_ys["shorts"] < clamped_bot_ys["generic"]
+
+    # solve_overlay_card_placements respects per-platform top header & right engagement rail.
+    vi_top = VisualInterrupt(start_ms=1_000, end_ms=3_000, text_ckb="خاڵی گرنگ", position="top")
+    # Region at y=0.248..0.34 collides with tiktok top card (y1=0.255) but clears reels (y1=0.245)!
+    reg_tiktok_only = ProtectedContentRegion(
+        region_id="reg_y248",
+        kind=ProtectedRegionKind.GRAPHIC_OR_CHART,
+        box=(0.15, 0.248, 0.80, 0.34),
+        start_ms=0,
+        end_ms=4_000,
+    )
+    placed_tt, dec_tt = solve_overlay_card_placements(
+        (vi_top,), (reg_tiktok_only,), platform_profile="tiktok"
+    )
+    placed_rl, dec_rl = solve_overlay_card_placements(
+        (vi_top,), (reg_tiktok_only,), platform_profile="reels"
+    )
+    assert placed_tt[0].position == "chest" and dec_tt[0].action == "relocated"
+    assert placed_rl[0].position == "top" and dec_rl[0].action == "kept"
+
+    # Right-rail region at x=0.86..0.91 collides with generic chest card (x1=0.92) but clears
+    # reels/tiktok/shorts whose cards stay left of their right engagement rails (x1 <= 0.84)!
+    vi_chest = VisualInterrupt(
+        start_ms=1_000, end_ms=3_000, text_ckb="خاڵی دووەم", position="chest"
+    )
+    reg_right_edge = ProtectedContentRegion(
+        region_id="reg_right_edge",
+        kind=ProtectedRegionKind.GRAPHIC_OR_CHART,
+        box=(0.86, 0.56, 0.91, 0.64),
+        start_ms=0,
+        end_ms=4_000,
+    )
+    placed_gen, dec_gen = solve_overlay_card_placements(
+        (vi_chest,), (reg_right_edge,), platform_profile="generic"
+    )
+    placed_sh, dec_sh = solve_overlay_card_placements(
+        (vi_chest,), (reg_right_edge,), platform_profile="shorts"
+    )
+    assert placed_gen[0].position == "top" and dec_gen[0].action == "relocated"
+    assert placed_sh[0].position == "chest" and dec_sh[0].action == "kept"

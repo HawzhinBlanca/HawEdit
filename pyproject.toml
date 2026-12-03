@@ -199,8 +199,8 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 python_version = "3.11"
 strict = true
 # Must stay equal to verify.sh's LINT_CMD/FORMAT_CMD path list; tests/test_gate.py asserts it
-# both ways, and that every .py file in the repository falls under one of these roots. D-161.
-files = ["src", "tests", "scripts"]
+# both ways, and that every .py file in the repository falls under one of these roots. D-161, D-413.
+files = ["src", "tests", "scripts", ".agents"]
 # google-auth 2.56.3 ships Credentials.refresh without a typed signature.  The call is checked
 # by HawEdit's own credential contract tests; exclude exactly that external API rather than
 # weakening disallow_untyped_calls for gemini.py or the optional-dependency environment.

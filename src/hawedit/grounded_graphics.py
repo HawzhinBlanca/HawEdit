@@ -62,7 +62,9 @@ GraphicTemplateKind = Literal[
 GraphicArmKind = Literal["clean", "annotated", "placebo"]
 
 _HEX_COLOR_RE: Final = re.compile(r"^#([0-9A-Fa-f]{6})$")
-_NUMBER_RE: Final = re.compile(r"(?<![0-9.,])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+_NUMBER_RE: Final = re.compile(
+    r"(?<![0-9.,])[-+]?(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?(?![0-9])"
+)
 _ARABIC_SCRIPT_RE: Final = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
 _LTR_RUN_RE: Final = re.compile(r"[A-Za-z0-9]+(?:[.,:/%+-][A-Za-z0-9]+)*")
 # Explicit BiDi override/embedding characters that corrupt HarfBuzz/Skia Sorani RTL layout.
@@ -75,12 +77,14 @@ _DIGIT_TRANSLATION: Final[dict[int, str]] = {
     ord("٫"): ".",
     ord("٬"): ",",
     ord("٪"): "%",
+    ord("\u2212"): "-",
 }
-_SCALE_FOLLOW_RE: Final = re.compile(r"\s*([A-Za-z\u0600-\u06FF]+)")
+_SCALE_FOLLOW_RE: Final = re.compile(r"\s*([A-Za-z\u0600-\u06FF\u200c]+)")
 _SCALE_MULTIPLIERS: Final[dict[str, float]] = {
     "thousand": 1e3,
     "k": 1e3,
     "هەزار": 1e3,
+    "ەزار": 1e3,
     "هزار": 1e3,
     "ألف": 1e3,
     "آلاف": 1e3,
@@ -510,6 +514,11 @@ def _validate_optional_interval(start_ms: int | None, end_ms: int | None, graphi
             raise ValueError(f"{graphic_id}: invalid interval [{start_ms}, {end_ms}]")
 
 
+def _normalize_scale_word(word: str) -> str:
+    """Normalize Sorani ``ه\\u200c -> ە`` and strip stray ZWNJ before scale lookup."""
+    return word.replace("\u0647\u200c", "\u06d5").replace("\u200c", "").lower()
+
+
 def extract_source_numbers(source_tokens: Sequence[SourceToken]) -> tuple[float, ...]:
     """Extract numeric literals from source tokens across Western, Persian, and Arabic digits."""
     extracted: list[float] = []
@@ -531,15 +540,19 @@ def extract_source_numbers(source_tokens: Sequence[SourceToken]) -> tuple[float,
             last_had_inline_scale = False
             follow = _SCALE_FOLLOW_RE.match(norm[match.end() :])
             if follow is not None:
-                mult = _SCALE_MULTIPLIERS.get(follow.group(1).lower())
+                mult = _SCALE_MULTIPLIERS.get(_normalize_scale_word(follow.group(1)))
                 if mult is not None:
-                    extracted.append(val * mult)
+                    scaled = val * mult
+                    if math.isfinite(scaled):
+                        extracted.append(scaled)
                     last_had_inline_scale = True
         if local_vals and not last_had_inline_scale and idx + 1 < len(normalized_texts):
-            next_word = normalized_texts[idx + 1].strip(".,،؛:!؟()[]\"' ").lower()
+            next_word = _normalize_scale_word(normalized_texts[idx + 1].strip(".,،؛:!؟()[]\"' "))
             mult = _SCALE_MULTIPLIERS.get(next_word)
             if mult is not None:
-                extracted.append(local_vals[-1] * mult)
+                scaled = local_vals[-1] * mult
+                if math.isfinite(scaled):
+                    extracted.append(scaled)
 
     return tuple(extracted)
 
@@ -615,6 +628,10 @@ def _resolve_span_tokens_strict(
 
 
 def _validate_span_ids(span_ids: Sequence[str]) -> bool:
+    if isinstance(span_ids, str | bytes):
+        raise GroundedGraphicsError(
+            f"source_span_ids must be a sequence of span IDs, not bare {type(span_ids).__name__}"
+        )
     return bool(span_ids) and all(isinstance(s, str) and bool(s.strip()) for s in span_ids)
 
 
@@ -758,6 +775,8 @@ def compile_grounded_graphics(
 
     for prop in proposals:
         if isinstance(prop, NumericChartSpec):
+            if isinstance(prop.source_span_ids, str | bytes):
+                _validate_span_ids(prop.source_span_ids)
             if not prop.rights_cleared:
                 _reject_or_suppress(prop, "rights_not_cleared", "rights_cleared is False")
                 continue
@@ -850,6 +869,8 @@ def compile_grounded_graphics(
             )
 
         elif isinstance(prop, ComparisonCardSpec):
+            if isinstance(prop.source_span_ids, str | bytes):
+                _validate_span_ids(prop.source_span_ids)
             if not prop.rights_cleared:
                 _reject_or_suppress(prop, "rights_not_cleared", "rights_cleared is False")
                 continue
@@ -950,6 +971,8 @@ def compile_grounded_graphics(
             )
 
         elif isinstance(prop, PointerCalloutSpec):
+            if isinstance(prop.source_span_ids, str | bytes):
+                _validate_span_ids(prop.source_span_ids)
             if not prop.rights_cleared:
                 _reject_or_suppress(prop, "rights_not_cleared", "rights_cleared is False")
                 continue
@@ -1044,6 +1067,30 @@ def compile_grounded_graphics(
             )
 
         elif isinstance(prop, QuoteHighlightSpec):
+            if isinstance(prop.source_span_ids, str | bytes):
+                _validate_span_ids(prop.source_span_ids)
+            if isinstance(prop.token_ids, str | bytes):
+                raise GroundedGraphicsError(
+                    f"token_ids must be a sequence of token IDs, not bare "
+                    f"{type(prop.token_ids).__name__}"
+                )
+            # Invariant #1: canonical spoken speech text is strictly immutable and must ALWAYS
+            # fail-stop BEFORE rights_cleared=False or span-metadata suppression whenever the
+            # referenced tokens resolve.
+            missing_tids: list[str] = []
+            resolved_tokens: list[SourceToken] = []
+            if prop.token_ids:
+                missing_tids = [tid for tid in prop.token_ids if tid not in token_by_id]
+                if not missing_tids:
+                    resolved_tokens = [token_by_id[tid] for tid in prop.token_ids]
+                    expected_canonical = " ".join(tok.text for tok in resolved_tokens)
+                    if prop.canonical_quote != expected_canonical:
+                        raise QuoteImmutabilityError(
+                            f"Invariant #1 violation on {prop.graphic_id}: canonical_quote "
+                            f"{prop.canonical_quote!r} != canonical source tokens "
+                            f"{expected_canonical!r}"
+                        )
+
             if not prop.rights_cleared:
                 _reject_or_suppress(prop, "rights_not_cleared", "rights_cleared is False")
                 continue
@@ -1053,8 +1100,6 @@ def compile_grounded_graphics(
             if not prop.token_ids:
                 _reject_or_suppress(prop, "missing_token_ids")
                 continue
-
-            missing_tids = [tid for tid in prop.token_ids if tid not in token_by_id]
             if missing_tids:
                 _reject_or_suppress(
                     prop,
@@ -1062,15 +1107,6 @@ def compile_grounded_graphics(
                     f"unknown token_ids: {missing_tids!r}",
                 )
                 continue
-
-            resolved_tokens = [token_by_id[tid] for tid in prop.token_ids]
-            expected_canonical = " ".join(tok.text for tok in resolved_tokens)
-            # Invariant #1: canonical spoken speech text is strictly immutable.
-            if prop.canonical_quote != expected_canonical:
-                raise QuoteImmutabilityError(
-                    f"Invariant #1 violation on {prop.graphic_id}: canonical_quote "
-                    f"{prop.canonical_quote!r} != canonical source tokens {expected_canonical!r}"
-                )
 
             span_toks, missing_sids = _resolve_span_tokens_strict(
                 prop.source_span_ids, source_tokens

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -44,8 +45,8 @@ from hawedit.editorial.verify import (
     VerificationReport,
     verify_editorial_plan,
 )
+from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS
 from hawedit.transcripts import Word
-from hawedit.v8.schema import DirectorScript
 
 __all__ = [
     "CompiledEditorialBundle",
@@ -337,9 +338,25 @@ def _extract_box_norm(
     metadata: Mapping[str, Any],
     default: tuple[float, float, float, float] | None,
 ) -> tuple[float, float, float, float] | None:
-    raw = metadata.get("box_norm")
-    if isinstance(raw, tuple | list) and len(raw) == 4:
-        return (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
+    if "box_norm" in metadata and metadata["box_norm"] is not None:
+        raw = metadata["box_norm"]
+        if not isinstance(raw, tuple | list) or len(raw) != 4:
+            raise ValueError(f"metadata.box_norm must be a 4-element sequence, got {raw!r}")
+        coords: list[float] = []
+        for idx, val in enumerate(raw):
+            if isinstance(val, bool) or not isinstance(val, int | float):
+                raise ValueError(f"metadata.box_norm[{idx}] must be numeric, got {val!r}")
+            fv = float(val)
+            if not math.isfinite(fv):
+                raise ValueError(f"metadata.box_norm[{idx}] must be finite, got {val!r}")
+            coords.append(fv)
+        x0, y0, x1, y1 = coords
+        if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+            raise ValueError(
+                f"metadata.box_norm must satisfy 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1, "
+                f"got {(x0, y0, x1, y1)!r}"
+            )
+        return (x0, y0, x1, y1)
     pos = metadata.get("position")
     if pos == "top":
         return _DEFAULT_TOP_CARD_BOX
@@ -390,14 +407,12 @@ def compile_editorial_plan(
     gain_breakpoints: list[DspGainBreakpoint] = []
     for su, (dst_s_smp, dst_e_smp) in zip(audio_spans, dst_audio_mapped, strict=True):
         src_obj = plan.source_by_id(su.source_id)
-        src_tb = (
-            src_obj.timebase
-            if src_obj.timebase is not None and src_obj.timebase.sample_rate is not None
-            else None
-        )
+        src_tb = src_obj.timebase
         src_pair = map_intervals_to_samples(
             [su.src_range],
-            sample_rate=None if src_tb is not None else sample_rate,
+            sample_rate=(
+                None if (src_tb is not None and src_tb.sample_rate is not None) else sample_rate
+            ),
             timebase=src_tb,
         )[0]
         raw_gain = su.metadata.get("gain_db", 0.0)
@@ -691,12 +706,270 @@ def _subtract_removal_cuts(
     return tuple(kept)
 
 
+def _build_revised_sorani_display_view(
+    canonical_tokens: Sequence[Token],
+    effective_tokens: Sequence[Token],
+) -> DisplayNormalizationView:
+    """Build a reversible Sorani display view over revised tokens (canonical text immutable)."""
+    canonical_joined = " ".join(t.text for t in canonical_tokens)
+    out_chars: list[str] = []
+    mapping: list[tuple[int, int]] = []
+    c_cursor = 0
+    for idx, (c_tok, e_tok) in enumerate(zip(canonical_tokens, effective_tokens, strict=True)):
+        if idx > 0:
+            out_chars.append(" ")
+            mapping.append((c_cursor, c_cursor + 1))
+            c_cursor += 1
+        c_start = c_cursor
+        c_end = c_cursor + len(c_tok.text)
+        tok_view = DisplayNormalizationView.from_sorani_canonical(e_tok.text)
+        if e_tok.text == c_tok.text:
+            for ch, (m0, m1) in zip(tok_view.display_text, tok_view.char_map, strict=True):
+                out_chars.append(ch)
+                mapping.append((c_start + m0, c_start + m1))
+        else:
+            for ch in tok_view.display_text:
+                out_chars.append(ch)
+                mapping.append((c_start, c_end))
+        c_cursor = c_end
+    return DisplayNormalizationView(
+        canonical_text=canonical_joined,
+        display_text="".join(out_chars),
+        char_map=tuple(mapping),
+    )
+
+
+def _require_optional_int(
+    payload: Mapping[str, Any],
+    key: str,
+    path: Path,
+    *,
+    min_value: int = 0,
+) -> int | None:
+    if key not in payload or payload[key] is None:
+        return None
+    raw = payload[key]
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < min_value:
+        raise ValueError(f"Invalid {key} in {path}: {raw!r} (expected int >= {min_value})")
+    return int(raw)
+
+
+def _parse_retained_intervals_ms(
+    raw: object,
+    path: Path,
+    *,
+    source_duration_ms: int | None,
+) -> tuple[tuple[int, int], ...] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list | tuple) or not raw:
+        raise ValueError(f"Invalid retained_intervals_ms in {path}: must be a non-empty list")
+    out: list[tuple[int, int]] = []
+    for idx, pair in enumerate(raw):
+        if not isinstance(pair, list | tuple) or len(pair) != 2:
+            raise ValueError(
+                f"Invalid retained_intervals_ms[{idx}] in {path}: expected [start_ms, end_ms]"
+            )
+        s_raw, e_raw = pair
+        if (
+            isinstance(s_raw, bool)
+            or not isinstance(s_raw, int)
+            or isinstance(e_raw, bool)
+            or not isinstance(e_raw, int)
+        ):
+            raise ValueError(
+                f"Invalid retained_intervals_ms[{idx}] in {path}: bounds must be ints, got {pair!r}"
+            )
+        if s_raw < 0 or e_raw <= s_raw:
+            raise ValueError(f"Invalid retained_intervals_ms[{idx}] in {path}: [{s_raw}, {e_raw}]")
+        if source_duration_ms is not None and e_raw > source_duration_ms:
+            raise ValueError(
+                f"retained_intervals_ms[{idx}] end {e_raw} exceeds source_duration_ms "
+                f"{source_duration_ms} in {path}"
+            )
+        out.append((s_raw, e_raw))
+    return tuple(out)
+
+
+def _parse_v8_revision_history(
+    words_payload: Mapping[str, Any],
+    parsed_words: Sequence[tuple[Word, str | None]],
+    words_json_path: Path,
+) -> tuple[dict[int, str], tuple[TokenRevision, ...]] | None:
+    """Parse optional chained ``revision_history`` preserving author attribution & base text."""
+    if "revision_history" not in words_payload or words_payload["revision_history"] is None:
+        return None
+    raw_hist = words_payload["revision_history"]
+    if not isinstance(raw_hist, list | tuple):
+        raise ValueError(f"revision_history in {words_json_path} must be a list")
+
+    n_words = len(parsed_words)
+    canonical_overrides: dict[int, str] = {}
+    running_text: dict[int, str] = {}
+    revisions: list[TokenRevision] = []
+    prev_version = "v8_raw"
+    used_versions: set[str] = {"v8_raw"}
+    author_counts: dict[str, int] = {}
+
+    for h_idx, entry in enumerate(raw_hist):
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"revision_history[{h_idx}] in {words_json_path} must be an object")
+        raw_author = entry.get("author")
+        if not isinstance(raw_author, str) or not raw_author.strip():
+            raise ValueError(
+                f"revision_history[{h_idx}].author in {words_json_path} must be a non-empty string"
+            )
+        author = raw_author.strip()
+        raw_repairs = entry.get("repairs")
+        if not isinstance(raw_repairs, list | tuple):
+            raise ValueError(
+                f"revision_history[{h_idx}].repairs in {words_json_path} must be a list"
+            )
+        if not raw_repairs:
+            continue
+
+        step_token_map: dict[str, str] = {}
+        step_reasons: list[str] = []
+        seen_in_step: set[int] = set()
+        for r_idx, rep in enumerate(raw_repairs):
+            if not isinstance(rep, Mapping):
+                raise ValueError(
+                    f"revision_history[{h_idx}].repairs[{r_idx}] in {words_json_path} "
+                    f"must be an object"
+                )
+            wi = rep.get("word_index")
+            if isinstance(wi, bool) or not isinstance(wi, int) or not (0 <= wi < n_words):
+                raise ValueError(
+                    f"revision_history[{h_idx}].repairs[{r_idx}].word_index {wi!r} out of bounds "
+                    f"for {n_words} words in {words_json_path}"
+                )
+            if wi in seen_in_step:
+                raise ValueError(
+                    f"revision_history[{h_idx}] has duplicate word_index {wi} in {words_json_path}"
+                )
+            seen_in_step.add(wi)
+            orig = rep.get("original")
+            repaired = rep.get("repaired")
+            if not isinstance(orig, str) or not orig.strip():
+                raise ValueError(
+                    f"revision_history[{h_idx}].repairs[{r_idx}].original must be non-empty"
+                )
+            if not isinstance(repaired, str) or not repaired.strip():
+                raise ValueError(
+                    f"revision_history[{h_idx}].repairs[{r_idx}].repaired must be non-empty"
+                )
+            if wi not in canonical_overrides:
+                canonical_overrides[wi] = orig
+                running_text[wi] = orig
+            elif running_text[wi] != orig:
+                raise ValueError(
+                    f"revision_history[{h_idx}].repairs[{r_idx}] original={orig!r} does not "
+                    f"match prior version text {running_text[wi]!r} for word_index={wi}"
+                )
+            running_text[wi] = repaired
+            tok_id = f"tok_{wi}"
+            step_token_map[tok_id] = repaired
+            rep_reason = rep.get("reason")
+            if isinstance(rep_reason, str) and rep_reason.strip():
+                step_reasons.append(f"{tok_id}:{rep_reason.strip()}")
+
+        raw_new_ver = entry.get("new_version")
+        if isinstance(raw_new_ver, str) and raw_new_ver.strip():
+            new_version = raw_new_ver.strip()
+        elif not revisions and author == "v8_director":
+            new_version = "v8_repaired"
+        else:
+            safe_author = re.sub(r"[^a-zA-Z0-9_]+", "_", author).strip("_") or "rev"
+            author_counts[safe_author] = author_counts.get(safe_author, 0) + 1
+            new_version = f"v8_{safe_author}_{author_counts[safe_author]}"
+        while new_version in used_versions:
+            new_version = f"{new_version}_next"
+        used_versions.add(new_version)
+
+        entry_reason = entry.get("reason")
+        if isinstance(entry_reason, str) and entry_reason.strip():
+            reason_str = entry_reason.strip()
+        elif step_reasons:
+            reason_str = "; ".join(step_reasons)
+        else:
+            reason_str = f"{author} token revision"
+
+        revisions.append(
+            TokenRevision(
+                base_version=prev_version,
+                new_version=new_version,
+                token_map=step_token_map,
+                author=author,
+                reason=reason_str,
+            )
+        )
+        prev_version = new_version
+
+    if not revisions:
+        return None
+
+    for wi, final_text in running_text.items():
+        actual_w = parsed_words[wi][0].w
+        if actual_w not in (canonical_overrides[wi], final_text):
+            raise ValueError(
+                f"revision_history word_index={wi} final={final_text!r} / "
+                f"original={canonical_overrides[wi]!r} does not match words.json entry {actual_w!r}"
+            )
+
+    return canonical_overrides, tuple(revisions)
+
+
+def _map_clip_word_to_conformed_source(
+    word: Word,
+    segments: Sequence[tuple[int, int, int, int, bool, str, str]],
+    all_src_boundaries: Sequence[int],
+) -> tuple[int, int]:
+    """Map a clip-relative word interval onto conformed raw episode source coordinates."""
+    best_seg = segments[0]
+    best_ov = -1
+    for seg in segments:
+        _src_s, _src_e, dst_s, dst_e, _is_rep, _rv, _ra = seg
+        ov = min(word.end_ms, dst_e) - max(word.start_ms, dst_s)
+        if ov > best_ov:
+            best_ov = ov
+            best_seg = seg
+    if best_ov <= 0:
+        w_mid = 0.5 * (word.start_ms + word.end_ms)
+        best_seg = min(
+            segments,
+            key=lambda seg: (
+                0.0 if seg[2] <= w_mid <= seg[3] else min(abs(w_mid - seg[2]), abs(w_mid - seg[3]))
+            ),
+        )
+    src_s, src_e, dst_s, dst_e, _is_rep, _rv, _ra = best_seg
+    local_s = max(dst_s, min(dst_e - 1, word.start_ms))
+    local_e = max(local_s + 1, min(dst_e, word.end_ms))
+    tok_s = src_s + (local_s - dst_s)
+    tok_e = min(src_e, src_s + (local_e - dst_s))
+    if tok_e <= tok_s:
+        tok_s = max(src_s, src_e - 1)
+        tok_e = src_e
+
+    # Ensure no other conformed span boundary slices through this token (prevents mid_token_cut
+    # on overlapping cold-open/body edges when clip-relative ASR rounds by a few milliseconds).
+    for bnd in all_src_boundaries:
+        if tok_s < bnd < tok_e:
+            if (bnd - tok_s) >= (tok_e - bnd):
+                tok_e = bnd
+            else:
+                tok_s = bnd
+    return tok_s, tok_e
+
+
 def plan_from_v8_artifacts(
     director_json_path: Path,
     words_json_path: Path,
     source_mp4: Path,
     *,
     saliency_json_path: Path | None = None,
+    camera_plan_json_path: Path | None = None,
+    context_dependencies_by_beat: Mapping[str, Sequence[str]] | None = None,
+    confidential: bool = False,
     rights_id: str = "studio:internal",
     sample_rate: int = 48_000,
     constraints_version: str = "v8.1",
@@ -710,15 +983,37 @@ def plan_from_v8_artifacts(
         source_mp4 = Path(source_mp4)
     if saliency_json_path is not None and not isinstance(saliency_json_path, Path):
         saliency_json_path = Path(saliency_json_path)
+    if camera_plan_json_path is not None and not isinstance(camera_plan_json_path, Path):
+        camera_plan_json_path = Path(camera_plan_json_path)
+    if type(confidential) is not bool:
+        raise TypeError(f"confidential must be bool, got {type(confidential).__name__}")
 
     if not director_json_path.is_file():
         raise FileNotFoundError(f"Director JSON not found: {director_json_path}")
     if not source_mp4.is_file():
         raise FileNotFoundError(f"Source MP4 not found: {source_mp4}")
 
+    from hawedit.v8.schema import DirectorScript
+
     director_payload = _load_strict_json_object(director_json_path, "V8 director sidecar")
     script = DirectorScript.from_dict(director_payload)
     words_payload = _load_strict_json_object(words_json_path, "V8 words sidecar")
+
+    raw_platform = words_payload.get("platform_profile", "reels")
+    if raw_platform is None:
+        platform_profile = "reels"
+    elif not isinstance(raw_platform, str) or raw_platform not in PLATFORM_UI_EXCLUSIONS:
+        raise ValueError(
+            f"Unsupported platform_profile in {words_json_path}: {raw_platform!r} "
+            f"(expected one of {sorted(PLATFORM_UI_EXCLUSIONS)})"
+        )
+    else:
+        platform_profile = raw_platform
+
+    raw_conf = words_payload.get("confidential", False)
+    if type(raw_conf) is not bool:
+        raise ValueError(f"Invalid confidential flag in {words_json_path}: {raw_conf!r}")
+    eff_confidential = confidential or raw_conf
 
     raw_words = words_payload.get("words")
     if not isinstance(raw_words, list) or not raw_words:
@@ -737,7 +1032,13 @@ def plan_from_v8_artifacts(
             conf=item.get("conf", 1.0),
         )
         speaker_raw = item.get("speaker")
-        speaker = str(speaker_raw) if isinstance(speaker_raw, str) and speaker_raw.strip() else None
+        if speaker_raw is None:
+            speaker_raw = item.get("speaker_id")
+        if speaker_raw is not None and not isinstance(speaker_raw, str):
+            raise ValueError(f"words[{idx}].speaker must be a string or null, got {speaker_raw!r}")
+        speaker = (
+            speaker_raw.strip() if isinstance(speaker_raw, str) and speaker_raw.strip() else None
+        )
         parsed_words.append((w, speaker))
 
     duration_raw = words_payload.get("duration_ms")
@@ -748,6 +1049,22 @@ def plan_from_v8_artifacts(
     else:
         duration_ms = duration_raw
 
+    clip_in_ms = _require_optional_int(words_payload, "clip_in_ms", words_json_path, min_value=0)
+    clip_out_ms = _require_optional_int(words_payload, "clip_out_ms", words_json_path, min_value=1)
+    source_duration_ms = _require_optional_int(
+        words_payload, "source_duration_ms", words_json_path, min_value=1
+    )
+    if clip_in_ms is not None and clip_out_ms is not None and clip_out_ms <= clip_in_ms:
+        raise ValueError(
+            f"clip_out_ms ({clip_out_ms}) must exceed clip_in_ms ({clip_in_ms}) "
+            f"in {words_json_path}"
+        )
+    retained_intervals = _parse_retained_intervals_ms(
+        words_payload.get("retained_intervals_ms"),
+        words_json_path,
+        source_duration_ms=source_duration_ms,
+    )
+
     fps_raw = words_payload.get("fps", 25.0)
     fps = _fps_float_to_rational(fps_raw)
     width = int(words_payload.get("width", 1080))
@@ -756,6 +1073,16 @@ def plan_from_v8_artifacts(
     asset_hash = sha256_file(source_mp4)
     video_stream_id = f"{script.clip_id}:v0"
     audio_stream_id = f"{script.clip_id}:a0"
+
+    if eff_confidential:
+        raw_source_name = words_payload.get("source_name")
+        if isinstance(raw_source_name, str) and raw_source_name.strip():
+            safe_name = Path(raw_source_name.strip()).name
+        else:
+            safe_name = source_mp4.name
+        source_uri = f"file://{safe_name}"
+    else:
+        source_uri = str(source_mp4)
 
     video_tb = StreamTimebase(
         stream_id=video_stream_id,
@@ -776,7 +1103,7 @@ def plan_from_v8_artifacts(
             stream_id=video_stream_id,
             pts_map_hash=video_tb.pts_map_hash(),
             rights_id=rights_id,
-            uri=str(source_mp4),
+            uri=source_uri,
             timebase=video_tb,
         ),
         Source(
@@ -784,55 +1111,170 @@ def plan_from_v8_artifacts(
             stream_id=audio_stream_id,
             pts_map_hash=audio_tb.pts_map_hash(),
             rights_id=rights_id,
-            uri=str(source_mp4),
+            uri=source_uri,
             timebase=audio_tb,
         ),
     )
 
-    # Preserve canonical base text (Invariant #1); emit WordRepairs as an explicit TokenRevision.
-    repairs_by_idx = {r.word_index: r for r in script.word_repairs}
-    tokens: list[Token] = []
-    repair_map: dict[str, str] = {}
-    repair_reasons: list[str] = []
-    for idx, (word, speaker) in enumerate(parsed_words):
-        tok_id = f"tok_{idx}"
-        canonical_text = word.w
-        if idx in repairs_by_idx:
-            rep = repairs_by_idx[idx]
-            if word.w not in (rep.original, rep.repaired):
-                raise ValueError(
-                    f"WordRepair[{idx}] original={rep.original!r}/repaired={rep.repaired!r} "
-                    f"does not match words.json entry {word.w!r}"
+    # --- Conformed timeline spans (real episode source intervals when available) ---
+    baked_co_end_raw = words_payload.get("cold_open_end_ms")
+    baked_co_end_ms: int | None = None
+    if baked_co_end_raw is not None:
+        if (
+            isinstance(baked_co_end_raw, bool)
+            or not isinstance(baked_co_end_raw, int)
+            or baked_co_end_raw < 0
+        ):
+            raise ValueError(f"Invalid cold_open_end_ms in {words_json_path}: {baked_co_end_raw!r}")
+        baked_co_end_ms = baked_co_end_raw if baked_co_end_raw > 0 else None
+
+    # Each entry: (src_s, src_e, dst_s, dst_e, is_repeat, video_role, audio_role)
+    conformed_segments: list[tuple[int, int, int, int, bool, str, str]] = []
+    if retained_intervals is not None:
+        raw_seg_bounds: list[tuple[int, int, int, int]] = []
+        dst_cursor_ms = 0
+        for src_s, src_e in retained_intervals:
+            seg_dur = src_e - src_s
+            raw_seg_bounds.append((src_s, src_e, dst_cursor_ms, dst_cursor_ms + seg_dur))
+            dst_cursor_ms += seg_dur
+
+        cold_open_flags: list[bool] = [False] * len(raw_seg_bounds)
+        if baked_co_end_ms is not None:
+            for i, (si_s, si_e, _di_s, di_e) in enumerate(raw_seg_bounds):
+                if di_e <= baked_co_end_ms and any(
+                    si_s < sj_e and sj_s < si_e
+                    for sj_s, sj_e, _dj_s, _dj_e in raw_seg_bounds[i + 1 :]
+                ):
+                    cold_open_flags[i] = True
+
+        primary_src_ranges: list[tuple[int, int]] = []
+        for i, (src_s, src_e, dst_s, dst_e) in enumerate(raw_seg_bounds):
+            if cold_open_flags[i]:
+                conformed_segments.append(
+                    (src_s, src_e, dst_s, dst_e, True, "cold_open", "cold_open")
                 )
-            canonical_text = rep.original
-            repair_map[tok_id] = rep.repaired
-            repair_reasons.append(f"{tok_id}:{rep.reason}")
-        tokens.append(
-            Token(
-                id=tok_id,
-                transcript_version="v8_raw",
-                text=canonical_text,
-                speaker=speaker,
-                source_interval=RationalInterval.from_ms(word.start_ms, word.end_ms),
-                confidence=word.conf,
-                source_id=audio_stream_id,
+                continue
+            overlaps_primary = any(src_s < p_e and p_s < src_e for p_s, p_e in primary_src_ranges)
+            if not overlaps_primary:
+                primary_src_ranges.append((src_s, src_e))
+            conformed_segments.append(
+                (src_s, src_e, dst_s, dst_e, overlaps_primary, "body", "dialogue")
             )
-        )
+    else:
+        offset_ms = clip_in_ms or 0
+        removal_cuts = [(c.start_ms, c.end_ms) for c in script.cuts if c.kind != "cold_open"]
+        kept_intervals = _subtract_removal_cuts(duration_ms, removal_cuts)
+        dst_cursor_ms = 0
+        if script.cold_open_span_ms is not None and baked_co_end_ms is None:
+            co_s, co_e = script.cold_open_span_ms
+            co_dur = co_e - co_s
+            conformed_segments.append(
+                (
+                    co_s + offset_ms,
+                    co_e + offset_ms,
+                    0,
+                    co_dur,
+                    True,
+                    "cold_open",
+                    "cold_open",
+                )
+            )
+            dst_cursor_ms = co_dur
+        for seg_s, seg_e in kept_intervals:
+            seg_dur = seg_e - seg_s
+            conformed_segments.append(
+                (
+                    seg_s + offset_ms,
+                    seg_e + offset_ms,
+                    dst_cursor_ms,
+                    dst_cursor_ms + seg_dur,
+                    False,
+                    "body",
+                    "dialogue",
+                )
+            )
+            dst_cursor_ms += seg_dur
 
+    all_src_boundaries = sorted({pt for seg in conformed_segments for pt in (seg[0], seg[1])})
+
+    # Preserve canonical base text (Invariant #1); support chained revision_history or legacy
+    # WordRepairs without mutating canonical base tokens.
+    parsed_history = _parse_v8_revision_history(words_payload, parsed_words, words_json_path)
+    tokens: list[Token] = []
     revisions: tuple[TokenRevision, ...] = ()
-    if repair_map:
-        revisions = (
-            TokenRevision(
-                base_version="v8_raw",
-                new_version="v8_repaired",
-                token_map=repair_map,
-                author="v8_director",
-                reason="; ".join(repair_reasons),
-            ),
-        )
+    if parsed_history is not None:
+        canonical_overrides, revisions = parsed_history
+        for idx, (word, speaker) in enumerate(parsed_words):
+            tok_id = f"tok_{idx}"
+            canonical_text = canonical_overrides.get(idx, word.w)
+            if retained_intervals is not None:
+                tok_s, tok_e = _map_clip_word_to_conformed_source(
+                    word, conformed_segments, all_src_boundaries
+                )
+            else:
+                offset_ms = clip_in_ms or 0
+                tok_s, tok_e = word.start_ms + offset_ms, word.end_ms + offset_ms
+            tokens.append(
+                Token(
+                    id=tok_id,
+                    transcript_version="v8_raw",
+                    text=canonical_text,
+                    speaker=speaker,
+                    source_interval=RationalInterval.from_ms(tok_s, tok_e),
+                    confidence=word.conf,
+                    source_id=audio_stream_id,
+                )
+            )
+    else:
+        repairs_by_idx = {r.word_index: r for r in script.word_repairs}
+        repair_map: dict[str, str] = {}
+        repair_reasons: list[str] = []
+        for idx, (word, speaker) in enumerate(parsed_words):
+            tok_id = f"tok_{idx}"
+            canonical_text = word.w
+            if idx in repairs_by_idx:
+                rep = repairs_by_idx[idx]
+                if word.w not in (rep.original, rep.repaired):
+                    raise ValueError(
+                        f"WordRepair[{idx}] original={rep.original!r}/repaired={rep.repaired!r} "
+                        f"does not match words.json entry {word.w!r}"
+                    )
+                canonical_text = rep.original
+                repair_map[tok_id] = rep.repaired
+                repair_reasons.append(f"{tok_id}:{rep.reason}")
+            if retained_intervals is not None:
+                tok_s, tok_e = _map_clip_word_to_conformed_source(
+                    word, conformed_segments, all_src_boundaries
+                )
+            else:
+                offset_ms = clip_in_ms or 0
+                tok_s, tok_e = word.start_ms + offset_ms, word.end_ms + offset_ms
+            tokens.append(
+                Token(
+                    id=tok_id,
+                    transcript_version="v8_raw",
+                    text=canonical_text,
+                    speaker=speaker,
+                    source_interval=RationalInterval.from_ms(tok_s, tok_e),
+                    confidence=word.conf,
+                    source_id=audio_stream_id,
+                )
+            )
+        if repair_map:
+            revisions = (
+                TokenRevision(
+                    base_version="v8_raw",
+                    new_version="v8_repaired",
+                    token_map=repair_map,
+                    author="v8_director",
+                    reason="; ".join(repair_reasons),
+                ),
+            )
 
-    canonical_joined = " ".join(t.text for t in tokens)
-    display_views = (DisplayNormalizationView.from_sorani_canonical(canonical_joined),)
+    effective_tokens: tuple[Token, ...] = tuple(tokens)
+    for rev in revisions:
+        effective_tokens = rev.apply(effective_tokens)
+    display_views = (_build_revised_sorani_display_view(tokens, effective_tokens),)
 
     # --- Observations from optional saliency sidecar ---
     observations: list[Observation] = []
@@ -891,71 +1333,44 @@ def plan_from_v8_artifacts(
                 )
             )
 
-    # --- SpanUses from cuts + optional cold open + visual interrupts + caption beats ---
-    removal_cuts = [(c.start_ms, c.end_ms) for c in script.cuts if c.kind != "cold_open"]
-    kept_intervals = _subtract_removal_cuts(duration_ms, removal_cuts)
-
+    # --- SpanUses from conformed segments + visual interrupts + caption beats ---
     span_uses: list[SpanUse] = []
-    dst_cursor_ms = 0
-    baked_co_end_ms = words_payload.get("cold_open_end_ms")
-
-    if script.cold_open_span_ms is not None:
-        co_s, co_e = script.cold_open_span_ms
-        co_dur = co_e - co_s
-        if baked_co_end_ms is None:
-            src_iv = RationalInterval.from_ms(co_s, co_e)
-            dst_iv = RationalInterval.from_ms(0, co_dur)
-            span_uses.append(
-                SpanUse(
-                    id="v_cold_open",
-                    source_id=video_stream_id,
-                    src_range=src_iv,
-                    dst_range=dst_iv,
-                    track="video",
-                    role="cold_open",
-                    is_repeat=True,
-                )
-            )
-            span_uses.append(
-                SpanUse(
-                    id="a_cold_open",
-                    source_id=audio_stream_id,
-                    src_range=src_iv,
-                    dst_range=dst_iv,
-                    track="audio",
-                    role="cold_open",
-                    is_repeat=True,
-                )
-            )
-            dst_cursor_ms = co_dur
-
-    for seg_idx, (seg_s, seg_e) in enumerate(kept_intervals):
-        seg_dur = seg_e - seg_s
-        src_iv = RationalInterval.from_ms(seg_s, seg_e)
-        dst_iv = RationalInterval.from_ms(dst_cursor_ms, dst_cursor_ms + seg_dur)
+    cold_open_count = 0
+    body_count = 0
+    for src_s, src_e, dst_s, dst_e, is_repeat, v_role, a_role in conformed_segments:
+        src_iv = RationalInterval.from_ms(src_s, src_e)
+        dst_iv = RationalInterval.from_ms(dst_s, dst_e)
+        if v_role == "cold_open":
+            suffix = "" if cold_open_count == 0 else f"_{cold_open_count}"
+            v_id = f"v_cold_open{suffix}"
+            a_id = f"a_cold_open{suffix}"
+            cold_open_count += 1
+        else:
+            v_id = f"v_body_{body_count}"
+            a_id = f"a_body_{body_count}"
+            body_count += 1
         span_uses.append(
             SpanUse(
-                id=f"v_body_{seg_idx}",
+                id=v_id,
                 source_id=video_stream_id,
                 src_range=src_iv,
                 dst_range=dst_iv,
                 track="video",
-                role="body",
-                is_repeat=False,
+                role=v_role,
+                is_repeat=is_repeat,
             )
         )
         span_uses.append(
             SpanUse(
-                id=f"a_body_{seg_idx}",
+                id=a_id,
                 source_id=audio_stream_id,
                 src_range=src_iv,
                 dst_range=dst_iv,
                 track="audio",
-                role="dialogue",
-                is_repeat=False,
+                role=a_role,
+                is_repeat=is_repeat,
             )
         )
-        dst_cursor_ms += seg_dur
 
     # Graphic callouts from visual_interrupts (dst timeline aligned).
     for vi_idx, vi in enumerate(script.visual_interrupts):
@@ -973,50 +1388,84 @@ def plan_from_v8_artifacts(
             )
         )
 
-    # Subtitle spans and beats from caption_beats.
+    # Subtitle spans and beats from caption_beats (+ optional context_dependencies_by_beat).
+    eff_deps_map: Mapping[str, Sequence[str]] | None = context_dependencies_by_beat
+    if eff_deps_map is None and words_payload.get("context_dependencies_by_beat") is not None:
+        raw_deps_map = words_payload["context_dependencies_by_beat"]
+        if not isinstance(raw_deps_map, Mapping):
+            raise ValueError(f"context_dependencies_by_beat in {words_json_path} must be an object")
+        eff_deps_map = raw_deps_map
+    if eff_deps_map is not None and not isinstance(eff_deps_map, Mapping):
+        raise TypeError(
+            f"context_dependencies_by_beat must be a Mapping or None, "
+            f"got {type(eff_deps_map).__name__}"
+        )
+
+    valid_beat_ids = {f"beat_{b_idx}" for b_idx in range(len(script.caption_beats))}
+    if eff_deps_map is not None:
+        unknown_beats = sorted(set(eff_deps_map.keys()) - valid_beat_ids)
+        if unknown_beats:
+            raise ValueError(
+                f"context_dependencies_by_beat references unknown beat ID(s): {unknown_beats}"
+            )
+
     beats: list[Beat] = []
     audio_body_spans = [su for su in span_uses if su.track == "audio" and not su.is_repeat]
+    audio_all_spans = [su for su in span_uses if su.track == "audio"]
     for b_idx, cb in enumerate(script.caption_beats):
         for wi in cb.word_indices:
             if wi < 0 or wi >= len(tokens):
                 raise ValueError(
                     f"CaptionBeat[{b_idx}] word_index {wi} out of bounds for {len(tokens)} tokens"
                 )
+        beat_id = f"beat_{b_idx}"
         tok_ids = tuple(f"tok_{wi}" for wi in cb.word_indices)
+        beat_deps: tuple[str, ...] = ()
+        if eff_deps_map is not None and beat_id in eff_deps_map:
+            raw_b_deps = eff_deps_map[beat_id]
+            if isinstance(raw_b_deps, str | bytes) or not isinstance(raw_b_deps, Sequence):
+                raise ValueError(
+                    f"context_dependencies_by_beat[{beat_id!r}] must be a sequence of strings"
+                )
+            beat_deps = tuple(raw_b_deps)
         beats.append(
             Beat(
-                id=f"beat_{b_idx}",
+                id=beat_id,
                 purpose="caption_beat",
                 token_ids=tok_ids,
-                context_dependencies=(),
+                context_dependencies=beat_deps,
             )
         )
         first_tok = tokens[cb.word_indices[0]]
         last_tok = tokens[cb.word_indices[-1]]
-        beat_src = RationalInterval(first_tok.source_interval.start, last_tok.source_interval.end)
-        for a_su in audio_body_spans:
-            if a_su.src_range.contains_interval(beat_src):
-                beat_dst = a_su.map_source_interval(beat_src)
-                assert beat_dst is not None
-                span_uses.append(
-                    SpanUse(
-                        id=f"sub_beat_{b_idx}",
-                        source_id=audio_stream_id,
-                        src_range=beat_src,
-                        dst_range=beat_dst,
-                        track="subtitle",
-                        role="karaoke_caption",
-                        is_repeat=False,
-                        metadata={
-                            "token_ids": list(tok_ids),
-                            "accent_color": cb.accent_color,
-                            "power_word_index": cb.power_word_index,
-                        },
+        if first_tok.source_interval.start < last_tok.source_interval.end:
+            beat_src = RationalInterval(
+                first_tok.source_interval.start, last_tok.source_interval.end
+            )
+            search_spans = audio_body_spans + [su for su in audio_all_spans if su.is_repeat]
+            for a_su in search_spans:
+                if a_su.src_range.contains_interval(beat_src):
+                    beat_dst = a_su.map_source_interval(beat_src)
+                    assert beat_dst is not None
+                    span_uses.append(
+                        SpanUse(
+                            id=f"sub_beat_{b_idx}",
+                            source_id=audio_stream_id,
+                            src_range=beat_src,
+                            dst_range=beat_dst,
+                            track="subtitle",
+                            role="karaoke_caption",
+                            is_repeat=a_su.is_repeat,
+                            metadata={
+                                "token_ids": list(tok_ids),
+                                "accent_color": cb.accent_color,
+                                "power_word_index": cb.power_word_index,
+                            },
+                        )
                     )
-                )
-                break
+                    break
 
-    decisions = tuple(
+    decisions_list: list[Decision] = [
         Decision(
             id=f"camera_move_{idx}",
             actual_choice=move.kind,
@@ -1025,11 +1474,100 @@ def plan_from_v8_artifacts(
             constraints_version=constraints_version,
         )
         for idx, move in enumerate(script.camera_moves)
-    )
+    ]
+
+    if camera_plan_json_path is not None:
+        cam_payload = _load_strict_json_object(camera_plan_json_path, "V8 camera plan sidecar")
+        raw_dlog = cam_payload.get("decision_log", [])
+        if not isinstance(raw_dlog, list):
+            raise ValueError(f"camera_plan.decision_log in {camera_plan_json_path} must be a list")
+        for d_idx, rec in enumerate(raw_dlog):
+            if not isinstance(rec, Mapping):
+                raise ValueError(
+                    f"camera_plan.decision_log[{d_idx}] in {camera_plan_json_path} "
+                    f"must be an object"
+                )
+            raw_shot_idx = rec.get("shot_index", d_idx)
+            if isinstance(raw_shot_idx, bool) or not isinstance(raw_shot_idx, int):
+                raise ValueError(
+                    f"camera_plan.decision_log[{d_idx}].shot_index must be an int, "
+                    f"got {raw_shot_idx!r}"
+                )
+            chosen_cam = rec.get("chosen_camera_id")
+            if not isinstance(chosen_cam, str) or not chosen_cam.strip():
+                raise ValueError(
+                    f"camera_plan.decision_log[{d_idx}].chosen_camera_id must be a non-empty string"
+                )
+            chosen_cam_str = chosen_cam.strip()
+
+            alts_seen: list[str] = [chosen_cam_str]
+            raw_alts = rec.get("feasible_alternatives", ())
+            if not isinstance(raw_alts, list | tuple):
+                raise ValueError(
+                    f"camera_plan.decision_log[{d_idx}].feasible_alternatives must be a list"
+                )
+            for alt_idx, alt in enumerate(raw_alts):
+                if not isinstance(alt, Mapping):
+                    raise ValueError(
+                        f"camera_plan.decision_log[{d_idx}].feasible_alternatives[{alt_idx}] "
+                        f"must be an object"
+                    )
+                alt_cam = alt.get("camera_id")
+                if not isinstance(alt_cam, str) or not alt_cam.strip():
+                    raise ValueError(
+                        f"camera_plan.decision_log[{d_idx}].feasible_alternatives[{alt_idx}]"
+                        f".camera_id must be a non-empty string"
+                    )
+                alt_cam_str = alt_cam.strip()
+                if alt_cam_str not in alts_seen:
+                    alts_seen.append(alt_cam_str)
+
+            ev_ids: list[str] = []
+            raw_ev = rec.get("evidence_ids")
+            if raw_ev is not None:
+                if isinstance(raw_ev, str | bytes) or not isinstance(raw_ev, Sequence):
+                    raise ValueError(
+                        f"camera_plan.decision_log[{d_idx}].evidence_ids must be a list"
+                    )
+                for ev in raw_ev:
+                    if isinstance(ev, str) and ev.strip() and ev.strip() not in ev_ids:
+                        ev_ids.append(ev.strip())
+
+            s_ms_raw = rec.get("start_ms")
+            e_ms_raw = rec.get("end_ms")
+            if (
+                not isinstance(s_ms_raw, bool)
+                and isinstance(s_ms_raw, int)
+                and not isinstance(e_ms_raw, bool)
+                and isinstance(e_ms_raw, int)
+                and 0 <= s_ms_raw < e_ms_raw
+            ):
+                shot_iv = RationalInterval.from_ms(s_ms_raw, e_ms_raw)
+                for obs in observations:
+                    if obs.interval.overlaps(shot_iv) and obs.id not in ev_ids:
+                        ev_ids.append(obs.id)
+
+            chosen_tid = rec.get("chosen_track_id")
+            if isinstance(chosen_tid, str) and chosen_tid.strip():
+                track_ev = f"camera_track:{chosen_tid.strip()}"
+                if track_ev not in ev_ids:
+                    ev_ids.append(track_ev)
+
+            raw_probs = rec.get("assignment_probabilities")
+            decisions_list.append(
+                Decision(
+                    id=f"camera_shot_{raw_shot_idx}",
+                    actual_choice=chosen_cam_str,
+                    permitted_alternatives=tuple(alts_seen),
+                    evidence_ids=tuple(ev_ids),
+                    constraints_version=constraints_version,
+                    assignment_probabilities=raw_probs if isinstance(raw_probs, Mapping) else None,
+                )
+            )
 
     target_profile: dict[str, Any] = {
         "clip_id": script.clip_id,
-        "platform": "reels",
+        "platform": platform_profile,
         "width": width,
         "height": height,
         "fps": fps.to_dict(),
@@ -1048,7 +1586,7 @@ def plan_from_v8_artifacts(
         observations=tuple(observations),
         span_uses=tuple(span_uses),
         beats=tuple(beats),
-        decisions=decisions,
+        decisions=tuple(decisions_list),
         target_profile=target_profile,
         constraints_version=constraints_version,
         display_views=display_views,

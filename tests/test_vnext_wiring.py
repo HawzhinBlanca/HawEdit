@@ -1406,3 +1406,1005 @@ def test_semi_markov_micro_sliver_absorption_preserves_min_hold_and_zero_flash_c
         (500, 2_500, 1),
         (2_500, 6_000, 1),
     ]
+
+
+# ---------------------------------------------------------------------------
+# 6. Audit #270 & #280 Deep Wiring Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_platform_profile_produces_distinct_safe_zones_and_rendered_layout() -> None:
+    """#270 #1: --platform-profile drives real distinct Y centers, ASS MarginV, hook Y,
+    Skia pixels, and HyperFrames JS shift (zero metadata-only no-ops)."""
+    from hawedit.v8.compiler import DefaultV8SubtitleRenderer, _platform_clamp_hook_y_top_px
+    from hawedit.v8.hyperframes_subs import build_hyperframes_overlay_html
+    from hawedit.v8.tiktok_subs import (
+        build_viral_tiktok_ass,
+        pace_viral_captions,
+        render_tiktok_frame_rgba,
+    )
+
+    y_by_profile: dict[str, int] = {}
+    for prof in ("reels", "tiktok", "shorts", "generic"):
+        sub = DefaultV8SubtitleRenderer(platform_profile=prof)
+        y_by_profile[prof] = sub._y_center_px
+    assert y_by_profile["reels"] == 1380
+    assert y_by_profile["tiktok"] < y_by_profile["reels"] < y_by_profile["shorts"]
+    assert y_by_profile["shorts"] < y_by_profile["generic"]
+    assert len(set(y_by_profile.values())) == 4
+
+    sub_mut = DefaultV8SubtitleRenderer(platform_profile="reels")
+    sub_mut.set_platform_profile("tiktok")
+    assert sub_mut._y_center_px == y_by_profile["tiktok"]
+
+    # Hook banner top Y respects PLATFORM_UI_EXCLUSIONS top bar.
+    hook_tiktok = _platform_clamp_hook_y_top_px(140.0, "tiktok", 1920)
+    hook_reels = _platform_clamp_hook_y_top_px(140.0, "reels", 1920)
+    hook_shorts = _platform_clamp_hook_y_top_px(140.0, "shorts", 1920)
+    hook_generic = _platform_clamp_hook_y_top_px(140.0, "generic", 1920)
+    assert hook_tiktok > hook_reels > hook_shorts > hook_generic
+
+    words = _sample_words()
+    chunks = pace_viral_captions(words, duration_ms=6_000)
+    ass_reels = build_viral_tiktok_ass(chunks, clip_duration_ms=6_000, platform_profile="reels")
+    ass_tiktok = build_viral_tiktok_ass(chunks, clip_duration_ms=6_000, platform_profile="tiktok")
+    ass_shorts = build_viral_tiktok_ass(chunks, clip_duration_ms=6_000, platform_profile="shorts")
+    assert ass_reels != ass_tiktok
+    assert ass_reels != ass_shorts
+    assert ass_tiktok != ass_shorts
+
+    hf_reels = build_hyperframes_overlay_html(chunks, duration_ms=6_000, platform_profile="reels")
+    hf_tiktok = build_hyperframes_overlay_html(chunks, duration_ms=6_000, platform_profile="tiktok")
+    assert '"platform_y_shift_px": 0' in hf_reels
+    assert '"platform_y_shift_px": -38' in hf_tiktok
+
+    font_path = Path("fonts/Vazirmatn.ttf")
+    if font_path.is_file():
+        px_reels = render_tiktok_frame_rgba(
+            chunks, t_ms=400, font_path=font_path, duration_ms=6_000, platform_profile="reels"
+        )
+        px_tiktok = render_tiktok_frame_rgba(
+            chunks, t_ms=400, font_path=font_path, duration_ms=6_000, platform_profile="tiktok"
+        )
+        assert px_reels != px_tiktok
+
+
+def test_remux_subs_refreshes_editorial_plan_otio_chains_revisions_and_fixes_grill_and_hook(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#270 #2 + #280 #3: remux-subs atomically refreshes .editorial_plan.json & .v8.otio,
+    chains TokenRevisions (v8_director -> remux_subs), fixes grill mp4_path + seam cuts,
+    syncs hook_title_ckb, and preserves platform_profile."""
+    from hawedit.v8.compiler import (
+        DefaultV8SubtitleRenderer,
+        VideoGrillReport,
+        remux_v8_clip_subtitles,
+    )
+
+    src = tmp_path / "episode_master.mp4"
+    src.write_bytes(b"ftypmp42-remux-ir-refresh")
+    out_dir = tmp_path / "remux_out"
+    words = (
+        Word("ئەزانی", 200, 700, 0.96),
+        Word("مۆدەی", 900, 1_400, 0.72),
+        Word("کوردییە", 1_600, 2_200, 0.98),
+        Word("زۆر", 2_300, 2_700, 0.99),
+        Word("جوانە.", 2_800, 3_400, 0.99),
+    )
+    script = DirectorScript(
+        clip_id="remux-ir-01",
+        hook_title_ckb="ئەزانی کوردییە چۆنە؟",
+        word_repairs=(WordRepair(1, "مۆدەی", "مۆدێل", "asr_fix"),),
+        caption_beats=(
+            CaptionBeat(word_indices=(0, 1), power_word_index=1),
+            CaptionBeat(word_indices=(2, 3), power_word_index=2),
+            CaptionBeat(word_indices=(4,)),
+        ),
+    )
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="remux-ir-01",
+        clip_in_ms=0,
+        clip_out_ms=4_000,
+        words=words,
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            enable_asd=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            export_otio=True,
+            platform_profile="tiktok",
+        ),
+        director=_StubDirector(script),
+        subtitle_renderer=_StubSubtitles(),
+        clip_renderer=_StubRenderer(),
+    )
+    assert res.editorial_plan_path is not None and res.editorial_plan_path.is_file()
+    assert res.otio_path is not None and res.otio_path.is_file()
+    clean_base = out_dir / "remux-ir-01.v8.clean.mp4"
+    clean_base.write_bytes(b"ftypmp42-clean-base")
+
+    # Persist non-empty seam_cuts_ms to verify remux-subs forwards them to grill.
+    words_path = out_dir / "remux-ir-01.words.json"
+    wdoc = json.loads(words_path.read_text(encoding="utf-8"))
+    wdoc["seam_cuts_ms"] = [1_500]
+    words_path.write_text(json.dumps(wdoc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    old_plan = EditorialPlan.from_json(res.editorial_plan_path.read_text(encoding="utf-8"))
+    old_digest = old_plan.plan_digest()
+    old_otio_text = res.otio_path.read_text(encoding="utf-8")
+
+    seen_platforms: list[str] = []
+    seen_grill_cuts: list[tuple[int, ...]] = []
+
+    def _spy_render(
+        self: DefaultV8SubtitleRenderer,
+        *,
+        words: Any,
+        script: DirectorScript,
+        clip_duration_ms: int,
+        out_dir: Path,
+        engine: Any,
+    ) -> SubtitleArtifact:
+        _ = (words, clip_duration_ms)
+        seen_platforms.append(self._platform_profile)
+        ov = out_dir / f"{script.clip_id}.v8.overlay.mov"
+        ov.write_bytes(b"overlay")
+        ass = out_dir / f"{script.clip_id}.v8.ass"
+        ass.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(engine=engine, ass_path=ass, overlay_path=ov, chunk_count=2)
+
+    def _fake_grill(mp4_path: Path, **kwargs: Any) -> VideoGrillReport:
+        seen_grill_cuts.append(tuple(kwargs.get("cut_times_ms") or ()))
+        return VideoGrillReport(
+            mp4_path=mp4_path,
+            duration_ms=4_000,
+            fps=25.0,
+            frame_count=100,
+            cut_times_s=(),
+            double_cuts=(),
+            trailing_cuts=(),
+            long_silences=(),
+            audio_flat_factor=0.0,
+            passed=True,
+            defects=(),
+            max_seam_click_db=4.2,
+            audio_true_peak_dbtp=-2.1,
+        )
+
+    monkeypatch.setattr(DefaultV8SubtitleRenderer, "render_subtitles", _spy_render)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.composite_subtitle_overlay_onto_clean_base",
+        lambda _c, _ov, out, **_kw: (out.write_bytes(b"remuxed-mp4"), out)[1],
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.delivery_pack.extract_v8_cover_png",
+        lambda _m, out_png, **_kw: (out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16), out_png)[
+            1
+        ],
+    )
+    monkeypatch.setattr("hawedit.v8.compiler.grill_rendered_v8_video", _fake_grill)
+
+    remux_res = remux_v8_clip_subtitles(
+        res.output_mp4,
+        [WordRepair(2, "کوردییە", "کوردستانە", "human_fix")],
+        enable_grill=True,
+    )
+    assert seen_platforms == ["tiktok"]
+    assert seen_grill_cuts == [(1_500,)]
+    assert remux_res.editorial_plan_path == res.editorial_plan_path
+    assert remux_res.otio_path == res.otio_path
+
+    # Grill JSON points to promoted .v8.mp4 (never deleted .remux_stage.<hex>.mp4).
+    grill_doc = json.loads((out_dir / "remux-ir-01.grill.json").read_text(encoding="utf-8"))
+    assert grill_doc["mp4_path"] == str(res.output_mp4)
+    assert "remux_stage" not in grill_doc["mp4_path"]
+    assert grill_doc["max_seam_click_db"] == 4.2
+    assert grill_doc["audio_true_peak_dbtp"] == -2.1
+
+    # Hook title synced to repaired word.
+    updated_dir = DirectorScript.from_json(res.script_path.read_text(encoding="utf-8"))
+    assert "کوردستانە" in updated_dir.hook_title_ckb
+    assert "کوردییە" not in updated_dir.hook_title_ckb
+
+    # EditorialPlan & OTIO atomically refreshed with chained TokenRevisions.
+    new_plan = EditorialPlan.from_json(res.editorial_plan_path.read_text(encoding="utf-8"))
+    assert new_plan.plan_digest() != old_digest
+    assert new_plan.signature == f"sha256:{new_plan.plan_digest()}"
+    assert verify_editorial_plan(new_plan).passed is True
+    assert [rev.author for rev in new_plan.revisions] == ["v8_director", "remux_subs"]
+    assert new_plan.revisions[0].token_map == {"tok_1": "مۆدێل"}
+    assert new_plan.revisions[1].token_map == {"tok_2": "کوردستانە"}
+    assert new_plan.tokens[2].text == "کوردییە"  # Invariant #1 immutable base text preserved
+    assert res.otio_path.read_text(encoding="utf-8") != old_otio_text
+    assert verify_otio_roundtrip(new_plan, res.otio_path, raise_on_failure=True).passed is True
+
+
+def test_conformed_retained_intervals_and_confidential_source_uri_in_otio(tmp_path: Path) -> None:
+    """#270 #3 + #11 + #280 #3: .words.json persists real conformed intervals and
+    --confidential redacts host paths out of .editorial_plan.json and .v8.otio."""
+    secret_dir = tmp_path / "top_secret_client_vault"
+    secret_dir.mkdir()
+    src = secret_dir / "podcast_raw.mp4"
+    src.write_bytes(b"ftypmp42-conformed-confidential-src")
+    out_dir = tmp_path / "conf_out"
+
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="conf-otio-01",
+        clip_in_ms=60_000,
+        clip_out_ms=66_000,
+        words=_sample_words(),
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="offline",
+            enable_asd=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            export_otio=True,
+            confidential=True,
+        ),
+        director=_StubDirector(
+            DirectorScript(
+                clip_id="conf-otio-01",
+                hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟",
+                caption_beats=(CaptionBeat(word_indices=(0, 1)),),
+            )
+        ),
+        subtitle_renderer=_StubSubtitles(),
+        clip_renderer=_StubRenderer(),
+    )
+    words_doc = json.loads((out_dir / "conf-otio-01.words.json").read_text(encoding="utf-8"))
+    assert words_doc["clip_in_ms"] == 60_000
+    assert words_doc["clip_out_ms"] == 66_000
+    assert words_doc["retained_intervals_ms"] == [[60_000, 66_000]]
+    assert words_doc["source_name"] == "podcast_raw.mp4"
+    assert words_doc["confidential"] is True
+
+    assert res.editorial_plan_path is not None and res.otio_path is not None
+    plan_txt = res.editorial_plan_path.read_text(encoding="utf-8")
+    otio_txt = res.otio_path.read_text(encoding="utf-8")
+    assert "top_secret_client_vault" not in plan_txt
+    assert "top_secret_client_vault" not in otio_txt
+
+    plan = EditorialPlan.from_json(plan_txt)
+    assert verify_editorial_plan(plan).passed is True
+    assert verify_otio_roundtrip(plan, res.otio_path, raise_on_failure=True).passed is True
+    body_v = next(su for su in plan.span_uses if su.track == "video" and not su.is_repeat)
+    assert body_v.src_range.start.to_float() == pytest.approx(60.0)
+    assert body_v.src_range.end.to_float() == pytest.approx(66.0)
+    assert body_v.dst_range.start.to_float() == pytest.approx(0.0)
+
+
+def test_semi_markov_runs_before_cropped_saliency_deletes_stale_and_enforces_placement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#270 #4/#5/#6/#9 + #288: Semi-Markov runs BEFORE analyze_visual_saliency with
+    EditorialBeatMarkers & seat speaker_id, deletes stale .camera_plan.json when locked,
+    and verify_editorial_plan runs with real placement_envelopes."""
+    import hawedit.v8.compiler as comp
+    from hawedit.editorial import PlacementEnvelope, RationalInterval
+    from hawedit.editorial_camera import CameraPlanResult, PlannedCameraShot
+
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"ftypmp42-order-check")
+    proxy = tmp_path / "proxy.mp4"
+    proxy.write_bytes(b"ftypmp42-proxy")
+    wav_path = tmp_path / "clip.wav"
+    _write_test_wav(wav_path, [500] * 16_000)
+
+    call_order: list[str] = []
+    seen_sal_crops: list[tuple[tuple[int, int, int, int, int, int], ...]] = []
+    seen_beats_count: list[int] = []
+
+    pre_crops = (
+        LockedCropWindow(0, 3_000, 400, 360, 220, active_track_id=1),
+        LockedCropWindow(3_000, 6_000, 400, 360, 220, active_track_id=1),
+    )
+    post_crops = (
+        LockedCropWindow(0, 3_000, 400, 360, 220, active_track_id=1),
+        LockedCropWindow(3_000, 6_000, 1_500, 360, 220, active_track_id=2),
+    )
+
+    def _spy_sm(**kwargs: Any) -> tuple[Any, tuple[LockedCropWindow, ...]]:
+        call_order.append("semi_markov")
+        seen_beats_count.append(len(kwargs.get("editorial_beats") or ()))
+        plan = CameraPlanResult(
+            duration_ms=6_000,
+            shots=(
+                PlannedCameraShot(
+                    shot_index=0,
+                    camera_id="cam_track_1_closeup_right",
+                    track_id="track_1",
+                    scale="closeup",
+                    start_ms=0,
+                    end_ms=3_000,
+                    eyeline_dir="right",
+                    is_reverse_angle=False,
+                    cut_type="initial",
+                    av_offset_ms=0,
+                    handle_ms=0,
+                    active_speaker_track_id="track_1",
+                    reaction_captured=False,
+                    rationale="initial",
+                ),
+                PlannedCameraShot(
+                    shot_index=1,
+                    camera_id="cam_track_2_closeup_left",
+                    track_id="track_2",
+                    scale="closeup",
+                    start_ms=3_000,
+                    end_ms=6_000,
+                    eyeline_dir="left",
+                    is_reverse_angle=False,
+                    cut_type="straight",
+                    av_offset_ms=0,
+                    handle_ms=0,
+                    active_speaker_track_id="track_2",
+                    reaction_captured=False,
+                    rationale="speaker_switch",
+                ),
+            ),
+            baseline_speaker_locked_shots=(),
+            decision_log=(),
+            pruned_options=(),
+            total_score=7.3,
+            baseline_score=6.0,
+            l_cut_count=0,
+            j_cut_count=0,
+            reaction_coverage_ms=0,
+            baseline_reaction_coverage_ms=0,
+            eyeline_violation_count=0,
+            allow_anticipatory_cuts=True,
+            use_reaction_evidence=True,
+        )
+        return plan, post_crops
+
+    def _spy_sal(*_a: Any, **kwargs: Any) -> Any:
+        call_order.append("saliency")
+        seen_sal_crops.append(tuple(kwargs.get("crop_windows") or ()))
+        return type(
+            "_SalStub",
+            (),
+            {
+                "protected_regions": (),
+                "reaction_spans": (),
+                "to_dict": lambda self: {
+                    "protected_regions": [],
+                    "reaction_spans": [],
+                    "backends_used": ["tier0"],
+                },
+            },
+        )()
+
+    prep = comp._PreparedTimeline(
+        source_width=1920,
+        source_height=1080,
+        source_fps=25.0,
+        effective_duration_ms=6_000,
+        effective_words=_sample_words(),
+        raw_shot_cuts_ms=(),
+        effective_shot_cuts_ms=(),
+        effective_jump_cuts_ms=(),
+        silence_plan=None,
+        assembly_spans=None,
+        clip_wav_path=wav_path,
+        proxy_mp4_path=proxy,
+        director_proxy_mp4=None,
+    )
+    monkeypatch.setattr(comp, "_prepare_real_timeline", lambda **_kw: prep)
+    monkeypatch.setattr(comp, "_plan_semi_markov_camera_for_clip", _spy_sm)
+    monkeypatch.setattr(
+        comp.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: _StubRenderer().render_clip_media(**kw),
+    )
+    monkeypatch.setattr("hawedit.visual_saliency.analyze_visual_saliency", _spy_sal)
+
+    order_script = DirectorScript(
+        clip_id="order-01",
+        hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟",
+        caption_beats=(
+            CaptionBeat(word_indices=(0, 1), power_word_index=1),
+            CaptionBeat(word_indices=(2, 3)),
+        ),
+    )
+    out_dir = tmp_path / "sm_order_out"
+    res_sm = compile_v8_clip(
+        source_mp4=src,
+        clip_id="order-01",
+        clip_in_ms=0,
+        clip_out_ms=6_000,
+        words=_sample_words(),
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="offline",
+            camera_planner="semi-markov",
+            export_otio=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        director=_StubDirector(order_script),
+        subtitle_renderer=_StubSubtitles(),
+        speaker_tracker=_StubTracker(pre_crops),
+        clip_renderer=None,
+    )
+    assert call_order == ["semi_markov", "saliency"]
+    assert seen_beats_count and seen_beats_count[0] >= 1
+    assert len(seen_sal_crops) == 1 and len(seen_sal_crops[0]) == 2
+    # Second saliency crop window reflects post-Semi-Markov x_focus=1500 (not pre-planner 400).
+    assert seen_sal_crops[0][1][2] > seen_sal_crops[0][0][2] + 500
+    assert res_sm.camera_plan_path == out_dir / "order-01.camera_plan.json"
+    assert res_sm.camera_plan_path.is_file()
+
+    # Recompile with camera_planner="locked" -> stale .camera_plan.json is deleted!
+    res_locked = compile_v8_clip(
+        source_mp4=src,
+        clip_id="order-01",
+        clip_in_ms=0,
+        clip_out_ms=6_000,
+        words=_sample_words(),
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="offline",
+            camera_planner="locked",
+            export_otio=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        director=_StubDirector(order_script),
+        subtitle_renderer=_StubSubtitles(),
+        speaker_tracker=_StubTracker(pre_crops),
+        clip_renderer=_StubRenderer(),
+    )
+    assert res_locked.camera_plan_path is None
+    assert not (out_dir / "order-01.camera_plan.json").exists()
+
+    # Explicit placement envelope colliding with a saliency observation fails export strictly.
+    sal_path = out_dir / "order-01.saliency.json"
+    sal_path.write_text(
+        json.dumps(
+            {
+                "backends_used": ["tier0"],
+                "protected_regions": [
+                    {
+                        "region_id": "slide_0",
+                        "kind": "graphic",
+                        "box": [0.1, 0.65, 0.9, 0.80],
+                        "start_ms": 0,
+                        "end_ms": 6_000,
+                        "importance": 1.0,
+                    }
+                ],
+                "reaction_spans": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_env = PlacementEnvelope(
+        envelope_id="forced_collision",
+        kind="subtitle",
+        dst_interval=RationalInterval.from_ms(0, 2_000),
+        box_norm=(0.2, 0.68, 0.8, 0.76),
+        mandatory=True,
+    )
+    with pytest.raises(V8CompileError, match="placement_collision"):
+        export_v8_editorial_artifacts(
+            director_json_path=res_locked.script_path,
+            words_json_path=out_dir / "order-01.words.json",
+            source_mp4=src,
+            out_plan_path=out_dir / "coll.editorial_plan.json",
+            saliency_json_path=sal_path,
+            placement_envelopes=(bad_env,),
+        )
+
+    # Auto-built safe envelopes avoid slide_0 and pass with placement_checked_count > 0.
+    ok_summary = export_v8_editorial_artifacts(
+        director_json_path=res_locked.script_path,
+        words_json_path=out_dir / "order-01.words.json",
+        source_mp4=src,
+        out_plan_path=out_dir / "safe.editorial_plan.json",
+        saliency_json_path=sal_path,
+    )
+    assert ok_summary["verification_passed"] is True
+    assert ok_summary["placement_checked_count"] > 0
+
+    # #288: Same-speaker multi-cam scale cut (both left seat -> eyeline="right") has 0 violations.
+    same_spk_crops = (
+        LockedCropWindow(0, 3_000, 420, 400, 260, active_track_id=1),
+        LockedCropWindow(3_000, 6_000, 430, 400, 150, active_track_id=2),
+    )
+    same_plan, _ = _plan_semi_markov_camera_for_clip(
+        duration_ms=6_000,
+        locked_crops=same_spk_crops,
+    )
+    assert same_plan.eyeline_violation_count == 0
+
+
+def test_delivery_pack_preserves_vnext_otio_and_surfaces_vnext_artifacts(tmp_path: Path) -> None:
+    """#270 #6: write_client_delivery_pack preserves verified vNext OTIO 0.18.1 instead of
+    clobbering it and exposes editorial_plan_path, camera_plan_path, platform_profile."""
+    from hawedit.v8.delivery_pack import (
+        verify_client_pack_complete,
+        write_client_delivery_pack,
+        write_client_review_html,
+    )
+
+    src = tmp_path / "src.mp4"
+    src.write_bytes(b"ftypmp42-delivery-vnext")
+    out_dir = tmp_path / "pack_out"
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="pack-vnext-01",
+        clip_in_ms=0,
+        clip_out_ms=6_000,
+        words=_sample_words(),
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="offline",
+            camera_planner="semi-markov",
+            export_otio=True,
+            platform_profile="shorts",
+            enable_asd=True,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+        ),
+        director=_StubDirector(
+            DirectorScript(
+                clip_id="pack-vnext-01",
+                hook_title_ckb="ئەزانی مۆدێلی کوردی چۆنە؟",
+                caption_beats=(CaptionBeat(word_indices=(0, 1)),),
+            )
+        ),
+        subtitle_renderer=_StubSubtitles(),
+        speaker_tracker=_StubTracker((LockedCropWindow(0, 6_000, 500, 400, 220, 1),)),
+        clip_renderer=_StubRenderer(),
+    )
+    pack = write_client_delivery_pack(
+        res,
+        source_mp4=src,
+        clip_in_ms=0,
+        clip_out_ms=6_000,
+        fps=25.0,
+        media_id="ep1",
+        cover_extractor=lambda _m, dst, _s: (
+            dst.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16),
+            dst,
+        )[1],
+    )
+    verify_client_pack_complete(pack)
+    otio_doc = json.loads(pack.otio_path.read_text(encoding="utf-8"))
+    assert otio_doc["metadata"]["hawedit"]["otio_target_version"] == "0.18.1"
+    assert pack.editorial_plan_path == res.editorial_plan_path
+    assert pack.camera_plan_path == res.camera_plan_path
+    assert pack.platform_profile == "shorts"
+    pdict = pack.to_dict()
+    assert pdict["editorial_plan_path"] == str(res.editorial_plan_path)
+    assert pdict["camera_plan_path"] == str(res.camera_plan_path)
+    assert pdict["platform_profile"] == "shorts"
+
+    html_path = write_client_review_html([pack], out_dir / "client-review.html")
+    html_txt = html_path.read_text(encoding="utf-8")
+    assert "Editorial Plan" in html_txt
+    assert "Camera Plan" in html_txt
+    assert "shorts" in html_txt
+
+
+def test_episode_quarantine_catches_audio_craft_and_cleans_saliency_and_context_closure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#270 #5/#8/#10/#11: episode quarantine catches AudioCraftError, moves .saliency.json
+    & .visual.json, discover_viral_arcs_offline penalizes meaning-reversal spans, and
+    confidential mode validates HAWEDIT_OMNI_URL when subtitle_languages is set."""
+    from hawedit.audio_craft import AudioCraftError
+    from hawedit.sentences import Sentence
+    from hawedit.v8.episode import discover_viral_arcs_offline
+
+    # 1. Confidential URL check with offline director + subtitle_languages=('ar',).
+    monkeypatch.setenv("HAWEDIT_OMNI_URL", "https://remote-exfil.example.com/v1")
+    with pytest.raises(V8EpisodeError, match="loopback"):
+        V8EpisodeConfig(
+            director="offline",
+            confidential=True,
+            subtitle_languages=("ar",),
+        )
+    monkeypatch.delenv("HAWEDIT_OMNI_URL", raising=False)
+
+    # 2. discover_viral_arcs_offline penalizes meaning-reversal span vs context-closed span.
+    wav = tmp_path / "ep.wav"
+    sr = 16_000
+    _write_test_wav(wav, [1200] * (sr * 70), sample_rate=sr)
+    sentences = (
+        Sentence(
+            words=(Word("خەڵک", 0, 1_500, 0.99), Word("ئەڵێن", 1_600, 3_000, 0.99)),
+            complete=True,
+        ),
+        Sentence(
+            words=(
+                Word("بەڵام", 3_200, 5_000, 0.99),
+                Word("ئەوە", 5_100, 15_000, 0.99),
+                Word("ڕاست", 15_100, 25_000, 0.99),
+                Word("نییە.", 25_100, 34_000, 0.99),
+            ),
+            complete=True,
+        ),
+        Sentence(
+            words=(
+                Word("داهاتووی", 36_000, 42_000, 0.99),
+                Word("زیرەکی", 42_100, 52_000, 0.99),
+                Word("دەستکرد", 52_100, 62_000, 0.99),
+                Word("گرنگە.", 62_100, 68_000, 0.99),
+            ),
+            complete=True,
+        ),
+    )
+    arcs = discover_viral_arcs_offline(
+        sentences, wav, max_clips=1, min_duration_ms=28_000, max_duration_ms=34_000
+    )
+    # Context-closed span (sentence 2) wins over meaning-reversing contrastive span (sentence 1).
+    assert arcs[0][0] == (2,)
+
+    # 3. AudioCraftError quarantined cleanly & moves .saliency.json + .visual.json.
+    src = tmp_path / "ep.mp4"
+    src.write_bytes(b"ftypmp42-ep-quarantine")
+    out_dir = tmp_path / "ep_q_out"
+    tr = tmp_path / "tr.json"
+    tr.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf}
+                    for s in sentences
+                    for w in s.words
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    recipe_1 = MultiCutStoryRecipe(
+        story_id="arc-bad-audio",
+        hook_title_ckb="هەڵەی دەنگ",
+        rationale_ckb="test",
+        keep_spans=(WordSpan(0, 5, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        viral_score=0.95,
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.episode.plan_episode_multicut_stories",
+        lambda *_a, **_kw: (recipe_1,),
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.episode.plan_local_block_multicut_stories",
+        lambda *_a, **_kw: (recipe_1,),
+    )
+    monkeypatch.setattr("hawedit.v8.episode.refine_story_pruning", lambda _w, r, **_kw: r)
+    monkeypatch.setattr(
+        "hawedit.v8.episode.verify_story_meaning_preservation",
+        lambda _w, r, **_kw: (r, MeaningVerificationResult(True, (), "ok", "test-model")),
+    )
+    monkeypatch.setattr("hawedit.v8.episode.extract_audio", lambda _s, dst, **_kw: (wav, dst)[0])
+
+    def _boom_audio(*_a: Any, **_kw: Any) -> Any:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "ep-r01-mc.saliency.json").write_text("{}", encoding="utf-8")
+        (out_dir / "ep-r01-mc.visual.json").write_text("{}", encoding="utf-8")
+        raise AudioCraftError("simulated audio craft cut refusal")
+
+    monkeypatch.setattr("hawedit.v8.episode.compute_block_visual_motion", lambda *_a, **_kw: {})
+    monkeypatch.setattr("hawedit.v8.episode.compile_story_to_assembly_spans", _boom_audio)
+    monkeypatch.setattr("hawedit.v8.episode.find_ffmpeg", lambda: Path("ffmpeg"))
+    monkeypatch.setattr("hawedit.v8.episode.probe_duration_ms", lambda *_a, **_kw: 70_000)
+
+    with pytest.raises(V8EpisodeError, match="quarantined"):
+        compile_v8_episode(
+            src,
+            out_dir,
+            transcript_path=tr,
+            config=V8EpisodeConfig(
+                director="local-omni",
+                story_mode="semantic-multicut",
+                overgenerate_candidates=True,
+                enable_local_vlm=False,
+                enable_asd=False,
+                ffmpeg=Path("ffmpeg"),
+            ),
+        )
+    assert not (out_dir / "ep-r01-mc.saliency.json").exists()
+    assert not (out_dir / "ep-r01-mc.visual.json").exists()
+    assert (out_dir / "quarantine" / "cand-01-arc-bad-audio.saliency.json").is_file()
+    assert (out_dir / "quarantine" / "cand-01-arc-bad-audio.visual.json").is_file()
+
+
+def test_web_api_accepts_vnext_repurpose_flags_and_serves_vnext_artifacts() -> None:
+    """#270 #7: web.py accepts all advertised vNext flags & serves vNext JSON artifacts."""
+    import hawedit.web as web
+
+    payload = {
+        "schema": 1,
+        "source_id": "a" * 32,
+        "client_token": "client-token-vnext-0001",
+        "options": {
+            "director": "offline",
+            "cut_picker_mode": "guarded",
+            "camera_planner": "semi-markov",
+            "platform_profile": "tiktok",
+            "export_otio": True,
+            "confidential": True,
+        },
+    }
+    _sid, _tok, opts = web._parse_v8_repurpose_payload(payload)
+    assert opts["cut_picker_mode"] == "guarded"
+    assert opts["camera_planner"] == "semi-markov"
+    assert opts["platform_profile"] == "tiktok"
+    assert opts["export_otio"] is True
+    assert opts["confidential"] is True
+
+    ep_cfg = web._build_v8_episode_config(V8EpisodeConfig, opts)
+    assert ep_cfg.cut_picker_mode == "guarded"
+    assert ep_cfg.camera_planner == "semi-markov"
+    assert ep_cfg.platform_profile == "tiktok"
+    assert ep_cfg.export_otio is True
+    assert ep_cfg.confidential is True
+
+    # Confidential refuses Gemini cloud director at request boundary.
+    bad_conf = {
+        **payload,
+        "options": {
+            "director": "gemini",
+            "cloud_consent_token": "client-token-vnext-0001",
+            "confidential": True,
+        },
+    }
+    with pytest.raises(ValueError, match="confidential"):
+        web._parse_v8_repurpose_payload(bad_conf)
+
+    # Artifact kinds and allowed suffixes expose editorial_plan, camera_plan, saliency.
+    for key in ("editorial_plan", "camera_plan", "saliency"):
+        assert key in web._V8_ARTIFACT_KINDS
+    suffixes = {s for s, _mime in web._V8_ALLOWED_FILE_SUFFIXES}
+    assert ".editorial_plan.json" in suffixes
+    assert ".camera_plan.json" in suffixes
+    assert ".saliency.json" in suffixes
+
+
+def test_cli_bom_audit_audio_craft_exit2_otio_suffix_strip_and_doctor_gpu_schedule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#270 #8/#10/#11: bom-audit CLI (D-119), AudioCraftError -> exit 2,
+    _resolve_otio_export_paths suffix stripping, and doctor gpu_schedule summary."""
+    from hawedit.audio_craft import AudioCraftError
+    from hawedit.v8.__main__ import _resolve_otio_export_paths
+    from hawedit.v8.doctor import _check_vram_headroom
+
+    # 1. bom-audit CLI under studio-installation (exit 0) and redistributed (exit 2).
+    rc_studio = main(["bom-audit", "--profile", "studio-installation"])
+    assert rc_studio == 0
+    doc_studio = json.loads(capsys.readouterr().out)
+    assert doc_studio["profile"] == "studio-installation"
+    assert doc_studio["release_allowed"] is True
+    assert doc_studio["documented_obligations"]
+
+    rc_redist = main(["bom-audit", "--profile", "redistributed"])
+    assert rc_redist == 2
+    doc_redist = json.loads(capsys.readouterr().out)
+    assert doc_redist["profile"] == "redistributed-software"
+    assert doc_redist["release_allowed"] is False
+    assert doc_redist["blocking_conflicts"]
+
+    # Strict-allowlist custom manifest passes under redistributed profile (exit 0).
+    clean_bom = tmp_path / "clean_bom.json"
+    clean_bom.write_text(
+        json.dumps(
+            {
+                "release_id": "test-redist-1",
+                "assets": [
+                    {
+                        "name": "hawedit",
+                        "version": "1.1.0",
+                        "category": "code",
+                        "license_spdx": "Apache-2.0",
+                        "sha256": "a" * 64,
+                        "source_commit": "abc1234",
+                        "training_data_cleared": True,
+                        "redistribution_profile": "redistributed-software",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_clean = main(["bom-audit", "--profile", "redistributed", "--manifest", str(clean_bom)])
+    assert rc_clean == 0
+    assert json.loads(capsys.readouterr().out)["release_allowed"] is True
+
+    # 2. _resolve_otio_export_paths strips .editorial_plan.json, .camera_plan.json, .v8.otio.
+    for suf in (".editorial_plan.json", ".camera_plan.json", ".v8.otio"):
+        cid, *_ = _resolve_otio_export_paths(
+            tmp_path / f"my-clip-01{suf}", source_mp4=None, out_otio=None, out_plan=None
+        )
+        assert cid == "my-clip-01"
+
+    # 3. AudioCraftError exits cleanly with code 2 from CLI.
+    monkeypatch.setattr(
+        "hawedit.v8.__main__.export_v8_editorial_artifacts",
+        lambda **_kw: (_ for _ in ()).throw(AudioCraftError("bad audio craft")),
+    )
+    rc_ac = main(["otio-export", str(tmp_path / "c1.v8.mp4")])
+    assert rc_ac == 2
+    assert "bad audio craft" in capsys.readouterr().err
+
+    # 4. doctor _check_vram_headroom exposes gpu_schedule with 3072 MiB reserve.
+    vram_check = _check_vram_headroom(
+        [
+            {
+                "index": 0,
+                "name": "RTX 3090 Ti",
+                "memory_total_mib": 24576,
+                "memory_free_mib": 14000,
+            },
+            {"index": 1, "name": "RTX 3090", "memory_total_mib": 24576, "memory_free_mib": 12000},
+        ]
+    )
+    sched = vram_check.details["gpu_schedule"]
+    assert sched["reserve_mib"] == 3072
+    assert sched["schedulable"] is True
+    assert sched["device_usable_mib"]["0"] == 14000 - 3072
+
+
+def test_grounded_cards_cut_picker_fail_stop_confidential_and_wiring_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#270 #10/#11: grounded_graphics card gate, zero silent fallback in cut pickers,
+    URL/local_files_only hardening, and causal_taste / blind_eval_protocol helpers."""
+    from hawedit.audio_craft import AudioCraftError
+    from hawedit.blind_eval_protocol import BlindOutcome
+    from hawedit.causal_taste import EditorialExposureLog
+    from hawedit.v8.blind_review import score_blind_review_outcomes
+    from hawedit.v8.compiler import _validate_grounded_cards
+    from hawedit.v8.localization import translate_sidecar
+    from hawedit.v8.retention_loop import evaluate_retention_policy_dr
+    from hawedit.v8.story_editor import (
+        StoryEditorError,
+        _call_structured_llm,
+        _split_span_on_pcm_silences,
+        snap_cut_to_rms_valley,
+    )
+    from hawedit.v8.styles import get_client_style_preset
+
+    # 1. Grounded graphics card validation: rejects unsafe BiDi override, drops ungrounded numbers.
+    style = get_client_style_preset("viral_gold")
+    src_words = (Word("ڕێژەی", 0, 500, 0.99), Word("80%", 600, 1_200, 0.99))
+    with pytest.raises(V8CompileError, match="Unsafe RTL BiDi"):
+        _validate_grounded_cards(
+            (VisualInterrupt(3_000, 4_500, "تێست \u202e خراپ", "top"),),
+            style=style,
+            source_words=src_words,
+        )
+    kept = _validate_grounded_cards(
+        (
+            VisualInterrupt(3_000, 4_500, "80% سەرکەوتن", "top"),
+            VisualInterrupt(5_000, 6_500, "999% خەیاڵی", "top"),
+        ),
+        style=style,
+        source_words=src_words,
+    )
+    assert len(kept) == 1 and "80%" in kept[0].text_ckb
+
+    # 2. Zero silent fallback in cut pickers when WAV/samples missing under non-stock mode.
+    missing_wav = tmp_path / "does_not_exist.wav"
+    with pytest.raises(V8CompileError, match="zero silent fallback"):
+        _snap_sub_intervals_with_cut_picker(
+            ((0, 1_000), (1_500, 3_000)),
+            _sample_words(),
+            missing_wav,
+            sp_offset_ms=0,
+            sp_duration_ms=3_000,
+            cut_picker_mode="guarded",
+        )
+    dummy_plan = SilencePlan(
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        threshold_ms=350,
+        target_gap_ms=150,
+        retained_intervals_ms=((0, 1_000), (1_500, 3_000)),
+        removed_intervals_ms=((1_000, 1_500),),
+        total_removed_ms=500,
+    )
+    with pytest.raises(V8CompileError, match="zero silent fallback"):
+        _snap_silence_plan_with_cut_picker(
+            dummy_plan, _sample_words(), missing_wav, cut_picker_mode="guarded"
+        )
+    with pytest.raises(AudioCraftError, match="zero silent fallback"):
+        snap_cut_to_rms_valley((), 16_000, 500, min_ms=0, max_ms=1_000, cut_picker_mode="guarded")
+    with pytest.raises(AudioCraftError, match="zero silent fallback"):
+        _split_span_on_pcm_silences(0, 2_000, (), 16_000, cut_picker_mode="guarded")
+
+    # 3. URL & local_files_only security hardening.
+    with pytest.raises(StoryEditorError):
+        _call_structured_llm(
+            backend="local-omni",
+            model_id="m",
+            base_url="http://user:pass@127.0.0.1:1234/v1",
+            default_gemini_model="",
+            api_key=None,
+            transport=lambda *_a: (200, "{}"),
+            schema={},
+            schema_name="test",
+            system_prompt="sys",
+            user_prompt="usr",
+        )
+    srt_path = tmp_path / "clip.v8.srt"
+    srt_path.write_text("1\n00:00:00,000 --> 00:00:01,000\nسڵاو\n", encoding="utf-8")
+    monkeypatch.setenv("HAWEDIT_OMNI_URL", "http://user:pass@127.0.0.1:1234/v1?leak=1")
+    with pytest.raises(ValueError):
+        translate_sidecar(srt_path, "en", "local-model")
+    monkeypatch.delenv("HAWEDIT_OMNI_URL", raising=False)
+
+    va_src = Path("src/hawedit/v8/visual_aware.py").read_text(encoding="utf-8")
+    assert "AutoProcessor.from_pretrained(tl_dir, local_files_only=True)" in va_src
+    assert (
+        "AutoConfig.from_pretrained(vc_dir, trust_remote_code=True, local_files_only=True)"
+        in va_src
+    )
+
+    # 4. Wiring helpers for causal_taste and blind_eval_protocol.
+    logs = [
+        EditorialExposureLog(
+            plan_hash=f"p{i}",
+            chosen_arm_id="a" if i % 2 == 0 else "b",
+            feasible_arm_ids=("a", "b"),
+            propensities={"a": 0.5, "b": 0.5},
+            episode_id=f"ep{i % 4}",
+            show_id=f"sh{i % 3}",
+            channel_id="ch0",
+            language="ckb",
+            dialect="sorani",
+            brief_id="b0",
+            duration_ms=40_000,
+            traffic_source="reels",
+            outcome_value=0.8 if i % 2 == 0 else 0.4,
+            telemetry_unit="watch_ratio",
+        )
+        for i in range(40)
+    ]
+    dr = evaluate_retention_policy_dr(
+        logs,
+        {"a": 0.8, "b": 0.2},
+        {"a": 0.75, "b": 0.45},
+        train_show_ids=("sh_train",),
+        holdout_show_ids=("sh0", "sh1", "sh2"),
+        bootstrap_rounds=50,
+    )
+    assert dr.num_logs == 40
+    assert math.isfinite(dr.dr_estimate)
+
+    outcomes = [
+        BlindOutcome(
+            episode_id=f"ep_{i}",
+            show_id=f"sh_{i % 3}",
+            language="ckb",
+            rater_id=f"r_{i % 2}",
+            winner="candidate",
+            competitor_id="primary",
+            left_system="candidate" if i % 2 == 0 else "baseline",
+            right_system="baseline" if i % 2 == 0 else "candidate",
+            is_identical_control=False,
+        )
+        for i in range(12)
+    ]
+    eval_rep = score_blind_review_outcomes(outcomes, bootstrap_rounds=50)
+    assert eval_rep.primary.wins == 12
+    assert eval_rep.overall_passed is True

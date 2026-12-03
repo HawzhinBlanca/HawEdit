@@ -1511,3 +1511,244 @@ def test_blind_eval_audit_regressions_overflow_clusters_whitespace_and_consisten
             right_system="baseline",
             is_identical_control=True,
         )
+
+
+# ---------------------------------------------------------------------------
+# Deep Math & Fuzz Audit Regression Tests (Board #271 #2, #7, #8, #9, #11, #20, #21, #26)
+# ---------------------------------------------------------------------------
+
+
+def test_causal_taste_ess_overflow_guard_irls_hardening_and_softmax_stability() -> None:
+    # #271 #2 (CRITICAL): tiny propensities (1e-200) must NOT overflow iw_weights^2 to inf/inf=NaN
+    # bypassing the min_ess fail-stop guard!
+    extreme_logs = [
+        EditorialExposureLog(
+            plan_hash=f"ext-{i}",
+            chosen_arm_id="a",
+            feasible_arm_ids=("a", "b"),
+            propensities={"a": 1e-200, "b": 1.0},
+            episode_id=f"ep-{i}",
+            show_id=f"sh-{i}",
+            channel_id="ch",
+            language="ckb",
+            dialect="sorani",
+            brief_id="br",
+            duration_ms=30_000,
+            traffic_source="feed",
+            outcome_value=0.75,
+            telemetry_unit="completion",
+        )
+        for i in range(4)
+    ]
+    with pytest.raises(CausalTasteError, match=r"Effective sample size ESS=4\.0000"):
+        evaluate_policy_doubly_robust(
+            extreme_logs,
+            {"a": 1.0, "b": 0.0},
+            {"a": 0.5, "b": 0.5},
+            min_propensity=1e-250,
+            min_ess=20.0,
+        )
+
+    # #271 #7 (HIGH): Bradley-Terry IRLS must never raise raw LinAlgError on large collinear
+    # features (f2 = 2*f1 at mag=1e8) and must never falsely report converged=True while gradient
+    # is huge (mag=1e12).
+    collinear_ballots = [
+        PairwiseBallot(
+            ballot_id=f"col-{i}",
+            episode_id=f"ep-{i}",
+            show_id=f"s-{i % 2}",
+            rater_id=f"r-{i % 2}",
+            arm_a_features={"f1": float(1e8 * (i + 1)), "f2": float(2e8 * (i + 1))},
+            arm_b_features={"f1": 0.0, "f2": 0.0},
+            winner="a" if i % 2 == 0 else "b",
+        )
+        for i in range(6)
+    ]
+    m_col = fit_pairwise_preference_model(collinear_ballots, l2_reg=1.0)
+    assert m_col.converged is True
+    assert all(math.isfinite(w) for w in m_col.feature_weights.values())
+    assert math.isfinite(m_col.log_loss)
+
+    huge_ballots = [
+        PairwiseBallot(
+            ballot_id=f"huge-{i}",
+            episode_id=f"hep-{i}",
+            show_id=f"hs-{i % 2}",
+            rater_id="hr-0",
+            arm_a_features={"x": 1e12, "y": 2e12},
+            arm_b_features={"x": 0.0, "y": 0.0},
+            winner="a" if i < 2 else "b",
+        )
+        for i in range(3)
+    ]
+    # Capped at max_iter=1 (before gradient convergence), MUST report converged=False!
+    m_huge_iter1 = fit_pairwise_preference_model(huge_ballots, l2_reg=1.0, max_iter=1)
+    assert m_huge_iter1.converged is False
+
+    m_huge = fit_pairwise_preference_model(huge_ballots, l2_reg=1.0, max_iter=100)
+    assert m_huge.converged is True
+    assert all(math.isfinite(w) for w in m_huge.feature_weights.values())
+    # Verify exact scaled gradient norm is <= 1e-9 (zero false convergence!).
+    grad_x = 0.0
+    for b in huge_ballots:
+        dx = b.arm_a_features["x"] - b.arm_b_features["x"]
+        dy = b.arm_a_features["y"] - b.arm_b_features["y"]
+        eta = (
+            m_huge.feature_weights["x"] * dx
+            + m_huge.feature_weights["y"] * dy
+            + m_huge.show_intercepts[b.show_id]
+            + m_huge.rater_intercepts[b.rater_id]
+        )
+        y = 1.0 if b.winner == "a" else 0.0
+        grad_x += (dx / 1e12) * (1.0 / (1.0 + math.exp(-max(-500.0, min(500.0, eta)))) - y)
+    grad_x += (1.0 / 1e12) * m_huge.feature_weights["x"]
+    assert abs(grad_x) <= 1e-9
+
+    # #271 #8 (HIGH): softmax_policy must never return NaN on extreme scores / tiny temperature.
+    m_base = fit_pairwise_preference_model(
+        [
+            PairwiseBallot(
+                "sb1", "e1", "s1", "r1", {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 0.0}, "a"
+            ),
+            PairwiseBallot(
+                "sb2", "e2", "s2", "r1", {"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, "b"
+            ),
+        ],
+        l2_reg=1.0,
+    )
+    probs = m_base.softmax_policy(
+        {"a": {"x": 1e100, "y": 1e100}, "b": {"x": 0.0, "y": 0.0}},
+        temperature=1e-250,
+    )
+    assert all(math.isfinite(p) for p in probs.values())
+    assert probs["a"] == pytest.approx(1.0)
+    assert probs["b"] == pytest.approx(0.0)
+    assert math.isclose(sum(probs.values()), 1.0)
+
+
+def test_gpu_scheduler_spdx_expressions_cpu_detector_guards_and_bom_strip() -> None:
+    # #271 #11 (HIGH): SPDX OR/AND + parentheses + case-insensitive matching.
+    allow_cases = [
+        "MIT OR AGPL-3.0-only",
+        "MIT OR Apache-2.0",
+        "Apache-2.0 AND MIT",
+        "mit",
+        "APACHE-2.0",
+        "(MIT OR AGPL-3.0-only) AND Apache-2.0",
+        "(MIT AND AGPL-3.0-only) OR BSD-3-Clause",
+        "MIT OR (Apache-2.0 AND CC-BY-NC-4.0)",
+    ]
+    for expr in allow_cases:
+        m = ReleaseBomManifest(
+            "rel-spdx-ok",
+            "redistributed-software",
+            [
+                BomAsset(
+                    "pkg", "1.0", "code", expr, _sha(expr), "c1", True, "redistributed-software"
+                )
+            ],
+        )
+        rep = audit_release_bom(m, raise_on_blocking=True)
+        assert rep.strict_allowlist_compliant is True, f"Expected allowlisted for {expr!r}"
+        assert rep.release_allowed is True
+        assert rep.conflicts == ()
+
+    hard_reject_exprs = [
+        ("MIT AND AGPL-3.0-only", "agpl_prohibited"),
+        ("Apache-2.0 AND CC-BY-NC-4.0", "non_commercial_prohibited"),
+        ("AGPL-3.0-only OR CC-BY-NC-4.0", "agpl_prohibited"),
+        ("MIT AND (AGPL-3.0-only OR CC-BY-NC-4.0)", "agpl_prohibited"),
+        ("NonCommercial", "non_commercial_prohibited"),
+        ("AGPL-3.0-only", "agpl_prohibited"),
+    ]
+    for expr, expected_code in hard_reject_exprs:
+        for profile in ("redistributed-software", "studio-installation"):
+            m = ReleaseBomManifest(
+                "rel-spdx-rej",
+                profile,
+                [BomAsset("pkg", "1.0", "code", expr, _sha(expr), "c1", True, profile)],
+            )
+            rep = audit_release_bom(m)
+            assert rep.release_allowed is False, f"Expected hard reject for {expr!r} in {profile}"
+            assert {c.code for c in rep.blocking_conflicts} == {expected_code}
+            assert all(c.severity == "hard_reject" for c in rep.blocking_conflicts)
+
+    # #271 #26 (LOW): cpu_detector rejects non-zero cap_mib and preferred_device_id;
+    # BomAsset strips name/version before duplicate detection.
+    with pytest.raises(GpuScheduleError, match="cap_mib == 0"):
+        GpuJobSpec("bad-cpu-cap", "cpu_detector", cap_mib=1024, min_required_mib=0)
+    with pytest.raises(GpuScheduleError, match="preferred_device_id"):
+        GpuJobSpec(
+            "bad-cpu-pref", "cpu_detector", cap_mib=0, min_required_mib=0, preferred_device_id=9
+        )
+
+    a1 = BomAsset(
+        "ffmpeg", "7.1", "codecs", "MIT", _sha("f1"), "c1", True, "redistributed-software"
+    )
+    a2 = BomAsset(
+        " ffmpeg ", " 7.1 ", "codecs", "MIT", _sha("f2"), "c2", True, "redistributed-software"
+    )
+    assert a2.name == "ffmpeg" and a2.version == "7.1"
+    with pytest.raises(ReleaseBomError, match="Duplicate BOM asset"):
+        ReleaseBomManifest("rel-dup-ws", "redistributed-software", [a1, a2])
+
+
+def test_blind_eval_control_bias_gate_single_cluster_stratum_and_holm_precision() -> None:
+    # #271 #9 (HIGH): overall_passed MUST be False when control_bias_detected is True, even if
+    # primary candidate wins 20/20 trials cleanly!
+    outcomes: list[BlindOutcome] = [
+        BlindOutcome(
+            episode_id=f"ep-{i}",
+            show_id=f"show-{i}",
+            language="ckb",
+            rater_id=f"r-{i % 5}",
+            winner="candidate",
+        )
+        for i in range(20)
+    ]
+    for c in range(10):
+        outcomes.append(
+            BlindOutcome(
+                episode_id=f"ep-{c}",
+                show_id=f"show-{c}",
+                language="ckb",
+                rater_id=f"r-{c % 5}",
+                left_system="candidate",
+                right_system="candidate",
+                is_identical_control=True,
+                control_preferred_side="left",
+            )
+        )
+    rep_bias = score_blind_evaluation(outcomes, bootstrap_rounds=200, seed=7)
+    assert rep_bias.primary.meets_strict_superiority is True
+    assert rep_bias.rater_integrity.control_bias_detected is True
+    assert rep_bias.overall_passed is False
+
+    # #271 #20 (MEDIUM): valid >=2-show overall corpus where each language stratum has only 1 show
+    # must NOT crash; instead report ci_low=None, ci_high=None, insufficient_clusters=True.
+    two_show_mixed = [
+        BlindOutcome("ep-ckb-1", "sh_0", "ckb", "r1", winner="candidate"),
+        BlindOutcome("ep-ckb-2", "sh_0", "ckb", "r2", winner="candidate"),
+        BlindOutcome("ep-en-1", "sh_1", "en", "r1", winner="candidate"),
+        BlindOutcome("ep-en-2", "sh_1", "en", "r2", winner="baseline"),
+    ]
+    rep_mixed = score_blind_evaluation(
+        two_show_mixed, cluster_by="show", bootstrap_rounds=200, seed=3
+    )
+    assert rep_mixed.primary.total == 4
+    assert set(rep_mixed.per_language.keys()) == {"ckb", "en"}
+    for lang in ("ckb", "en"):
+        iv = rep_mixed.per_language[lang]
+        assert iv.ci_low is None
+        assert iv.ci_high is None
+        assert iv.insufficient_clusters is True
+        assert iv.beats_parity is False
+        assert iv.meets_strict_superiority is False
+
+    # #271 #21 (MEDIUM): holm_bonferroni `rejected` MUST ALWAYS equal `adjusted_p_value <= alpha`
+    # even at float boundary m=11, alpha=0.05, raw_p=0.05/11.
+    alpha = 0.05
+    boundary_p = {f"h{i}": alpha / 11 for i in range(11)}
+    hb = holm_bonferroni(boundary_p, alpha=alpha)
+    for res in hb.values():
+        assert res.rejected == (res.adjusted_p_value <= alpha)

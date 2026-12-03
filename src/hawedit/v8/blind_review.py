@@ -8,9 +8,15 @@ import os
 import secrets
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import quote
 
 from hawedit.atomic_fs import write_text_atomic
+
+__all__ = [
+    "score_blind_review_outcomes",
+    "write_blind_review",
+]
 
 _CRITERIA = {
     "opening": "سەرنجڕاکێشانی دەستپێک",
@@ -99,3 +105,31 @@ form.addEventListener('submit',event=>{
     )
     write_text_atomic(path, doc)
     return path
+
+
+def score_blind_review_outcomes(
+    outcomes: Sequence[Any],
+    *,
+    primary_threshold: float = 0.65,
+    bootstrap_rounds: int = 1000,
+    seed: int = 0,
+    primary_competitor_id: str | None = None,
+    cluster_by: Literal["show", "episode"] = "show",
+    alpha: float = 0.05,
+    max_unblinding_guess_rate: float = 0.60,
+    max_control_non_tie_rate: float = 0.30,
+) -> Any:
+    """Score blind A/B editorial review outcomes via ``hawedit.blind_eval_protocol``."""
+    from hawedit.blind_eval_protocol import score_blind_evaluation
+
+    return score_blind_evaluation(
+        outcomes,
+        primary_threshold=primary_threshold,
+        bootstrap_rounds=bootstrap_rounds,
+        seed=seed,
+        primary_competitor_id=primary_competitor_id,
+        cluster_by=cluster_by,
+        alpha=alpha,
+        max_unblinding_guess_rate=max_unblinding_guess_rate,
+        max_control_non_tie_rate=max_control_non_tie_rate,
+    )

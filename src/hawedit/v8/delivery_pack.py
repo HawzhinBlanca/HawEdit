@@ -86,6 +86,9 @@ class ClientDeliveryPack:
     max_seam_click_db: float | None = None
     crop_jitter_px_rms: float | None = None
     subtitle_p95_cps: float | None = None
+    editorial_plan_path: Path | None = None
+    camera_plan_path: Path | None = None
+    platform_profile: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -99,6 +102,11 @@ class ClientDeliveryPack:
             "director_json_path": str(self.director_json_path),
             "grill_json_path": str(self.grill_json_path) if self.grill_json_path else None,
             "ass_path": str(self.ass_path) if self.ass_path else None,
+            "editorial_plan_path": (
+                str(self.editorial_plan_path) if self.editorial_plan_path else None
+            ),
+            "camera_plan_path": str(self.camera_plan_path) if self.camera_plan_path else None,
+            "platform_profile": self.platform_profile,
             "overlay_cleaned": self.overlay_cleaned,
             "overlay_bytes_reclaimed": self.overlay_bytes_reclaimed,
             "duration_ms": self.duration_ms,
@@ -494,6 +502,7 @@ def write_client_delivery_pack(
     face_share: float | None = None,
     loudness_lufs: float | None = None,
     true_peak_dbtp: float | None = None,
+    platform_profile: str | None = None,
 ) -> ClientDeliveryPack:
     """Emit the complete client delivery bundle for one compiled V8 reel (D-389).
 
@@ -560,19 +569,28 @@ def write_client_delivery_pack(
     edl_path = out_dir / f"{result.clip_id}.v8.edl"
     write_text_atomic(edl_path, edl_text)
 
-    otio_doc = build_v8_otio_timeline(
-        result,
-        source_mp4=source_mp4,
-        clip_in_ms=clip_in_ms,
-        clip_out_ms=clip_out_ms,
-        fps=resolved_fps,
-        media_id=resolved_media_id,
-        hook_title_ckb=resolved_hook,
-        duration_ms=duration_ms,
-        retained_intervals_ms=effective_intervals,
-    )
     otio_path = out_dir / f"{result.clip_id}.v8.otio"
-    write_text_atomic(otio_path, serialize_otio(otio_doc))
+    existing_vnext_otio = getattr(result, "otio_path", None)
+    if (
+        isinstance(existing_vnext_otio, Path)
+        and existing_vnext_otio.is_file()
+        and existing_vnext_otio.stat().st_size > 0
+    ):
+        if existing_vnext_otio.resolve() != otio_path.resolve():
+            write_text_atomic(otio_path, existing_vnext_otio.read_text(encoding="utf-8"))
+    else:
+        otio_doc = build_v8_otio_timeline(
+            result,
+            source_mp4=source_mp4,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            fps=resolved_fps,
+            media_id=resolved_media_id,
+            hook_title_ckb=resolved_hook,
+            duration_ms=duration_ms,
+            retained_intervals_ms=effective_intervals,
+        )
+        write_text_atomic(otio_path, serialize_otio(otio_doc))
 
     # c) .v8.cover.png at t = 0.6 s
     cover_png_path = out_dir / f"{result.clip_id}.v8.cover.png"
@@ -655,6 +673,33 @@ def write_client_delivery_pack(
                 f"Loudness/true-peak verification failed for {result.clip_id}: {exc}"
             ) from exc
 
+    cand_ed_plan = getattr(result, "editorial_plan_path", None)
+    if not (isinstance(cand_ed_plan, Path) and cand_ed_plan.is_file()):
+        fallback_ed_plan = out_dir / f"{result.clip_id}.editorial_plan.json"
+        cand_ed_plan = fallback_ed_plan if fallback_ed_plan.is_file() else None
+    editorial_plan_path: Path | None = (
+        cand_ed_plan if isinstance(cand_ed_plan, Path) and cand_ed_plan.is_file() else None
+    )
+
+    cand_cam_plan = getattr(result, "camera_plan_path", None)
+    if not (isinstance(cand_cam_plan, Path) and cand_cam_plan.is_file()):
+        fallback_cam_plan = out_dir / f"{result.clip_id}.camera_plan.json"
+        cand_cam_plan = fallback_cam_plan if fallback_cam_plan.is_file() else None
+    camera_plan_path: Path | None = (
+        cand_cam_plan if isinstance(cand_cam_plan, Path) and cand_cam_plan.is_file() else None
+    )
+
+    resolved_platform_profile: str | None = platform_profile
+    if resolved_platform_profile is None:
+        words_sidecar = out_dir / f"{result.clip_id}.words.json"
+        if words_sidecar.is_file():
+            try:
+                w_meta = json.loads(words_sidecar.read_text(encoding="utf-8"))
+                if isinstance(w_meta, dict) and isinstance(w_meta.get("platform_profile"), str):
+                    resolved_platform_profile = str(w_meta["platform_profile"])
+            except (OSError, ValueError):
+                pass
+
     pack = ClientDeliveryPack(
         clip_id=result.clip_id,
         mp4_path=result.output_mp4,
@@ -683,6 +728,9 @@ def write_client_delivery_pack(
         max_seam_click_db=grill.max_seam_click_db if grill is not None else None,
         crop_jitter_px_rms=grill.crop_jitter_px_rms if grill is not None else None,
         subtitle_p95_cps=grill.subtitle_p95_cps if grill is not None else None,
+        editorial_plan_path=editorial_plan_path,
+        camera_plan_path=camera_plan_path,
+        platform_profile=resolved_platform_profile,
     )
     verify_client_pack_complete(pack)
     post_parts: list[str] = []
@@ -746,6 +794,10 @@ def verify_client_pack_complete(pack: ClientDeliveryPack) -> None:
     ]
     if pack.grill_json_path is not None:
         required.append(("grill_json_path", pack.grill_json_path))
+    if pack.editorial_plan_path is not None:
+        required.append(("editorial_plan_path", pack.editorial_plan_path))
+    if pack.camera_plan_path is not None:
+        required.append(("camera_plan_path", pack.camera_plan_path))
     if pack.social_zip_path is not None:
         required.append(("social_zip_path", pack.social_zip_path))
 
@@ -785,6 +837,24 @@ def verify_client_pack_complete(pack: ClientDeliveryPack) -> None:
                     defects.append(f"grill_json_path invalid object: {pack.grill_json_path}")
             except (OSError, json.JSONDecodeError) as exc:
                 defects.append(f"grill_json_path invalid JSON: {exc}")
+
+        if pack.editorial_plan_path is not None:
+            try:
+                ed_doc = json.loads(pack.editorial_plan_path.read_text(encoding="utf-8"))
+                if not isinstance(ed_doc, dict) or "plan_version" not in ed_doc:
+                    defects.append(
+                        f"editorial_plan_path invalid object: {pack.editorial_plan_path}"
+                    )
+            except (OSError, json.JSONDecodeError) as exc:
+                defects.append(f"editorial_plan_path invalid JSON: {exc}")
+
+        if pack.camera_plan_path is not None:
+            try:
+                cam_doc = json.loads(pack.camera_plan_path.read_text(encoding="utf-8"))
+                if not isinstance(cam_doc, dict) or "shots" not in cam_doc:
+                    defects.append(f"camera_plan_path invalid object: {pack.camera_plan_path}")
+            except (OSError, json.JSONDecodeError) as exc:
+                defects.append(f"camera_plan_path invalid JSON: {exc}")
 
         if pack.social_zip_path is not None:
             try:
@@ -887,6 +957,12 @@ def write_client_review_html(
         if pack.grill_json_path is not None:
             grill_href = _rel_href(base_dir, pack.grill_json_path)
             links.append(f'<a class="dl-btn" href="{grill_href}" download>Grill JSON</a>')
+        if pack.editorial_plan_path is not None:
+            ed_href = _rel_href(base_dir, pack.editorial_plan_path)
+            links.append(f'<a class="dl-btn" href="{ed_href}" download>Editorial Plan</a>')
+        if pack.camera_plan_path is not None:
+            cam_href = _rel_href(base_dir, pack.camera_plan_path)
+            links.append(f'<a class="dl-btn" href="{cam_href}" download>Camera Plan</a>')
 
         cue_buttons: list[str] = []
         try:
@@ -921,6 +997,11 @@ def write_client_review_html(
         )
 
         research_pills: list[str] = []
+        if pack.platform_profile:
+            plat_esc = html.escape(pack.platform_profile, quote=True)
+            research_pills.append(
+                f'<span class="metric-pill">Profile <strong>{plat_esc}</strong></span>'
+            )
         if pack.vmaf_score is not None:
             research_pills.append(
                 f'<span class="metric-pill">VMAF <strong>{pack.vmaf_score:.1f}</strong></span>'

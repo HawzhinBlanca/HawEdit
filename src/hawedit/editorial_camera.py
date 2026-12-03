@@ -100,6 +100,7 @@ class CameraSourceOption:
     is_reverse_angle: bool
     has_simultaneous_pixels: bool = True
     visible_track_ids: tuple[str, ...] = ()
+    speaker_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.camera_id, str) or not self.camera_id.strip():
@@ -131,6 +132,10 @@ class CameraSourceOption:
         for tid in self.visible_track_ids:
             if not isinstance(tid, str) or not tid.strip():
                 raise EditorialCameraError(f"invalid visible_track_id: {tid!r}")
+        if self.speaker_id is not None and not isinstance(self.speaker_id, str):
+            raise EditorialCameraError(
+                f"speaker_id must be a string or None, got {type(self.speaker_id).__name__}"
+            )
 
     @property
     def effective_visible_tracks(self) -> frozenset[str]:
@@ -469,12 +474,23 @@ def _eyeline_score(
     prev_opt: CameraSourceOption, next_opt: CameraSourceOption
 ) -> tuple[float, bool]:
     """Return `(transition_delta, is_eyeline_violation)` for cutting `prev_opt -> next_opt`."""
+    pair = (prev_opt.eyeline_dir, next_opt.eyeline_dir)
+    prev_spk = (prev_opt.speaker_id or "").strip()
+    next_spk = (next_opt.speaker_id or "").strip()
+    if prev_spk and next_spk and prev_spk == next_spk:
+        # Same-speaker scale/angle cut: preserving eyeline_dir honors 180-degree screen direction;
+        # flipping left <-> right on the same speaker crosses the 180-degree axis.
+        if pair in {("left", "right"), ("right", "left")}:
+            return (_EYELINE_VIOLATION_PENALTY, True)
+        if prev_opt.scale == next_opt.scale:
+            return (_SAME_TRACK_SAME_SCALE_JUMP_PENALTY, False)
+        return (_SAME_TRACK_SCALE_STEP_PENALTY, False)
+
     if prev_opt.track_id == next_opt.track_id:
         if prev_opt.scale == next_opt.scale:
             return (_SAME_TRACK_SAME_SCALE_JUMP_PENALTY, False)
         return (_SAME_TRACK_SCALE_STEP_PENALTY, False)
 
-    pair = (prev_opt.eyeline_dir, next_opt.eyeline_dir)
     if pair in {("left", "right"), ("right", "left")}:
         return (_EYELINE_COHERENT_BONUS, False)
     if "center" in pair:
@@ -715,7 +731,7 @@ def _build_channels(
         emission_prefix: list[float] = [0.0]
         reaction_ms_prefix: list[int] = [0]
 
-        prev_sig: tuple[str, CameraScale, EyelineDir, bool] | None = None
+        prev_sig: tuple[str, CameraScale, EyelineDir, bool, str] | None = None
 
         for cell_idx in range(n_cells):
             c0 = grid_ms[cell_idx]
@@ -729,8 +745,14 @@ def _build_channels(
             cell_opt.append(active)
             invalid_prefix.append(invalid_prefix[-1] + (0 if active is not None else 1))
 
-            sig: tuple[str, CameraScale, EyelineDir, bool] | None = (
-                (active.track_id, active.scale, active.eyeline_dir, active.is_reverse_angle)
+            sig: tuple[str, CameraScale, EyelineDir, bool, str] | None = (
+                (
+                    active.track_id,
+                    active.scale,
+                    active.eyeline_dir,
+                    active.is_reverse_angle,
+                    (active.speaker_id or "").strip(),
+                )
                 if active is not None
                 else None
             )
@@ -1134,75 +1156,134 @@ def plan_camera_semi_markov(
         max(max_hold_ms, duration_ms) if n_cams == 1 else max(max_hold_ms, effective_min_hold)
     )
 
-    # Precompute maximal contiguous consistent-framing runs and per-channel run-end boundaries.
-    # Combined with the exact lexicographic DP objective `(-short_count, -sum_deficit_sq, score)`:
+    # Precompute maximal contiguous consistent-framing runs, per-channel run-start/run-end
+    # boundaries, and solo-camera stretches that exceed effective_max_hold.
+    # Combined with the exact lexicographic DP objective
+    # `(-short_count, -sum_deficit_sq, -over_max_non_solo_ms, score)`:
     # - Whenever ANY >= effective_min_hold tiling exists, `short_count == 0` strictly dominates
     #   every short edge (zero unforced flashes).
-    # - Whenever a short shot is genuinely forced by source availability, all covering channels
-    #   compete cleanly on `(-sum_deficit_sq, total_score)` with zero mutual annihilation, and
-    #   minimizing `sum(deficit^2)` prevents tiny slivers whenever a longer forced hold exists.
+    # - Whenever a short shot is genuinely forced by source availability (ending either at its
+    #   own run end or another camera's run start), all covering channels compete cleanly on
+    #   `(-sum_deficit_sq, -over_max_non_solo_ms, total_score)` with zero mutual annihilation.
+    # - Whenever a single camera is the ONLY valid camera over a contiguous stretch longer than
+    #   `effective_max_hold`, holding across that solo gap is allowed while still minimizing
+    #   any non-solo over-max extension (`over_max_non_solo_ms`) and still refusing infeasible
+    #   multi-camera hold bounds where no solo stretch > effective_max_hold exists.
+    n_cells = m_pts - 1
+    cell_cam_count: list[int] = [
+        sum(1 for ch in channels if ch.cell_option[k] is not None) for k in range(n_cells)
+    ]
+
     run_bounds: list[list[tuple[int, int]]] = []
+    run_start_points: list[list[bool]] = []
     run_end_points: list[list[bool]] = []
+    long_solo_runs: list[list[tuple[int, int]]] = []
+    non_solo_ms_prefix: list[tuple[int, ...]] = []
     allowed_short_starts: list[bool] = [False] * m_pts
     allowed_short_ends: list[bool] = [False] * m_pts
     allowed_short_starts[0] = True
     allowed_short_ends[m_pts - 1] = True
     for ch in channels:
-        bounds: list[tuple[int, int]] = [(-1, -1)] * (m_pts - 1)
+        bounds: list[tuple[int, int]] = [(-1, -1)] * n_cells
+        start_pts: list[bool] = [False] * m_pts
         end_pts: list[bool] = [False] * m_pts
+        ch_long_solos: list[tuple[int, int]] = []
+        ns_pref: list[int] = [0]
+        for k in range(n_cells):
+            cell_dur = grid_ms[k + 1] - grid_ms[k]
+            is_non_solo = ch.cell_option[k] is not None and cell_cam_count[k] > 1
+            ns_pref.append(ns_pref[-1] + (cell_dur if is_non_solo else 0))
+        non_solo_ms_prefix.append(tuple(ns_pref))
+
         idx = 0
-        while idx < m_pts - 1:
+        while idx < n_cells:
             if ch.cell_option[idx] is None:
                 idx += 1
                 continue
             r_start = idx
             r_end = idx + 1
             while (
-                r_end < m_pts - 1
+                r_end < n_cells
                 and ch.cell_option[r_end] is not None
                 and ch.signature_break_prefix[r_end + 1] == ch.signature_break_prefix[r_end]
             ):
                 r_end += 1
+            start_pts[r_start] = True
             end_pts[r_end] = True
             allowed_short_starts[r_start] = True
             allowed_short_starts[r_end] = True
+            allowed_short_ends[r_start] = True
             allowed_short_ends[r_end] = True
             for k in range(r_start, r_end):
                 bounds[k] = (r_start, r_end)
+
+            # Identify maximal contiguous solo stretches strictly inside this consistent run.
+            s_idx = r_start
+            while s_idx < r_end:
+                if cell_cam_count[s_idx] != 1:
+                    s_idx += 1
+                    continue
+                s_end = s_idx + 1
+                while s_end < r_end and cell_cam_count[s_end] == 1:
+                    s_end += 1
+                if grid_ms[s_end] - grid_ms[s_idx] > effective_max_hold:
+                    ch_long_solos.append((s_idx, s_end))
+                s_idx = s_end
+
             idx = r_end
         run_bounds.append(bounds)
+        run_start_points.append(start_pts)
         run_end_points.append(end_pts)
+        long_solo_runs.append(ch_long_solos)
+
+    has_over_max_solo = any(long_solo_runs)
 
     def _is_boundary_short_edge(c_idx: int, i: int, j: int) -> bool:
         """True iff [grid_ms[i], grid_ms[j]) is an availability-bounded short edge on `c_idx`:
-        runs all the way to `c_idx`'s own hard run end (`j == r1`), and starts at `c_idx`'s own
-        hard run start (`i == r0`) or at another channel's hard run-end boundary."""
+        starts at `c_idx`'s own hard run start (`i == r0`) or another channel's hard run end,
+        and ends at `c_idx`'s own hard run end (`j == r1`) or another channel's hard run start."""
         ch_cand = channels[c_idx]
         if not _channel_covers_range(ch_cand, i, j):
             return False
         r0, r1 = run_bounds[c_idx][i]
-        if r0 < 0 or j != r1:
+        if r0 < 0:
             return False
-        return i == r0 or any(
+        start_ok = i == r0 or any(
             other_c != c_idx and run_end_points[other_c][i] for other_c in range(n_cams)
         )
+        if not start_ok:
+            return False
+        return j == r1 or any(
+            other_c != c_idx and run_start_points[other_c][j] for other_c in range(n_cams)
+        )
+
+    def _is_allowed_over_max_edge(c_idx: int, i: int, j: int) -> bool:
+        """True iff [grid_ms[i], grid_ms[j]) may exceed `effective_max_hold` because it covers
+        a contiguous solo-camera stretch on `c_idx` that itself exceeds `effective_max_hold`."""
+        solos = long_solo_runs[c_idx]
+        if not solos or not _channel_covers_range(channels[c_idx], i, j):
+            return False
+        return any(i <= s0 and s1 <= j for s0, s1 in solos)
 
     # Exact lexicographic Semi-Markov DP tables:
-    # dp[j][c] = (-short_count, -sum_deficit_sq, total_score), or None when unreachable.
+    # dp[j][c] = (-short_count, -sum_deficit_sq, -over_max_non_solo_ms, total_score), or None.
     # back[j][c] stores (prev_i, prev_c, shot_score, trans_score, cut_type,
     #                    av_offset, handle, eye_viol, cut_reason).
-    dp: list[list[tuple[int, int, float] | None]] = [[None] * n_cams for _ in range(m_pts)]
+    dp: list[list[tuple[int, int, int, float] | None]] = [[None] * n_cams for _ in range(m_pts)]
     back: list[list[tuple[int, int, float, float, CutType, int, int, bool, str] | None]] = [
         [None] * n_cams for _ in range(m_pts)
     ]
 
     for j in range(1, m_pts):
         t_end = grid_ms[j]
-        # Scan backward over start indices i such that shot duration <= effective_max_hold.
+        # Scan backward over start indices i such that shot duration <= effective_max_hold,
+        # continuing past effective_max_hold only when a solo-camera stretch > effective_max_hold
+        # exists in the timeline.
         for i in range(j - 1, -1, -1):
             t_start = grid_ms[i]
             shot_dur = t_end - t_start
-            if shot_dur > effective_max_hold:
+            is_over_max = shot_dur > effective_max_hold
+            if is_over_max and not has_over_max_solo:
                 break
             is_short = shot_dur < effective_min_hold
             if is_short and not (allowed_short_starts[i] and allowed_short_ends[j]):
@@ -1215,17 +1296,24 @@ def plan_camera_semi_markov(
 
             for c in range(n_cams):
                 ch = channels[c]
-                if is_short:
+                if is_over_max:
+                    if not _is_allowed_over_max_edge(c, i, j):
+                        continue
+                    step_over_max_ns = non_solo_ms_prefix[c][j] - non_solo_ms_prefix[c][i]
+                elif is_short:
                     if not _is_boundary_short_edge(c, i, j):
                         continue
-                elif not _channel_covers_range(ch, i, j):
-                    continue
+                    step_over_max_ns = 0
+                else:
+                    if not _channel_covers_range(ch, i, j):
+                        continue
+                    step_over_max_ns = 0
                 cur_opt = ch.cell_option[i]
                 assert cur_opt is not None
                 shot_score = (ch.emission_prefix[j] - ch.emission_prefix[i]) + prior
 
                 if i == 0:
-                    cand_key = (-step_short, -step_deficit_sq, shot_score)
+                    cand_key = (-step_short, -step_deficit_sq, -step_over_max_ns, shot_score)
                     cur_best = dp[j][c]
                     if cur_best is None or cand_key > cur_best:
                         dp[j][c] = cand_key
@@ -1279,7 +1367,8 @@ def plan_camera_semi_markov(
                     cand_key = (
                         prev_key[0] - step_short,
                         prev_key[1] - step_deficit_sq,
-                        prev_key[2] + tr_score + shot_score,
+                        prev_key[2] - step_over_max_ns,
+                        prev_key[3] + tr_score + shot_score,
                     )
                     cur_best = dp[j][c]
                     if cur_best is None or cand_key > cur_best:
@@ -1297,19 +1386,19 @@ def plan_camera_semi_markov(
                         )
 
     best_final_c = -1
-    best_final_key: tuple[int, int, float] | None = None
+    best_final_key: tuple[int, int, int, float] | None = None
     for c in range(n_cams):
         cand_final = dp[m_pts - 1][c]
         if cand_final is not None and (best_final_key is None or cand_final > best_final_key):
             best_final_key = cand_final
             best_final_c = c
 
-    if best_final_c < 0 or best_final_key is None or not math.isfinite(best_final_key[2]):
+    if best_final_c < 0 or best_final_key is None or not math.isfinite(best_final_key[3]):
         raise EditorialCameraError(
             f"infeasible semi-Markov camera plan for duration_ms={duration_ms} under "
             f"hold bounds [{min_hold_ms}, {max_hold_ms}]"
         )
-    best_final_score = best_final_key[2]
+    best_final_score = best_final_key[3]
 
     # Backtrack optimal shot sequence.
     reversed_path: list[tuple[int, int, int, float, float, CutType, int, int, bool, str, int]] = []

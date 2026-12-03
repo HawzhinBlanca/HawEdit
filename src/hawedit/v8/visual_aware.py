@@ -787,9 +787,9 @@ vmeta = [{
 }]
 
 if tl_dir:
-    proc = AutoProcessor.from_pretrained(tl_dir)
+    proc = AutoProcessor.from_pretrained(tl_dir, local_files_only=True)
     model = AutoModelForImageTextToText.from_pretrained(
-        tl_dir, dtype=torch.bfloat16, device_map={"": device}
+        tl_dir, dtype=torch.bfloat16, device_map={"": device}, local_files_only=True
     )
     dur_cap = int(round(duration_s * 1000.0))
     for out_key, q_text in (
@@ -846,17 +846,18 @@ if tl_dir:
     torch.cuda.empty_cache()
 
 if vc_dir:
-    cfg = AutoConfig.from_pretrained(vc_dir, trust_remote_code=True)
+    cfg = AutoConfig.from_pretrained(vc_dir, trust_remote_code=True, local_files_only=True)
     vcfg = getattr(cfg, "vision_config", None)
     if vcfg is not None:
         vcfg.attn_impl = "sdpa"
-    proc = AutoProcessor.from_pretrained(vc_dir, trust_remote_code=True)
+    proc = AutoProcessor.from_pretrained(vc_dir, trust_remote_code=True, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
         vc_dir,
         config=cfg,
         trust_remote_code=True,
         dtype=torch.bfloat16,
         device_map={"": device},
+        local_files_only=True,
     )
     sv6d_prompt = (
         f"This clip is {duration_s:.1f} seconds long. "

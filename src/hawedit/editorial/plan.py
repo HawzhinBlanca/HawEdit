@@ -89,11 +89,18 @@ _STYLE_KEY_PREFIXES: Final[tuple[str, ...]] = ("style_", "color_", "font_", "the
 _EMPTY_METADATA: Final[Mapping[str, Any]] = MappingProxyType({})
 
 
+def _reject_lone_surrogates(value: str, label: str) -> str:
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValueError(f"{label} must not contain lone UTF-16 surrogates")
+    return value
+
+
 def _req_non_empty_str(value: object, label: str, *, single_line: bool = True) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
     if "\x00" in value:
         raise ValueError(f"{label} must not contain NUL bytes")
+    _reject_lone_surrogates(value, label)
     if single_line and value.splitlines() != [value]:
         raise ValueError(f"{label} must be a single line, got {value!r}")
     return value
@@ -131,8 +138,10 @@ def _req_obj(
 
 def _freeze_json_value(value: Any, label: str) -> Any:
     """Recursively validate and freeze JSON-compatible metadata values."""
-    if value is None or isinstance(value, bool | int | str):
+    if value is None or isinstance(value, bool | int):
         return value
+    if isinstance(value, str):
+        return _reject_lone_surrogates(value, label)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"{label} float must be finite, got {value!r}")
@@ -151,6 +160,7 @@ def _freeze_json_value(value: Any, label: str) -> Any:
         for k, v in sorted(value.items(), key=lambda pair: str(pair[0])):
             if not isinstance(k, str):
                 raise TypeError(f"{label} keys must be strings, got {type(k).__name__}")
+            _reject_lone_surrogates(k, f"{label} key")
             frozen_dict[k] = _freeze_json_value(v, f"{label}.{k}")
         return MappingProxyType(frozen_dict)
     if isinstance(value, list | tuple):

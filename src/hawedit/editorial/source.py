@@ -33,11 +33,18 @@ _SORANI_SINGLE_CHAR_MAP: Final[dict[str, str]] = {
 }
 
 
+def _reject_lone_surrogates(value: str, label: str) -> str:
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+        raise ValueError(f"{label} must not contain lone UTF-16 surrogates")
+    return value
+
+
 def _req_non_empty_str(value: object, label: str, *, single_line: bool = True) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must be a non-empty string")
     if "\x00" in value:
         raise ValueError(f"{label} must not contain NUL bytes")
+    _reject_lone_surrogates(value, label)
     if single_line and value.splitlines() != [value]:
         raise ValueError(f"{label} must be a single line, got {value!r}")
     return value
@@ -295,6 +302,8 @@ class DisplayNormalizationView:
             raise TypeError("DisplayNormalizationView.canonical_text must be a str")
         if not isinstance(self.display_text, str):
             raise TypeError("DisplayNormalizationView.display_text must be a str")
+        _reject_lone_surrogates(self.canonical_text, "DisplayNormalizationView.canonical_text")
+        _reject_lone_surrogates(self.display_text, "DisplayNormalizationView.display_text")
         if not isinstance(self.char_map, tuple):
             raise TypeError("DisplayNormalizationView.char_map must be a tuple of (start, end)")
         if len(self.char_map) != len(self.display_text):

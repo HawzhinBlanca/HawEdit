@@ -21,8 +21,10 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.atomic_fs import write_text_atomic
+from hawedit.audio_craft import AudioCraftError
 from hawedit.audio_signals import SentenceAudioMetrics, analyze_sentence_audio
 from hawedit.captions import find_ffmpeg
+from hawedit.editorial import EditorialVerificationError, OtioAdapterError
 from hawedit.ingest import extract_audio, ingest, probe_duration_ms
 from hawedit.normalize import normalize_sorani
 from hawedit.render import assert_asset_provenance
@@ -347,8 +349,11 @@ class V8EpisodeConfig:
                 if self.omni_url is not None and self.omni_url.strip()
                 else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
             )
-            if self.director == "local-omni" or (
-                self.omni_url is not None and self.omni_url.strip()
+            if (
+                self.director == "local-omni"
+                or bool(self.subtitle_languages)
+                or bool(self.dub_languages)
+                or (self.omni_url is not None and self.omni_url.strip())
             ):
                 try:
                     validated_omni = validate_local_endpoint_url(
@@ -566,6 +571,25 @@ class V8EpisodeClipItem:
             "duration_s": self.duration_s,
             "face_share": self.face_share,
             "wall_time_s": round(self.wall_time_s, 3),
+            "editorial_plan_path": (
+                str(self.delivery_pack.editorial_plan_path)
+                if self.delivery_pack.editorial_plan_path
+                else (
+                    str(self.compile_result.editorial_plan_path)
+                    if getattr(self.compile_result, "editorial_plan_path", None)
+                    else None
+                )
+            ),
+            "camera_plan_path": (
+                str(self.delivery_pack.camera_plan_path)
+                if self.delivery_pack.camera_plan_path
+                else (
+                    str(self.compile_result.camera_plan_path)
+                    if getattr(self.compile_result, "camera_plan_path", None)
+                    else None
+                )
+            ),
+            "platform_profile": self.delivery_pack.platform_profile,
             "delivery_pack": self.delivery_pack.to_dict(),
         }
         if self.research_metrics:
@@ -827,7 +851,47 @@ def discover_viral_arcs_offline(
     except (OSError, ValueError) as exc:
         raise V8EpisodeError(f"Stage 0 WAV acoustic analysis failed: {exc}") from exc
 
+    from hawedit.story_context_graph import (
+        StoryContextGraph,
+        StoryContextGraphError,
+        StorySentenceNode,
+        verify_context_closure,
+    )
+
     n = len(sentences)
+    ctx_nodes: list[StorySentenceNode] = []
+    valid_ctx_ids: set[str] = set()
+    for idx_s, sent in enumerate(sentences):
+        sent_txt = " ".join(w.w for w in sent.words).strip()
+        if not sent_txt or not sent.words:
+            continue
+        s_ms = max(0, int(sent.start_ms))
+        e_ms = max(s_ms + 1, int(sent.end_ms))
+        nid = f"s_{idx_s}"
+        ctx_nodes.append(
+            StorySentenceNode(
+                node_id=nid,
+                episode_id="ep0",
+                token_ids=tuple(f"{nid}_w_{wi}" for wi in range(len(sent.words))),
+                start_ms=s_ms,
+                end_ms=e_ms,
+                speaker_id="spk_0",
+                text=sent_txt,
+            )
+        )
+        valid_ctx_ids.add(nid)
+    ctx_graph: StoryContextGraph | None = None
+    if ctx_nodes:
+        try:
+            ctx_graph = StoryContextGraph(
+                ctx_nodes,
+                dialect="ckb",
+                infer_discourse_edges=True,
+                max_adjacent_gap_ms=4_000,
+            )
+        except StoryContextGraphError:
+            ctx_graph = None
+
     candidates: list[tuple[float, int, int, tuple[int, ...], str]] = []
     for i in range(n):
         s_start = sentences[i]
@@ -851,6 +915,16 @@ def discover_viral_arcs_offline(
                 min_duration_ms=min_duration_ms,
                 max_duration_ms=max_duration_ms,
             )
+            if ctx_graph is not None:
+                sel_nids = [f"s_{k}" for k in range(i, j + 1) if f"s_{k}" in valid_ctx_ids]
+                if sel_nids:
+                    closure = verify_context_closure(sel_nids, ctx_graph)
+                    if closure.has_meaning_reversal:
+                        score = round(max(0.0, score - 0.35), 4)
+                        reason = f"{reason}, context_reversal_penalty"
+                    elif not closure.is_closed:
+                        score = round(max(0.0, score - 0.12), 4)
+                        reason = f"{reason}, context_open_penalty"
             candidates.append((score, start_ms, s_end.end_ms, tuple(range(i, j + 1)), reason))
 
     if not candidates:
@@ -1479,6 +1553,8 @@ def compile_v8_episode(
         except StoryEditorError as exc:
             raise V8EpisodeError(f"V11 semantic multi-cut planning failed: {exc}") from exc
 
+        from hawedit.visual_saliency import VisualSaliencyError
+
         compile_cfg = _build_compile_config(cfg)
         compiler_fn = clip_compiler if clip_compiler is not None else compile_v8_clip
         sem_items: list[V8EpisodeClipItem] = []
@@ -1575,16 +1651,6 @@ def compile_v8_episode(
                     semantic_word_idx_to_ms=compiled.word_idx_to_output_ms,
                     semantic_hook_title_ckb=verified_recipe.hook_title_ckb,
                 )
-                compile_otio_path = getattr(compile_res, "otio_path", None)
-                vnext_otio_text = (
-                    compile_otio_path.read_text(encoding="utf-8")
-                    if (
-                        cfg.export_otio
-                        and isinstance(compile_otio_path, Path)
-                        and compile_otio_path.is_file()
-                    )
-                    else None
-                )
                 pack = write_client_delivery_pack(
                     compile_res,
                     source_mp4=source,
@@ -1610,11 +1676,19 @@ def compile_v8_episode(
                     keep_overlay=cfg.keep_overlay,
                     ffmpeg=cfg.ffmpeg,
                     cover_extractor=cover_extractor,
+                    platform_profile=cfg.platform_profile,
                 )
-                if vnext_otio_text is not None:
-                    write_text_atomic(pack.otio_path, vnext_otio_text)
                 verify_client_pack_complete(pack)
-            except (StoryEditorError, V8CompileError, ActiveSpeakerError, DeliveryPackError) as exc:
+            except (
+                StoryEditorError,
+                V8CompileError,
+                ActiveSpeakerError,
+                DeliveryPackError,
+                AudioCraftError,
+                VisualSaliencyError,
+                EditorialVerificationError,
+                OtioAdapterError,
+            ) as exc:
                 if not cfg.overgenerate_candidates:
                     raise V8EpisodeError(
                         f"V10.2 semantic compile failed for {raw_recipe.story_id}: {exc}"
@@ -1636,6 +1710,8 @@ def compile_v8_episode(
                     ".words.json",
                     ".director.json",
                     ".grill.json",
+                    ".saliency.json",
+                    ".visual.json",
                     ".editorial_plan.json",
                     ".camera_plan.json",
                 ):
@@ -1851,10 +1927,13 @@ def compile_v8_episode(
                 ".v8.mp4",
                 ".v8.overlay.mov",
                 ".v8.clean.mp4",
+                ".v8.otio",
                 ".director.json",
                 ".grill.json",
                 ".v8.ass",
                 ".words.json",
+                ".saliency.json",
+                ".visual.json",
                 ".editorial_plan.json",
                 ".camera_plan.json",
             ):
@@ -1870,16 +1949,6 @@ def compile_v8_episode(
             )
             continue
         try:
-            compile_otio_path = getattr(compile_res, "otio_path", None)
-            vnext_otio_text = (
-                compile_otio_path.read_text(encoding="utf-8")
-                if (
-                    cfg.export_otio
-                    and isinstance(compile_otio_path, Path)
-                    and compile_otio_path.is_file()
-                )
-                else None
-            )
             pack = write_client_delivery_pack(
                 compile_res,
                 source_mp4=source,
@@ -1897,9 +1966,8 @@ def compile_v8_episode(
                 keep_overlay=cfg.keep_overlay,
                 ffmpeg=cfg.ffmpeg,
                 cover_extractor=cover_extractor,
+                platform_profile=cfg.platform_profile,
             )
-            if vnext_otio_text is not None:
-                write_text_atomic(pack.otio_path, vnext_otio_text)
             verify_client_pack_complete(pack)
         except DeliveryPackError as exc:
             raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc

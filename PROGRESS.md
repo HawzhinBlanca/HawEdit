@@ -1385,3 +1385,37 @@ integrated `scripts/verify.sh` and clean-runner CI pass):
 - **`web.py` & `studio_ui.py` (`D-392`):** `GET /api/v8/doctor`, `GET /api/v8/presets`, V8 engine
   mode on `POST /api/repurpose`, safe artifact download routes, and upgraded Studio browser UI with
   live preflight health strip, 5 preset swatch cards, brand kit controls, and grill badges.
+
+
+# D-413 — Deep Audit Flawless Hardening, Live-4K Forensic Wiring, ZARPODCAST Skill & `.agents` Gate Scope (WIP, 2026-12-03)
+
+Branch `antigravity/overnight-perfection` (`D-413`, `D-412`, `D-411`, `D-161`; no DONE claim until
+full `scripts/verify.sh` and required clean-runner CI checks pass):
+
+- **Deep Wiring, Security & Live-4K Forensic Fixes (11 audit findings + 4 live-4K forensic defects):**
+  Wired `--platform-profile` into `placement_optimizer.PLATFORM_UI_EXCLUSIONS`, V8 subtitle/hook/card
+  solvers, and `editorial/compile.py`; hardened `remux-subs` to refresh/re-sign `.editorial_plan.json`
+  and `.v8.otio` with chained `TokenRevision` history, synced `hook_title_ckb`, promoted `.grill.json`
+  `mp4_path`, and preserved `max_seam_click_db`; conformed `compile_v8_clip --export-otio` source
+  timecodes to `retained_intervals_ms`/`clip_in_ms` with `--confidential` URI redaction; reordered
+  landmark reaction energy + Semi-Markov DP camera planning before cropped saliency; wired
+  `placement_optimizer`, `story_context_graph`, `grounded_graphics`, `audio_craft`, `gpu_scheduler`,
+  `causal_taste`, `blind_eval_protocol`, and `web.py` vNext routes; and hardened local endpoint URL
+  validation and `local_files_only` loading.
+- **Adversarial Math, Geometry, Statistics & Full-Suite Regressions (27 fuzz bugs + pentagram parity + 7 regressions):**
+  Closed forged-signature acceptance, `NaN` ESS overflow, collinear Bradley-Terry IRLS, `softmax_policy`
+  overflow, OTIO multi-track drift and unclipped sources, solo-cam/short-boundary camera DP infeasibility,
+  same-speaker eyeline false positives, nonzero-winding pentagram/figure-8 parity between
+  `placement_optimizer.py` and `editorial/verify.py`, SPDX `OR`/`AND` BOM parsing, numeric grounding,
+  and all 7 full-suite regressions across `tests/`.
+- **ZARPODCAST 14-Bit Stress-Test Skill & D-161 `.agents` Gate Expansion:**
+  Added git-tracked `.agents/skills/hawedit-zarpodcast-stress-test/` (`SKILL.md`,
+  `scripts/hawedit_stress_monitor.py`, `references/bit-by-bit-checklist.md`, `evals/evals.json`,
+  4/4 SHA-256 identical to global copy) and expanded `scripts/verify.sh`, `pyproject.toml`, and
+  `AGENTS.md` to `src tests scripts .agents`.
+- **Measured Local Verification (2026-12-03, Win11 `.venv`, Python 3.12.10, ruff 0.9.6, mypy 1.15.0, pytest 9.1.1):**
+  `ruff format --check`, `ruff check`, and `mypy --strict` pass on all 524 files across
+  `src tests scripts .agents`; VEX re-pinned and in sync
+  (`source_sha256=ec01c0d222827bb5644a378c6541bcb29cbc3edbed7ba1f9590711367f99e5ff`, reviewed
+  `2026-11-25`, expires `2026-12-25`); 21-suite pre-commit regression sweep passed `851/851`
+  (`0` failed); `7,654` tests collected across `307` files against floor `7,395` (`+259`).

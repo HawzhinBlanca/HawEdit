@@ -65,6 +65,8 @@ REDISTRIBUTION_PROFILES: Final[tuple[RedistributionProfile, ...]] = (
 STRICT_ALLOWLIST: Final[frozenset[str]] = frozenset(
     {"Apache-2.0", "MIT", "BSD-2-Clause", "BSD-3-Clause", "CC-BY-4.0"}
 )
+_STRICT_ALLOWLIST_LOWER: Final[frozenset[str]] = frozenset(s.lower() for s in STRICT_ALLOWLIST)
+_SPDX_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\(|\)|[^\s()]+")
 
 _JOB_ROLES: Final[frozenset[str]] = frozenset({"speech", "retrieval", "render", "cpu_detector"})
 _HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
@@ -154,6 +156,10 @@ class GpuJobSpec:
         if self.preferred_device_id is not None:
             _require_non_neg_int(self.preferred_device_id, "preferred_device_id", GpuScheduleError)
         if self.role == "cpu_detector":
+            if cap != 0:
+                raise GpuScheduleError(
+                    f"cpu_detector job {self.job_id!r} must have cap_mib == 0, got {cap}"
+                )
             if min_req != 0:
                 raise GpuScheduleError(
                     f"cpu_detector job {self.job_id!r} must have min_required_mib == 0, "
@@ -163,6 +169,11 @@ class GpuJobSpec:
                 raise GpuScheduleError(
                     f"cpu_detector job {self.job_id!r} cannot require GPU hardware codec "
                     f"{self.requires_hw_codec!r}"
+                )
+            if self.preferred_device_id is not None:
+                raise GpuScheduleError(
+                    f"cpu_detector job {self.job_id!r} cannot specify GPU preferred_device_id "
+                    f"{self.preferred_device_id!r}"
                 )
         else:
             if min_req <= 0:
@@ -409,15 +420,19 @@ class BomAsset:
     redistribution_profile: RedistributionProfile
 
     def __post_init__(self) -> None:
-        _require_non_empty_str(self.name, "name", ReleaseBomError)
-        _require_non_empty_str(self.version, "version", ReleaseBomError)
+        clean_name = _require_non_empty_str(self.name, "name", ReleaseBomError).strip()
+        clean_version = _require_non_empty_str(self.version, "version", ReleaseBomError).strip()
         if self.category not in BOM_CATEGORIES:
             raise ReleaseBomError(
                 f"category must be one of {BOM_CATEGORIES}, got {self.category!r}"
             )
-        _require_non_empty_str(self.license_spdx, "license_spdx", ReleaseBomError)
+        clean_spdx = _require_non_empty_str(
+            self.license_spdx, "license_spdx", ReleaseBomError
+        ).strip()
         clean_sha = _require_sha256(self.sha256, "sha256")
-        _require_non_empty_str(self.source_commit, "source_commit", ReleaseBomError)
+        clean_commit = _require_non_empty_str(
+            self.source_commit, "source_commit", ReleaseBomError
+        ).strip()
         if not isinstance(self.training_data_cleared, bool):
             raise ReleaseBomError(
                 f"training_data_cleared must be bool, got {self.training_data_cleared!r}"
@@ -427,7 +442,11 @@ class BomAsset:
                 f"redistribution_profile must be one of {REDISTRIBUTION_PROFILES}, "
                 f"got {self.redistribution_profile!r}"
             )
+        object.__setattr__(self, "name", clean_name)
+        object.__setattr__(self, "version", clean_version)
+        object.__setattr__(self, "license_spdx", clean_spdx)
         object.__setattr__(self, "sha256", clean_sha)
+        object.__setattr__(self, "source_commit", clean_commit)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -451,7 +470,7 @@ class ReleaseBomManifest:
     assets: Sequence[BomAsset]
 
     def __post_init__(self) -> None:
-        _require_non_empty_str(self.release_id, "release_id", ReleaseBomError)
+        clean_rel = _require_non_empty_str(self.release_id, "release_id", ReleaseBomError).strip()
         if self.profile not in REDISTRIBUTION_PROFILES:
             raise ReleaseBomError(
                 f"profile must be one of {REDISTRIBUTION_PROFILES}, got {self.profile!r}"
@@ -461,10 +480,11 @@ class ReleaseBomManifest:
         frozen_assets = tuple(self.assets)
         seen: set[tuple[str, str, str]] = set()
         for asset in frozen_assets:
-            key = (asset.category, asset.name, asset.version)
+            key = (asset.category, asset.name.strip(), asset.version.strip())
             if key in seen:
                 raise ReleaseBomError(f"Duplicate BOM asset entry: {key}")
             seen.add(key)
+        object.__setattr__(self, "release_id", clean_rel)
         object.__setattr__(self, "assets", frozen_assets)
 
     def manifest_sha256(self) -> str:
@@ -509,12 +529,16 @@ class BomAuditReport:
     release_allowed: bool
 
 
-def _classify_license_conflict(spdx: str) -> tuple[str, bool, str] | None:
-    """Return ``(code, is_hard_reject, reason)`` if ``spdx`` is outside ``STRICT_ALLOWLIST``."""
-    stripped = spdx.strip()
-    if stripped in STRICT_ALLOWLIST:
-        return None
+class _SpdxParseError(ValueError):
+    """Internal error raised for syntactically malformed SPDX boolean expressions."""
+
+
+def _classify_single_license(atom: str) -> tuple[str, bool, str] | None:
+    """Return ``(code, is_hard_reject, reason)`` if single licence ``atom`` is outside allowlist."""
+    stripped = atom.strip()
     lower = stripped.lower()
+    if lower in _STRICT_ALLOWLIST_LOWER:
+        return None
     compact = _NON_ALNUM_RE.sub("", lower)
 
     if "noncommercial" in compact or _NC_TOKEN_RE.search(lower):
@@ -557,7 +581,7 @@ def _classify_license_conflict(spdx: str) -> tuple[str, bool, str] | None:
             f"Proprietary EULA {stripped!r} cannot be redistributed under STRICT_ALLOWLIST "
             f"(host studio-installation only)",
         )
-    if stripped == "BSD-2-Clause-Patent" or "patent" in lower:
+    if lower == "bsd-2-clause-patent" or "patent" in lower:
         return (
             "patent_clause_conflict",
             False,
@@ -569,6 +593,106 @@ def _classify_license_conflict(spdx: str) -> tuple[str, bool, str] | None:
         False,
         f"Licence {stripped!r} is not in STRICT_ALLOWLIST {sorted(STRICT_ALLOWLIST)}",
     )
+
+
+def _combine_spdx_or(
+    left: tuple[str, bool, str] | None,
+    right: tuple[str, bool, str] | None,
+) -> tuple[str, bool, str] | None:
+    """Disjunctive SPDX ``OR``: select the most permissive (allowlisted -> obligation -> reject)."""
+    if left is None or right is None:
+        return None
+    if not left[1]:
+        return left
+    if not right[1]:
+        return right
+    return left
+
+
+def _combine_spdx_and(
+    left: tuple[str, bool, str] | None,
+    right: tuple[str, bool, str] | None,
+) -> tuple[str, bool, str] | None:
+    """Conjunctive SPDX ``AND``: must satisfy both; worst conflict (hard_reject first) governs."""
+    if left is None:
+        return right
+    if right is None:
+        return left
+    if left[1]:
+        return left
+    if right[1]:
+        return right
+    return left
+
+
+def _classify_license_conflict(spdx: str) -> tuple[str, bool, str] | None:
+    """Evaluate an SPDX licence expression with ``OR``/``AND``, parentheses & case-insensitivity."""
+    stripped = spdx.strip()
+    if stripped.lower() in _STRICT_ALLOWLIST_LOWER:
+        return None
+
+    tokens = _SPDX_TOKEN_RE.findall(stripped)
+    if not tokens:
+        return _classify_single_license(stripped)
+
+    pos = 0
+
+    def _parse_or() -> tuple[str, bool, str] | None:
+        nonlocal pos
+        val = _parse_and()
+        while pos < len(tokens) and tokens[pos].upper() == "OR":
+            pos += 1
+            rhs = _parse_and()
+            val = _combine_spdx_or(val, rhs)
+        return val
+
+    def _parse_and() -> tuple[str, bool, str] | None:
+        nonlocal pos
+        val = _parse_primary()
+        while pos < len(tokens) and tokens[pos].upper() == "AND":
+            pos += 1
+            rhs = _parse_primary()
+            val = _combine_spdx_and(val, rhs)
+        return val
+
+    def _parse_primary() -> tuple[str, bool, str] | None:
+        nonlocal pos
+        if pos >= len(tokens):
+            raise _SpdxParseError("unexpected end of SPDX expression")
+        if tokens[pos] == "(":
+            pos += 1
+            val = _parse_or()
+            if pos >= len(tokens) or tokens[pos] != ")":
+                raise _SpdxParseError("unclosed parenthesis in SPDX expression")
+            pos += 1
+            return val
+        if tokens[pos] == ")" or tokens[pos].upper() in {"AND", "OR"}:
+            raise _SpdxParseError(f"unexpected token {tokens[pos]!r} in SPDX expression")
+        parts: list[str] = []
+        while (
+            pos < len(tokens)
+            and tokens[pos] not in {"(", ")"}
+            and tokens[pos].upper() not in {"AND", "OR"}
+        ):
+            parts.append(tokens[pos])
+            pos += 1
+        return _classify_single_license(" ".join(parts))
+
+    try:
+        result = _parse_or()
+        if pos != len(tokens):
+            raise _SpdxParseError(f"unexpected trailing token {tokens[pos]!r} in SPDX expression")
+        return result
+    except _SpdxParseError:
+        # Fail closed on malformed syntax: keep any hard-reject code, else reject expression.
+        fallback = _classify_single_license(stripped)
+        if fallback is not None and fallback[1]:
+            return fallback
+        return (
+            "malformed_spdx_expression",
+            True,
+            f"Malformed SPDX licence expression {stripped!r}",
+        )
 
 
 def audit_release_bom(

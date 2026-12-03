@@ -1365,9 +1365,16 @@ def verify_context_closure(
             if edge.edge_kind == "referent_antecedent":
                 unresolved_refs.append(f"{nid}->{req}")
 
-        # Catch dangling referents on episode-initial nodes that have no antecedent in the graph.
-        if node.unresolved_referents and not has_referent_edge:
-            for ref in node.unresolved_referents:
+        # Catch dangling referents on episode-initial nodes that have no antecedent in the graph,
+        # whether declared in `unresolved_referents` or detected lexically via `leading_referent`.
+        if not has_referent_edge:
+            cue = graph.cue_analysis(nid)
+            dangling_refs: tuple[str, ...] = (
+                node.unresolved_referents
+                if node.unresolved_referents
+                else ((cue.leading_referent,) if cue.leading_referent is not None else ())
+            )
+            for ref in dangling_refs:
                 if ref in on_screen_set or f"referent:{ref}" in on_screen_set:
                     marker = f"referent:{ref}"
                     if marker not in satisfied_seen:
