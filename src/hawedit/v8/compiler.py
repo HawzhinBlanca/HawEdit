@@ -25,6 +25,7 @@ from typing import Any, Final, Literal, Protocol, TypeVar
 from hawedit import measure as _measure
 from hawedit.assembly import AssemblySpan, plan_viral_story_cut
 from hawedit.atomic_fs import cached_file_sha256, replace_atomic, write_text_atomic
+from hawedit.audio_craft import CutPickerMode
 from hawedit.audio_signals import (
     detect_laughter_and_reaction_spans,
     detect_voiced_hesitation_spans,
@@ -36,6 +37,7 @@ from hawedit.captions import find_ffmpeg
 from hawedit.clip import Clip, ClipTranscript, DiscoveryPath, Editorial, Output, Provenance, Qc
 from hawedit.ingest import probe_duration_ms, probe_stream
 from hawedit.normalize import normalize_sorani
+from hawedit.placement_optimizer import PlatformProfile
 from hawedit.render import (
     BRollItem,
     Reframe,
@@ -100,7 +102,7 @@ from hawedit.v8.schema import (
     snap_camera_moves_to_cuts,
     validate_director_script,
 )
-from hawedit.v8.story_editor import VisualCue, _source_quote_hook
+from hawedit.v8.story_editor import VisualCue, _source_quote_hook, snap_cut_to_rms_valley
 from hawedit.v8.styles import ClientStylePreset, get_client_style_preset
 from hawedit.v8.tiktok_subs import (
     END_CARD_DURATION_MS,
@@ -126,11 +128,14 @@ __all__ = [
     "PATCHABLE_DIRECTOR_FIELDS",
     "VMAF_MIN_SCORE",
     "CachedDirectorScriptBrain",
+    "CameraPlannerMode",
+    "CutPickerMode",
     "DefaultV8ActiveSpeakerTracker",
     "DefaultV8ClipRenderer",
     "DefaultV8SubtitleRenderer",
     "DirectorBackend",
     "LockedCropWindow",
+    "PlatformProfile",
     "RemuxSubsResult",
     "SubtitleArtifact",
     "SubtitleEngine",
@@ -146,6 +151,7 @@ __all__ = [
     "apply_word_repairs",
     "compile_v8_clip",
     "composite_subtitle_overlay_onto_clean_base",
+    "export_v8_editorial_artifacts",
     "grill_rendered_v8_video",
     "load_transcript_words",
     "measure_audio_seam_clicks_db",
@@ -160,11 +166,15 @@ __all__ = [
 
 DirectorBackend = Literal["gemini", "local-omni", "offline"]
 SubtitleEngine = Literal["skia", "libass", "hyperframes"]
+CameraPlannerMode = Literal["locked", "semi-markov"]
 _T = TypeVar("_T")
 
 _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
 _SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
 _LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
+_CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
+_CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
+_PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 MAX_CRITIQUE_REVISIONS: Final[int] = 1
 VMAF_MIN_SCORE: Final[float] = 90.0
 PATCHABLE_DIRECTOR_FIELDS: Final[frozenset[str]] = frozenset(
@@ -352,6 +362,11 @@ class V8CompileConfig:
     graphic_det_sha256: str | None = None
     pose_onnx: Path | None = None
     pose_onnx_sha256: str | None = None
+    cut_picker_mode: CutPickerMode = "stock"
+    camera_planner: CameraPlannerMode = "locked"
+    export_otio: bool = False
+    editorial_plan_out: Path | None = None
+    platform_profile: PlatformProfile = "reels"
 
     def __post_init__(self) -> None:
         if self.director_backend not in _DIRECTOR_BACKENDS:
@@ -360,6 +375,18 @@ class V8CompileConfig:
             raise V8CompileError(f"Unsupported sub_engine: {self.sub_engine!r}")
         if self.local_modality is not None and self.local_modality not in _LOCAL_MODALITIES:
             raise V8CompileError(f"Unsupported local_modality: {self.local_modality!r}")
+        if self.cut_picker_mode not in _CUT_PICKER_MODES:
+            raise V8CompileError(f"Unsupported cut_picker_mode: {self.cut_picker_mode!r}")
+        if self.camera_planner not in _CAMERA_PLANNERS:
+            raise V8CompileError(f"Unsupported camera_planner: {self.camera_planner!r}")
+        if type(self.export_otio) is not bool:
+            raise V8CompileError(f"export_otio must be bool, got {self.export_otio!r}")
+        if self.editorial_plan_out is not None and not isinstance(self.editorial_plan_out, Path):
+            raise V8CompileError(
+                f"editorial_plan_out must be a Path or None, got {self.editorial_plan_out!r}"
+            )
+        if self.platform_profile not in _PLATFORM_PROFILES:
+            raise V8CompileError(f"Unsupported platform_profile: {self.platform_profile!r}")
         if not math.isfinite(self.fps) or self.fps <= 0.0:
             raise V8CompileError(f"fps must be positive finite, got {self.fps!r}")
         if self.width < 2 or self.height < 2:
@@ -509,6 +536,8 @@ class V8CompileResult:
     retained_intervals_ms: tuple[tuple[int, int], ...] | None = None
     effective_fps: float = 25.0
     cold_open_end_ms: int | None = None
+    editorial_plan_path: Path | None = None
+    otio_path: Path | None = None
 
 
 class V8DirectorProtocol(Protocol):
@@ -759,6 +788,114 @@ def _project_crops_to_intervals(
                 )
         offset_ms += seg_dur
     return tuple(remapped)
+
+
+def _unproject_crops_from_intervals(
+    post_crops: Sequence[LockedCropWindow],
+    intervals_rel: Sequence[tuple[int, int]],
+    *,
+    total_pre_duration_ms: int,
+) -> tuple[LockedCropWindow, ...]:
+    """Map post-trim 0-based crops back onto pre-trim intervals (exact inverse of projection)."""
+    if not post_crops or not intervals_rel or total_pre_duration_ms <= 0:
+        return tuple(post_crops)
+
+    mapped: list[LockedCropWindow] = []
+    offset_ms = 0
+    for rel_in, rel_out in intervals_rel:
+        seg_dur = rel_out - rel_in
+        if seg_dur <= 0:
+            continue
+        post_in = offset_ms
+        post_out = offset_ms + seg_dur
+        covered = [c for c in post_crops if c.end_ms > post_in and c.start_ms < post_out]
+        if not covered:
+            nearest = min(post_crops, key=lambda c: abs(((c.start_ms + c.end_ms) // 2) - post_in))
+            mapped.append(
+                LockedCropWindow(
+                    start_ms=rel_in,
+                    end_ms=rel_out,
+                    focus_x_px=nearest.focus_x_px,
+                    face_center_y_px=nearest.face_center_y_px,
+                    face_height_px=nearest.face_height_px,
+                    active_track_id=nearest.active_track_id,
+                )
+            )
+        else:
+            for c in covered:
+                seg_s = max(post_in, c.start_ms)
+                seg_e = min(post_out, c.end_ms)
+                if seg_e <= seg_s:
+                    continue
+                mapped.append(
+                    LockedCropWindow(
+                        start_ms=rel_in + (seg_s - post_in),
+                        end_ms=rel_in + (seg_e - post_in),
+                        focus_x_px=c.focus_x_px,
+                        face_center_y_px=c.face_center_y_px,
+                        face_height_px=c.face_height_px,
+                        active_track_id=c.active_track_id,
+                    )
+                )
+        offset_ms = post_out
+
+    if not mapped:
+        return tuple(post_crops)
+
+    # Bridge removed silence gaps cleanly with adjacent crop geometry so [0, total_pre_duration_ms)
+    # is covered contiguously without jumps across excised dead air.
+    bridged: list[LockedCropWindow] = []
+    cursor = 0
+    for item in sorted(mapped, key=lambda c: (c.start_ms, c.end_ms)):
+        if item.start_ms > cursor:
+            bridge_src = bridged[-1] if bridged else item
+            bridged.append(
+                LockedCropWindow(
+                    start_ms=cursor,
+                    end_ms=item.start_ms,
+                    focus_x_px=bridge_src.focus_x_px,
+                    face_center_y_px=bridge_src.face_center_y_px,
+                    face_height_px=bridge_src.face_height_px,
+                    active_track_id=bridge_src.active_track_id,
+                )
+            )
+        bridged.append(item)
+        cursor = max(cursor, item.end_ms)
+    if cursor < total_pre_duration_ms:
+        tail = bridged[-1]
+        bridged.append(
+            LockedCropWindow(
+                start_ms=cursor,
+                end_ms=total_pre_duration_ms,
+                focus_x_px=tail.focus_x_px,
+                face_center_y_px=tail.face_center_y_px,
+                face_height_px=tail.face_height_px,
+                active_track_id=tail.active_track_id,
+            )
+        )
+
+    coalesced: list[LockedCropWindow] = []
+    for item in bridged:
+        if (
+            coalesced
+            and coalesced[-1].end_ms == item.start_ms
+            and coalesced[-1].focus_x_px == item.focus_x_px
+            and coalesced[-1].face_center_y_px == item.face_center_y_px
+            and coalesced[-1].face_height_px == item.face_height_px
+            and coalesced[-1].active_track_id == item.active_track_id
+        ):
+            prev = coalesced[-1]
+            coalesced[-1] = LockedCropWindow(
+                start_ms=prev.start_ms,
+                end_ms=item.end_ms,
+                focus_x_px=prev.focus_x_px,
+                face_center_y_px=prev.face_center_y_px,
+                face_height_px=prev.face_height_px,
+                active_track_id=prev.active_track_id,
+            )
+        else:
+            coalesced.append(item)
+    return tuple(coalesced)
 
 
 def _remap_crops_to_assembly_spans(
@@ -2095,6 +2232,132 @@ def _extract_assembled_proxy_and_wav(
     return proxy_out_mp4, wav_out
 
 
+def _snap_sub_intervals_with_cut_picker(
+    sub_intervals: Sequence[tuple[int, int]],
+    sp_words_rel: Sequence[Word],
+    clip_wav: Path,
+    *,
+    sp_offset_ms: int,
+    sp_duration_ms: int,
+    cut_picker_mode: CutPickerMode,
+) -> tuple[tuple[int, int], ...]:
+    """Refine interior silence-trimmed span boundaries via guarded/unrestricted cut picking."""
+    if cut_picker_mode == "stock" or len(sub_intervals) <= 1 or not clip_wav.is_file():
+        return tuple(sub_intervals)
+    with wave.open(str(clip_wav), "rb") as wf:
+        if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
+            return tuple(sub_intervals)
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if not raw or sr <= 0:
+        return tuple(sub_intervals)
+    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
+    total_wav_ms = int((len(samples) * 1000) // sr)
+    snapped: list[tuple[int, int]] = []
+    for idx, (sub_s, sub_e) in enumerate(sub_intervals):
+        in_words = [w for w in sp_words_rel if sub_s <= (w.start_ms + w.end_ms) // 2 < sub_e]
+        new_s = sub_s
+        new_e = sub_e
+        if idx > 0 and in_words:
+            prev_orig_e = sub_intervals[idx - 1][1]
+            removed_before = [
+                w for w in sp_words_rel if prev_orig_e <= (w.start_ms + w.end_ms) // 2 < sub_s
+            ]
+            min_s = max(0, snapped[-1][1])
+            if removed_before:
+                min_s = max(min_s, max(w.end_ms for w in removed_before))
+            max_s = min(in_words[0].start_ms, sub_e - 20)
+            if min_s < max_s and sp_offset_ms + max_s <= total_wav_ms:
+                new_s = (
+                    snap_cut_to_rms_valley(
+                        samples,
+                        sr,
+                        sp_offset_ms + sub_s,
+                        min_ms=sp_offset_ms + min_s,
+                        max_ms=sp_offset_ms + max_s,
+                        cut_picker_mode=cut_picker_mode,
+                    )
+                    - sp_offset_ms
+                )
+        if idx + 1 < len(sub_intervals) and in_words:
+            next_s = sub_intervals[idx + 1][0]
+            removed_after = [
+                w for w in sp_words_rel if sub_e <= (w.start_ms + w.end_ms) // 2 < next_s
+            ]
+            min_e = max(new_s + 20, in_words[-1].end_ms)
+            max_e = min(sp_duration_ms, next_s)
+            if removed_after:
+                max_e = min(max_e, min(w.start_ms for w in removed_after))
+            if min_e < max_e and sp_offset_ms + max_e <= total_wav_ms:
+                new_e = (
+                    snap_cut_to_rms_valley(
+                        samples,
+                        sr,
+                        sp_offset_ms + sub_e,
+                        min_ms=sp_offset_ms + min_e,
+                        max_ms=sp_offset_ms + max_e,
+                        cut_picker_mode=cut_picker_mode,
+                    )
+                    - sp_offset_ms
+                )
+        snapped.append((new_s, max(new_s, new_e)))
+    return tuple(snapped)
+
+
+def _snap_silence_plan_with_cut_picker(
+    plan: SilencePlan,
+    words: Sequence[Word],
+    clip_wav: Path,
+    *,
+    cut_picker_mode: CutPickerMode,
+) -> SilencePlan:
+    """Apply opt-in guarded/unrestricted cut picking to a single-clip ``SilencePlan``."""
+    if (
+        cut_picker_mode == "stock"
+        or plan.total_removed_ms <= 0
+        or len(plan.retained_intervals_ms) <= 1
+        or not clip_wav.is_file()
+    ):
+        return plan
+
+    total_dur = plan.clip_out_ms - plan.clip_in_ms
+    snapped_raw = _snap_sub_intervals_with_cut_picker(
+        plan.retained_intervals_ms,
+        words,
+        clip_wav,
+        sp_offset_ms=0,
+        sp_duration_ms=total_dur,
+        cut_picker_mode=cut_picker_mode,
+    )
+    merged: list[tuple[int, int]] = []
+    for s, e in snapped_raw:
+        if e <= s:
+            continue
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    if not merged:
+        return plan
+
+    removed: list[tuple[int, int]] = []
+    cursor = 0
+    for s, e in merged:
+        if s > cursor:
+            removed.append((cursor, s))
+        cursor = max(cursor, e)
+    if cursor < total_dur:
+        removed.append((cursor, total_dur))
+
+    total_removed = sum(re_ - rs for rs, re_ in removed)
+    return replace(
+        plan,
+        retained_intervals_ms=tuple(merged),
+        removed_intervals_ms=tuple(removed),
+        total_removed_ms=total_removed,
+    )
+
+
 def _prepare_real_timeline(
     *,
     source_mp4: Path,
@@ -2308,7 +2571,14 @@ def _prepare_real_timeline(
                     extra_remove_intervals=sp_hesitations,
                 )
                 if sp_plan.total_removed_ms > 0 and sp_plan.retained_intervals_ms:
-                    sub_intervals = sp_plan.retained_intervals_ms
+                    sub_intervals = _snap_sub_intervals_with_cut_picker(
+                        sp_plan.retained_intervals_ms,
+                        sp_words_rel,
+                        clip_wav,
+                        sp_offset_ms=sp_off,
+                        sp_duration_ms=sp.duration_ms,
+                        cut_picker_mode=config.cut_picker_mode,
+                    )
             for sub_s, sub_e in sub_intervals:
                 abs_s = sp.source_in_ms + sub_s
                 abs_e = sp.source_in_ms + sub_e
@@ -2357,6 +2627,13 @@ def _prepare_real_timeline(
             protected_intervals=clip_reaction_spans,
             extra_remove_intervals=clip_hesitation_spans,
         )
+        if plan.total_removed_ms > 0:
+            plan = _snap_silence_plan_with_cut_picker(
+                plan,
+                tightened_words,
+                clip_wav,
+                cut_picker_mode=config.cut_picker_mode,
+            )
         if plan.total_removed_ms > 0:
             silence_plan = plan
             eff_words = _remap_words_with_silence_plan(tightened_words, plan)
@@ -3133,6 +3410,433 @@ def _normalize_and_spread_caption_beats(
     return tuple(chosen)
 
 
+def _median_float(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return 0.5 * (ordered[mid - 1] + ordered[mid])
+
+
+def _plan_semi_markov_camera_for_clip(
+    *,
+    duration_ms: int,
+    locked_crops: Sequence[LockedCropWindow],
+    detections: Sequence[FaceDetectionFrame] = (),
+    scores: Sequence[ActiveSpeakerScore] = (),
+    saliency_reactions: Sequence[Any] = (),
+    explicit_reactions: Sequence[Any] = (),
+    source_width: int = 1920,
+    source_height: int = 1080,
+    proxy_width: int | None = None,
+    proxy_height: int | None = None,
+) -> tuple[Any, tuple[LockedCropWindow, ...]]:
+    """Run opt-in Semi-Markov DP virtual camera planning over measured V8 ASD/reaction evidence."""
+    from hawedit.editorial_camera import (
+        CameraScale,
+        CameraSourceOption,
+        ContemporaneousReaction,
+        EditorialCameraError,
+        EyelineDir,
+        SpeakerTurnSpan,
+        plan_camera_semi_markov,
+    )
+
+    if duration_ms <= 0:
+        raise V8CompileError(
+            f"Semi-Markov camera planning requires duration_ms > 0, got {duration_ms}"
+        )
+
+    clamped: list[LockedCropWindow] = []
+    for crop in sorted(locked_crops, key=lambda c: (c.start_ms, c.end_ms)):
+        s = max(clamped[-1].end_ms if clamped else 0, max(0, crop.start_ms))
+        e = min(duration_ms, crop.end_ms)
+        if e > s:
+            clamped.append(
+                LockedCropWindow(
+                    start_ms=s,
+                    end_ms=e,
+                    focus_x_px=crop.focus_x_px,
+                    face_center_y_px=crop.face_center_y_px,
+                    face_height_px=crop.face_height_px,
+                    active_track_id=crop.active_track_id,
+                )
+            )
+
+    pw = float(proxy_width if proxy_width and proxy_width > 0 else source_width)
+    ph = float(proxy_height if proxy_height and proxy_height > 0 else source_height)
+    sx = float(source_width) / pw
+    sy = float(source_height) / ph
+
+    # Measure per-segment & fallback per-track framing geometry so a track that moves across a
+    # shot cut (or multiple active_track_id=None crops) never overwrites earlier shot geometry.
+    fallback_track_geom: dict[str, tuple[int, int, int, int | None]] = {}
+    seg_track_geom: dict[tuple[int, int, str], tuple[int, int, int, int | None]] = {}
+    dets_by_tid: dict[int, list[FaceDetectionFrame]] = {}
+    for det in detections:
+        dets_by_tid.setdefault(det.track_id, []).append(det)
+    for tid, tdets in dets_by_tid.items():
+        fx = max(0, min(source_width - 1, int(round(_median_float([d.cx for d in tdets]) * sx))))
+        cy = max(0, min(source_height - 1, int(round(_median_float([d.cy for d in tdets]) * sy))))
+        fh = max(1, min(source_height, int(round(_median_float([d.h for d in tdets]) * sy))))
+        fallback_track_geom[f"track_{tid}"] = (fx, cy, fh, tid)
+    for crop in clamped:
+        tkey = (
+            f"track_{crop.active_track_id}" if crop.active_track_id is not None else "track_center"
+        )
+        geom = (
+            crop.focus_x_px,
+            crop.face_center_y_px,
+            crop.face_height_px,
+            crop.active_track_id,
+        )
+        seg_track_geom[(crop.start_ms, crop.end_ms, tkey)] = geom
+        fallback_track_geom.setdefault(tkey, geom)
+
+    def _geom_scale_eyeline(fx: int, fh: int) -> tuple[CameraScale, EyelineDir]:
+        share = fh / float(max(1, source_height))
+        scale: CameraScale = "closeup" if share >= 0.22 else ("medium" if share >= 0.12 else "wide")
+        cx_norm = fx / float(max(1, source_width))
+        eyeline: EyelineDir = (
+            "right" if cx_norm < 0.42 else ("left" if cx_norm > 0.58 else "center")
+        )
+        return scale, eyeline
+
+    speaker_turns: list[SpeakerTurnSpan] = []
+    for crop in clamped:
+        tkey = (
+            f"track_{crop.active_track_id}" if crop.active_track_id is not None else "track_center"
+        )
+        if (
+            speaker_turns
+            and speaker_turns[-1].speaker_track_id == tkey
+            and speaker_turns[-1].end_ms == crop.start_ms
+        ):
+            prev_t = speaker_turns[-1]
+            speaker_turns[-1] = SpeakerTurnSpan(
+                start_ms=prev_t.start_ms,
+                end_ms=crop.end_ms,
+                speaker_track_id=tkey,
+            )
+        else:
+            speaker_turns.append(
+                SpeakerTurnSpan(start_ms=crop.start_ms, end_ms=crop.end_ms, speaker_track_id=tkey)
+            )
+
+    primary_tid = clamped[0].active_track_id if clamped else None
+    camera_options: list[CameraSourceOption] = []
+    for crop in clamped:
+        seg_s, seg_e = crop.start_ms, crop.end_ms
+        seg_tids: list[int | None] = [crop.active_track_id]
+        for d in detections:
+            if seg_s <= d.at_ms < seg_e and d.track_id not in seg_tids:
+                seg_tids.append(d.track_id)
+        for seg_tid in seg_tids:
+            tkey = f"track_{seg_tid}" if seg_tid is not None else "track_center"
+            seg_key = (seg_s, seg_e, tkey)
+            if seg_key not in seg_track_geom:
+                seg_dets = [
+                    d
+                    for d in detections
+                    if seg_tid is not None and d.track_id == seg_tid and seg_s <= d.at_ms < seg_e
+                ]
+                if seg_dets:
+                    fx = max(
+                        0,
+                        min(
+                            source_width - 1,
+                            int(round(_median_float([d.cx for d in seg_dets]) * sx)),
+                        ),
+                    )
+                    cy = max(
+                        0,
+                        min(
+                            source_height - 1,
+                            int(round(_median_float([d.cy for d in seg_dets]) * sy)),
+                        ),
+                    )
+                    fh = max(
+                        1,
+                        min(source_height, int(round(_median_float([d.h for d in seg_dets]) * sy))),
+                    )
+                    seg_track_geom[seg_key] = (fx, cy, fh, seg_tid)
+                else:
+                    seg_track_geom[seg_key] = fallback_track_geom.get(
+                        tkey,
+                        (crop.focus_x_px, crop.face_center_y_px, crop.face_height_px, seg_tid),
+                    )
+            fx, _cy, fh, _ = seg_track_geom[seg_key]
+            scale, eyeline = _geom_scale_eyeline(fx, fh)
+            seg_scores = [
+                float(sc.score)
+                for sc in scores
+                if seg_tid is not None and sc.track_id == seg_tid and seg_s <= sc.at_ms < seg_e
+            ]
+            if seg_scores:
+                vis_score = max(0.15, min(1.0, sum(seg_scores) / len(seg_scores)))
+            else:
+                vis_score = 0.90 if seg_tid == crop.active_track_id else 0.45
+            det_count = sum(
+                1
+                for d in detections
+                if seg_tid is not None and d.track_id == seg_tid and seg_s <= d.at_ms < seg_e
+            )
+            id_conf = 0.90 if det_count >= 2 else (0.78 if det_count == 1 else 0.85)
+            # Key camera_id by framing signature so a genuine angle/scale change on the same
+            # track_id transitions cleanly instead of creating an infeasible signature break.
+            camera_options.append(
+                CameraSourceOption(
+                    camera_id=f"cam_{tkey}_{scale}_{eyeline}",
+                    track_id=tkey,
+                    scale=scale,
+                    start_ms=seg_s,
+                    end_ms=seg_e,
+                    speaker_visible_score=round(vis_score, 4),
+                    face_identity_confidence=id_conf,
+                    eyeline_dir=eyeline,
+                    is_reverse_angle=(seg_tid is not None and seg_tid != primary_tid),
+                    has_simultaneous_pixels=True,
+                )
+            )
+
+    def _merged_track_coverage(listener_tid: str) -> list[tuple[int, int]]:
+        raw_spans = sorted(
+            (max(0, opt.start_ms), min(duration_ms, opt.end_ms))
+            for opt in camera_options
+            if opt.has_simultaneous_pixels and opt.shows_track(listener_tid)
+        )
+        merged_cov: list[tuple[int, int]] = []
+        for s_cov, e_cov in raw_spans:
+            if e_cov <= s_cov:
+                continue
+            if merged_cov and s_cov <= merged_cov[-1][1]:
+                merged_cov[-1] = (merged_cov[-1][0], max(merged_cov[-1][1], e_cov))
+            else:
+                merged_cov.append((s_cov, e_cov))
+        return merged_cov
+
+    # Pass explicit_reactions unmodified so invalid/non-contemporaneous reactions always fail-stop.
+    reactions: list[ContemporaneousReaction] = list(explicit_reactions)
+    for sr in saliency_reactions:
+        raw_s = int(sr.start_ms)
+        raw_e = int(sr.end_ms)
+        raw_src_s = int(getattr(sr, "source_start_ms", raw_s))
+        raw_src_e = int(getattr(sr, "source_end_ms", raw_e))
+        listener_tid = f"track_{sr.track_id}"
+        energy = max(0.0, min(1.0, float(sr.peak_energy)))
+        kind = str(sr.kind)
+        if raw_src_s != raw_s or raw_src_e != raw_e:
+            reactions.append(
+                ContemporaneousReaction(
+                    start_ms=raw_s,
+                    end_ms=raw_e,
+                    source_start_ms=raw_src_s,
+                    source_end_ms=raw_src_e,
+                    listener_track_id=listener_tid,
+                    energy=energy,
+                    kind=kind,
+                )
+            )
+            continue
+        # Clamp/intersect YuNet landmark reaction tails (peak_ms + 300 ms) to [0, duration_ms]
+        # and verified simultaneous camera coverage without fabricating off-screen pixels.
+        clamped_s = max(0, raw_s)
+        clamped_e = min(duration_ms, raw_e)
+        if clamped_e <= clamped_s:
+            continue
+        for cov_s, cov_e in _merged_track_coverage(listener_tid):
+            inter_s = max(clamped_s, cov_s)
+            inter_e = min(clamped_e, cov_e)
+            if inter_e > inter_s:
+                reactions.append(
+                    ContemporaneousReaction(
+                        start_ms=inter_s,
+                        end_ms=inter_e,
+                        source_start_ms=inter_s,
+                        source_end_ms=inter_e,
+                        listener_track_id=listener_tid,
+                        energy=energy,
+                        kind=kind,
+                    )
+                )
+
+    min_seg = min((c.end_ms - c.start_ms for c in clamped), default=duration_ms)
+    eff_min_hold = max(1, min(1_500, min_seg))
+    eff_max_hold = max(6_000, duration_ms)
+    try:
+        plan = plan_camera_semi_markov(
+            duration_ms,
+            camera_options,
+            speaker_turns,
+            reactions=reactions,
+            min_hold_ms=eff_min_hold,
+            max_hold_ms=eff_max_hold,
+        )
+    except EditorialCameraError as exc:
+        raise V8CompileError(f"Semi-Markov camera planning failed: {exc}") from exc
+
+    planned_crops: list[LockedCropWindow] = []
+    for shot in plan.shots:
+        overlaps = [
+            crop for crop in clamped if crop.end_ms > shot.start_ms and crop.start_ms < shot.end_ms
+        ]
+        if not overlaps:
+            fx, cy, fh, raw_tid = fallback_track_geom[shot.track_id]
+            sub_items = [(shot.start_ms, shot.end_ms, fx, cy, fh, raw_tid)]
+        else:
+            sub_items = []
+            for crop in overlaps:
+                sub_s = max(shot.start_ms, crop.start_ms)
+                sub_e = min(shot.end_ms, crop.end_ms)
+                if sub_e <= sub_s:
+                    continue
+                fx, cy, fh, raw_tid = seg_track_geom.get(
+                    (crop.start_ms, crop.end_ms, shot.track_id),
+                    fallback_track_geom[shot.track_id],
+                )
+                sub_items.append((sub_s, sub_e, fx, cy, fh, raw_tid))
+        for sub_s, sub_e, fx, cy, fh, raw_tid in sub_items:
+            if (
+                planned_crops
+                and planned_crops[-1].end_ms == sub_s
+                and planned_crops[-1].focus_x_px == fx
+                and planned_crops[-1].face_center_y_px == cy
+                and planned_crops[-1].face_height_px == fh
+                and planned_crops[-1].active_track_id == raw_tid
+            ):
+                prev_crop = planned_crops[-1]
+                planned_crops[-1] = LockedCropWindow(
+                    start_ms=prev_crop.start_ms,
+                    end_ms=sub_e,
+                    focus_x_px=fx,
+                    face_center_y_px=cy,
+                    face_height_px=fh,
+                    active_track_id=raw_tid,
+                )
+            else:
+                planned_crops.append(
+                    LockedCropWindow(
+                        start_ms=sub_s,
+                        end_ms=sub_e,
+                        focus_x_px=fx,
+                        face_center_y_px=cy,
+                        face_height_px=fh,
+                        active_track_id=raw_tid,
+                    )
+                )
+    return plan, tuple(planned_crops)
+
+
+def export_v8_editorial_artifacts(
+    *,
+    director_json_path: Path,
+    words_json_path: Path,
+    source_mp4: Path,
+    out_plan_path: Path,
+    out_otio_path: Path | None = None,
+    saliency_json_path: Path | None = None,
+    platform_profile: PlatformProfile | None = None,
+) -> dict[str, Any]:
+    """Build, verify, sign, round-trip check, and atomically write EditorialPlan + OTIO 0.18.1."""
+    from hawedit.editorial import (
+        EditorialVerificationError,
+        OtioAdapterError,
+        export_plan_to_otio_json,
+        plan_from_v8_artifacts,
+        verify_editorial_plan,
+        verify_otio_roundtrip,
+    )
+
+    if platform_profile is not None and platform_profile not in _PLATFORM_PROFILES:
+        raise V8CompileError(f"Unsupported platform_profile: {platform_profile!r}")
+
+    try:
+        plan = plan_from_v8_artifacts(
+            director_json_path,
+            words_json_path,
+            source_mp4,
+            saliency_json_path=(
+                saliency_json_path
+                if (saliency_json_path is not None and saliency_json_path.is_file())
+                else None
+            ),
+        )
+        resolved_platform: PlatformProfile | None = platform_profile
+        if resolved_platform is None and words_json_path.is_file():
+            raw_words_doc = json.loads(words_json_path.read_text(encoding="utf-8"))
+            if isinstance(raw_words_doc, Mapping) and "platform_profile" in raw_words_doc:
+                cand_platform = raw_words_doc["platform_profile"]
+                if cand_platform is not None:
+                    if (
+                        not isinstance(cand_platform, str)
+                        or cand_platform not in _PLATFORM_PROFILES
+                    ):
+                        raise V8CompileError(
+                            f"Unsupported platform_profile in {words_json_path}: {cand_platform!r}"
+                        )
+                    resolved_platform = cand_platform  # type: ignore[assignment]
+        if resolved_platform is not None and resolved_platform != plan.target_profile.get(
+            "platform"
+        ):
+            updated_profile = dict(plan.target_profile)
+            updated_profile["platform"] = resolved_platform
+            plan = replace(plan, target_profile=updated_profile)
+
+        digest = plan.plan_digest()
+        signed_plan = replace(plan, signature=f"sha256:{digest}")
+        verification = verify_editorial_plan(signed_plan)
+        verification.raise_if_failed()
+
+        clip_id = str(signed_plan.target_profile.get("clip_id", director_json_path.stem))
+        otio_doc: dict[str, Any] | None = None
+        roundtrip: Any = None
+        if out_otio_path is not None:
+            otio_doc = export_plan_to_otio_json(signed_plan, timeline_name=f"HawEdit_{clip_id}")
+            roundtrip = verify_otio_roundtrip(signed_plan, otio_doc, raise_on_failure=True)
+
+        out_plan_path.parent.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(
+            out_plan_path,
+            json.dumps(signed_plan.to_dict(), ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        )
+        if out_otio_path is not None and otio_doc is not None:
+            out_otio_path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(
+                out_otio_path,
+                json.dumps(otio_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            )
+    except (
+        EditorialVerificationError,
+        OtioAdapterError,
+        OSError,
+        ValueError,
+        TypeError,
+    ) as exc:
+        raise V8CompileError(f"Editorial IR / OTIO export failed: {exc}") from exc
+
+    summary: dict[str, Any] = {
+        "clip_id": clip_id,
+        "plan_digest": digest,
+        "signature": signed_plan.signature,
+        "platform_profile": str(signed_plan.target_profile.get("platform", "reels")),
+        "editorial_plan_path": str(out_plan_path),
+        "otio_path": str(out_otio_path) if out_otio_path is not None else None,
+        "otio_schema": str(otio_doc.get("OTIO_SCHEMA", "Timeline.1"))
+        if otio_doc is not None
+        else None,
+        "verification_passed": verification.passed,
+    }
+    if roundtrip is not None:
+        summary["roundtrip_passed"] = roundtrip.passed
+        summary["max_video_dst_error_frames"] = roundtrip.max_video_dst_error_frames
+        summary["max_video_src_error_frames"] = roundtrip.max_video_src_error_frames
+        summary["max_audio_dst_error_samples"] = roundtrip.max_audio_dst_error_samples
+        summary["max_audio_src_error_samples"] = roundtrip.max_audio_src_error_samples
+        summary["source_hashes_preserved"] = roundtrip.source_hashes_preserved
+        summary["loss_declaration_count"] = len(roundtrip.loss_declarations)
+    return summary
+
+
 def compile_v8_clip(
     *,
     source_mp4: Path,
@@ -3708,6 +4412,46 @@ def compile_v8_clip(
                         json.dumps(saliency_timeline.to_dict(), ensure_ascii=False, indent=2)
                         + "\n",
                     )
+
+        if active_cfg.camera_planner == "semi-markov":
+            src_w_cam = prepared.source_width if prepared is not None else active_cfg.width
+            src_h_cam = prepared.source_height if prepared is not None else active_cfg.height
+            proxy_dims_cam = (
+                active_tracker.last_proxy_dims
+                if isinstance(active_tracker, DefaultV8ActiveSpeakerTracker)
+                else None
+            )
+            camera_plan_res, planned_crops = _plan_semi_markov_camera_for_clip(
+                duration_ms=effective_duration_ms,
+                locked_crops=effective_locked_crops,
+                detections=eff_detections,
+                scores=eff_scores,
+                saliency_reactions=(
+                    saliency_timeline.reaction_spans if saliency_timeline is not None else ()
+                ),
+                source_width=src_w_cam,
+                source_height=src_h_cam,
+                proxy_width=proxy_dims_cam[0] if proxy_dims_cam is not None else None,
+                proxy_height=proxy_dims_cam[1] if proxy_dims_cam is not None else None,
+            )
+            write_text_atomic(
+                out_dir / f"{clip_id}.camera_plan.json",
+                json.dumps(camera_plan_res.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            )
+            if (
+                prepared is not None
+                and prepared.assembly_spans is None
+                and prepared.silence_plan is not None
+                and prepared.silence_plan.retained_intervals_ms
+            ):
+                render_locked_crops = _unproject_crops_from_intervals(
+                    planned_crops,
+                    prepared.silence_plan.retained_intervals_ms,
+                    total_pre_duration_ms=clip_out_ms - clip_in_ms,
+                )
+            else:
+                render_locked_crops = planned_crops
+            effective_locked_crops = planned_crops
 
         if (
             prepared is not None
@@ -4797,6 +5541,7 @@ def compile_v8_clip(
             "height": active_cfg.height,
             "sub_engine": active_cfg.sub_engine,
             "style_preset": active_cfg.style_preset,
+            "platform_profile": active_cfg.platform_profile,
             "brand_accent_hex": active_cfg.brand_accent_hex,
             "show_hook_banner": active_cfg.show_hook_banner,
             "show_cards": active_cfg.show_cards,
@@ -4853,10 +5598,33 @@ def compile_v8_clip(
                 for idx, w in enumerate(repaired_words)
             ],
         }
+        words_json_path = out_dir / f"{clip_id}.words.json"
         write_text_atomic(
-            out_dir / f"{clip_id}.words.json",
+            words_json_path,
             json.dumps(words_meta_payload, ensure_ascii=False, indent=2) + "\n",
         )
+
+        editorial_plan_path: Path | None = None
+        otio_path: Path | None = None
+        if active_cfg.export_otio or active_cfg.editorial_plan_out is not None:
+            plan_dest = (
+                active_cfg.editorial_plan_out
+                if active_cfg.editorial_plan_out is not None
+                else (out_dir / f"{clip_id}.editorial_plan.json")
+            )
+            otio_dest = (out_dir / f"{clip_id}.v8.otio") if active_cfg.export_otio else None
+            saliency_sidecar = out_dir / f"{clip_id}.saliency.json"
+            export_v8_editorial_artifacts(
+                director_json_path=script_path,
+                words_json_path=words_json_path,
+                source_mp4=source_mp4,
+                out_plan_path=plan_dest,
+                out_otio_path=otio_dest,
+                saliency_json_path=saliency_sidecar if saliency_sidecar.is_file() else None,
+                platform_profile=active_cfg.platform_profile,
+            )
+            editorial_plan_path = plan_dest
+            otio_path = otio_dest
 
         return V8CompileResult(
             clip_id=clip_id,
@@ -4876,6 +5644,8 @@ def compile_v8_clip(
             retained_intervals_ms=retained_intervals_ms,
             effective_fps=effective_fps,
             cold_open_end_ms=co_end_ms,
+            editorial_plan_path=editorial_plan_path,
+            otio_path=otio_path,
         )
 
 

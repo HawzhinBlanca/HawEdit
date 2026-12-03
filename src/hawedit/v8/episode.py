@@ -30,7 +30,10 @@ from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence, segment_sente
 from hawedit.transcripts import NormalizedTranscript, TranscriptStore, Word
 from hawedit.v8.asd import ActiveSpeakerError, preflight_asd_onnx
 from hawedit.v8.compiler import (
+    CameraPlannerMode,
+    CutPickerMode,
     DirectorBackend,
+    PlatformProfile,
     ReelQualityError,
     SubtitleEngine,
     V8CompileConfig,
@@ -76,6 +79,9 @@ __all__ = [
 
 _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
 _SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
+_CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
+_CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
+_PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]+")
 _PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…"
@@ -237,12 +243,24 @@ class V8EpisodeConfig:
     graphic_det_sha256: str | None = None
     pose_onnx: Path | None = None
     pose_onnx_sha256: str | None = None
+    cut_picker_mode: CutPickerMode = "stock"
+    camera_planner: CameraPlannerMode = "locked"
+    export_otio: bool = False
+    platform_profile: PlatformProfile = "reels"
 
     def __post_init__(self) -> None:
         if self.director not in _DIRECTOR_BACKENDS:
             raise V8EpisodeError(f"Unsupported director backend: {self.director!r}")
         if self.sub_engine not in _SUBTITLE_ENGINES:
             raise V8EpisodeError(f"Unsupported sub_engine: {self.sub_engine!r}")
+        if self.cut_picker_mode not in _CUT_PICKER_MODES:
+            raise V8EpisodeError(f"Unsupported cut_picker_mode: {self.cut_picker_mode!r}")
+        if self.camera_planner not in _CAMERA_PLANNERS:
+            raise V8EpisodeError(f"Unsupported camera_planner: {self.camera_planner!r}")
+        if type(self.export_otio) is not bool:
+            raise V8EpisodeError(f"export_otio must be bool, got {self.export_otio!r}")
+        if self.platform_profile not in _PLATFORM_PROFILES:
+            raise V8EpisodeError(f"Unsupported platform_profile: {self.platform_profile!r}")
         if isinstance(self.max_clips, bool) or self.max_clips < 1:
             raise V8EpisodeError(f"max_clips must be >= 1, got {self.max_clips!r}")
         if self.min_duration_ms <= 0 or self.max_duration_ms < self.min_duration_ms:
@@ -399,6 +417,10 @@ class V8EpisodeConfig:
             "confidential": self.confidential,
             "graphic_det_onnx": str(self.graphic_det_onnx) if self.graphic_det_onnx else None,
             "pose_onnx": str(self.pose_onnx) if self.pose_onnx else None,
+            "cut_picker_mode": self.cut_picker_mode,
+            "camera_planner": self.camera_planner,
+            "export_otio": self.export_otio,
+            "platform_profile": self.platform_profile,
         }
 
 
@@ -1103,6 +1125,10 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "graphic_det_sha256": cfg.graphic_det_sha256,
         "pose_onnx": cfg.pose_onnx,
         "pose_onnx_sha256": cfg.pose_onnx_sha256,
+        "cut_picker_mode": cfg.cut_picker_mode,
+        "camera_planner": cfg.camera_planner,
+        "export_otio": cfg.export_otio,
+        "platform_profile": cfg.platform_profile,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }
@@ -1494,6 +1520,7 @@ def compile_v8_episode(
                     verified_recipe,
                     audio_wav=resolved_wav_path,
                     source_duration_ms=src_dur_ms,
+                    cut_picker_mode=cfg.cut_picker_mode,
                 )
                 min_compacted_ms = int(cfg.min_duration_ms * 0.78)
                 has_fuller_reserve = any(
@@ -1548,6 +1575,16 @@ def compile_v8_episode(
                     semantic_word_idx_to_ms=compiled.word_idx_to_output_ms,
                     semantic_hook_title_ckb=verified_recipe.hook_title_ckb,
                 )
+                compile_otio_path = getattr(compile_res, "otio_path", None)
+                vnext_otio_text = (
+                    compile_otio_path.read_text(encoding="utf-8")
+                    if (
+                        cfg.export_otio
+                        and isinstance(compile_otio_path, Path)
+                        and compile_otio_path.is_file()
+                    )
+                    else None
+                )
                 pack = write_client_delivery_pack(
                     compile_res,
                     source_mp4=source,
@@ -1574,6 +1611,8 @@ def compile_v8_episode(
                     ffmpeg=cfg.ffmpeg,
                     cover_extractor=cover_extractor,
                 )
+                if vnext_otio_text is not None:
+                    write_text_atomic(pack.otio_path, vnext_otio_text)
                 verify_client_pack_complete(pack)
             except (StoryEditorError, V8CompileError, ActiveSpeakerError, DeliveryPackError) as exc:
                 if not cfg.overgenerate_candidates:
@@ -1597,6 +1636,8 @@ def compile_v8_episode(
                     ".words.json",
                     ".director.json",
                     ".grill.json",
+                    ".editorial_plan.json",
+                    ".camera_plan.json",
                 ):
                     partial = out_dir / f"{clip_id}{suffix}"
                     if partial.is_file():
@@ -1814,6 +1855,8 @@ def compile_v8_episode(
                 ".grill.json",
                 ".v8.ass",
                 ".words.json",
+                ".editorial_plan.json",
+                ".camera_plan.json",
             ):
                 (out_dir / f"{clip_id}{suffix}").unlink(missing_ok=True)
             rejected.append(
@@ -1827,6 +1870,16 @@ def compile_v8_episode(
             )
             continue
         try:
+            compile_otio_path = getattr(compile_res, "otio_path", None)
+            vnext_otio_text = (
+                compile_otio_path.read_text(encoding="utf-8")
+                if (
+                    cfg.export_otio
+                    and isinstance(compile_otio_path, Path)
+                    and compile_otio_path.is_file()
+                )
+                else None
+            )
             pack = write_client_delivery_pack(
                 compile_res,
                 source_mp4=source,
@@ -1845,6 +1898,8 @@ def compile_v8_episode(
                 ffmpeg=cfg.ffmpeg,
                 cover_extractor=cover_extractor,
             )
+            if vnext_otio_text is not None:
+                write_text_atomic(pack.otio_path, vnext_otio_text)
             verify_client_pack_complete(pack)
         except DeliveryPackError as exc:
             raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc

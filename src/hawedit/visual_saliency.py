@@ -442,6 +442,78 @@ def _extract_focus_point(pt: Any) -> tuple[int, int]:
     )
 
 
+_PTS_EPS_MS: Final[float] = 1e-3
+
+
+def _iter_seek_sampled_frames(
+    cap: Any,
+    timestamps: Sequence[int],
+    *,
+    unique_frames: bool = False,
+) -> Iterator[tuple[int, NDArray[np.uint8]]]:
+    """Yield ``(t_ms, frame_bgr)`` via per-tick ``CAP_PROP_POS_MSEC`` seeking."""
+    last_yielded_pts_ms: float | None = None
+    prev_frame: NDArray[np.uint8] | None = None
+    for t_ms in timestamps:
+        cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            continue
+        frame_u8: NDArray[np.uint8] = frame.astype(np.uint8, copy=False)
+        if unique_frames:
+            frame_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if (
+                last_yielded_pts_ms is not None
+                and math.isfinite(frame_pts)
+                and abs(frame_pts - last_yielded_pts_ms) <= _PTS_EPS_MS
+                and prev_frame is not None
+                and np.array_equal(frame_u8, prev_frame)
+            ):
+                continue
+            last_yielded_pts_ms = frame_pts if math.isfinite(frame_pts) else None
+            prev_frame = frame_u8
+        yield t_ms, frame_u8
+
+
+def _seek_cap_to_or_before_pts(
+    cap: Any,
+    target_ms: float,
+    tol_ms: float,
+    backoff_step_tol_ms: float,
+) -> tuple[bool, float | None]:
+    """Seek ``cap`` to ``target_ms``, backing off on VFR overshoot past ``target_ms + tol_ms``."""
+    cap.set(cv2.CAP_PROP_POS_MSEC, target_ms)
+    if not cap.grab():
+        return False, None
+    landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+    if math.isfinite(landed_pts) and landed_pts > target_ms + tol_ms:
+        seek_ms = target_ms
+        prev_landed = landed_pts
+        for attempt in range(8):
+            overshoot = landed_pts - target_ms
+            step_back = max(overshoot, 1_000.0 * float(1 << attempt))
+            if attempt > 0 and landed_pts >= prev_landed - backoff_step_tol_ms:
+                seek_ms = min(seek_ms * 0.5, max(0.0, seek_ms - step_back))
+            else:
+                seek_ms = max(0.0, seek_ms - step_back)
+            if seek_ms <= 0.0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+            else:
+                cap.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
+            if not cap.grab():
+                return False, None
+            prev_landed = landed_pts
+            landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if not math.isfinite(landed_pts) or landed_pts <= target_ms + tol_ms or seek_ms <= 0.0:
+                break
+        if math.isfinite(landed_pts) and landed_pts > target_ms + tol_ms and seek_ms > 0.0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+            if not cap.grab():
+                return False, None
+            landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+    return True, (landed_pts if math.isfinite(landed_pts) else None)
+
+
 def _iter_sampled_video_frames(
     cap: Any,
     clip_in_ms: int,
@@ -458,6 +530,7 @@ def _iter_sampled_video_frames(
     Pass ``unique_frames=True`` for temporal-diff detectors so identical physical frames are never
     yielded consecutively even when ``step_ms`` is shorter than the local VFR frame period.
     """
+    timestamps = list(range(clip_in_ms, clip_out_ms, step_ms))
     stream_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     use_sequential = (
         math.isfinite(stream_fps)
@@ -467,18 +540,13 @@ def _iter_sampled_video_frames(
         and hasattr(cap, "retrieve")
     )
     if not use_sequential:
-        for t_ms in range(clip_in_ms, clip_out_ms, step_ms):
-            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                continue
-            yield t_ms, frame.astype(np.uint8, copy=False)
+        yield from _iter_seek_sampled_frames(cap, timestamps, unique_frames=unique_frames)
         return
 
-    cap.set(cv2.CAP_PROP_POS_MSEC, float(clip_in_ms))
     cur_pts_ms: float | None = None
     prev_pts_ms: float | None = None
     cur_frame: NDArray[np.uint8] | None = None
+    prev_frame: NDArray[np.uint8] | None = None
     last_yielded_pts_ms: float | None = None
     stalled_grabs = 0
     # Half a container frame period (<= 62.5 ms since stream_fps >= 8.0).
@@ -489,48 +557,21 @@ def _iter_sampled_video_frames(
     # average container FPS and can land >1 s past clip_in_ms on VFR MP4s, causing repeated
     # identical frames if we do not back off to <= clip_in_ms before grabbing forward.
     if clip_in_ms > 0:
-        if not cap.grab():
+        ok_seek, landed_pts = _seek_cap_to_or_before_pts(
+            cap,
+            float(clip_in_ms),
+            default_tol_ms + _PTS_EPS_MS,
+            default_tol_ms,
+        )
+        if not ok_seek:
             return
-        landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-        if math.isfinite(landed_pts) and landed_pts > float(clip_in_ms) + default_tol_ms:
-            seek_ms = float(clip_in_ms)
-            prev_landed = landed_pts
-            for attempt in range(8):
-                overshoot = landed_pts - float(clip_in_ms)
-                step_back = max(overshoot, 1_000.0 * float(1 << attempt))
-                if attempt > 0 and landed_pts >= prev_landed - default_tol_ms:
-                    seek_ms = min(seek_ms * 0.5, max(0.0, seek_ms - step_back))
-                else:
-                    seek_ms = max(0.0, seek_ms - step_back)
-                if seek_ms <= 0.0:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
-                else:
-                    cap.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
-                if not cap.grab():
-                    return
-                prev_landed = landed_pts
-                landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-                if (
-                    not math.isfinite(landed_pts)
-                    or landed_pts <= float(clip_in_ms) + default_tol_ms
-                    or seek_ms <= 0.0
-                ):
-                    break
-            if (
-                math.isfinite(landed_pts)
-                and landed_pts > float(clip_in_ms) + default_tol_ms
-                and seek_ms > 0.0
-            ):
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
-                if not cap.grab():
-                    return
-                landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
-        if math.isfinite(landed_pts):
+        if landed_pts is not None:
             cur_pts_ms = landed_pts
         else:
             cap.set(cv2.CAP_PROP_POS_MSEC, float(clip_in_ms))
+    else:
+        cap.set(cv2.CAP_PROP_POS_MSEC, 0.0)
 
-    timestamps = list(range(clip_in_ms, clip_out_ms, step_ms))
     for idx, t_ms in enumerate(timestamps):
         tol_ms = (
             min(max_tol_ms, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
@@ -539,9 +580,10 @@ def _iter_sampled_video_frames(
         )
         eof = False
         pts_broken = False
-        # Half-open nearest-tick interval (t_ms - tol_ms, t_ms + tol_ms] partitions the timeline
-        # disjointly when tol_ms <= 0.5 * step_ms (zero phase dead zones and zero midpoint dupes).
-        while cur_pts_ms is None or cur_pts_ms <= float(t_ms) - tol_ms:
+        # Half-open nearest-tick interval (t_ms - tol_ms + eps, t_ms + max_tol_ms + eps]
+        # partitions the timeline disjointly when max_tol_ms == 0.5 * step_ms, while _PTS_EPS_MS
+        # defeats IEEE-754 float64 ULP rounding on CFR timebases (e.g. 25 fps t % 40 == 20).
+        while cur_pts_ms is None or cur_pts_ms <= float(t_ms) - tol_ms + _PTS_EPS_MS:
             if not cap.grab():
                 eof = True
                 break
@@ -554,26 +596,95 @@ def _iter_sampled_video_frames(
             else:
                 stalled_grabs = 0
                 prev_pts_ms = cur_pts_ms
+                prev_frame = cur_frame
                 cur_pts_ms = next_pts
                 cur_frame = None
                 if prev_pts_ms is not None and cur_pts_ms > prev_pts_ms:
                     tol_ms = min(max_tol_ms, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
         if pts_broken:
-            for rem_ms in timestamps[idx:]:
-                cap.set(cv2.CAP_PROP_POS_MSEC, float(rem_ms))
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                yield rem_ms, frame.astype(np.uint8, copy=False)
+            yield from _iter_seek_sampled_frames(cap, timestamps[idx:], unique_frames=unique_frames)
             return
         if eof:
             break
         # Pre-stream guard (prev_pts_ms is None) uses strict default_tol_ms so non-zero-start
-        # streams never emit early; mid-stream uses symmetric tol_ms matching the advance bound.
-        future_tol_ms = tol_ms if prev_pts_ms is not None else default_tol_ms
-        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + future_tol_ms:
-            continue
-        if unique_frames and cur_pts_ms is not None and cur_pts_ms == last_yielded_pts_ms:
+        # streams never emit early; mid-stream allows up to max_tol_ms + _PTS_EPS_MS.
+        future_tol_ms = (max_tol_ms if prev_pts_ms is not None else default_tol_ms) + _PTS_EPS_MS
+        # On tick 0 of a slow-VFR segment, initial tol_ms == default_tol_ms can advance past an
+        # in-window prev_pts_ms onto a farther cur_pts_ms (> t_ms + tol_ms), starving tick 1.
+        bootstrap_overshoot = (
+            last_yielded_pts_ms is None
+            and prev_pts_ms is not None
+            and cur_pts_ms is not None
+            and tol_ms > default_tol_ms + _PTS_EPS_MS
+            and cur_pts_ms >= float(t_ms) + tol_ms - _PTS_EPS_MS
+            and prev_pts_ms >= float(t_ms) - tol_ms - _PTS_EPS_MS
+        )
+        if cur_pts_ms is not None and (
+            cur_pts_ms > float(t_ms) + future_tol_ms or bootstrap_overshoot
+        ):
+            # Fast->slow VFR cliff or VFR muxer jitter (up to +25% period jitter, e.g. 520/480 ms
+            # or +-1 ms): if cur_pts_ms > t_ms + 0.5*step_ms, any unyielded prev_pts_ms within
+            # 0.75*step_ms is recovered once (0 dupes, 0 dead zones, 0 overhead on CFR).
+            orphan_tol_ms = max(max_tol_ms, 0.75 * float(step_ms)) + _PTS_EPS_MS
+            if (
+                prev_pts_ms is not None
+                and float(t_ms) - orphan_tol_ms
+                <= prev_pts_ms
+                <= float(t_ms) + max_tol_ms + _PTS_EPS_MS
+                and (last_yielded_pts_ms is None or prev_pts_ms > last_yielded_pts_ms + _PTS_EPS_MS)
+            ):
+                if prev_frame is not None:
+                    last_yielded_pts_ms = prev_pts_ms
+                    yield t_ms, prev_frame
+                    continue
+                target_prev = prev_pts_ms
+                ok_rec, rec_pts = _seek_cap_to_or_before_pts(
+                    cap, target_prev, _PTS_EPS_MS, default_tol_ms
+                )
+                if not ok_rec:
+                    break
+                if rec_pts is None:
+                    cur_pts_ms = None
+                    prev_pts_ms = None
+                    cur_frame = None
+                    prev_frame = None
+                    cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
+                    continue
+                rec_prev: float | None = None
+                rec_stalls = 0
+                while rec_pts < target_prev - _PTS_EPS_MS:
+                    if not cap.grab():
+                        eof = True
+                        break
+                    nxt = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                    if not math.isfinite(nxt) or nxt <= rec_pts:
+                        rec_stalls += 1
+                        if rec_stalls >= 3:
+                            break
+                    else:
+                        rec_stalls = 0
+                        rec_prev = rec_pts
+                        rec_pts = nxt
+                if eof:
+                    break
+                prev_pts_ms = rec_prev
+                cur_pts_ms = rec_pts
+                prev_frame = None
+                cur_frame = None
+                if not (
+                    float(t_ms) - orphan_tol_ms
+                    <= cur_pts_ms
+                    <= float(t_ms) + max_tol_ms + _PTS_EPS_MS
+                ):
+                    continue
+            elif cur_pts_ms > float(t_ms) + future_tol_ms:
+                continue
+        if (
+            unique_frames
+            and cur_pts_ms is not None
+            and last_yielded_pts_ms is not None
+            and abs(cur_pts_ms - last_yielded_pts_ms) <= _PTS_EPS_MS
+        ):
             continue
         if cur_frame is None:
             ok, raw_frame = cap.retrieve()

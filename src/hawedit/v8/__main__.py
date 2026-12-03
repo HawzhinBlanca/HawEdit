@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from hawedit.atomic_fs import write_text_atomic
 from hawedit.captions import find_ffmpeg
 from hawedit.cli import machine_readable_stdout, use_utf8_streams
 from hawedit.delivery import DeliveryError
@@ -30,6 +31,7 @@ from hawedit.v8.compiler import (
     V8DirectorProtocol,
     V8SubtitleRendererProtocol,
     compile_v8_clip,
+    export_v8_editorial_artifacts,
     load_transcript_words,
     parse_sentence_indices,
     parse_word_fix_specs,
@@ -59,6 +61,7 @@ __all__ = [
     "build_calibrate_parser",
     "build_doctor_parser",
     "build_episode_parser",
+    "build_otio_export_parser",
     "build_parser",
     "build_remux_subs_parser",
     "main",
@@ -229,6 +232,29 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help="Optional 64-char SHA-256 hex pin for --pose-onnx (strict fail-stop).",
+    )
+    p.add_argument(
+        "--cut-picker-mode",
+        choices=("stock", "guarded", "unrestricted"),
+        default="stock",
+        help="Audio cut-boundary RMS valley picker mode (default: stock).",
+    )
+    p.add_argument(
+        "--camera-planner",
+        choices=("locked", "semi-markov"),
+        default="locked",
+        help="Virtual camera planner mode (default: locked).",
+    )
+    p.add_argument(
+        "--export-otio",
+        action="store_true",
+        help="Verify and atomically write signed .editorial_plan.json + OTIO 0.18.1 .v8.otio.",
+    )
+    p.add_argument(
+        "--platform-profile",
+        choices=("reels", "tiktok", "shorts", "generic"),
+        default="reels",
+        help="Target short-form platform UI safe-zone profile (default: reels).",
     )
 
 
@@ -482,6 +508,125 @@ def _run_remux_subs_cli(argv: Sequence[str]) -> int:
     return 0
 
 
+def build_otio_export_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 otio-export`` Editorial IR / OTIO 0.18.1 parser."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 otio-export",
+        description=(
+            "Build, verify, round-trip check, and atomically write signed EditorialPlan JSON "
+            "and OpenTimelineIO 0.18.1 .otio from finished V8 clip sidecars."
+        ),
+    )
+    p.add_argument(
+        "target",
+        type=Path,
+        help="Finished V8 clip target (.v8.mp4, .director.json, .words.json, or .v8.clean.mp4).",
+    )
+    p.add_argument(
+        "--source-mp4",
+        type=Path,
+        default=None,
+        help="Optional source MP4 path (defaults to target MP4 or sibling <clip_id>.v8.mp4).",
+    )
+    p.add_argument(
+        "--out-otio",
+        type=Path,
+        default=None,
+        help="Optional output OTIO 0.18.1 path (defaults to <dir>/<clip_id>.v8.otio).",
+    )
+    p.add_argument(
+        "--out-plan",
+        type=Path,
+        default=None,
+        help=(
+            "Optional output signed EditorialPlan JSON path "
+            "(defaults to <dir>/<clip_id>.editorial_plan.json)."
+        ),
+    )
+    return p
+
+
+def _resolve_otio_export_paths(
+    target: Path,
+    *,
+    source_mp4: Path | None,
+    out_otio: Path | None,
+    out_plan: Path | None,
+) -> tuple[str, Path, Path, Path, Path, Path, Path]:
+    name = target.name
+    for suffix in (
+        ".director.json",
+        ".words.json",
+        ".saliency.json",
+        ".v8.clean.mp4",
+        ".v8.mp4",
+    ):
+        if name.endswith(suffix):
+            clip_id = name[: -len(suffix)]
+            break
+    else:
+        clip_id = target.stem
+    out_dir = target.parent
+    director_json = out_dir / f"{clip_id}.director.json"
+    words_json = out_dir / f"{clip_id}.words.json"
+    saliency_json = out_dir / f"{clip_id}.saliency.json"
+    resolved_source = (
+        source_mp4
+        if source_mp4 is not None
+        else (
+            target
+            if (target.suffix.lower() == ".mp4" and target.is_file())
+            else (out_dir / f"{clip_id}.v8.mp4")
+        )
+    )
+    resolved_plan = (
+        out_plan if out_plan is not None else (out_dir / f"{clip_id}.editorial_plan.json")
+    )
+    resolved_otio = out_otio if out_otio is not None else (out_dir / f"{clip_id}.v8.otio")
+    return (
+        clip_id,
+        director_json,
+        words_json,
+        saliency_json,
+        resolved_source,
+        resolved_plan,
+        resolved_otio,
+    )
+
+
+def _run_otio_export_cli(argv: Sequence[str]) -> int:
+    args = build_otio_export_parser().parse_args(list(argv))
+    with machine_readable_stdout() as report_stream:
+        try:
+            (
+                _clip_id,
+                director_json,
+                words_json,
+                saliency_json,
+                source_mp4,
+                out_plan,
+                out_otio,
+            ) = _resolve_otio_export_paths(
+                args.target,
+                source_mp4=args.source_mp4,
+                out_otio=args.out_otio,
+                out_plan=args.out_plan,
+            )
+            summary = export_v8_editorial_artifacts(
+                director_json_path=director_json,
+                words_json_path=words_json,
+                source_mp4=source_mp4,
+                out_plan_path=out_plan,
+                out_otio_path=out_otio,
+                saliency_json_path=saliency_json if saliency_json.is_file() else None,
+            )
+        except _V8_CLI_ERRORS as exc:
+            print(f"hawedit.v8 otio-export error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(summary, ensure_ascii=False), file=report_stream)
+    return 0
+
+
 def build_calibrate_parser() -> argparse.ArgumentParser:
     """Construct the ``python -m hawedit.v8 calibrate`` retention loop parser (D-401)."""
     p = argparse.ArgumentParser(
@@ -688,6 +833,10 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 graphic_det_sha256=args.graphic_det_sha256,
                 pose_onnx=args.pose_onnx,
                 pose_onnx_sha256=args.pose_onnx_sha256,
+                cut_picker_mode=args.cut_picker_mode,
+                camera_planner=args.camera_planner,
+                export_otio=bool(args.export_otio),
+                platform_profile=args.platform_profile,
             )
             result = compile_v8_episode(
                 source=source,
@@ -746,6 +895,8 @@ def main(
         return _run_doctor_cli(argv_list[1:])
     if argv_list and argv_list[0] == "remux-subs":
         return _run_remux_subs_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "otio-export":
+        return _run_otio_export_cli(argv_list[1:])
     if argv_list and argv_list[0] == "calibrate":
         return _run_calibrate_cli(argv_list[1:])
     if argv_list and argv_list[0] == "episode":
@@ -866,6 +1017,10 @@ def main(
                     graphic_det_sha256=args.graphic_det_sha256,
                     pose_onnx=args.pose_onnx,
                     pose_onnx_sha256=args.pose_onnx_sha256,
+                    cut_picker_mode=args.cut_picker_mode,
+                    camera_planner=args.camera_planner,
+                    export_otio=bool(args.export_otio),
+                    platform_profile=args.platform_profile,
                     # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                     keep_overlay=True if args.client_pack else args.keep_overlay,
                 ),
@@ -878,6 +1033,16 @@ def main(
             pack_dict: dict[str, Any] | None = None
             review_html: Path | None = None
             if args.client_pack:
+                compile_otio_path = getattr(result, "otio_path", None)
+                vnext_otio_text = (
+                    compile_otio_path.read_text(encoding="utf-8")
+                    if (
+                        args.export_otio
+                        and isinstance(compile_otio_path, Path)
+                        and compile_otio_path.is_file()
+                    )
+                    else None
+                )
                 pack = write_client_delivery_pack(
                     result,
                     source_mp4=args.source,
@@ -891,6 +1056,8 @@ def main(
                     retained_intervals_ms=result.retained_intervals_ms,
                     keep_overlay=args.keep_overlay,
                 )
+                if vnext_otio_text is not None:
+                    write_text_atomic(pack.otio_path, vnext_otio_text)
                 review_html = write_client_review_html(
                     [pack],
                     args.out_dir / "client-review.html",
@@ -919,6 +1086,12 @@ def main(
             "critique_approved": result.critique.approved if result.critique else None,
             "grill_passed": result.grill_report.passed if result.grill_report else None,
         }
+        editorial_plan_path = getattr(result, "editorial_plan_path", None)
+        otio_path = getattr(result, "otio_path", None)
+        if editorial_plan_path is not None:
+            payload["editorial_plan_path"] = str(editorial_plan_path)
+        if otio_path is not None:
+            payload["otio_path"] = str(otio_path)
         if pack_dict is not None:
             payload["delivery_pack"] = pack_dict
             payload["review_html"] = str(review_html)

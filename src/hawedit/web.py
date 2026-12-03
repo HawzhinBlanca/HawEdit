@@ -2298,6 +2298,25 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         except Exception as exc:
             self._json_reply(503, {"error": f"V8 client style presets unavailable: {exc}"})
 
+    def _serve_v8_vnext_capabilities(self) -> None:
+        try:
+            gpu_mod = importlib.import_module("hawedit.gpu_scheduler")
+            otio_mod = importlib.import_module("hawedit.editorial.otio_adapter")
+            placement_mod = importlib.import_module("hawedit.placement_optimizer")
+            self._json_reply(
+                200,
+                {
+                    "cut_picker_modes": ["stock", "guarded", "unrestricted"],
+                    "camera_planners": ["locked", "semi-markov"],
+                    "platform_profiles": list(placement_mod.PLATFORM_UI_EXCLUSIONS.keys()),
+                    "otio_schema": "Timeline.1",
+                    "otio_target_version": str(otio_mod.OTIO_TARGET_VERSION),
+                    "gpu_reserve_mib": int(gpu_mod.DEFAULT_GPU_RESERVE_MIB),
+                },
+            )
+        except Exception as exc:
+            self._json_reply(503, {"error": f"V8 vNext capabilities unavailable: {exc}"})
+
     def _v8_report_data(self, job_id: str) -> dict[str, Any] | None:
         try:
             raw, _ = _read_safe_job_file_bytes(
@@ -2668,6 +2687,10 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
         if path == "/api/v8/presets":
             self._serve_v8_presets()
+            return
+
+        if path == "/api/v8/vnext/capabilities":
+            self._serve_v8_vnext_capabilities()
             return
 
         components = path.split("/")

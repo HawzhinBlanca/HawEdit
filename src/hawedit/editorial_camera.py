@@ -1,0 +1,1411 @@
+"""Semi-Markov Dynamic Programming virtual camera and L/J-cut planner (vNext §3B).
+
+Solves globally optimal shot segmentation and camera selection over `(time_idx, camera_id,
+shot_duration)` with:
+- Strict fail-stop refusal (`EditorialCameraError`) for any non-contemporaneous fabricated
+  reaction (`source_start_ms != start_ms` or `source_end_ms != end_ms`, or missing simultaneous
+  source pixels in single-camera mode).
+- Pre-DP pruning of weak-identity and missing-reverse-angle camera options (never silently
+  falls back to pruned/unverified feeds).
+- Whole-shot scoring combining speaker visibility, synchronous listener reactions, editorial
+  beat framing, semi-Markov duration cadence, 180-degree eyeline continuity (`left <-> right`
+  reverse-angle coherence vs jump-cut penalty), and shot-reset costs.
+- Verified L-cut and J-cut transitions with real source A/V handle coverage.
+- Head-to-head `baseline_speaker_locked_shots`, full `decision_log` with counterfactual
+  alternatives, and independent `allow_anticipatory_cuts` / `use_reaction_evidence` ablations.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass
+from itertools import pairwise
+from typing import Any, Final, Literal
+
+__all__ = [
+    "CameraAlternative",
+    "CameraDecisionRecord",
+    "CameraPlanResult",
+    "CameraScale",
+    "CameraSourceOption",
+    "ContemporaneousReaction",
+    "CutType",
+    "EditorialBeatMarker",
+    "EditorialCameraError",
+    "EyelineDir",
+    "PlannedCameraShot",
+    "PrunedCameraOption",
+    "SpeakerTurnSpan",
+    "plan_camera_semi_markov",
+    "verify_contemporaneous_reactions",
+]
+
+CameraScale = Literal["wide", "medium", "closeup", "split_50_50"]
+EyelineDir = Literal["left", "center", "right"]
+CutType = Literal["initial", "straight", "l_cut", "j_cut"]
+
+VALID_SCALES: Final[frozenset[str]] = frozenset({"wide", "medium", "closeup", "split_50_50"})
+VALID_EYELINES: Final[frozenset[str]] = frozenset({"left", "center", "right"})
+
+_PUNCHLINE_BEAT_ROLES: Final[frozenset[str]] = frozenset(
+    {"punchline", "payoff", "climax", "laugh", "reaction", "emphasis", "reveal"}
+)
+_ANTICIPATORY_BEAT_ROLES: Final[frozenset[str]] = frozenset(
+    {"hook", "escalation", "turn_shift", "interruption", "question", "answer", "reaction"}
+)
+_ESTABLISHING_BEAT_ROLES: Final[frozenset[str]] = frozenset({"setup", "intro", "establishing"})
+
+# Scoring weights calibrated so unmotivated cuts ALWAYS have strictly negative transition cost
+# (preventing ping-pong), while verified reactions, coherent eyelines, and beat-backed L/J-cuts
+# win cleanly over naive straight cuts.
+_SPEAKER_VISIBILITY_RATE: Final[float] = 3.0
+_OFF_SPEAKER_PENALTY_RATE: Final[float] = -1.8
+_REACTION_CLOSE_RATE: Final[float] = 6.5
+_REACTION_WIDE_RATE: Final[float] = 3.5
+_CUT_BASE_PENALTY: Final[float] = -1.50
+_EYELINE_COHERENT_BONUS: Final[float] = 0.45
+_EYELINE_CENTER_BONUS: Final[float] = 0.10
+_EYELINE_VIOLATION_PENALTY: Final[float] = -3.00
+_SAME_TRACK_SAME_SCALE_JUMP_PENALTY: Final[float] = -3.50
+_SAME_TRACK_SCALE_STEP_PENALTY: Final[float] = -0.40
+_DURATION_RHYTHM_WEIGHT: Final[float] = 0.10
+
+
+class EditorialCameraError(ValueError):
+    """Strict fail-stop error for invalid camera inputs, fabricated reactions, or infeasible DP."""
+
+
+@dataclass(frozen=True, slots=True)
+class CameraSourceOption:
+    """One verified camera feed interval available to the virtual camera planner."""
+
+    camera_id: str
+    track_id: str
+    scale: CameraScale
+    start_ms: int
+    end_ms: int
+    speaker_visible_score: float
+    face_identity_confidence: float
+    eyeline_dir: EyelineDir
+    is_reverse_angle: bool
+    has_simultaneous_pixels: bool = True
+    visible_track_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.camera_id, str) or not self.camera_id.strip():
+            raise EditorialCameraError("camera_id must be a non-empty string")
+        if not isinstance(self.track_id, str) or not self.track_id.strip():
+            raise EditorialCameraError("track_id must be a non-empty string")
+        if self.scale not in VALID_SCALES:
+            raise EditorialCameraError(f"invalid camera scale: {self.scale!r}")
+        if type(self.start_ms) is not int or type(self.end_ms) is not int:
+            raise EditorialCameraError("start_ms and end_ms must be exact integers")
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise EditorialCameraError(f"invalid camera interval [{self.start_ms}, {self.end_ms}]")
+        for name, value in (
+            ("speaker_visible_score", self.speaker_visible_score),
+            ("face_identity_confidence", self.face_identity_confidence),
+        ):
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise EditorialCameraError(f"{name} must be a finite float")
+            if not 0.0 <= float(value) <= 1.0:
+                raise EditorialCameraError(f"{name} must be in [0.0, 1.0], got {value}")
+        if self.eyeline_dir not in VALID_EYELINES:
+            raise EditorialCameraError(f"invalid eyeline_dir: {self.eyeline_dir!r}")
+        if not isinstance(self.is_reverse_angle, bool):
+            raise EditorialCameraError("is_reverse_angle must be a bool")
+        if not isinstance(self.has_simultaneous_pixels, bool):
+            raise EditorialCameraError("has_simultaneous_pixels must be a bool")
+        if not isinstance(self.visible_track_ids, tuple):
+            raise EditorialCameraError("visible_track_ids must be a tuple of track IDs")
+        for tid in self.visible_track_ids:
+            if not isinstance(tid, str) or not tid.strip():
+                raise EditorialCameraError(f"invalid visible_track_id: {tid!r}")
+
+    @property
+    def effective_visible_tracks(self) -> frozenset[str]:
+        if self.visible_track_ids:
+            return frozenset((self.track_id, *self.visible_track_ids))
+        return frozenset((self.track_id,))
+
+    def shows_track(self, target_track_id: str) -> bool:
+        return target_track_id in self.effective_visible_tracks
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerTurnSpan:
+    """Verified active speaker turn on the timeline."""
+
+    start_ms: int
+    end_ms: int
+    speaker_track_id: str
+
+    def __post_init__(self) -> None:
+        if type(self.start_ms) is not int or type(self.end_ms) is not int:
+            raise EditorialCameraError("speaker turn timestamps must be exact integers")
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise EditorialCameraError(
+                f"invalid speaker turn interval [{self.start_ms}, {self.end_ms}]"
+            )
+        if not isinstance(self.speaker_track_id, str) or not self.speaker_track_id.strip():
+            raise EditorialCameraError("speaker_track_id must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class ContemporaneousReaction:
+    """Listener reaction observation with explicit source-timestamp provenance."""
+
+    start_ms: int
+    end_ms: int
+    source_start_ms: int
+    source_end_ms: int
+    listener_track_id: str
+    energy: float
+    kind: str
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("start_ms", self.start_ms),
+            ("end_ms", self.end_ms),
+            ("source_start_ms", self.source_start_ms),
+            ("source_end_ms", self.source_end_ms),
+        ):
+            if type(val) is not int or val < 0:
+                raise EditorialCameraError(f"{name} must be a non-negative integer, got {val!r}")
+        if self.end_ms <= self.start_ms:
+            raise EditorialCameraError(
+                f"reaction end_ms ({self.end_ms}) must be > start_ms ({self.start_ms})"
+            )
+        if self.source_end_ms <= self.source_start_ms:
+            raise EditorialCameraError(
+                f"reaction source_end_ms ({self.source_end_ms}) must be > "
+                f"source_start_ms ({self.source_start_ms})"
+            )
+        if not isinstance(self.listener_track_id, str) or not self.listener_track_id.strip():
+            raise EditorialCameraError("listener_track_id must be a non-empty string")
+        if type(self.energy) not in (int, float) or not math.isfinite(self.energy):
+            raise EditorialCameraError("energy must be a finite float")
+        if not 0.0 <= float(self.energy) <= 1.0:
+            raise EditorialCameraError(f"energy must be in [0.0, 1.0], got {self.energy}")
+        if not isinstance(self.kind, str) or not self.kind.strip():
+            raise EditorialCameraError("kind must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class EditorialBeatMarker:
+    """Editorial beat timestamp guiding framing emphasis and L/J-cut phrasing."""
+
+    at_ms: int
+    role: str
+
+    def __post_init__(self) -> None:
+        if type(self.at_ms) is not int or self.at_ms < 0:
+            raise EditorialCameraError(f"at_ms must be a non-negative integer, got {self.at_ms!r}")
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise EditorialCameraError("role must be a non-empty string")
+
+
+@dataclass(frozen=True, slots=True)
+class PrunedCameraOption:
+    """Audit record for a camera source option removed before DP planning."""
+
+    camera_id: str
+    track_id: str
+    start_ms: int
+    end_ms: int
+    reason: Literal["weak_face_identity", "missing_reverse_angle", "missing_simultaneous_pixels"]
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "camera_id": self.camera_id,
+            "track_id": self.track_id,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "reason": self.reason,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class PlannedCameraShot:
+    """One contiguous shot emitted by the Semi-Markov DP or speaker-locked baseline."""
+
+    shot_index: int
+    camera_id: str
+    track_id: str
+    scale: CameraScale
+    start_ms: int
+    end_ms: int
+    eyeline_dir: EyelineDir
+    is_reverse_angle: bool
+    cut_type: CutType
+    av_offset_ms: int
+    handle_ms: int
+    active_speaker_track_id: str | None
+    reaction_captured: bool
+    rationale: str
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shot_index": self.shot_index,
+            "camera_id": self.camera_id,
+            "track_id": self.track_id,
+            "scale": self.scale,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "duration_ms": self.duration_ms,
+            "eyeline_dir": self.eyeline_dir,
+            "is_reverse_angle": self.is_reverse_angle,
+            "cut_type": self.cut_type,
+            "av_offset_ms": self.av_offset_ms,
+            "handle_ms": self.handle_ms,
+            "active_speaker_track_id": self.active_speaker_track_id,
+            "reaction_captured": self.reaction_captured,
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CameraAlternative:
+    """Counterfactual feasible camera option over the same shot interval."""
+
+    camera_id: str
+    track_id: str
+    scale: CameraScale
+    shot_score: float
+    transition_score: float
+    total_delta: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "camera_id": self.camera_id,
+            "track_id": self.track_id,
+            "scale": self.scale,
+            "shot_score": round(self.shot_score, 4),
+            "transition_score": round(self.transition_score, 4),
+            "total_delta": round(self.total_delta, 4),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CameraDecisionRecord:
+    """Per-shot audit entry with chosen option, A/V cut offset, and feasible alternatives."""
+
+    shot_index: int
+    start_ms: int
+    end_ms: int
+    chosen_camera_id: str
+    chosen_track_id: str
+    chosen_scale: CameraScale
+    cut_type: CutType
+    av_offset_ms: int
+    handle_ms: int
+    shot_score: float
+    transition_score: float
+    feasible_alternatives: tuple[CameraAlternative, ...]
+    rationale: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "shot_index": self.shot_index,
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "chosen_camera_id": self.chosen_camera_id,
+            "chosen_track_id": self.chosen_track_id,
+            "chosen_scale": self.chosen_scale,
+            "cut_type": self.cut_type,
+            "av_offset_ms": self.av_offset_ms,
+            "handle_ms": self.handle_ms,
+            "shot_score": round(self.shot_score, 4),
+            "transition_score": round(self.transition_score, 4),
+            "feasible_alternatives": [alt.to_dict() for alt in self.feasible_alternatives],
+            "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CameraPlanResult:
+    """Complete output of the Semi-Markov DP planner alongside the speaker-locked baseline."""
+
+    duration_ms: int
+    shots: tuple[PlannedCameraShot, ...]
+    baseline_speaker_locked_shots: tuple[PlannedCameraShot, ...]
+    decision_log: tuple[CameraDecisionRecord, ...]
+    pruned_options: tuple[PrunedCameraOption, ...]
+    total_score: float
+    baseline_score: float
+    l_cut_count: int
+    j_cut_count: int
+    reaction_coverage_ms: int
+    baseline_reaction_coverage_ms: int
+    eyeline_violation_count: int
+    allow_anticipatory_cuts: bool
+    use_reaction_evidence: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "duration_ms": self.duration_ms,
+            "shots": [s.to_dict() for s in self.shots],
+            "baseline_speaker_locked_shots": [
+                s.to_dict() for s in self.baseline_speaker_locked_shots
+            ],
+            "decision_log": [d.to_dict() for d in self.decision_log],
+            "pruned_options": [p.to_dict() for p in self.pruned_options],
+            "total_score": round(self.total_score, 4),
+            "baseline_score": round(self.baseline_score, 4),
+            "l_cut_count": self.l_cut_count,
+            "j_cut_count": self.j_cut_count,
+            "reaction_coverage_ms": self.reaction_coverage_ms,
+            "baseline_reaction_coverage_ms": self.baseline_reaction_coverage_ms,
+            "eyeline_violation_count": self.eyeline_violation_count,
+            "allow_anticipatory_cuts": self.allow_anticipatory_cuts,
+            "use_reaction_evidence": self.use_reaction_evidence,
+        }
+
+
+def _intervals_cover(spans: Sequence[tuple[int, int]], start_ms: int, end_ms: int) -> bool:
+    """Return True iff the union of `spans` completely covers `[start_ms, end_ms)`."""
+    if start_ms >= end_ms:
+        return True
+    ordered = sorted((s, e) for s, e in spans if e > start_ms and s < end_ms)
+    cursor = start_ms
+    for s, e in ordered:
+        if s > cursor:
+            return False
+        if e > cursor:
+            cursor = e
+        if cursor >= end_ms:
+            return True
+    return cursor >= end_ms
+
+
+def verify_contemporaneous_reactions(
+    reactions: Sequence[ContemporaneousReaction],
+    camera_options: Sequence[CameraSourceOption],
+    *,
+    duration_ms: int | None = None,
+    single_camera_mode: bool = False,
+) -> None:
+    """Strictly refuse any non-contemporaneous or source-pixel-less listener reaction.
+
+    Hard invariants:
+    1. `reaction.source_start_ms == reaction.start_ms` and `reaction.source_end_ms ==
+       reaction.end_ms` (zero shifted/fabricated reaction inserts).
+    2. Simultaneous source pixels must exist covering `[reaction.start_ms, reaction.end_ms]` for
+       `reaction.listener_track_id` (in single-camera mode, a single closeup/medium of another
+       speaker lacks simultaneous listener pixels and is refused).
+    """
+    distinct_cams = {opt.camera_id for opt in camera_options}
+    inferred_single_camera = single_camera_mode or len(distinct_cams) == 1
+
+    for idx, rx in enumerate(reactions):
+        if not isinstance(rx, ContemporaneousReaction):
+            raise EditorialCameraError(
+                f"expected ContemporaneousReaction at index {idx}, got {type(rx).__name__}"
+            )
+        if rx.source_start_ms != rx.start_ms or rx.source_end_ms != rx.end_ms:
+            raise EditorialCameraError(
+                f"non-contemporaneous reaction refused for listener {rx.listener_track_id!r}: "
+                f"timeline [{rx.start_ms}, {rx.end_ms}] != source "
+                f"[{rx.source_start_ms}, {rx.source_end_ms}]"
+            )
+        if duration_ms is not None and rx.end_ms > duration_ms:
+            raise EditorialCameraError(
+                f"reaction [{rx.start_ms}, {rx.end_ms}] exceeds duration_ms ({duration_ms})"
+            )
+
+        supporting_spans: list[tuple[int, int]] = []
+        for opt in camera_options:
+            if not opt.has_simultaneous_pixels:
+                continue
+            if opt.shows_track(rx.listener_track_id):
+                supporting_spans.append((opt.start_ms, opt.end_ms))
+
+        if not _intervals_cover(supporting_spans, rx.start_ms, rx.end_ms):
+            mode_note = " (single-camera mode)" if inferred_single_camera else ""
+            raise EditorialCameraError(
+                f"reaction for listener {rx.listener_track_id!r} during "
+                f"[{rx.start_ms}, {rx.end_ms}] lacks simultaneous source pixels{mode_note}"
+            )
+
+
+def _overlap_ms(a0: int, a1: int, b0: int, b1: int) -> int:
+    lo = max(a0, b0)
+    hi = min(a1, b1)
+    return hi - lo if hi > lo else 0
+
+
+@dataclass(frozen=True, slots=True)
+class _CameraChannel:
+    """Validated per-camera lookup over the discretized timeline grid."""
+
+    camera_id: str
+    options: tuple[CameraSourceOption, ...]
+    # Elementary interval index -> active CameraSourceOption or None.
+    cell_option: tuple[CameraSourceOption | None, ...]
+    # Prefix sum of cells lacking valid coverage or changing framing signature across boundary.
+    invalid_prefix: tuple[int, ...]
+    signature_break_prefix: tuple[int, ...]
+    emission_prefix: tuple[float, ...]
+    reaction_ms_prefix: tuple[int, ...]
+
+
+def _eyeline_score(
+    prev_opt: CameraSourceOption, next_opt: CameraSourceOption
+) -> tuple[float, bool]:
+    """Return `(transition_delta, is_eyeline_violation)` for cutting `prev_opt -> next_opt`."""
+    if prev_opt.track_id == next_opt.track_id:
+        if prev_opt.scale == next_opt.scale:
+            return (_SAME_TRACK_SAME_SCALE_JUMP_PENALTY, False)
+        return (_SAME_TRACK_SCALE_STEP_PENALTY, False)
+
+    pair = (prev_opt.eyeline_dir, next_opt.eyeline_dir)
+    if pair in {("left", "right"), ("right", "left")}:
+        return (_EYELINE_COHERENT_BONUS, False)
+    if "center" in pair:
+        return (_EYELINE_CENTER_BONUS, False)
+    # Same-side opposing-subject cut (`left->left` or `right->right`) violates 180-degree rule.
+    return (_EYELINE_VIOLATION_PENALTY, True)
+
+
+def _evaluate_transition(
+    prev_opt: CameraSourceOption,
+    next_opt: CameraSourceOption,
+    cut_ms: int,
+    prev_start_ms: int,
+    next_end_ms: int,
+    prev_channel: _CameraChannel,
+    next_channel: _CameraChannel,
+    turns: tuple[SpeakerTurnSpan, ...],
+    reactions: tuple[ContemporaneousReaction, ...],
+    beats: tuple[EditorialBeatMarker, ...],
+    *,
+    allow_anticipatory_cuts: bool,
+    use_reaction_evidence: bool,
+    l_cut_lead_ms: int,
+    j_cut_lead_ms: int,
+) -> tuple[float, CutType, int, int, bool, str]:
+    """Score and classify the transition from `prev_opt` to `next_opt` at `cut_ms`.
+
+    Returns `(score, cut_type, av_offset_ms, handle_ms, is_eyeline_violation, reason)`.
+    """
+    eye_delta, eye_violation = _eyeline_score(prev_opt, next_opt)
+    base_score = _CUT_BASE_PENALTY + eye_delta
+
+    if not allow_anticipatory_cuts:
+        return (base_score, "straight", 0, 0, eye_violation, "straight cut")
+
+    prev_spans = tuple((o.start_ms, o.end_ms) for o in prev_channel.options)
+    next_spans = tuple((o.start_ms, o.end_ms) for o in next_channel.options)
+
+    min_l_handle = min(200, l_cut_lead_ms) if l_cut_lead_ms > 0 else 0
+    min_j_handle = min(200, j_cut_lead_ms) if j_cut_lead_ms > 0 else 0
+
+    best_bonus = 0.0
+    best_type: CutType = "straight"
+    best_offset = 0
+    best_handle = 0
+    best_reason = "straight cut"
+
+    # 1. Check verified L-cut: hold previous picture past incoming speaker turn start.
+    if l_cut_lead_ms > 0:
+        for turn in turns:
+            if turn.start_ms <= 0:
+                continue
+            handle = cut_ms - turn.start_ms
+            if not (min_l_handle <= handle <= l_cut_lead_ms):
+                continue
+            if prev_start_ms > turn.start_ms:
+                continue
+            if not next_opt.shows_track(turn.speaker_track_id):
+                continue
+            if prev_opt.track_id == turn.speaker_track_id:
+                continue
+            # Verify `prev_channel` actually has continuous non-pruned source handle.
+            if not _intervals_cover(prev_spans, turn.start_ms, cut_ms):
+                continue
+
+            has_outgoing_beat = any(
+                b.role.lower() in _PUNCHLINE_BEAT_ROLES
+                and turn.start_ms - 1_500 <= b.at_ms <= cut_ms
+                for b in beats
+            )
+            has_outgoing_reaction = use_reaction_evidence and any(
+                prev_opt.shows_track(rx.listener_track_id)
+                and _overlap_ms(rx.start_ms, rx.end_ms, turn.start_ms - 500, cut_ms) > 0
+                for rx in reactions
+            )
+            if has_outgoing_beat or has_outgoing_reaction:
+                handle_s = handle / 1000.0
+                bonus = 1.05 + 4.85 * handle_s
+                if bonus > best_bonus:
+                    best_bonus = bonus
+                    best_type = "l_cut"
+                    best_offset = handle
+                    best_handle = handle
+                    best_reason = (
+                        f"L-cut holding {prev_opt.camera_id} +{handle}ms across "
+                        f"{turn.speaker_track_id} speech start ({turn.start_ms}ms)"
+                    )
+
+    # 2. Check verified J-cut: pre-cut video before incoming speaker turn or reaction.
+    if j_cut_lead_ms > 0:
+        for turn in turns:
+            if turn.start_ms <= 0:
+                continue
+            handle = turn.start_ms - cut_ms
+            if not (min_j_handle <= handle <= j_cut_lead_ms):
+                continue
+            if next_end_ms < turn.start_ms:
+                continue
+            if not next_opt.shows_track(turn.speaker_track_id):
+                continue
+            if prev_opt.track_id == turn.speaker_track_id:
+                continue
+            # Do not cut away early right on top of an outgoing punchline beat.
+            outgoing_punchline = any(
+                b.role.lower() in _PUNCHLINE_BEAT_ROLES and cut_ms < b.at_ms <= turn.start_ms
+                for b in beats
+            )
+            if outgoing_punchline:
+                continue
+            # Verify `next_channel` actually has continuous non-pruned pre-roll handle.
+            if not _intervals_cover(next_spans, cut_ms, turn.start_ms):
+                continue
+
+            handle_s = handle / 1000.0
+            has_incoming_beat = any(
+                b.role.lower() in _ANTICIPATORY_BEAT_ROLES
+                and turn.start_ms - 300 <= b.at_ms <= turn.start_ms + 800
+                for b in beats
+            )
+            bonus = (1.15 if has_incoming_beat else 0.90) + 4.80 * handle_s
+            if bonus > best_bonus:
+                best_bonus = bonus
+                best_type = "j_cut"
+                best_offset = -handle
+                best_handle = handle
+                best_reason = (
+                    f"J-cut leading {next_opt.camera_id} -{handle}ms before "
+                    f"{turn.speaker_track_id} speech start ({turn.start_ms}ms)"
+                )
+
+        if use_reaction_evidence:
+            for rx in reactions:
+                handle = rx.start_ms - cut_ms
+                if not (min_j_handle <= handle <= j_cut_lead_ms):
+                    continue
+                if next_end_ms <= rx.start_ms:
+                    continue
+                if not next_opt.shows_track(rx.listener_track_id):
+                    continue
+                if prev_opt.shows_track(rx.listener_track_id):
+                    continue
+                # Do not cut away from a punchline before the punchline lands.
+                outgoing_punchline = any(
+                    b.role.lower() in _PUNCHLINE_BEAT_ROLES and cut_ms < b.at_ms <= rx.start_ms
+                    for b in beats
+                )
+                if outgoing_punchline:
+                    continue
+                if not _intervals_cover(next_spans, cut_ms, rx.start_ms):
+                    continue
+                handle_s = handle / 1000.0
+                bonus = 1.00 + 4.80 * handle_s * max(0.5, float(rx.energy))
+                if bonus > best_bonus:
+                    best_bonus = bonus
+                    best_type = "j_cut"
+                    best_offset = -handle
+                    best_handle = handle
+                    best_reason = (
+                        f"J-cut anticipating {rx.kind} reaction on {next_opt.camera_id} "
+                        f"-{handle}ms before {rx.start_ms}ms"
+                    )
+
+    return (
+        base_score + best_bonus,
+        best_type,
+        best_offset,
+        best_handle,
+        eye_violation,
+        best_reason,
+    )
+
+
+def _duration_prior(duration_ms: int, min_hold_ms: int, max_hold_ms: int) -> float:
+    """Semi-Markov explicit duration prior favoring natural editorial rhythm."""
+    ideal_ms = min(max_hold_ms, max(min_hold_ms, 3_200))
+    diff_s = (duration_ms - ideal_ms) / 1000.0
+    return -_DURATION_RHYTHM_WEIGHT * (diff_s * diff_s)
+
+
+def _active_speaker_for_span(
+    start_ms: int, end_ms: int, turns: tuple[SpeakerTurnSpan, ...]
+) -> str | None:
+    best_track: str | None = None
+    best_overlap = 0
+    for turn in turns:
+        ov = _overlap_ms(start_ms, end_ms, turn.start_ms, turn.end_ms)
+        if ov > best_overlap:
+            best_overlap = ov
+            best_track = turn.speaker_track_id
+    return best_track
+
+
+def _build_channels(
+    grid_ms: tuple[int, ...],
+    valid_options: Sequence[CameraSourceOption],
+    turns: tuple[SpeakerTurnSpan, ...],
+    reactions: tuple[ContemporaneousReaction, ...],
+    beats: tuple[EditorialBeatMarker, ...],
+    *,
+    use_reaction_evidence: bool,
+) -> tuple[_CameraChannel, ...]:
+    """Precompute O(1) prefix-sum emission tables per valid camera over `grid_ms`."""
+    by_cam: dict[str, list[CameraSourceOption]] = {}
+    for opt in valid_options:
+        by_cam.setdefault(opt.camera_id, []).append(opt)
+
+    channels: list[_CameraChannel] = []
+    n_cells = len(grid_ms) - 1
+
+    for cam_id in sorted(by_cam):
+        opts = tuple(sorted(by_cam[cam_id], key=lambda o: (o.start_ms, o.end_ms)))
+        # Reject ambiguous overlapping definitions for the same camera_id.
+        for prev_o, curr_o in pairwise(opts):
+            if curr_o.start_ms < prev_o.end_ms:
+                raise EditorialCameraError(
+                    f"overlapping CameraSourceOption intervals for camera_id {cam_id!r}: "
+                    f"[{prev_o.start_ms}, {prev_o.end_ms}] vs [{curr_o.start_ms}, {curr_o.end_ms}]"
+                )
+
+        cell_opt: list[CameraSourceOption | None] = []
+        invalid_prefix: list[int] = [0]
+        sig_break_prefix: list[int] = [0]
+        emission_prefix: list[float] = [0.0]
+        reaction_ms_prefix: list[int] = [0]
+
+        prev_sig: tuple[str, CameraScale, EyelineDir, bool] | None = None
+
+        for cell_idx in range(n_cells):
+            c0 = grid_ms[cell_idx]
+            c1 = grid_ms[cell_idx + 1]
+            active: CameraSourceOption | None = None
+            for opt in opts:
+                if opt.start_ms <= c0 and opt.end_ms >= c1:
+                    active = opt
+                    break
+
+            cell_opt.append(active)
+            invalid_prefix.append(invalid_prefix[-1] + (0 if active is not None else 1))
+
+            sig: tuple[str, CameraScale, EyelineDir, bool] | None = (
+                (active.track_id, active.scale, active.eyeline_dir, active.is_reverse_angle)
+                if active is not None
+                else None
+            )
+            is_break = 1 if (cell_idx > 0 and sig != prev_sig) else 0
+            sig_break_prefix.append(sig_break_prefix[-1] + is_break)
+            prev_sig = sig
+
+            if active is None:
+                emission_prefix.append(emission_prefix[-1])
+                reaction_ms_prefix.append(reaction_ms_prefix[-1])
+                continue
+
+            cell_dur_ms = c1 - c0
+            cell_score = 0.0
+            rx_ms = 0
+
+            # 1. Measure ground-truth contemporaneous reaction overlap unconditionally so
+            #    reported reaction_coverage_ms / reaction_captured stay honest under ablation.
+            #    Only DP rewards and off-speaker penalty suppression are gated by
+            #    use_reaction_evidence.
+            for rx in reactions:
+                ov = _overlap_ms(c0, c1, rx.start_ms, rx.end_ms)
+                if ov <= 0:
+                    continue
+                if active.shows_track(rx.listener_track_id):
+                    rx_ms = max(rx_ms, ov)
+                    if use_reaction_evidence:
+                        rate = (
+                            _REACTION_CLOSE_RATE
+                            if active.scale in {"closeup", "medium"}
+                            else _REACTION_WIDE_RATE
+                        )
+                        cell_score += (
+                            rate
+                            * float(rx.energy)
+                            * float(active.face_identity_confidence)
+                            * (ov / 1000.0)
+                        )
+
+            # 2. Active speaker visibility reward / off-speaker penalty.
+            speaker_overlap_total = 0
+            for turn in turns:
+                ov = _overlap_ms(c0, c1, turn.start_ms, turn.end_ms)
+                if ov <= 0:
+                    continue
+                speaker_overlap_total += ov
+                ov_s = ov / 1000.0
+                if active.shows_track(turn.speaker_track_id):
+                    scale_mult = (
+                        1.05
+                        if active.scale == "closeup"
+                        else (1.00 if active.scale == "medium" else 0.90)
+                    )
+                    cell_score += (
+                        _SPEAKER_VISIBILITY_RATE
+                        * float(active.speaker_visible_score)
+                        * float(active.face_identity_confidence)
+                        * scale_mult
+                        * ov_s
+                    )
+                elif not use_reaction_evidence or rx_ms < ov:
+                    # Suppress off-speaker penalty only when reaction evidence is enabled.
+                    unmotivated_ms = ov if not use_reaction_evidence else (ov - rx_ms)
+                    cell_score += _OFF_SPEAKER_PENALTY_RATE * (unmotivated_ms / 1000.0)
+
+            # Small confidence tie-breaker during silence gaps.
+            if speaker_overlap_total < cell_dur_ms:
+                gap_s = (cell_dur_ms - speaker_overlap_total) / 1000.0
+                cell_score += 0.25 * float(active.face_identity_confidence) * gap_s
+
+            # 3. Beat framing bonus.
+            for beat in beats:
+                if c0 <= beat.at_ms < c1:
+                    role = beat.role.lower()
+                    if role in _PUNCHLINE_BEAT_ROLES:
+                        if active.scale == "closeup":
+                            cell_score += 0.45
+                        elif active.scale == "medium":
+                            cell_score += 0.25
+                    elif role in _ESTABLISHING_BEAT_ROLES and active.scale in {
+                        "wide",
+                        "medium",
+                        "split_50_50",
+                    }:
+                        cell_score += 0.25
+
+            emission_prefix.append(emission_prefix[-1] + cell_score)
+            reaction_ms_prefix.append(reaction_ms_prefix[-1] + rx_ms)
+
+        channels.append(
+            _CameraChannel(
+                camera_id=cam_id,
+                options=opts,
+                cell_option=tuple(cell_opt),
+                invalid_prefix=tuple(invalid_prefix),
+                signature_break_prefix=tuple(sig_break_prefix),
+                emission_prefix=tuple(emission_prefix),
+                reaction_ms_prefix=tuple(reaction_ms_prefix),
+            )
+        )
+
+    return tuple(channels)
+
+
+def _channel_covers_range(ch: _CameraChannel, i: int, j: int) -> bool:
+    if j <= i:
+        return False
+    if ch.invalid_prefix[j] - ch.invalid_prefix[i] != 0:
+        return False
+    # Require consistent framing signature inside a single continuous shot.
+    return (ch.signature_break_prefix[j] - ch.signature_break_prefix[i + 1]) == 0
+
+
+def _build_speaker_locked_baseline(
+    duration_ms: int,
+    channels: tuple[_CameraChannel, ...],
+    grid_ms: tuple[int, ...],
+    turns: tuple[SpeakerTurnSpan, ...],
+    reactions: tuple[ContemporaneousReaction, ...],
+    beats: tuple[EditorialBeatMarker, ...],
+    *,
+    min_hold_ms: int,
+    max_hold_ms: int,
+    use_reaction_evidence: bool,
+) -> tuple[tuple[PlannedCameraShot, ...], float, int]:
+    """Compute naive speaker-locked straight-cut baseline from the exact same validated inputs."""
+    n_cells = len(grid_ms) - 1
+    chosen_cam_idx: list[int] = []
+
+    for cell_idx in range(n_cells):
+        c0 = grid_ms[cell_idx]
+        c1 = grid_ms[cell_idx + 1]
+        active_speaker = _active_speaker_for_span(c0, c1, turns)
+
+        best_idx = -1
+        best_key: tuple[int, float, str] = (-1, -1.0, "")
+        for ch_idx, ch in enumerate(channels):
+            opt = ch.cell_option[cell_idx]
+            if opt is None:
+                continue
+            shows_spk = 1 if (active_speaker is not None and opt.shows_track(active_speaker)) else 0
+            # Prefer dedicated closeup/medium on the active speaker over wide.
+            primary_match = (
+                1 if (active_speaker is not None and opt.track_id == active_speaker) else 0
+            )
+            quality = float(opt.speaker_visible_score) * float(opt.face_identity_confidence)
+            key = (shows_spk * 2 + primary_match, quality, ch.camera_id)
+            if best_idx < 0 or (key[0], key[1]) > (best_key[0], best_key[1]):
+                best_idx = ch_idx
+                best_key = key
+
+        if best_idx < 0:
+            raise EditorialCameraError(
+                f"no valid camera covers interval [{c0}, {c1}] for speaker-locked baseline"
+            )
+        chosen_cam_idx.append(best_idx)
+
+    # Coalesce contiguous cells on the same camera AND consistent framing signature into shots.
+    raw_runs: list[tuple[int, int, int]] = []  # (start_idx, end_idx, ch_idx)
+    run_start = 0
+    for idx in range(1, n_cells):
+        cur_ch_idx = chosen_cam_idx[idx]
+        cur_ch = channels[cur_ch_idx]
+        sig_broken = cur_ch.signature_break_prefix[idx + 1] != cur_ch.signature_break_prefix[idx]
+        if cur_ch_idx != chosen_cam_idx[run_start] or sig_broken:
+            raw_runs.append((run_start, idx, chosen_cam_idx[run_start]))
+            run_start = idx
+    raw_runs.append((run_start, n_cells, chosen_cam_idx[run_start]))
+
+    shots: list[PlannedCameraShot] = []
+    total_score = 0.0
+    total_rx_ms = 0
+
+    for shot_idx, (si, ei, ch_idx) in enumerate(raw_runs):
+        ch = channels[ch_idx]
+        opt = ch.cell_option[si]
+        assert opt is not None
+        t0 = grid_ms[si]
+        t1 = grid_ms[ei]
+
+        shot_emission = ch.emission_prefix[ei] - ch.emission_prefix[si]
+        shot_prior = _duration_prior(t1 - t0, min_hold_ms, max_hold_ms)
+        total_score += shot_emission + shot_prior
+
+        if shot_idx > 0:
+            prev_si, _, prev_ch_idx = raw_runs[shot_idx - 1]
+            prev_ch = channels[prev_ch_idx]
+            prev_opt = prev_ch.cell_option[prev_si]
+            assert prev_opt is not None
+            tr_score, _, _, _, _, _ = _evaluate_transition(
+                prev_opt,
+                opt,
+                t0,
+                grid_ms[prev_si],
+                t1,
+                prev_ch,
+                ch,
+                turns,
+                reactions,
+                beats,
+                allow_anticipatory_cuts=False,
+                use_reaction_evidence=use_reaction_evidence,
+                l_cut_lead_ms=0,
+                j_cut_lead_ms=0,
+            )
+            total_score += tr_score
+
+        rx_ms = ch.reaction_ms_prefix[ei] - ch.reaction_ms_prefix[si]
+        total_rx_ms += rx_ms
+        active_spk = _active_speaker_for_span(t0, t1, turns)
+        shots.append(
+            PlannedCameraShot(
+                shot_index=shot_idx,
+                camera_id=ch.camera_id,
+                track_id=opt.track_id,
+                scale=opt.scale,
+                start_ms=t0,
+                end_ms=t1,
+                eyeline_dir=opt.eyeline_dir,
+                is_reverse_angle=opt.is_reverse_angle,
+                cut_type="initial" if shot_idx == 0 else "straight",
+                av_offset_ms=0,
+                handle_ms=0,
+                active_speaker_track_id=active_spk,
+                reaction_captured=rx_ms > 0,
+                rationale=f"speaker-locked baseline on {ch.camera_id} ({active_spk or 'gap'})",
+            )
+        )
+
+    assert shots[0].start_ms == 0 and shots[-1].end_ms == duration_ms
+    return (tuple(shots), round(total_score, 6), total_rx_ms)
+
+
+def plan_camera_semi_markov(
+    duration_ms: int,
+    camera_options: Sequence[CameraSourceOption],
+    speaker_turns: Sequence[SpeakerTurnSpan],
+    reactions: Sequence[ContemporaneousReaction] = (),
+    beats: Sequence[EditorialBeatMarker] = (),
+    *,
+    min_hold_ms: int = 1_500,
+    max_hold_ms: int = 6_000,
+    min_face_identity: float = 0.55,
+    allow_anticipatory_cuts: bool = True,
+    use_reaction_evidence: bool = True,
+    l_cut_lead_ms: int = 600,
+    j_cut_lead_ms: int = 500,
+    step_ms: int = 250,
+    single_camera_mode: bool = False,
+) -> CameraPlanResult:
+    """Solve globally optimal virtual camera shots via exact Semi-Markov Dynamic Programming.
+
+    State space: `(time_idx, camera_id)` over discretized timeline + exact editorial anchors,
+    optimizing whole-shot durations in `[min_hold_ms, max_hold_ms]` with speaker visibility,
+    verified contemporaneous reaction rewards, eyeline continuity, and verified L/J-cuts.
+    """
+    if type(duration_ms) is not int or duration_ms <= 0:
+        raise EditorialCameraError(f"duration_ms must be > 0, got {duration_ms!r}")
+    if type(step_ms) is not int or step_ms <= 0:
+        raise EditorialCameraError(f"step_ms must be > 0, got {step_ms!r}")
+    if type(min_hold_ms) is not int or type(max_hold_ms) is not int:
+        raise EditorialCameraError("min_hold_ms and max_hold_ms must be exact integers")
+    if min_hold_ms <= 0 or max_hold_ms < min_hold_ms:
+        raise EditorialCameraError(
+            f"invalid hold bounds: min_hold_ms={min_hold_ms}, max_hold_ms={max_hold_ms}"
+        )
+    if type(min_face_identity) not in (int, float) or not math.isfinite(min_face_identity):
+        raise EditorialCameraError("min_face_identity must be a finite float")
+    if not 0.0 <= float(min_face_identity) <= 1.0:
+        raise EditorialCameraError(
+            f"min_face_identity must be in [0.0, 1.0], got {min_face_identity}"
+        )
+    if type(l_cut_lead_ms) is not int or l_cut_lead_ms < 0:
+        raise EditorialCameraError(f"l_cut_lead_ms must be >= 0, got {l_cut_lead_ms!r}")
+    if type(j_cut_lead_ms) is not int or j_cut_lead_ms < 0:
+        raise EditorialCameraError(f"j_cut_lead_ms must be >= 0, got {j_cut_lead_ms!r}")
+    if not camera_options:
+        raise EditorialCameraError("camera_options must not be empty")
+
+    for opt in camera_options:
+        if not isinstance(opt, CameraSourceOption):
+            raise EditorialCameraError(f"expected CameraSourceOption, got {type(opt).__name__}")
+    ordered_turns = tuple(sorted(speaker_turns, key=lambda t: (t.start_ms, t.end_ms)))
+    for turn in ordered_turns:
+        if not isinstance(turn, SpeakerTurnSpan):
+            raise EditorialCameraError(f"expected SpeakerTurnSpan, got {type(turn).__name__}")
+    ordered_beats = tuple(sorted(beats, key=lambda b: (b.at_ms, b.role)))
+    for beat in ordered_beats:
+        if not isinstance(beat, EditorialBeatMarker):
+            raise EditorialCameraError(f"expected EditorialBeatMarker, got {type(beat).__name__}")
+
+    # Hard Non-Contemporaneous Refusal (runs BEFORE any ablation or DP, zero silent ignores!).
+    verify_contemporaneous_reactions(
+        reactions,
+        camera_options,
+        duration_ms=duration_ms,
+        single_camera_mode=single_camera_mode,
+    )
+    ordered_reactions = tuple(sorted(reactions, key=lambda r: (r.start_ms, r.end_ms)))
+
+    # Prune weak-identity and missing-reverse-angle / missing-simultaneous-pixel camera options.
+    valid_options: list[CameraSourceOption] = []
+    pruned_options: list[PrunedCameraOption] = []
+    for opt in camera_options:
+        if not opt.has_simultaneous_pixels:
+            prune_reason: Literal[
+                "weak_face_identity", "missing_reverse_angle", "missing_simultaneous_pixels"
+            ] = "missing_reverse_angle" if opt.is_reverse_angle else "missing_simultaneous_pixels"
+            pruned_options.append(
+                PrunedCameraOption(
+                    camera_id=opt.camera_id,
+                    track_id=opt.track_id,
+                    start_ms=opt.start_ms,
+                    end_ms=opt.end_ms,
+                    reason=prune_reason,
+                    detail=f"camera {opt.camera_id} lacks simultaneous source pixels",
+                )
+            )
+            continue
+        if float(opt.face_identity_confidence) < float(min_face_identity):
+            pruned_options.append(
+                PrunedCameraOption(
+                    camera_id=opt.camera_id,
+                    track_id=opt.track_id,
+                    start_ms=opt.start_ms,
+                    end_ms=opt.end_ms,
+                    reason="weak_face_identity",
+                    detail=(
+                        f"face_identity_confidence={opt.face_identity_confidence:.3f} < "
+                        f"min_face_identity={min_face_identity:.3f}"
+                    ),
+                )
+            )
+            continue
+        valid_options.append(opt)
+
+    if not valid_options:
+        raise EditorialCameraError(
+            "all camera_options were pruned (weak identity or missing simultaneous pixels)"
+        )
+
+    # Construct exact discrete time grid: uniform step_ms + editorial anchor timestamps.
+    grid_points: set[int] = set(range(0, duration_ms, step_ms))
+    grid_points.add(0)
+    grid_points.add(duration_ms)
+
+    def _add_point(t: int) -> None:
+        if 0 < t < duration_ms:
+            grid_points.add(t)
+
+    for opt in valid_options:
+        _add_point(opt.start_ms)
+        _add_point(opt.end_ms)
+    for turn in ordered_turns:
+        _add_point(turn.start_ms)
+        _add_point(turn.end_ms)
+        if allow_anticipatory_cuts:
+            if l_cut_lead_ms > 0:
+                _add_point(turn.start_ms + l_cut_lead_ms)
+            if j_cut_lead_ms > 0:
+                _add_point(turn.start_ms - j_cut_lead_ms)
+    for rx in ordered_reactions:
+        _add_point(rx.start_ms)
+        _add_point(rx.end_ms)
+        if allow_anticipatory_cuts and use_reaction_evidence:
+            if j_cut_lead_ms > 0:
+                _add_point(rx.start_ms - j_cut_lead_ms)
+            if l_cut_lead_ms > 0:
+                _add_point(rx.end_ms + l_cut_lead_ms)
+    for beat in ordered_beats:
+        _add_point(beat.at_ms)
+
+    grid_ms = tuple(sorted(grid_points))
+    m_pts = len(grid_ms)
+    channels = _build_channels(
+        grid_ms,
+        valid_options,
+        ordered_turns,
+        ordered_reactions,
+        ordered_beats,
+        use_reaction_evidence=use_reaction_evidence,
+    )
+    n_cams = len(channels)
+
+    # Fail-stop coverage check across the entire timeline.
+    for cell_idx in range(m_pts - 1):
+        if not any(ch.cell_option[cell_idx] is not None for ch in channels):
+            raise EditorialCameraError(
+                f"no valid non-pruned camera covers [{grid_ms[cell_idx]}, {grid_ms[cell_idx + 1]}]"
+            )
+
+    effective_min_hold = min(min_hold_ms, duration_ms)
+    # If only one valid camera survived pruning, allow holding it continuously rather than
+    # synthesizing a self-cut or failing when no alternative camera exists.
+    effective_max_hold = (
+        max(max_hold_ms, duration_ms) if n_cams == 1 else max(max_hold_ms, effective_min_hold)
+    )
+
+    # Semi-Markov DP tables:
+    # dp[j][c] = best cumulative score ending a shot at grid_ms[j] on camera c.
+    # back[j][c] stores (prev_i, prev_c, shot_score, trans_score, cut_type,
+    #                    av_offset, handle, eye_viol, cut_reason).
+    neg_inf = -math.inf
+    dp: list[list[float]] = [[neg_inf] * n_cams for _ in range(m_pts)]
+    back: list[list[tuple[int, int, float, float, CutType, int, int, bool, str] | None]] = [
+        [None] * n_cams for _ in range(m_pts)
+    ]
+
+    for j in range(1, m_pts):
+        t_end = grid_ms[j]
+        # Scan backward over start indices i such that shot duration in [min_hold, max_hold].
+        for i in range(j - 1, -1, -1):
+            t_start = grid_ms[i]
+            shot_dur = t_end - t_start
+            if shot_dur < effective_min_hold:
+                continue
+            if shot_dur > effective_max_hold:
+                break
+
+            prior = _duration_prior(shot_dur, effective_min_hold, effective_max_hold)
+
+            for c in range(n_cams):
+                ch = channels[c]
+                if not _channel_covers_range(ch, i, j):
+                    continue
+                cur_opt = ch.cell_option[i]
+                assert cur_opt is not None
+                shot_score = (ch.emission_prefix[j] - ch.emission_prefix[i]) + prior
+
+                if i == 0:
+                    if shot_score > dp[j][c]:
+                        dp[j][c] = shot_score
+                        back[j][c] = (
+                            0,
+                            -1,
+                            shot_score,
+                            0.0,
+                            "initial",
+                            0,
+                            0,
+                            False,
+                            f"opening shot on {ch.camera_id}",
+                        )
+                    continue
+
+                for prev_c in range(n_cams):
+                    if (
+                        prev_c == c
+                        and ch.signature_break_prefix[i + 1] == ch.signature_break_prefix[i]
+                    ):
+                        # Same camera with unchanged framing signature extends its shot directly
+                        # instead of inserting a synthetic self-cut.
+                        continue
+                    prev_total = dp[i][prev_c]
+                    if prev_total == neg_inf:
+                        continue
+                    prev_back = back[i][prev_c]
+                    assert prev_back is not None
+                    prev_start_idx = prev_back[0]
+                    prev_ch = channels[prev_c]
+                    prev_opt = prev_ch.cell_option[i - 1]
+                    assert prev_opt is not None
+
+                    tr_score, ctype, av_off, handle, eye_viol, cut_reason = _evaluate_transition(
+                        prev_opt,
+                        cur_opt,
+                        t_start,
+                        grid_ms[prev_start_idx],
+                        t_end,
+                        prev_ch,
+                        ch,
+                        ordered_turns,
+                        ordered_reactions,
+                        ordered_beats,
+                        allow_anticipatory_cuts=allow_anticipatory_cuts,
+                        use_reaction_evidence=use_reaction_evidence,
+                        l_cut_lead_ms=l_cut_lead_ms,
+                        j_cut_lead_ms=j_cut_lead_ms,
+                    )
+                    cand_total = prev_total + tr_score + shot_score
+                    if cand_total > dp[j][c]:
+                        dp[j][c] = cand_total
+                        back[j][c] = (
+                            i,
+                            prev_c,
+                            shot_score,
+                            tr_score,
+                            ctype,
+                            av_off,
+                            handle,
+                            eye_viol,
+                            cut_reason,
+                        )
+
+    best_final_c = -1
+    best_final_score = neg_inf
+    for c in range(n_cams):
+        if dp[m_pts - 1][c] > best_final_score:
+            best_final_score = dp[m_pts - 1][c]
+            best_final_c = c
+
+    if best_final_c < 0 or not math.isfinite(best_final_score):
+        raise EditorialCameraError(
+            f"infeasible semi-Markov camera plan for duration_ms={duration_ms} under "
+            f"hold bounds [{min_hold_ms}, {max_hold_ms}]"
+        )
+
+    # Backtrack optimal shot sequence.
+    reversed_path: list[tuple[int, int, int, float, float, CutType, int, int, bool, str, int]] = []
+    cur_j = m_pts - 1
+    cur_c = best_final_c
+    while cur_j > 0:
+        entry = back[cur_j][cur_c]
+        assert entry is not None
+        prev_i, prev_c, s_score, tr_score, ctype, av_off, handle, eye_viol, cut_reason = entry
+        reversed_path.append(
+            (
+                prev_i,
+                cur_j,
+                cur_c,
+                s_score,
+                tr_score,
+                ctype,
+                av_off,
+                handle,
+                eye_viol,
+                cut_reason,
+                prev_c,
+            )
+        )
+        cur_j = prev_i
+        cur_c = prev_c
+
+    reversed_path.reverse()
+
+    shots: list[PlannedCameraShot] = []
+    decision_log: list[CameraDecisionRecord] = []
+    l_cut_count = 0
+    j_cut_count = 0
+    eyeline_violations = 0
+    total_rx_ms = 0
+
+    for shot_idx, (
+        si,
+        ei,
+        c_idx,
+        s_score,
+        tr_score,
+        ctype,
+        av_off,
+        handle,
+        eye_viol,
+        cut_reason,
+        prev_c_idx,
+    ) in enumerate(reversed_path):
+        ch = channels[c_idx]
+        shot_opt = ch.cell_option[si]
+        assert shot_opt is not None
+        t0 = grid_ms[si]
+        t1 = grid_ms[ei]
+        rx_ms = ch.reaction_ms_prefix[ei] - ch.reaction_ms_prefix[si]
+        total_rx_ms += rx_ms
+        if ctype == "l_cut":
+            l_cut_count += 1
+        elif ctype == "j_cut":
+            j_cut_count += 1
+        if eye_viol:
+            eyeline_violations += 1
+
+        active_spk = _active_speaker_for_span(t0, t1, ordered_turns)
+        shots.append(
+            PlannedCameraShot(
+                shot_index=shot_idx,
+                camera_id=ch.camera_id,
+                track_id=shot_opt.track_id,
+                scale=shot_opt.scale,
+                start_ms=t0,
+                end_ms=t1,
+                eyeline_dir=shot_opt.eyeline_dir,
+                is_reverse_angle=shot_opt.is_reverse_angle,
+                cut_type=ctype,
+                av_offset_ms=av_off,
+                handle_ms=handle,
+                active_speaker_track_id=active_spk,
+                reaction_captured=rx_ms > 0,
+                rationale=cut_reason,
+            )
+        )
+
+        # Compute counterfactual feasible alternatives over the exact same `[t0, t1]` interval.
+        chosen_combined = s_score + tr_score
+        prior = _duration_prior(t1 - t0, effective_min_hold, effective_max_hold)
+        alts: list[CameraAlternative] = []
+        for alt_c in range(n_cams):
+            if alt_c == c_idx:
+                continue
+            alt_ch = channels[alt_c]
+            if not _channel_covers_range(alt_ch, si, ei):
+                continue
+            alt_opt = alt_ch.cell_option[si]
+            assert alt_opt is not None
+            alt_emission = alt_ch.emission_prefix[ei] - alt_ch.emission_prefix[si]
+            if shot_idx == 0 or prev_c_idx < 0:
+                alt_s_score = alt_emission + prior
+                alt_tr_score = 0.0
+            elif (
+                alt_c == prev_c_idx
+                and alt_ch.signature_break_prefix[si + 1] == alt_ch.signature_break_prefix[si]
+            ):
+                # Continuing the previous camera merges [prev_t0, t0] + [t0, t1]; enforce
+                # max_hold_ms and coverage, and account for the incremental duration-prior delta.
+                prev_si = reversed_path[shot_idx - 1][0]
+                prev_t0 = grid_ms[prev_si]
+                combined_dur = t1 - prev_t0
+                if combined_dur > effective_max_hold or not _channel_covers_range(
+                    alt_ch, prev_si, ei
+                ):
+                    continue
+                prev_prior = _duration_prior(t0 - prev_t0, effective_min_hold, effective_max_hold)
+                merged_prior = _duration_prior(combined_dur, effective_min_hold, effective_max_hold)
+                alt_s_score = alt_emission + (merged_prior - prev_prior)
+                alt_tr_score = 0.0
+            else:
+                prev_ch = channels[prev_c_idx]
+                prev_opt = prev_ch.cell_option[si - 1]
+                assert prev_opt is not None
+                prev_si = reversed_path[shot_idx - 1][0]
+                alt_s_score = alt_emission + prior
+                alt_tr_score, _, _, _, _, _ = _evaluate_transition(
+                    prev_opt,
+                    alt_opt,
+                    t0,
+                    grid_ms[prev_si],
+                    t1,
+                    prev_ch,
+                    alt_ch,
+                    ordered_turns,
+                    ordered_reactions,
+                    ordered_beats,
+                    allow_anticipatory_cuts=allow_anticipatory_cuts,
+                    use_reaction_evidence=use_reaction_evidence,
+                    l_cut_lead_ms=l_cut_lead_ms,
+                    j_cut_lead_ms=j_cut_lead_ms,
+                )
+            alts.append(
+                CameraAlternative(
+                    camera_id=alt_ch.camera_id,
+                    track_id=alt_opt.track_id,
+                    scale=alt_opt.scale,
+                    shot_score=round(alt_s_score, 6),
+                    transition_score=round(alt_tr_score, 6),
+                    total_delta=round((alt_s_score + alt_tr_score) - chosen_combined, 6),
+                )
+            )
+        alts.sort(key=lambda a: (-a.total_delta, a.camera_id))
+
+        decision_log.append(
+            CameraDecisionRecord(
+                shot_index=shot_idx,
+                start_ms=t0,
+                end_ms=t1,
+                chosen_camera_id=ch.camera_id,
+                chosen_track_id=shot_opt.track_id,
+                chosen_scale=shot_opt.scale,
+                cut_type=ctype,
+                av_offset_ms=av_off,
+                handle_ms=handle,
+                shot_score=round(s_score, 6),
+                transition_score=round(tr_score, 6),
+                feasible_alternatives=tuple(alts),
+                rationale=cut_reason,
+            )
+        )
+
+    baseline_shots, baseline_score, baseline_rx_ms = _build_speaker_locked_baseline(
+        duration_ms,
+        channels,
+        grid_ms,
+        ordered_turns,
+        ordered_reactions,
+        ordered_beats,
+        min_hold_ms=effective_min_hold,
+        max_hold_ms=effective_max_hold,
+        use_reaction_evidence=use_reaction_evidence,
+    )
+
+    return CameraPlanResult(
+        duration_ms=duration_ms,
+        shots=tuple(shots),
+        baseline_speaker_locked_shots=baseline_shots,
+        decision_log=tuple(decision_log),
+        pruned_options=tuple(pruned_options),
+        total_score=round(best_final_score, 6),
+        baseline_score=baseline_score,
+        l_cut_count=l_cut_count,
+        j_cut_count=j_cut_count,
+        reaction_coverage_ms=total_rx_ms,
+        baseline_reaction_coverage_ms=baseline_rx_ms,
+        eyeline_violation_count=eyeline_violations,
+        allow_anticipatory_cuts=allow_anticipatory_cuts,
+        use_reaction_evidence=use_reaction_evidence,
+    )

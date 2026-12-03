@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.assembly import AssemblySpan
+from hawedit.audio_craft import AudioCraftError, CutPickerMode, snap_cut_guarded
 from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
@@ -3133,8 +3134,11 @@ def snap_cut_to_rms_valley(
     search_radius_ms: int = 40,
     window_ms: int = 10,
     step_ms: int = 5,
+    cut_picker_mode: CutPickerMode = "stock",
 ) -> int:
     """Snap a cut timestamp into the lowest-energy 10 ms RMS valley within ``±search_radius_ms``."""
+    if cut_picker_mode not in ("stock", "guarded", "unrestricted"):
+        raise AudioCraftError(f"Unsupported cut_picker_mode: {cut_picker_mode!r}")
     lo = max(min_ms, target_ms - search_radius_ms)
     hi = min(max_ms, target_ms + search_radius_ms)
     if hi <= lo or not samples or sample_rate <= 0:
@@ -3142,6 +3146,23 @@ def snap_cut_to_rms_valley(
 
     win_n = max(1, (sample_rate * window_ms) // 1000)
     total_n = len(samples)
+    if cut_picker_mode != "stock":
+        # Preserve stock boundary parity when the search grid lies strictly beyond `samples`.
+        lo_center = (lo * sample_rate) // 1000
+        if max(0, lo_center - win_n // 2) >= total_n:
+            return max(lo, min(hi, target_ms))
+        return snap_cut_guarded(
+            samples,
+            sample_rate,
+            target_ms,
+            min_ms=min_ms,
+            max_ms=max_ms,
+            search_radius_ms=search_radius_ms,
+            rms_window_ms=window_ms,
+            step_ms=step_ms,
+            mode=cut_picker_mode,
+        ).snapped_ms
+
     best_t = max(lo, min(hi, target_ms))
     best_rms = float("inf")
     t = lo
@@ -4353,8 +4374,11 @@ def compile_story_to_assembly_spans(
     max_internal_pause_ms: int = 500,
     target_pause_ms: int = 120,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
+    cut_picker_mode: CutPickerMode = "stock",
 ) -> CompiledStoryTimeline:
     """Compile a verified ``MultiCutStoryRecipe`` into exact prosody-snapped ``AssemblySpan``s."""
+    if cut_picker_mode not in ("stock", "guarded", "unrestricted"):
+        raise AudioCraftError(f"Unsupported cut_picker_mode: {cut_picker_mode!r}")
     if not words:
         raise StoryEditorError("Cannot compile multi-cut story with empty words")
 
@@ -4863,6 +4887,7 @@ def compile_story_to_assembly_spans(
                     raw_in - pcm_offset_ms,
                     min_ms=min_in - pcm_offset_ms,
                     max_ms=max_in - pcm_offset_ms,
+                    cut_picker_mode=cut_picker_mode,
                 )
                 + pcm_offset_ms
             )
@@ -4873,6 +4898,7 @@ def compile_story_to_assembly_spans(
                     raw_out - pcm_offset_ms,
                     min_ms=min_out - pcm_offset_ms,
                     max_ms=max_out - pcm_offset_ms,
+                    cut_picker_mode=cut_picker_mode,
                 )
                 + pcm_offset_ms
             )

@@ -1844,3 +1844,182 @@ def test_d411_adversarial_fixes_confidential_yaw_vfr_and_junctions(
         rmtree_readonly_safe(parent, ignore_errors=False)
         assert not parent.exists()
         assert sentinel.read_text(encoding="utf-8") == "untouched"
+
+
+def test_round5_sampled_frames_float64_ulp_fast_to_slow_vfr_and_low_fps_unique(
+    tmp_path: Path,
+) -> None:
+    """Close Round-5 defects: float64 ULP 25fps drops, 30->2fps VFR cliff, low-FPS unique_frames."""
+    import itertools
+    import math
+
+    from hawedit.visual_saliency import _iter_sampled_video_frames
+
+    class _TrackedCap:
+        def __init__(
+            self,
+            pts_schedule: list[float],
+            reported_fps: float,
+            *,
+            broken_pts: bool = False,
+            static_pixels: bool = False,
+        ) -> None:
+            self._pts = pts_schedule
+            self._fps = reported_fps
+            self._broken = broken_pts
+            self._static = static_pixels
+            self._idx = -1
+            self.retrieves = 0
+            self.seeks = 0
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return self._fps
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                if self._broken:
+                    return 0.0
+                if 0 <= self._idx < len(self._pts):
+                    return self._pts[self._idx]
+                return 0.0
+            return 0.0
+
+        def set(self, prop: int, val: float) -> bool:
+            self.seeks += 1
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self._idx = int(val) - 1
+            elif prop == cv2.CAP_PROP_POS_MSEC:
+                best = min(range(len(self._pts)), key=lambda i: abs(self._pts[i] - val))
+                self._idx = best - 1
+            return True
+
+        def grab(self) -> bool:
+            if self._idx + 1 >= len(self._pts):
+                return False
+            self._idx += 1
+            return True
+
+        def retrieve(self) -> tuple[bool, Any]:
+            self.retrieves += 1
+            if not (0 <= self._idx < len(self._pts)):
+                return False, np.zeros((4, 4, 3), dtype=np.uint8)
+            val = 42 if self._static else (self._idx % 255)
+            return True, np.full((4, 4, 3), val, dtype=np.uint8)
+
+        def read(self) -> tuple[bool, Any]:
+            if not self.grab():
+                return False, np.zeros((4, 4, 3), dtype=np.uint8)
+            return self.retrieve()
+
+    # 1a. Defect 1 (float64 ULP on 25fps broadcast t_ms % 40 == 20):
+    # +1 IEEE-754 float64 ULP on 40ms PTS must decode 100% of ticks with 0 extra retrieves/seeks.
+    pts_25_ulp = [math.nextafter(float(i * 40), math.inf) if i > 0 else 0.0 for i in range(3_000)]
+    for clip_in, clip_out, step, expected in (
+        (0, 30_000, 500, 60),
+        (65_300, 115_300, 1_000, 50),
+        (4_500, 8_500, 1_000, 4),
+    ):
+        cap = _TrackedCap(pts_25_ulp, 25.0)
+        out = list(_iter_sampled_video_frames(cap, clip_in, clip_out, step))
+        assert [t for t, _ in out] == list(range(clip_in, clip_out, step))
+        assert len(out) == expected
+        assert cap.retrieves == expected
+        assert cap.seeks == 1
+
+    # 1b. Defect 1 (fast->slow VFR 30fps->2fps cliff at t_ms=3150):
+    # Frame 3000.0 (150ms <= max_tol_ms=250ms) must not drop when next frame jumps to 3500.0.
+    fast_to_slow_pts = [i * (1_000.0 / 30.0) for i in range(91)] + [
+        3_000.0 + i * 500.0 for i in range(1, 15)
+    ]
+    for uf in (False, True):
+        out_f2s = list(
+            _iter_sampled_video_frames(
+                _TrackedCap(fast_to_slow_pts, 15.0), 2_150, 6_150, 500, unique_frames=uf
+            )
+        )
+        assert [t for t, _ in out_f2s] == list(range(2_150, 6_150, 500))
+        got_idxs = [int(fr[0, 0, 0]) for _, fr in out_f2s]
+        assert len(set(got_idxs)) == 8
+        for t_ms, idx in zip([t for t, _ in out_f2s], got_idxs, strict=True):
+            assert abs(fast_to_slow_pts[idx] - t_ms) <= 250.0
+
+    # 1c. Midpoint +1 ULP and +-20ms jitter on 4fps->30fps VFR (step=100): 0 dupes (unique=F/T).
+    vfr4_ulp_pts = [math.nextafter(i * 250.0, math.inf) if i > 0 else 0.0 for i in range(24)] + [
+        6_000.0 + i * (1_000.0 / 30.0) for i in range(120)
+    ]
+    vfr4_jit_pts = [i * 250.0 + (20.0 if i % 2 == 1 else 0.0) for i in range(24)] + [
+        6_000.0 + i * (1_000.0 / 30.0) for i in range(120)
+    ]
+    for pts_4 in (vfr4_ulp_pts, vfr4_jit_pts):
+        for uf in (False, True):
+            out_4 = list(
+                _iter_sampled_video_frames(
+                    _TrackedCap(pts_4, 18.86), 1_000, 4_000, 100, unique_frames=uf
+                )
+            )
+            idxs_4 = [int(fr[0, 0, 0]) for _, fr in out_4]
+            assert len(idxs_4) == len(set(idxs_4)) == 12
+
+    # 1d. VFR muxer jitter (+-1ms, 520/480ms, 480/520ms, 560/440ms on 2->30fps and +-1ms on
+    # 1->30fps): zero 50% dead zones and zero duplicates across full phase sweeps.
+    for jitter_ms in (1.0, 20.0, -20.0, 60.0):
+        pts_2j = [i * 500.0 + (jitter_ms if i % 2 == 1 else 0.0) for i in range(20)] + [
+            10_000.0 + j * (1_000.0 / 30.0) for j in range(90)
+        ]
+        for off in range(0, 500, 10):
+            out_2j = list(
+                _iter_sampled_video_frames(
+                    _TrackedCap(pts_2j, 12.29), 1_000 + off, 8_000 + off, 500, unique_frames=True
+                )
+            )
+            idxs_2j = [int(fr[0, 0, 0]) for _, fr in out_2j]
+            assert len(idxs_2j) == len(set(idxs_2j)) == 14
+
+    pts_1j = [i * 1_000.0 + (1.0 if i % 2 == 1 else 0.0) for i in range(12)] + [
+        12_000.0 + j * (1_000.0 / 30.0) for j in range(90)
+    ]
+    for off in range(0, 1_000, 10):
+        out_1j = list(
+            _iter_sampled_video_frames(
+                _TrackedCap(pts_1j, 10.5), 1_000 + off, 8_000 + off, 1_000, unique_frames=True
+            )
+        )
+        idxs_1j = [int(fr[0, 0, 0]) for _, fr in out_1j]
+        assert len(idxs_1j) == len(set(idxs_1j)) == 7
+
+    # 2. Defect 2 (not use_sequential fallback honors unique_frames=True cleanly):
+    # A) Real 5fps CFR MP4 sampled at step_ms=100 -> 10..11 unique frames, 0 consecutive dupes.
+    cfr5_frames: list[np.ndarray[Any, Any]] = []
+    for idx in range(10):  # 5 fps => 2.0s
+        fr = np.full((64, 64, 3), 15, dtype=np.uint8)
+        cv2.rectangle(fr, (idx * 5, 10), (idx * 5 + 12, 54), (240, 200, 40), -1)
+        cfr5_frames.append(fr)
+    cfr5_vid = _write_mp4(tmp_path / "cfr5_unique.mp4", cfr5_frames, fps=5.0)
+    cap5 = cv2.VideoCapture(str(cfr5_vid))
+    try:
+        out5 = list(_iter_sampled_video_frames(cap5, 0, 2_000, 100, unique_frames=True))
+    finally:
+        cap5.release()
+    assert 9 <= len(out5) <= 11
+    assert all(not np.array_equal(a[1], b[1]) for a, b in itertools.pairwise(out5))
+
+    # B) Synthetic 5fps cap: dedupes repeated seeks to the same physical frame, preserves static
+    # videos with advancing PTS, and never drops distinct frames on broken-PTS (0.0) mocks.
+    cfr5_pts = [i * 200.0 for i in range(10)]
+    syn5 = list(
+        _iter_sampled_video_frames(_TrackedCap(cfr5_pts, 5.0), 0, 2_000, 100, unique_frames=True)
+    )
+    assert [int(fr[0, 0, 0]) for _, fr in syn5] == list(range(10))
+
+    static5 = list(
+        _iter_sampled_video_frames(
+            _TrackedCap(cfr5_pts, 5.0, static_pixels=True), 0, 2_000, 200, unique_frames=True
+        )
+    )
+    assert len(static5) == 10
+
+    broken5 = list(
+        _iter_sampled_video_frames(
+            _TrackedCap(cfr5_pts, 5.0, broken_pts=True), 0, 2_000, 200, unique_frames=True
+        )
+    )
+    assert [int(fr[0, 0, 0]) for _, fr in broken5] == list(range(10))
