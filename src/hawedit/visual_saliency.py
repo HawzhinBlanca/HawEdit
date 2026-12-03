@@ -448,14 +448,29 @@ def _crop_frame_if_needed(
     t_ms: int,
     source_dimensions: tuple[int, int] | None,
     focus_points: Sequence[Any],
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
 ) -> NDArray[np.uint8]:
-    """Apply vertical 9:16 crop matching ``caption_layout`` when source metadata is supplied."""
+    """Apply exact 9:16 crop (full X+Y ``crop_windows`` when given, else horizontal focus crop)."""
     if source_dimensions is None:
         return frame_bgr
     src_w, src_h = source_dimensions
     fh, fw = frame_bgr.shape[:2]
     if src_w <= 0 or src_h <= 0 or fw <= 0 or fh <= 0:
         return frame_bgr
+    if crop_windows:
+        win = next((w for w in crop_windows if w[0] <= t_ms < w[1]), None)
+        if win is None:
+            win = min(crop_windows, key=lambda w: min(abs(t_ms - w[0]), abs(t_ms - w[1])))
+        _, _, wx, wy, ww, wh = win
+        if ww > 0 and wh > 0:
+            sx = fw / float(src_w)
+            sy = fh / float(src_h)
+            cw = max(2, min(fw, int(round(ww * sx))))
+            ch = max(2, min(fh, int(round(wh * sy))))
+            x0 = max(0, min(fw - cw, int(round(wx * sx))))
+            y0 = max(0, min(fh - ch, int(round(wy * sy))))
+            exact: NDArray[np.uint8] = frame_bgr[y0 : y0 + ch, x0 : x0 + cw]
+            return exact
     crop_w = min(fw, max(2, int(round(fh * 9.0 / 16.0))))
     if crop_w >= fw:
         return frame_bgr
@@ -628,6 +643,7 @@ class PpOcrDetOnnxDetector:
         sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
         source_dimensions: tuple[int, int] | None = None,
         focus_points: Sequence[Any] = (),
+        crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
     ) -> tuple[ProtectedContentRegion, ...]:
         """Sample video frames at ``sample_step_ms`` and emit coalesced on-screen text regions."""
         if not video_path.is_file():
@@ -656,6 +672,7 @@ class PpOcrDetOnnxDetector:
                     t_ms=t_ms,
                     source_dimensions=source_dimensions,
                     focus_points=focus_points,
+                    crop_windows=crop_windows,
                 )
                 t_rel = t_ms - clip_in_ms
                 t_end = min(clip_out_ms - clip_in_ms, t_rel + sample_step_ms)
@@ -892,6 +909,7 @@ class RtmPoseOnnxDetector:
         sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
         source_dimensions: tuple[int, int] | None = None,
         focus_points: Sequence[Any] = (),
+        crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
     ) -> tuple[tuple[PoseFrameObservation, ...], tuple[ProtectedContentRegion, ...]]:
         """Track temporal wrist/hand gesture energy and emit protected demonstration regions."""
         if not video_path.is_file():
@@ -923,6 +941,7 @@ class RtmPoseOnnxDetector:
                     t_ms=t_ms,
                     source_dimensions=source_dimensions,
                     focus_points=focus_points,
+                    crop_windows=crop_windows,
                 )
                 t_rel = t_ms - clip_in_ms
                 obs = self.detect_frame(cropped, at_ms=t_rel)
@@ -1094,6 +1113,7 @@ def detect_temporal_graphics_and_overlays(
     source_dimensions: tuple[int, int] | None = None,
     focus_points: Sequence[Any] = (),
     face_boxes_norm: Sequence[tuple[int, int, tuple[float, float, float, float]]] = (),
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
 ) -> tuple[ProtectedContentRegion, ...]:
     """Detect color-agnostic temporally persistent charts, slides, and graphic overlays.
 
@@ -1139,6 +1159,7 @@ def detect_temporal_graphics_and_overlays(
                 t_ms=t_ms,
                 source_dimensions=source_dimensions,
                 focus_points=focus_points,
+                crop_windows=crop_windows,
             )
             fh, fw = cropped.shape[:2]
             target_wh = (360, 640) if fh >= fw else (640, 360)
@@ -1264,6 +1285,12 @@ def detect_temporal_graphics_and_overlays(
             top2_share = float(np.sort(hist)[-2:].sum()) / float(roi_g.size)
             if top2_share < 0.65:
                 continue
+            # Require multi-element internal graphic complexity (>= 6 vertical-edge crossings per
+            # row at p75) so single smooth desk silhouettes like a white mug + handle (<= 4) fail.
+            strong_x = (roi_sx > 80.0).astype(np.int8)
+            starts = np.maximum(0, np.diff(np.pad(strong_x, ((0, 0), (1, 0))), axis=1))
+            if float(np.percentile(starts.sum(axis=1), 75)) < 6.0:
+                continue
             box = (x0, y0, x1, y1)
             if any(
                 fs < t_end
@@ -1297,6 +1324,7 @@ def analyze_visual_saliency(
     source_dimensions: tuple[int, int] | None = None,
     focus_points: Sequence[Any] = (),
     face_boxes_norm: Sequence[tuple[int, int, tuple[float, float, float, float]]] = (),
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
     enable_temporal_graphics: bool = True,
 ) -> VisualSaliencyTimeline:
     """Run unified zero-VRAM visual intelligence (Tier 0/1 + optional CPU-ONNX detectors).
@@ -1321,6 +1349,7 @@ def analyze_visual_saliency(
             source_dimensions=source_dimensions,
             focus_points=focus_points,
             face_boxes_norm=face_boxes_norm,
+            crop_windows=crop_windows,
         )
         backends.append("temporal_graphic_persistence")
         regions.extend(temp_regions)
@@ -1337,6 +1366,7 @@ def analyze_visual_saliency(
             sample_step_ms=sample_step_ms,
             source_dimensions=source_dimensions,
             focus_points=focus_points,
+            crop_windows=crop_windows,
         )
         backends.append("ppocr_det_cpu_onnx")
         regions.extend(onnx_text_regions)
@@ -1353,6 +1383,7 @@ def analyze_visual_saliency(
             sample_step_ms=sample_step_ms,
             source_dimensions=source_dimensions,
             focus_points=focus_points,
+            crop_windows=crop_windows,
         )
         backends.append("rtmpose_cpu_onnx")
         regions.extend(hand_regions)
@@ -1715,22 +1746,32 @@ def solve_overlay_card_placements(
     shot_profiles: Sequence[_ShotProfileLike] = (),
     locked_crops: Sequence[_LockedCropLike] = (),
     source_height: int = 1080,
+    source_width: int | None = None,
+    canvas_width: int = 1080,
+    canvas_height: int = 1920,
     split_windows_ms: Sequence[tuple[int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
 ) -> tuple[tuple[VisualInterrupt, ...], tuple[OverlayCardDecision, ...]]:
     """Jointly place or suppress ``VisualInterrupt`` cards against all visual hazards.
 
-    Checks faces (closeup AND medium-shot intersecting card zones), active hand demonstrations,
-    burned-in text/slides/charts, hand-gesture ``safe_overlay_zone``, dual-speaker split-screen
-    windows, active HookTitle banners, and closing End Cards.
+    Checks faces (projected into exact 9:16 ``vertical_framing`` coordinates when ``source_width``
+    is provided), active hand demonstrations, burned-in text/slides/charts, hand-gesture
+    ``safe_overlay_zone``, dual-speaker split-screen windows, HookTitle banners, and End Cards.
     """
     if source_height <= 0:
         raise ValueError(f"source_height must be > 0, got {source_height}")
+    if source_width is not None and source_width <= 0:
+        raise ValueError(f"source_width must be > 0, got {source_width}")
 
     placed: list[VisualInterrupt] = []
     decisions: list[OverlayCardDecision] = []
     src_h_f = float(source_height)
+    crop_wh: tuple[int, int] | None = None
+    if source_width is not None:
+        from hawedit.render import vertical_crop_size, vertical_framing
+
+        crop_wh = vertical_crop_size(source_width, source_height, canvas_width, canvas_height)
 
     for vi in interrupts:
         if any(s < vi.end_ms and e > vi.start_ms for s, e in split_windows_ms):
@@ -1790,8 +1831,21 @@ def solve_overlay_card_placements(
         for c_idx, crop in enumerate(overlapping_crops):
             if crop.face_height_px <= 0:
                 continue
-            fy0 = max(0.0, (crop.face_center_y_px - crop.face_height_px * 0.50) / src_h_f)
-            fy1 = min(1.0, (crop.face_center_y_px + crop.face_height_px * 0.50) / src_h_f)
+            if crop_wh is not None:
+                _, fh_v, top_v = vertical_framing(
+                    source_height,
+                    crop_wh[0],
+                    crop_wh[1],
+                    crop.face_center_y_px,
+                    crop.face_height_px,
+                )
+                denom_h = float(fh_v) if fh_v > 0 else src_h_f
+                y_off = float(top_v) if fh_v > 0 else 0.0
+            else:
+                denom_h = src_h_f
+                y_off = 0.0
+            fy0 = max(0.0, (crop.face_center_y_px - crop.face_height_px * 0.50 - y_off) / denom_h)
+            fy1 = min(1.0, (crop.face_center_y_px + crop.face_height_px * 0.50 - y_off) / denom_h)
             if fy1 > fy0:
                 fbox = (0.20, fy0, 0.80, fy1)
                 if _boxes_intersect(CARD_TOP_ZONE_BOX, fbox):

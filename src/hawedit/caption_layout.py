@@ -427,6 +427,8 @@ def detect_protected_visual_regions(
     """
     if not source_video.is_file():
         raise FileNotFoundError(f"Source video not found: {source_video}")
+    if clip_in_ms < 0:
+        raise ValueError(f"clip_in_ms ({clip_in_ms}) must be >= 0")
     if clip_out_ms <= clip_in_ms:
         raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
     src_w, src_h = source_dimensions

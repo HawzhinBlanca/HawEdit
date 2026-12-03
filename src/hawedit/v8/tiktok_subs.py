@@ -2797,21 +2797,23 @@ def build_viral_tiktok_ass(
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
     split_pos = rf"\an5\pos({play_res_x // 2},{play_res_y // 2})"
     default_ass_y = max(1, play_res_y - margin_v)
+
+    @dataclass(frozen=True, slots=True)
+    class _ClampedChunkSpan:
+        start_ms: int
+        end_ms: int
+
+    active_chunks = [
+        (chunk, c_start, c_end)
+        for chunk in chunks
+        if (c_end := clamp(chunk.end_ms)) > (c_start := clamp(chunk.start_ms))
+    ]
     chunk_safe_ys: tuple[int, ...] = ()
-    if protected_boxes_ms and chunks:
+    if protected_boxes_ms and active_chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
-        @dataclass(frozen=True, slots=True)
-        class _ClampedChunkSpan:
-            start_ms: int
-            end_ms: int
-
         clamped_spans = tuple(
-            _ClampedChunkSpan(
-                start_ms=clamp(ch.start_ms),
-                end_ms=max(clamp(ch.start_ms) + 1, clamp(ch.end_ms)),
-            )
-            for ch in chunks
+            _ClampedChunkSpan(start_ms=c_start, end_ms=c_end) for _, c_start, c_end in active_chunks
         )
         ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
         if hook_title_ckb and hook_title_ckb.strip():
@@ -2834,10 +2836,7 @@ def build_viral_tiktok_ass(
             avoid_boxes_ms=ass_avoid,
         )
 
-    for c_idx, chunk in enumerate(chunks):
-        c_start, c_end = clamp(chunk.start_ms), clamp(chunk.end_ms)
-        if c_end <= c_start:
-            continue
+    for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):
         if _in_split(c_start, c_end):
             pos_tag = split_pos
         elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:

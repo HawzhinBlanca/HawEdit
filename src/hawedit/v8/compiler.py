@@ -3583,11 +3583,12 @@ def compile_v8_clip(
                 from hawedit.visual_saliency import VisualSaliencyError, analyze_visual_saliency
 
                 sal_focus = (
-                    locked_crops_to_focus_points(effective_locked_crops)
+                    locked_crops_to_focus_points(effective_locked_crops, clip_in_ms=sal_in_ms)
                     if effective_locked_crops
                     else ()
                 )
                 sal_face_boxes_norm: list[tuple[int, int, tuple[float, float, float, float]]] = []
+                sal_crop_windows: list[tuple[int, int, int, int, int, int]] = []
                 if (
                     effective_locked_crops
                     and prepared.source_width > 0
@@ -3600,16 +3601,34 @@ def compile_v8_clip(
                         active_cfg.height,
                     )
                     for crop in effective_locked_crops:
-                        if crop.end_ms <= crop.start_ms or crop.face_height_px <= 0:
+                        if crop.end_ms <= crop.start_ms:
                             continue
-                        _, fh_v, top_v = vertical_framing(
-                            prepared.source_height,
-                            cw_s,
-                            ch_s,
-                            crop.face_center_y_px,
-                            crop.face_height_px,
-                        )
-                        if fh_v <= 0:
+                        if crop.face_height_px > 0:
+                            cw_v, fh_v, top_v = vertical_framing(
+                                prepared.source_height,
+                                cw_s,
+                                ch_s,
+                                crop.face_center_y_px,
+                                crop.face_height_px,
+                            )
+                        else:
+                            cw_v, fh_v, top_v = cw_s, ch_s, 0
+                        if cw_v > 0 and fh_v > 0:
+                            x0_v = max(
+                                0,
+                                min(prepared.source_width - cw_v, crop.focus_x_px - cw_v // 2),
+                            )
+                            sal_crop_windows.append(
+                                (
+                                    int(crop.start_ms + sal_in_ms),
+                                    int(crop.end_ms + sal_in_ms),
+                                    int(x0_v),
+                                    int(top_v),
+                                    int(cw_v),
+                                    int(fh_v),
+                                )
+                            )
+                        if crop.face_height_px <= 0 or fh_v <= 0:
                             continue
                         fy0 = max(
                             0.0,
@@ -3644,6 +3663,7 @@ def compile_v8_clip(
                         source_dimensions=(prepared.source_width, prepared.source_height),
                         focus_points=sal_focus,
                         face_boxes_norm=sal_face_boxes_norm,
+                        crop_windows=sal_crop_windows,
                     )
                 except (VisualSaliencyError, ValueError) as exc:
                     raise V8CompileError(
@@ -4300,8 +4320,22 @@ def compile_v8_clip(
             if prepared is not None and effective_script.visual_interrupts:
                 from hawedit.visual_saliency import solve_overlay_card_placements
 
+                co_end_for_hook = (
+                    active_sub._cold_open_end_ms
+                    if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                    else (
+                        effective_script.cold_open_span_ms[1]
+                        if effective_script.cold_open_span_ms is not None
+                        else None
+                    )
+                )
+                hook_end_ms = (
+                    min(effective_duration_ms, max(2_800, int(co_end_for_hook) + 1_100))
+                    if co_end_for_hook and 0 < int(co_end_for_hook) < effective_duration_ms
+                    else min(effective_duration_ms, 3_000)
+                )
                 hook_win = (
-                    (0, min(effective_duration_ms, 3_000))
+                    (0, hook_end_ms)
                     if (active_cfg.show_hook_banner and effective_script.hook_title_ckb)
                     else None
                 )
@@ -4319,6 +4353,9 @@ def compile_v8_clip(
                     shot_profiles=shot_profiles,
                     locked_crops=effective_locked_crops,
                     source_height=prepared.source_height,
+                    source_width=prepared.source_width,
+                    canvas_width=active_cfg.width,
+                    canvas_height=active_cfg.height,
                     split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
@@ -5401,6 +5438,8 @@ def remux_v8_clip_subtitles(
                 not isinstance(entry, list)
                 or len(entry) != 4
                 or any(isinstance(v, bool) or not isinstance(v, int) for v in entry)
+                or entry[0] < 0
+                or entry[2] < 0
                 or entry[1] <= entry[0]
                 or entry[3] <= entry[2]
             ):

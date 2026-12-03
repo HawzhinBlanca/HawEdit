@@ -1298,3 +1298,113 @@ def test_remux_v8_clip_subtitles_validates_protected_boxes_ms(tmp_path: Path) ->
     rep = (WordRepair(word_index=0, original="سڵاو", repaired="سڵاوە", reason="fix"),)
     with pytest.raises(V8CompileError, match="Invalid protected_boxes_ms entry"):
         remux_v8_clip_subtitles(mp4, repairs=rep)
+
+    # Negative start_ms / top_px bounds must also be rejected strictly.
+    bad_meta["protected_boxes_ms"] = [[-100, 500, -50, 100]]
+    (tmp_path / f"{clip_id}.words.json").write_text(
+        json.dumps(bad_meta, ensure_ascii=False), encoding="utf-8"
+    )
+    with pytest.raises(V8CompileError, match="Invalid protected_boxes_ms entry"):
+        remux_v8_clip_subtitles(mp4, repairs=rep)
+
+
+def test_round2_adversarial_mug_vertical_framing_preclip_hysteresis_and_neg_bounds(
+    tmp_path: Path,
+) -> None:
+    """Close Round-2 verifier findings #1-#7 (mug FP, vertical framing, pre-clip ASS, bounds)."""
+    # 1. Shifted white mug + handle (with and without ±6 noise) -> ZERO false GRAPHIC_OR_CHART!
+    rng = np.random.default_rng(11)
+    mug_base = np.full((640, 360, 3), 30, dtype=np.uint8)
+    cv2.rectangle(mug_base, (0, 440), (360, 640), (68, 92, 122), -1)
+    cv2.rectangle(mug_base, (245, 455), (300, 520), (210, 210, 215), -1)
+    cv2.ellipse(mug_base, (300, 488), (14, 18), 0, -90, 90, (210, 210, 215), 4)
+    mug_noisy = np.clip(
+        mug_base.astype(np.int16) + rng.integers(-6, 7, mug_base.shape), 0, 255
+    ).astype(np.uint8)
+    for label, base in (("mug_shifted", mug_base), ("mug_noisy", mug_noisy)):
+        seq: list[np.ndarray[Any, Any]] = []
+        for idx in range(16):
+            fr = base.copy()
+            cv2.circle(fr, (110 + (idx % 5) * 30, 220), 42, (165, 130, 115), -1)
+            seq.append(fr)
+        vid = _write_mp4(tmp_path / f"{label}.mp4", seq, fps=4.0)
+        assert (
+            detect_temporal_graphics_and_overlays(
+                vid, 0, 4_000, sample_step_ms=500, min_persist_frames=3
+            )
+            == ()
+        ), f"{label} must not false-trigger"
+
+    # 2. solve_overlay_card_placements uses exact 9:16 vertical_framing projection when
+    # source_width is supplied:
+    # - face_center_y=600, face_height=110 on 1920x1080 renders at y=0.305..0.455 (clear of chest!)
+    # - face_center_y=850, face_height=110 on 1920x1080 renders at y=0.611..0.761 (hits chest!)
+    vi_chest = VisualInterrupt(
+        start_ms=3_000, end_ms=5_000, text_ckb="خاڵی سەرەکی", position="chest"
+    )
+    crop_clear = (
+        LockedShotCrop(0, 6_000, 960, face_center_y_px=600, face_height_px=110, active_track_id=1),
+    )
+    placed_c, dec_c = solve_overlay_card_placements(
+        (vi_chest,), (), locked_crops=crop_clear, source_height=1080, source_width=1920
+    )
+    assert len(placed_c) == 1 and placed_c[0].position == "chest" and dec_c[0].action == "kept"
+
+    crop_hit = (
+        LockedShotCrop(0, 6_000, 960, face_center_y_px=850, face_height_px=110, active_track_id=1),
+    )
+    placed_h, dec_h = solve_overlay_card_placements(
+        (vi_chest,), (), locked_crops=crop_hit, source_height=1080, source_width=1920
+    )
+    assert len(placed_h) == 1 and placed_h[0].position == "top" and dec_h[0].action == "relocated"
+
+    # 3. Exact 9:16 crop_windows aligns zoomed vertical Y with face_boxes_norm (suppresses face).
+    zoomed_frames: list[np.ndarray[Any, Any]] = []
+    for _ in range(12):
+        fr = np.full((360, 640, 3), 24, dtype=np.uint8)
+        # Put a high-contrast chart-like patch at raw source y=173..227 (520..680 on 1080p)
+        cv2.rectangle(fr, (250, 173), (390, 227), (242, 242, 242), -1)
+        for bx in range(260, 380, 18):
+            cv2.rectangle(fr, (bx, 180), (bx + 10, 220), (20, 60, 185), -1)
+            cv2.rectangle(fr, (bx, 180), (bx + 10, 220), (10, 10, 10), 1)
+        zoomed_frames.append(fr)
+    z_vid = _write_mp4(tmp_path / "zoomed_face.mp4", zoomed_frames, fps=4.0)
+    # Using exact 9:16 vertical_framing crop window matching (1920x1080, face_y=600, face_h=110)
+    # -> crop_w=412, crop_h=732, top_v=322 -> face projects to [0.237, 0.477] inside crop window!
+    z_regs = detect_temporal_graphics_and_overlays(
+        z_vid,
+        0,
+        3_000,
+        sample_step_ms=500,
+        min_persist_frames=3,
+        source_dimensions=(1920, 1080),
+        crop_windows=((0, 3_000, 754, 322, 412, 732),),
+        face_boxes_norm=((0, 3_000, (0.20, 0.237, 0.80, 0.477)),),
+    )
+    assert z_regs == ()
+
+    # 4. build_viral_tiktok_ass skips pre-clip chunks before hysteresis so no phantom [0,1] forms.
+    ass = build_viral_tiktok_ass(
+        (
+            ViralCaptionChunk(
+                words=(ViralCaptionWord(0, "پێش", 1_000, 2_000),), start_ms=1_000, end_ms=2_000
+            ),
+            ViralCaptionChunk(
+                words=(ViralCaptionWord(1, "دوا", 5_500, 6_500),), start_ms=5_500, end_ms=6_500
+            ),
+        ),
+        clip_in_ms=5_000,
+        clip_duration_ms=4_000,
+        protected_boxes_ms=((0, 100, 1250, 1650),),
+    )
+    assert r"\pos(" not in ass
+
+    # 5. detect_protected_visual_regions rejects negative clip_in_ms even with temporal off.
+    with pytest.raises(ValueError, match="clip_in_ms"):
+        detect_protected_visual_regions(
+            z_vid,
+            -100,
+            1_000,
+            source_dimensions=(640, 360),
+            enable_temporal_graphics=False,
+        )
