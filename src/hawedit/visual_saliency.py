@@ -447,13 +447,16 @@ def _iter_sampled_video_frames(
     clip_in_ms: int,
     clip_out_ms: int,
     step_ms: int,
+    *,
+    unique_frames: bool = False,
 ) -> Iterator[tuple[int, NDArray[np.uint8]]]:
     """Yield ``(t_ms, frame_bgr)`` via PTS-driven sequential ``grab()`` on >= 8 fps streams.
 
     Avoids O(N * GOP) keyframe re-decodes on long-GOP 4K/1440p broadcast files while tracking real
     demuxer ``CAP_PROP_POS_MSEC`` timestamps so both CFR sub-frame steps (``step_ms < 1000/fps``)
-    and VFR streams stay drift-free without truncating clip tails. Falls back to exact
-    ``CAP_PROP_POS_MSEC`` seeking for low-FPS proxies (< 8 fps), > 5 s steps, or missing PTS.
+    and VFR streams stay drift-free without truncating clip tails or creating phase dead zones.
+    Pass ``unique_frames=True`` for temporal-diff detectors so identical physical frames are never
+    yielded consecutively even when ``step_ms`` is shorter than the local VFR frame period.
     """
     stream_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     use_sequential = (
@@ -476,8 +479,11 @@ def _iter_sampled_video_frames(
     cur_pts_ms: float | None = None
     prev_pts_ms: float | None = None
     cur_frame: NDArray[np.uint8] | None = None
+    last_yielded_pts_ms: float | None = None
     stalled_grabs = 0
-    default_tol_ms = min(50.0, 500.0 / stream_fps)
+    # Half a container frame period (<= 62.5 ms since stream_fps >= 8.0).
+    default_tol_ms = 500.0 / stream_fps
+    max_tol_ms = max(default_tol_ms, 0.5 * float(step_ms))
 
     # Guard against VFR seek overshoot: OpenCV's FFmpeg backend estimates seek position from
     # average container FPS and can land >1 s past clip_in_ms on VFR MP4s, causing repeated
@@ -527,13 +533,15 @@ def _iter_sampled_video_frames(
     timestamps = list(range(clip_in_ms, clip_out_ms, step_ms))
     for idx, t_ms in enumerate(timestamps):
         tol_ms = (
-            min(65.0, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
+            min(max_tol_ms, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
             if cur_pts_ms is not None and prev_pts_ms is not None and cur_pts_ms > prev_pts_ms
             else default_tol_ms
         )
         eof = False
         pts_broken = False
-        while cur_pts_ms is None or cur_pts_ms < float(t_ms) - tol_ms:
+        # Half-open nearest-tick interval (t_ms - tol_ms, t_ms + tol_ms] partitions the timeline
+        # disjointly when tol_ms <= 0.5 * step_ms (zero phase dead zones and zero midpoint dupes).
+        while cur_pts_ms is None or cur_pts_ms <= float(t_ms) - tol_ms:
             if not cap.grab():
                 eof = True
                 break
@@ -549,7 +557,7 @@ def _iter_sampled_video_frames(
                 cur_pts_ms = next_pts
                 cur_frame = None
                 if prev_pts_ms is not None and cur_pts_ms > prev_pts_ms:
-                    tol_ms = min(65.0, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
+                    tol_ms = min(max_tol_ms, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
         if pts_broken:
             for rem_ms in timestamps[idx:]:
                 cap.set(cv2.CAP_PROP_POS_MSEC, float(rem_ms))
@@ -560,13 +568,19 @@ def _iter_sampled_video_frames(
             return
         if eof:
             break
-        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + max(tol_ms, 0.5 * float(step_ms)):
+        # Pre-stream guard (prev_pts_ms is None) uses strict default_tol_ms so non-zero-start
+        # streams never emit early; mid-stream uses symmetric tol_ms matching the advance bound.
+        future_tol_ms = tol_ms if prev_pts_ms is not None else default_tol_ms
+        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + future_tol_ms:
+            continue
+        if unique_frames and cur_pts_ms is not None and cur_pts_ms == last_yielded_pts_ms:
             continue
         if cur_frame is None:
             ok, raw_frame = cap.retrieve()
             if not ok or raw_frame is None:
                 break
             cur_frame = raw_frame.astype(np.uint8, copy=False)
+        last_yielded_pts_ms = cur_pts_ms
         yield t_ms, cur_frame
 
 
@@ -1291,7 +1305,7 @@ def detect_temporal_graphics_and_overlays(
     grays: list[tuple[int, NDArray[np.uint8]]] = []
     try:
         for t_ms, frame in _iter_sampled_video_frames(
-            cap, clip_in_ms, clip_out_ms, effective_step_ms
+            cap, clip_in_ms, clip_out_ms, effective_step_ms, unique_frames=True
         ):
             cropped = _crop_frame_if_needed(
                 frame,

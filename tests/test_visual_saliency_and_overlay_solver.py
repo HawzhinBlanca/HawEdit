@@ -1768,12 +1768,40 @@ def test_d411_adversarial_fixes_confidential_yaw_vfr_and_junctions(
         got_idx = int(fr[0, 0, 0])
         assert abs(vfr_pts[got_idx] - t_ms) <= 50.0
 
-    # Non-zero-start stream (first PTS 3000ms > clip_in_ms=0) never emits early or duplicates.
-    nz_pts = [3_000.0 + i * 100.0 for i in range(25)]
+    # Non-zero-start stream (first PTS 3000ms > clip_in_ms) never emits early or duplicates
+    # even at large step_ms=2000 or unaligned clip_in_ms=250 / 2750.
+    nz_pts = [3_000.0 + i * 100.0 for i in range(40)]
     nz_out = list(_iter_sampled_video_frames(_FakeCap(nz_pts, 10.0), 0, 5_000, 500))
     assert [t for t, _ in nz_out] == [3_000, 3_500, 4_000, 4_500]
     nz_indices = [int(fr[0, 0, 0]) for _, fr in nz_out]
     assert len(set(nz_indices)) == len(nz_indices)
+    nz_wide = list(_iter_sampled_video_frames(_FakeCap(nz_pts, 10.0), 0, 6_000, 2_000))
+    assert [t for t, _ in nz_wide] == [4_000]
+    nz_unaligned = list(_iter_sampled_video_frames(_FakeCap(nz_pts, 10.0), 250, 5_000, 500))
+    assert nz_unaligned and nz_unaligned[0][0] == 3_250
+
+    # Unaligned slow VFR phase sweep (2fps->30fps): 100% of 50 phase offsets (0..490ms mod 500)
+    # decode frames without any dead-zone blackout.
+    slow_vfr_pts = [i * 500.0 for i in range(20)] + [
+        10_000.0 + i * (1000.0 / 30.0) for i in range(120)
+    ]
+    for offset in range(0, 500, 10):
+        out_off = list(
+            _iter_sampled_video_frames(
+                _FakeCap(slow_vfr_pts, 15.0), 2_000 + offset, 9_000, 500, unique_frames=True
+            )
+        )
+        assert len(out_off) >= 12, f"phase dead zone at offset={offset}: got {len(out_off)}"
+        idxs = [int(fr[0, 0, 0]) for _, fr in out_off]
+        assert len(set(idxs)) == len(idxs)
+
+    # Slow 4fps VFR segment sampled at step_ms=100 never emits midpoint duplicate frames.
+    vfr4_pts = [i * 250.0 for i in range(24)] + [6_000.0 + i * (1000.0 / 30.0) for i in range(120)]
+    vfr4_out = list(
+        _iter_sampled_video_frames(_FakeCap(vfr4_pts, 18.86), 1_000, 4_000, 100, unique_frames=True)
+    )
+    vfr4_idxs = [int(fr[0, 0, 0]) for _, fr in vfr4_out]
+    assert len(vfr4_idxs) == len(set(vfr4_idxs)) >= 11
 
     # Broken PTS fallback -> completes via CAP_PROP_POS_MSEC seeking.
     broken_out = list(
