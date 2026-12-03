@@ -441,7 +441,7 @@ def test_face_detection_frame_landmarks_validation_and_reaction_kinematics() -> 
 
     # Wide smile reaction at 1500..2000 ms (mouth width expands 18 -> 32 px).
     smile_lm = (80.0, 90.0, 120.0, 90.0, 100.0, 106.0, 84.0, 122.0, 116.0, 122.0)
-    # Sharp head nod at 3500 ms (nose drops 106 -> 117 px).
+    # Sharp sustained head nod at 3500..4000 ms (2 frames -> real nod; 1-frame jitter ignored).
     nod_lm = (80.0, 90.0, 120.0, 90.0, 100.0, 117.0, 91.0, 128.0, 109.0, 128.0)
     mixed_dets = (
         FaceDetectionFrame(
@@ -469,13 +469,48 @@ def test_face_detection_frame_landmarks_validation_and_reaction_kinematics() -> 
             at_ms=3500, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=nod_lm
         ),
         FaceDetectionFrame(
-            at_ms=4000, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=calm_lm
+            at_ms=4000, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=nod_lm
+        ),
+        FaceDetectionFrame(
+            at_ms=4500, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=calm_lm
         ),
     )
     spans = compute_landmark_reaction_energy(mixed_dets)
     kinds = [s.kind for s in spans]
     assert "smile_reaction" in kinds
     assert "head_nod" in kinds
+
+    # Isolated 1-frame nose jitter must NOT inflate into a head_nod span.
+    jitter_dets = tuple(
+        FaceDetectionFrame(
+            at_ms=t,
+            track_id=1,
+            cx=100.0,
+            cy=105.0,
+            w=70.0,
+            h=85.0,
+            landmarks=nod_lm if t == 2_000 else calm_lm,
+        )
+        for t in range(0, 5_000, 500)
+    )
+    assert compute_landmark_reaction_energy(jitter_dets) == ()
+
+    # Reversed eye order around ±pi must wrap circularly (1 px y-jitter != expressive_shift).
+    rev_a = (120.0, 90.5, 80.0, 90.0, 100.0, 106.0, 109.0, 122.0, 91.0, 122.0)
+    rev_b = (120.0, 89.5, 80.0, 90.0, 100.0, 106.0, 109.0, 122.0, 91.0, 122.0)
+    rev_dets = tuple(
+        FaceDetectionFrame(
+            at_ms=t,
+            track_id=1,
+            cx=100.0,
+            cy=105.0,
+            w=70.0,
+            h=85.0,
+            landmarks=rev_b if t in (1_000, 1_500) else rev_a,
+        )
+        for t in range(0, 3_500, 500)
+    )
+    assert compute_landmark_reaction_energy(rev_dets) == ()
 
 
 # ---------------------------------------------------------------------------
@@ -826,6 +861,9 @@ def test_analyze_visual_saliency_unifies_tier01_and_real_cpu_onnx_detectors(
             at_ms=1500, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=smile_lm
         ),
         FaceDetectionFrame(
+            at_ms=2000, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=smile_lm
+        ),
+        FaceDetectionFrame(
             at_ms=2500, track_id=1, cx=100.0, cy=105.0, w=70.0, h=85.0, landmarks=calm_lm
         ),
     )
@@ -912,3 +950,351 @@ def test_multi_shot_card_overlap_and_landmark_projection_and_midclip_chart(
     )
     assert len(regs) == 1
     assert regs[0].start_ms == 1_000 and regs[0].end_ms == 2_500
+
+
+# ---------------------------------------------------------------------------
+# 7. Adversarial closeout regressions (P0 #1-#4, P1 #5-#11, P2 #12-#15)
+# ---------------------------------------------------------------------------
+
+
+def test_adversarial_focuspoint_source_clock_and_side_margin_cropping(tmp_path: Path) -> None:
+    """Close P0 #1 (FocusPoint), P0 #2 (clip_in_ms>0 clock + face guard), P0 #3 (16:9 crop)."""
+    from hawedit.reframe import FocusPoint
+
+    # 8s 16:9 video:
+    # - far-left side margin (x=15..185) has a bright chart (outside center 9:16 crop [219..421])
+    # - center 9:16 crop has a persistent chart ONLY during 3.5s..7.0s
+    frames: list[np.ndarray[Any, Any]] = []
+    for idx in range(32):  # 4 fps => 8.0s
+        fr = np.full((360, 640, 3), 24, dtype=np.uint8)
+        cv2.rectangle(fr, (15, 220), (185, 340), (242, 242, 242), -1)
+        for bx, bh in ((30, 40), (65, 80), (100, 95), (135, 65)):
+            cv2.rectangle(fr, (bx, 330 - bh), (bx + 20, 330), (20, 60, 185), -1)
+            cv2.rectangle(fr, (bx, 330 - bh), (bx + 20, 330), (10, 10, 10), 2)
+        if idx >= 14:  # >= 3.5s: chart inside center 9:16 crop (x=235..405, y=235..325)
+            cv2.rectangle(fr, (235, 235), (405, 325), (242, 242, 242), -1)
+            for bx, bh in ((250, 30), (280, 60), (310, 72), (340, 48), (370, 58)):
+                cv2.rectangle(fr, (bx, 318 - bh), (bx + 16, 318), (20, 60, 185), -1)
+                cv2.rectangle(fr, (bx, 318 - bh), (bx + 16, 318), (10, 10, 10), 2)
+        frames.append(fr)
+    vid = _write_mp4(tmp_path / "widescreen_margins.mp4", frames, fps=4.0)
+
+    # P0 #1 + P0 #3: FocusPoint AND 2-tuple work cleanly; 0..3.0s center crop has ZERO regions.
+    fp_variants: tuple[tuple[Any, ...], ...] = (
+        (FocusPoint(at_ms=0, center_x=320),),
+        ((0, 320),),
+    )
+    for fp_seq in fp_variants:
+        early_regs = detect_protected_visual_regions(
+            vid,
+            0,
+            3_000,
+            source_dimensions=(640, 360),
+            focus_points=fp_seq,
+            sample_step_ms=500,
+        )
+        assert [r for r in early_regs if r.kind == ProtectedRegionKind.GRAPHIC_OR_CHART] == []
+
+    # P0 #2: Clip [3500..7000] returns GRAPHIC_OR_CHART strictly in SOURCE clock (>= 3500 ms).
+    late_regs = detect_protected_visual_regions(
+        vid,
+        3_500,
+        7_000,
+        source_dimensions=(640, 360),
+        focus_points=(FocusPoint(at_ms=3_500, center_x=320),),
+        sample_step_ms=500,
+    )
+    charts = [r for r in late_regs if r.kind == ProtectedRegionKind.GRAPHIC_OR_CHART]
+    assert len(charts) >= 1
+    assert all(r.start_ms is not None and r.start_ms >= 3_500 for r in charts)
+    assert all(r.end_ms is not None and r.end_ms <= 7_000 for r in charts)
+
+    # P0 #2 face-overlap guard on clip_in_ms >= clip_duration: overlapping face suppresses chart!
+    guarded = detect_protected_visual_regions(
+        vid,
+        3_500,
+        7_000,
+        source_dimensions=(640, 360),
+        focus_points=(FocusPoint(at_ms=3_500, center_x=320),),
+        face_center_y=280,
+        face_height=100,
+        sample_step_ms=500,
+    )
+    assert [r for r in guarded if r.kind == ProtectedRegionKind.GRAPHIC_OR_CHART] == []
+
+
+def test_adversarial_low_fps_flash_chaining_and_studio_backgrounds(tmp_path: Path) -> None:
+    """Close P0 #4 (1 fps proxy + [A,A,B,B] flash chaining) & P1 #5 (studio backgrounds)."""
+    # 1. 1 fps moving speaker sampled at 500 ms -> must NOT duplicate pairs into static regions!
+    one_fps_frames: list[np.ndarray[Any, Any]] = []
+    for idx in range(6):  # 1 fps => 6.0s
+        fr = np.full((640, 360, 3), 24, dtype=np.uint8)
+        x0 = 40 + (idx % 3) * 70
+        cv2.rectangle(fr, (x0, 120), (x0 + 130, 360), (235, 235, 235), -1)
+        for bx in range(x0 + 15, x0 + 115, 22):
+            cv2.rectangle(fr, (bx, 180), (bx + 12, 330), (20, 60, 180), -1)
+        one_fps_frames.append(fr)
+    one_fps_vid = _write_mp4(tmp_path / "one_fps_moving.mp4", one_fps_frames, fps=1.0)
+    assert (
+        detect_temporal_graphics_and_overlays(
+            one_fps_vid, 0, 6_000, sample_step_ms=500, min_persist_frames=3
+        )
+        == ()
+    )
+
+    # 2. Back-to-back distinct 2-frame flashes [clean, A, A, B, B, clean] -> 0 regions (min=3)!
+    def _chart_frame(invert: bool) -> np.ndarray[Any, Any]:
+        bg, fg = ((240, 240, 240), (20, 60, 185)) if not invert else ((22, 28, 44), (40, 210, 245))
+        fr = np.full((640, 360, 3), 24, dtype=np.uint8)
+        cv2.rectangle(fr, (35, 420), (325, 580), bg, -1)
+        for bx, bh in ((60, 50), (110, 95), (160, 115), (210, 80), (260, 100)):
+            cv2.rectangle(fr, (bx, 565 - bh), (bx + 24, 565), fg, -1)
+            cv2.rectangle(fr, (bx, 565 - bh), (bx + 24, 565), (10, 10, 10), 2)
+        return fr
+
+    clean = np.full((640, 360, 3), 24, dtype=np.uint8)
+    chart_a, chart_b = _chart_frame(False), _chart_frame(True)
+    flash_vid = _write_mp4(
+        tmp_path / "ab_flashes.mp4", [clean, chart_a, chart_a, chart_b, chart_b, clean], fps=2.0
+    )
+    assert (
+        detect_temporal_graphics_and_overlays(
+            flash_vid, 0, 3_000, sample_step_ms=500, min_persist_frames=3
+        )
+        == ()
+    )
+
+    # 3. Studio backgrounds (brick wall, bookshelf, desk with mic & mug) -> ZERO false positives!
+    rng = np.random.default_rng(7)
+    brick_base = np.full((640, 360, 3), 90, dtype=np.uint8)
+    brick_base = np.clip(
+        brick_base.astype(np.int16) + rng.integers(-18, 19, brick_base.shape), 0, 255
+    ).astype(np.uint8)
+    for row in range(0, 640, 24):
+        cv2.line(brick_base, (0, row), (360, row), (55, 55, 60), 2)
+        off = 22 if (row // 24) % 2 else 0
+        for col in range(off, 360, 44):
+            cv2.line(brick_base, (col, row), (col, row + 24), (55, 55, 60), 2)
+
+    shelf_base = np.full((640, 360, 3), 60, dtype=np.uint8)
+    for row in range(80, 320, 55):
+        cv2.rectangle(shelf_base, (0, row), (150, row + 8), (45, 70, 95), -1)
+        for col in range(0, 150, 18):
+            c_bgr = (
+                int(rng.integers(40, 140)),
+                int(rng.integers(50, 150)),
+                int(rng.integers(50, 160)),
+            )
+            cv2.rectangle(shelf_base, (col, row - 42), (col + 15, row), c_bgr, -1)
+
+    mic_base = np.full((640, 360, 3), 30, dtype=np.uint8)
+    cv2.rectangle(mic_base, (0, 440), (360, 640), (68, 92, 122), -1)
+    cv2.rectangle(mic_base, (75, 420), (105, 520), (35, 35, 38), -1)
+    cv2.circle(mic_base, (90, 420), 16, (50, 50, 55), -1)
+    cv2.rectangle(mic_base, (235, 470), (285, 530), (210, 210, 215), -1)
+    cv2.ellipse(mic_base, (285, 500), (14, 18), 0, -90, 90, (210, 210, 215), 4)
+
+    for name, base in (("brick", brick_base), ("shelf", shelf_base), ("mic_mug", mic_base)):
+        seq: list[np.ndarray[Any, Any]] = []
+        for idx in range(16):
+            fr = base.copy()
+            cv2.circle(fr, (110 + (idx % 5) * 30, 260), 42, (165, 130, 115), -1)
+            seq.append(fr)
+        bg_vid = _write_mp4(tmp_path / f"studio_{name}.mp4", seq, fps=4.0)
+        assert (
+            detect_temporal_graphics_and_overlays(
+                bg_vid, 0, 4_000, sample_step_ms=500, min_persist_frames=3
+            )
+            == ()
+        ), f"studio background {name} must not false-trigger"
+
+
+def test_adversarial_ass_clock_hyperframes_cards_faces_gaps_and_split_leak() -> None:
+    """Close P1 #6, P1 #8, P1 #9, P1 #10, P2 #12, P2 #14."""
+    # P1 #6: build_viral_tiktok_ass with clip_in_ms > 0 aligns source-clock chunks to 0-based boxes.
+    src_chunks = (
+        ViralCaptionChunk(
+            words=(ViralCaptionWord(0, "کوردی", 10_100, 10_900),),
+            start_ms=10_100,
+            end_ms=10_900,
+        ),
+    )
+    ass = build_viral_tiktok_ass(
+        src_chunks,
+        clip_in_ms=10_000,
+        clip_duration_ms=5_000,
+        protected_boxes_ms=((0, 1_000, 1280, 1620),),
+    )
+    assert r"\an5\pos(540," in ass
+
+    # P1 #8: HyperFrames honors position="top" on relocated insight/checklist/vs cards.
+    chunks = (
+        ViralCaptionChunk(
+            words=(ViralCaptionWord(0, "نەخشە", 100, 900),), start_ms=100, end_ms=900
+        ),
+    )
+    html_card = build_hyperframes_overlay_html(
+        chunks,
+        duration_ms=10_000,
+        visual_interrupts=((3_000, 5_000, "خاڵی سەرەکی | ڕاستی گرنگ", "top"),),
+    )
+    m_card = re.search(r"const DATA = (\{.*?\});", html_card, flags=re.DOTALL)
+    assert m_card is not None
+    card_data = json.loads(m_card.group(1))
+    assert card_data["interrupts"][0]["card_kind"] == "insight"
+    assert card_data["interrupts"][0]["position"] == "top"
+    assert card_data["interrupts"][0]["y_top_px"] < 300
+
+    # P1 #9 + P2 #12: Escaped captions respect face_boxes_ms + HookTitle and pick wide clear gap!
+    html_face = build_hyperframes_overlay_html(
+        chunks,
+        duration_ms=5_000,
+        y_center_px=1380,
+        hook_title_ckb="سەردێڕی گرنگ بۆ بینەر",
+        face_boxes_ms=((0, 5_000, 280, 680),),
+        protected_boxes_ms=((0, 5_000, 1280, 1620),),
+    )
+    m_face = re.search(r"const DATA = (\{.*?\});", html_face, flags=re.DOTALL)
+    assert m_face is not None
+    face_y = json.loads(m_face.group(1))["chunks"][0]["safe_y_px"]
+    assert (face_y - 115) >= 680 and (face_y + 115) <= 1280
+
+    # P1 #10: Partial split-screen chunk with unrelated protected box must NOT leak safe_y_px=960.
+    partial_chunks = (
+        ViralCaptionChunk(
+            words=(ViralCaptionWord(0, "دەستپێک", 600, 1_500),), start_ms=600, end_ms=1_500
+        ),
+    )
+    html_split = build_hyperframes_overlay_html(
+        partial_chunks,
+        duration_ms=7_000,
+        y_center_px=1380,
+        split_screen_windows_ms=((1_000, 3_000),),
+        protected_boxes_ms=((5_000, 6_000, 1300, 1600),),
+    )
+    m_split = re.search(r"const DATA = (\{.*?\});", html_split, flags=re.DOTALL)
+    assert m_split is not None
+    assert "safe_y_px" not in json.loads(m_split.group(1))["chunks"][0]
+
+    # P2 #14: Medium-shot face intersecting CARD_TOP_ZONE_BOX relocates top -> chest;
+    # hook_window_ms blocks top; end_card_start_ms suppresses overlapping card.
+    vi_top = VisualInterrupt(start_ms=1_500, end_ms=2_800, text_ckb="خاڵی یەکەم", position="top")
+    vi_end = VisualInterrupt(start_ms=8_000, end_ms=9_500, text_ckb="کۆتایی", position="top")
+    high_med_crop = (
+        LockedShotCrop(0, 10_000, 960, face_center_y_px=190, face_height_px=180, active_track_id=1),
+    )
+    placed_m, dec_m = solve_overlay_card_placements(
+        (vi_top, vi_end),
+        (),
+        locked_crops=high_med_crop,
+        source_height=1080,
+        hook_window_ms=(0, 3_000),
+        end_card_start_ms=7_400,
+    )
+    assert len(placed_m) == 1 and placed_m[0].position == "chest"
+    assert dec_m[0].action == "relocated"
+    assert dec_m[1].action == "suppressed" and dec_m[1].reason == "end_card_active"
+
+
+def test_adversarial_onnx_zero_logits_non_numeric_and_strict_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close P1 #11 (zero/negative SimCC & DBNet logits) & P2 #15 (strict fail-stop contracts)."""
+    det_path = tmp_path / "det.onnx"
+    _write_real_dbnet_onnx(det_path)
+    pose_path = tmp_path / "pose.onnx"
+    _write_real_simcc_pose_onnx(pose_path, num_kpts=17)
+
+    with pytest.raises(TypeError, match="must be a str"):
+        verify_onnx_model_file(det_path, expected_sha256=12345)  # type: ignore[arg-type]
+
+    det = PpOcrDetOnnxDetector(det_path, box_thresh=0.45)
+    pose = RtmPoseOnnxDetector(pose_path)
+    dummy_vid = _write_mp4(tmp_path / "d.mp4", [np.zeros((64, 64, 3), dtype=np.uint8)], fps=2.0)
+    with pytest.raises(ValueError, match="clip_in_ms"):
+        det.detect_video_regions(dummy_vid, -100, 500)
+    with pytest.raises(ValueError, match="clip_in_ms"):
+        pose.detect_video_gestures(dummy_vid, -100, 500)
+    with pytest.raises(ValueError, match="clip_in_ms"):
+        detect_temporal_graphics_and_overlays(dummy_vid, -100, 500)
+
+    # P1 #11: Occluded wrists (-0.4 / 0.0 logits) with visible shoulders (+6.0) -> 0 hand boxes!
+    simcc_x = np.full((1, 17, 48), -3.0, dtype=np.float32)
+    simcc_y = np.full((1, 17, 64), -3.0, dtype=np.float32)
+    simcc_x[0, 5, 12] = 6.0
+    simcc_y[0, 5, 20] = 6.0
+    simcc_x[0, 6, 36] = 6.0
+    simcc_y[0, 6, 20] = 6.0
+    simcc_x[0, 9, 10] = -0.4
+    simcc_y[0, 9, 40] = -0.4
+    simcc_x[0, 10, 30] = 0.0
+    simcc_y[0, 10, 40] = 0.0
+
+    class _OccludedWristSess:
+        def run(self, *_a: Any, **_k: Any) -> list[np.ndarray[Any, Any]]:
+            return [simcc_x, simcc_y]
+
+    monkeypatch.setattr(pose, "_session", _OccludedWristSess())
+    obs = pose.detect_frame(np.zeros((64, 48, 3), dtype=np.uint8))
+    assert obs.keypoints_norm[9][2] == 0.0
+    assert obs.keypoints_norm[10][2] == 0.0
+    assert obs.hand_boxes_norm == ()
+
+    # P1 #11: Blank DBNet prob map (0.0 with one -0.05 float jitter) -> 0 false full-frame boxes!
+    blank_map = np.zeros((1, 1, 32, 32), dtype=np.float32)
+    blank_map[0, 0, 0, 0] = -0.05
+
+    class _BlankNoiseSess:
+        def run(self, *_a: Any, **_k: Any) -> list[np.ndarray[Any, Any]]:
+            return [blank_map]
+
+    monkeypatch.setattr(det, "_session", _BlankNoiseSess())
+    assert det.detect_frame(np.zeros((64, 64, 3), dtype=np.uint8)) == ()
+
+    # P2 #15: Non-numeric string tensor -> VisualSaliencyError (not unhandled ValueError).
+    class _StrSess:
+        def run(self, *_a: Any, **_k: Any) -> list[np.ndarray[Any, Any]]:
+            return [np.array([["bad"]], dtype=object)]
+
+    monkeypatch.setattr(det, "_session", _StrSess())
+    with pytest.raises(VisualSaliencyError, match="non-numeric"):
+        det.detect_frame(np.zeros((64, 64, 3), dtype=np.uint8))
+
+
+def test_remux_v8_clip_subtitles_validates_protected_boxes_ms(tmp_path: Path) -> None:
+    """Close P1 #7: remux_v8_clip_subtitles validates and forwards protected_boxes_ms."""
+    from hawedit.v8.compiler import remux_v8_clip_subtitles
+    from hawedit.v8.schema import DirectorScript, WordRepair
+
+    clip_id = "remux_pbox_chk"
+    mp4 = tmp_path / f"{clip_id}.v8.mp4"
+    clean_base = tmp_path / f"{clip_id}.v8.clean.mp4"
+    mp4.write_bytes(b"mp4")
+    clean_base.write_bytes(b"clean")
+    script = DirectorScript(
+        clip_id=clip_id,
+        hook_title_ckb="سەردێڕی تاقیکردنەوە",
+        word_repairs=(),
+        cuts=(),
+        camera_moves=(),
+        caption_beats=(),
+        visual_interrupts=(),
+    )
+    (tmp_path / f"{clip_id}.director.json").write_text(
+        json.dumps(script.to_dict(), ensure_ascii=False), encoding="utf-8"
+    )
+    bad_meta = {
+        "schema_version": 1,
+        "clip_id": clip_id,
+        "duration_ms": 2_000,
+        "sub_engine": "skia",
+        "clean_base_mp4": clean_base.name,
+        "protected_boxes_ms": [[1000, 500, 1200, 1600]],  # end <= start -> invalid
+        "words": [{"idx": 0, "w": "سڵاو", "start_ms": 100, "end_ms": 800, "conf": 0.99}],
+    }
+    (tmp_path / f"{clip_id}.words.json").write_text(
+        json.dumps(bad_meta, ensure_ascii=False), encoding="utf-8"
+    )
+    rep = (WordRepair(word_index=0, original="سڵاو", repaired="سڵاوە", reason="fix"),)
+    with pytest.raises(V8CompileError, match="Invalid protected_boxes_ms entry"):
+        remux_v8_clip_subtitles(mp4, repairs=rep)

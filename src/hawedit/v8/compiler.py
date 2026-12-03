@@ -1117,6 +1117,7 @@ class DefaultV8SubtitleRenderer:
                 hook_y_top_px=min(self._hook_y_top_px, self._height - 1),
                 split_screen_windows_ms=self._split_screen_windows_ms,
                 protected_boxes_ms=self._protected_boxes_ms,
+                face_boxes_ms=self._face_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
@@ -1182,6 +1183,7 @@ class DefaultV8SubtitleRenderer:
                 hook_y_top_px=self._hook_y_top_px,
                 split_screen_windows_ms=self._split_screen_windows_ms,
                 protected_boxes_ms=self._protected_boxes_ms,
+                face_boxes_ms=self._face_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 ffmpeg=self._ffmpeg,
                 style_preset=self._style_preset,
@@ -3569,15 +3571,66 @@ def compile_v8_clip(
                     )
 
         # D-410: Zero-VRAM visual saliency (YuNet 5-pt landmark reactions, temporal graphics/slides,
-        # and optional CPU-ONNX PP-OCRv5 det + RTMPose/RTMW gesture regions).
+        # and optional CPU-ONNX PP-OCRv5 det + RTMPose/RTMW gesture regions) strictly cropped to
+        # the tracked 9:16 vertical window so 16:9 side margins never leak onto vertical overlays.
         saliency_timeline: Any = None
         if use_real_media and prepared is not None:
             sal_video = effective_proxy_mp4 if effective_proxy_mp4 is not None else source_mp4
             sal_in_ms = 0 if effective_proxy_mp4 is not None else clip_in_ms
             sal_out_ms = sal_in_ms + effective_duration_ms
             if sal_video.is_file() and sal_out_ms > sal_in_ms:
+                from hawedit.v8.asd import locked_crops_to_focus_points
                 from hawedit.visual_saliency import VisualSaliencyError, analyze_visual_saliency
 
+                sal_focus = (
+                    locked_crops_to_focus_points(effective_locked_crops)
+                    if effective_locked_crops
+                    else ()
+                )
+                sal_face_boxes_norm: list[tuple[int, int, tuple[float, float, float, float]]] = []
+                if (
+                    effective_locked_crops
+                    and prepared.source_width > 0
+                    and prepared.source_height > 0
+                ):
+                    cw_s, ch_s = vertical_crop_size(
+                        prepared.source_width,
+                        prepared.source_height,
+                        active_cfg.width,
+                        active_cfg.height,
+                    )
+                    for crop in effective_locked_crops:
+                        if crop.end_ms <= crop.start_ms or crop.face_height_px <= 0:
+                            continue
+                        _, fh_v, top_v = vertical_framing(
+                            prepared.source_height,
+                            cw_s,
+                            ch_s,
+                            crop.face_center_y_px,
+                            crop.face_height_px,
+                        )
+                        if fh_v <= 0:
+                            continue
+                        fy0 = max(
+                            0.0,
+                            min(
+                                1.0,
+                                (crop.face_center_y_px - crop.face_height_px * 0.95 - top_v)
+                                / float(fh_v),
+                            ),
+                        )
+                        fy1 = max(
+                            fy0,
+                            min(
+                                1.0,
+                                (crop.face_center_y_px + crop.face_height_px * 0.65 - top_v)
+                                / float(fh_v),
+                            ),
+                        )
+                        if fy1 > fy0:
+                            sal_face_boxes_norm.append(
+                                (int(crop.start_ms), int(crop.end_ms), (0.20, fy0, 0.80, fy1))
+                            )
                 try:
                     saliency_timeline = analyze_visual_saliency(
                         sal_video,
@@ -3588,6 +3641,9 @@ def compile_v8_clip(
                         expected_graphic_sha256=active_cfg.graphic_det_sha256,
                         pose_onnx=active_cfg.pose_onnx,
                         expected_pose_sha256=active_cfg.pose_onnx_sha256,
+                        source_dimensions=(prepared.source_width, prepared.source_height),
+                        focus_points=sal_focus,
+                        face_boxes_norm=sal_face_boxes_norm,
                     )
                 except (VisualSaliencyError, ValueError) as exc:
                     raise V8CompileError(
@@ -3608,8 +3664,14 @@ def compile_v8_clip(
                             reaction_intervals_ms=lm_reactions,
                         )
                     else:
+                        merged_models = (
+                            visual_groundings.models_used
+                            if "yunet_landmark_kinematics" in visual_groundings.models_used
+                            else (*visual_groundings.models_used, "yunet_landmark_kinematics")
+                        )
                         visual_groundings = replace(
                             visual_groundings,
+                            models_used=merged_models,
                             reaction_intervals_ms=(
                                 *visual_groundings.reaction_intervals_ms,
                                 *lm_reactions,
@@ -4235,13 +4297,22 @@ def compile_v8_clip(
                     visual_interrupts=cur.visual_interrupts,
                     cold_open_span_ms=cur.cold_open_span_ms,
                 )
-            if (
-                prepared is not None
-                and effective_locked_crops
-                and effective_script.visual_interrupts
-            ):
+            if prepared is not None and effective_script.visual_interrupts:
                 from hawedit.visual_saliency import solve_overlay_card_placements
 
+                hook_win = (
+                    (0, min(effective_duration_ms, 3_000))
+                    if (active_cfg.show_hook_banner and effective_script.hook_title_ckb)
+                    else None
+                )
+                has_active_end_card = isinstance(active_sub, DefaultV8SubtitleRenderer) and (
+                    active_sub._end_card is not None or active_sub._hyperframes_end_card is not None
+                )
+                end_card_start = (
+                    max(0, effective_duration_ms - END_CARD_DURATION_MS)
+                    if has_active_end_card
+                    else None
+                )
                 placed_vis, _ = solve_overlay_card_placements(
                     effective_script.visual_interrupts,
                     saliency_timeline.protected_regions if saliency_timeline is not None else (),
@@ -4249,6 +4320,8 @@ def compile_v8_clip(
                     locked_crops=effective_locked_crops,
                     source_height=prepared.source_height,
                     split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
+                    hook_window_ms=hook_win,
+                    end_card_start_ms=end_card_start,
                 )
                 if placed_vis != effective_script.visual_interrupts:
                     effective_script = DirectorScript(
@@ -4712,6 +4785,11 @@ def compile_v8_clip(
                 else ([co_end_ms] if co_end_ms is not None else [])
             ),
             "split_screen_windows_ms": [[int(s), int(e)] for s, e, _, _ in split_windows],
+            "protected_boxes_ms": (
+                [[int(s), int(e), int(t), int(b)] for s, e, t, b in active_sub._protected_boxes_ms]
+                if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                else []
+            ),
             "locked_crops": [
                 {
                     "start_ms": c.start_ms,
@@ -5312,6 +5390,26 @@ def remux_v8_clip_subtitles(
                 parsed_breaks.append(br)
         hard_breaks_ms = tuple(parsed_breaks)
 
+    raw_protected_boxes = meta.get("protected_boxes_ms")
+    protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
+    if raw_protected_boxes is not None:
+        if not isinstance(raw_protected_boxes, list):
+            raise V8CompileError(f"Invalid protected_boxes_ms in {words_json_path}")
+        parsed_pboxes: list[tuple[int, int, int, int]] = []
+        for entry in raw_protected_boxes:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 4
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in entry)
+                or entry[1] <= entry[0]
+                or entry[3] <= entry[2]
+            ):
+                raise V8CompileError(
+                    f"Invalid protected_boxes_ms entry in {words_json_path}: {entry!r}"
+                )
+            parsed_pboxes.append((int(entry[0]), int(entry[1]), int(entry[2]), int(entry[3])))
+        protected_boxes_ms = tuple(parsed_pboxes)
+
     if subtitle_renderer is not None:
         active_sub: V8SubtitleRendererProtocol = subtitle_renderer
     else:
@@ -5332,6 +5430,7 @@ def remux_v8_clip_subtitles(
             locked_crops, source_width, source_height, duration_ms, split_timings
         )
         default_sub.set_face_boxes(locked_crops, source_width, source_height)
+        default_sub.set_protected_boxes(protected_boxes_ms)
         default_sub.set_split_screen_windows(split_timings)
         default_sub.set_hook_y_top_px(hook_y_top_px)
         default_sub.set_hard_breaks_ms(hard_breaks_ms)

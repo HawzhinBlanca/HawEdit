@@ -329,14 +329,33 @@ def _build_overlay_payload(
     if protected_boxes_ms and chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        hf_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        if hook_title_ckb and hook_title_ckb.strip():
+            co_end_tmp = (
+                int(cold_open_end_ms)
+                if cold_open_end_ms is not None and 0 < cold_open_end_ms < duration_ms
+                else 0
+            )
+            h_end_tmp = (
+                min(duration_ms, max(2_800, co_end_tmp + 1_100))
+                if co_end_tmp
+                else min(duration_ms, 3_000)
+            )
+            if h_end_tmp > 0:
+                h_top_tmp = max(0, int(round(hook_y_top_px)))
+                hf_avoid.append((0, h_end_tmp, h_top_tmp, min(height, h_top_tmp + 180)))
+        # Pass split_screen_windows_ms=() here because HyperFrames JS handles split-screen
+        # frame-accurately via resolveCaptionY(tMs, isSplit); passing split windows would leak
+        # safe_y_px=height//2 onto non-split frames of partially overlapping chunks.
         chunk_safe_ys = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
             height=height,
             duration_ms=duration_ms,
             has_end_card=end_card is not None,
-            split_screen_windows_ms=split_screen_windows_ms,
+            split_screen_windows_ms=(),
             protected_boxes_ms=protected_boxes_ms,
+            avoid_boxes_ms=hf_avoid,
         )
     chunk_items: list[dict[str, Any]] = []
     for idx, ch in enumerate(chunks):
@@ -372,13 +391,13 @@ def _build_overlay_payload(
             else (214 if kind == "vs" else (152 if kind == "insight" else 258))
         )
         pos_norm = "chest" if pos == "chest" else "top"
-        default_y = 950 if is_chest_card else (920 if pos_norm == "chest" else 190)
+        default_y = (950 if is_chest_card else 920) if pos_norm == "chest" else 190
         iv_y = _compute_face_safe_card_y(
             face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
             card_height_px=card_h,
             y_center_px=y_center_px,
             canvas_height=height,
-            preferred_zone="chest" if (is_chest_card or pos_norm == "chest") else "top",
+            preferred_zone=pos_norm,
             default_y=default_y,
         )
         interrupt_items.append(
@@ -1651,7 +1670,11 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const isChecklist = activeIv.card_kind === "checklist";
           const isVs = activeIv.card_kind === "vs";
           const fallbackTop =
-            isInsight || isChecklist || isVs ? 950 : activeIv.position === "chest" ? 920 : 210;
+            activeIv.position === "top"
+              ? 190
+              : isInsight || isChecklist || isVs
+                ? 950
+                : 920;
           const singleTop =
             typeof activeIv.y_top_px === "number" ? activeIv.y_top_px : fallbackTop;
           const topPx = isSplit ? 1520 : singleTop;

@@ -634,45 +634,62 @@ def detect_protected_visual_regions(
         )
     )
     if enable_temporal_graphics or graphic_det_onnx is not None:
+        from dataclasses import replace
+
         from hawedit.visual_saliency import (
             PpOcrDetOnnxDetector,
             detect_temporal_graphics_and_overlays,
         )
 
+        def _shift_to_source_clock(
+            regs: Sequence[ProtectedContentRegion],
+        ) -> list[ProtectedContentRegion]:
+            if clip_in_ms == 0:
+                return list(regs)
+            return [
+                replace(
+                    reg,
+                    start_ms=(None if reg.start_ms is None else reg.start_ms + clip_in_ms),
+                    end_ms=(None if reg.end_ms is None else reg.end_ms + clip_in_ms),
+                )
+                for reg in regs
+            ]
+
         if enable_temporal_graphics:
+            clip_dur = clip_out_ms - clip_in_ms
             face_boxes_norm = [
                 (
-                    0 if r.start_ms is None else r.start_ms,
-                    (clip_out_ms - clip_in_ms) if r.end_ms is None else r.end_ms,
+                    max(0, (0 if r.start_ms is None else r.start_ms - clip_in_ms)),
+                    min(clip_dur, (clip_dur if r.end_ms is None else r.end_ms - clip_in_ms)),
                     r.box,
                 )
                 for r in regions
                 if r.kind == ProtectedRegionKind.SPEAKER_FACE
+                and (r.end_ms is None or r.end_ms > clip_in_ms)
+                and (r.start_ms is None or r.start_ms < clip_out_ms)
             ]
-            regions.extend(
-                detect_temporal_graphics_and_overlays(
-                    source_video,
-                    clip_in_ms,
-                    clip_out_ms,
-                    sample_step_ms=sample_step_ms,
-                    source_dimensions=source_dimensions,
-                    focus_points=focus_points,
-                    face_boxes_norm=face_boxes_norm,
-                )
+            temp_regs = detect_temporal_graphics_and_overlays(
+                source_video,
+                clip_in_ms,
+                clip_out_ms,
+                sample_step_ms=sample_step_ms,
+                source_dimensions=source_dimensions,
+                focus_points=focus_points,
+                face_boxes_norm=face_boxes_norm,
             )
+            regions.extend(_shift_to_source_clock(temp_regs))
         if graphic_det_onnx is not None:
             det = PpOcrDetOnnxDetector(
                 graphic_det_onnx,
                 expected_sha256=expected_graphic_sha256,
             )
-            regions.extend(
-                det.detect_video_regions(
-                    source_video,
-                    clip_in_ms,
-                    clip_out_ms,
-                    sample_step_ms=sample_step_ms,
-                    source_dimensions=source_dimensions,
-                    focus_points=focus_points,
-                )
+            onnx_regs = det.detect_video_regions(
+                source_video,
+                clip_in_ms,
+                clip_out_ms,
+                sample_step_ms=sample_step_ms,
+                source_dimensions=source_dimensions,
+                focus_points=focus_points,
             )
+            regions.extend(_shift_to_source_clock(onnx_regs))
     return tuple(regions)

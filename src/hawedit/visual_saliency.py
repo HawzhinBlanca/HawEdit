@@ -284,6 +284,24 @@ def _box_iou(
     return inter / denom if denom > 0.0 else 0.0
 
 
+def _box_containment(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    """Return ``intersection / min(area(a), area(b))`` to catch wider bands enclosing a face."""
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = min(area_a, area_b)
+    return inter / denom if denom > 0.0 else 0.0
+
+
 def _coalesce_boxes(
     samples: Sequence[tuple[int, int, tuple[float, float, float, float]]],
     *,
@@ -352,6 +370,10 @@ def verify_onnx_model_file(
         raise VisualSaliencyError(f"ONNX model file is empty (0 bytes): {resolved}")
     actual_sha = sha256_file(resolved)
     if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str):
+            raise TypeError(
+                f"expected_sha256 must be a str or None, got {type(expected_sha256).__name__}"
+            )
         norm = expected_sha256.strip().lower()
         if len(norm) != 64 or any(c not in "0123456789abcdef" for c in norm):
             raise ValueError(
@@ -399,11 +421,25 @@ def _create_cpu_onnx_session(
         raise VisualSaliencyError(f"Failed to load CPU-ONNX model {resolved.name}: {exc}") from exc
 
     active_providers = tuple(session.get_providers())
-    if "CPUExecutionProvider" not in active_providers:
+    if active_providers != ALLOWED_ONNX_PROVIDERS:
         raise VisualSaliencyError(
-            f"CPUExecutionProvider unavailable for {resolved.name}; active={active_providers!r}"
+            f"Strict CPU-only ONNX execution required for {resolved.name}; "
+            f"active={active_providers!r}"
         )
     return session, resolved, actual_sha
+
+
+def _extract_focus_point(pt: Any) -> tuple[int, int]:
+    """Extract ``(at_ms, center_x)`` from ``FocusPoint``, legacy duck object, or 2-tuple."""
+    if hasattr(pt, "at_ms") and hasattr(pt, "center_x"):
+        return int(pt.at_ms), int(pt.center_x)
+    if hasattr(pt, "t_ms") and hasattr(pt, "x_px"):
+        return int(pt.t_ms), int(pt.x_px)
+    if isinstance(pt, tuple | list) and len(pt) == 2:
+        return int(pt[0]), int(pt[1])
+    raise TypeError(
+        f"Unsupported focus point entry {pt!r}; expected FocusPoint(at_ms, center_x) or (ms, x)"
+    )
 
 
 def _crop_frame_if_needed(
@@ -425,8 +461,9 @@ def _crop_frame_if_needed(
         return frame_bgr
     fx_px = fw // 2
     if focus_points:
-        best = min(focus_points, key=lambda p: abs(int(p.t_ms) - t_ms))
-        fx_px = int(round(int(best.x_px) * (fw / float(src_w))))
+        parsed_pts = [_extract_focus_point(p) for p in focus_points]
+        _, best_x = min(parsed_pts, key=lambda pair: abs(pair[0] - t_ms))
+        fx_px = int(round(best_x * (fw / float(src_w))))
     x0 = max(0, min(fw - crop_w, fx_px - crop_w // 2))
     cropped: NDArray[np.uint8] = frame_bgr[:, x0 : x0 + crop_w]
     return cropped
@@ -443,10 +480,10 @@ def _static_hw_from_onnx_shape(shape: Sequence[Any]) -> tuple[int, int] | None:
 
 
 def _sigmoid_if_unbounded(arr: NDArray[np.float32]) -> NDArray[np.float32]:
-    """Apply sigmoid only when model outputs raw logits outside ``[0, 1]``."""
+    """Apply sigmoid only when model outputs clear raw logits outside ``[-0.25, 1.25]``."""
     lo = float(arr.min())
     hi = float(arr.max())
-    if lo < -0.01 or hi > 1.01:
+    if lo < -0.25 or hi > 1.25:
         clipped = np.clip(arr, -40.0, 40.0)
         out: NDArray[np.float32] = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
         return out
@@ -537,7 +574,12 @@ class PpOcrDetOnnxDetector:
             raise VisualSaliencyError(
                 f"PP-OCRv5 det ONNX returned zero output tensors ({self.model_path.name})"
             )
-        raw = np.asarray(outputs[0], dtype=np.float32)
+        try:
+            raw = np.asarray(outputs[0], dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise VisualSaliencyError(
+                f"PP-OCRv5 det ONNX produced non-numeric output ({self.model_path.name}): {exc}"
+            ) from exc
         if raw.size == 0 or not bool(np.isfinite(raw).all()):
             raise VisualSaliencyError(
                 f"PP-OCRv5 det ONNX produced empty or non-finite output ({self.model_path.name})"
@@ -590,6 +632,8 @@ class PpOcrDetOnnxDetector:
         """Sample video frames at ``sample_step_ms`` and emit coalesced on-screen text regions."""
         if not video_path.is_file():
             raise VisualSaliencyError(f"Video file not found: {video_path}")
+        if clip_in_ms < 0:
+            raise ValueError(f"clip_in_ms ({clip_in_ms}) must be >= 0")
         if clip_out_ms <= clip_in_ms:
             raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
         if sample_step_ms < 100:
@@ -695,8 +739,11 @@ class RtmPoseOnnxDetector:
         lo = float(peaks.min())
         hi = float(peaks.max())
         if lo < -0.01 or hi > 1.01:
-            clipped = np.clip(peaks, -40.0, 40.0)
-            out: NDArray[np.float32] = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
+            # Gate non-positive raw SimCC/heatmap logits to 0 so occluded keypoints never activate.
+            pos = np.maximum(peaks, 0.0)
+            out: NDArray[np.float32] = np.where(peaks <= 0.0, 0.0, np.tanh(pos / 2.5)).astype(
+                np.float32
+            )
             return out
         return np.clip(peaks, 0.0, 1.0).astype(np.float32)
 
@@ -748,8 +795,13 @@ class RtmPoseOnnxDetector:
 
         keypoints: list[tuple[float, float, float]] = []
         if len(outputs) >= 2:
-            simcc_x = np.asarray(outputs[0], dtype=np.float32)
-            simcc_y = np.asarray(outputs[1], dtype=np.float32)
+            try:
+                simcc_x = np.asarray(outputs[0], dtype=np.float32)
+                simcc_y = np.asarray(outputs[1], dtype=np.float32)
+            except (TypeError, ValueError) as exc:
+                raise VisualSaliencyError(
+                    f"RTMPose SimCC produced non-numeric output ({self.model_path.name}): {exc}"
+                ) from exc
             if (
                 simcc_x.size == 0
                 or simcc_y.size == 0
@@ -791,7 +843,12 @@ class RtmPoseOnnxDetector:
                     )
                 )
         else:
-            hm = np.asarray(outputs[0], dtype=np.float32)
+            try:
+                hm = np.asarray(outputs[0], dtype=np.float32)
+            except (TypeError, ValueError) as exc:
+                raise VisualSaliencyError(
+                    f"RTMPose heatmap produced non-numeric output ({self.model_path.name}): {exc}"
+                ) from exc
             if hm.size == 0 or not bool(np.isfinite(hm).all()):
                 raise VisualSaliencyError(
                     f"RTMPose heatmap produced empty/non-finite output ({self.model_path.name})"
@@ -839,6 +896,8 @@ class RtmPoseOnnxDetector:
         """Track temporal wrist/hand gesture energy and emit protected demonstration regions."""
         if not video_path.is_file():
             raise VisualSaliencyError(f"Video file not found: {video_path}")
+        if clip_in_ms < 0:
+            raise ValueError(f"clip_in_ms ({clip_in_ms}) must be >= 0")
         if clip_out_ms <= clip_in_ms:
             raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
         if sample_step_ms < 100:
@@ -926,14 +985,18 @@ def compute_landmark_reaction_energy(
     *,
     energy_threshold: float = 0.45,
     max_gap_ms: int = 700,
+    min_peak_frames: int = 2,
 ) -> tuple[LandmarkReactionSpan, ...]:
     """Compute zero-VRAM facial reaction spans from YuNet 5-point landmarks.
 
     Expects ``landmarks = (re_x, re_y, le_x, le_y, nose_x, nose_y, rm_x, rm_y, lm_x, lm_y)``.
-    Returns ``()`` cleanly when detections carry no landmark coordinates.
+    Requires at least ``min_peak_frames`` active observations per span (rejecting single-frame
+    detector jitter) and wraps head-roll angles circularly across ``±pi``.
     """
     if not (0.0 < energy_threshold <= 1.0):
         raise ValueError(f"energy_threshold must be in (0, 1], got {energy_threshold!r}")
+    if min_peak_frames < 1:
+        raise ValueError(f"min_peak_frames must be >= 1, got {min_peak_frames}")
     by_track: dict[int, list[_FaceDetectionLike]] = defaultdict(list)
     for det in detections:
         lm = det.landmarks
@@ -959,20 +1022,19 @@ def compute_landmark_reaction_energy(
 
         base_mouth = float(np.median(mouth_ratios))
         base_pitch = float(np.median(pitch_ratios))
-        base_roll = float(np.median(roll_rads))
+        # Circular median approximation via mean unit vector avoids ±pi wrap discontinuities.
+        base_roll = math.atan2(
+            float(np.mean([math.sin(r) for r in roll_rads])),
+            float(np.mean([math.cos(r) for r in roll_rads])),
+        )
 
         peaks: list[tuple[int, float, ReactionKind]] = []
         for idx, det in enumerate(ordered):
             smile_e = max(0.0, mouth_ratios[idx] - base_mouth) / 0.22
-            if idx > 0 and (det.at_ms - ordered[idx - 1].at_ms) <= 1_000:
-                nod_raw = max(
-                    abs(pitch_ratios[idx] - pitch_ratios[idx - 1]),
-                    abs(pitch_ratios[idx] - base_pitch) * 0.75,
-                )
-            else:
-                nod_raw = abs(pitch_ratios[idx] - base_pitch)
-            nod_e = nod_raw / 0.14
-            tilt_e = abs(roll_rads[idx] - base_roll) / 0.22
+            # Baseline-referenced pitch shift avoids double-firing on recovery from 1-frame jitter.
+            nod_e = abs(pitch_ratios[idx] - base_pitch) / 0.14
+            d_roll = (roll_rads[idx] - base_roll + math.pi) % (2.0 * math.pi) - math.pi
+            tilt_e = abs(d_roll) / 0.22
             energy = min(1.0, max(smile_e, nod_e, tilt_e))
             if energy >= energy_threshold:
                 kind: ReactionKind
@@ -986,34 +1048,38 @@ def compute_landmark_reaction_energy(
 
         if not peaks:
             continue
-        # Coalesce adjacent reaction timestamps for this track.
+        # Coalesce adjacent reaction timestamps and drop isolated 1-frame jitter glitches.
         s_ms, best_e, best_k = peaks[0]
         e_ms = s_ms + 300
+        count = 1
         for t_ms, en, kd in peaks[1:]:
             if t_ms <= e_ms + max_gap_ms:
                 e_ms = max(e_ms, t_ms + 300)
+                count += 1
                 if en > best_e:
                     best_e, best_k = en, kd
             else:
-                spans.append(
-                    LandmarkReactionSpan(
-                        start_ms=s_ms,
-                        end_ms=e_ms,
-                        track_id=track_id,
-                        peak_energy=best_e,
-                        kind=best_k,
+                if count >= min_peak_frames:
+                    spans.append(
+                        LandmarkReactionSpan(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            track_id=track_id,
+                            peak_energy=best_e,
+                            kind=best_k,
+                        )
                     )
+                s_ms, e_ms, best_e, best_k, count = t_ms, t_ms + 300, en, kd, 1
+        if count >= min_peak_frames:
+            spans.append(
+                LandmarkReactionSpan(
+                    start_ms=s_ms,
+                    end_ms=e_ms,
+                    track_id=track_id,
+                    peak_energy=best_e,
+                    kind=best_k,
                 )
-                s_ms, e_ms, best_e, best_k = t_ms, t_ms + 300, en, kd
-        spans.append(
-            LandmarkReactionSpan(
-                start_ms=s_ms,
-                end_ms=e_ms,
-                track_id=track_id,
-                peak_energy=best_e,
-                kind=best_k,
             )
-        )
     spans.sort(key=lambda s: (s.start_ms, s.track_id))
     return tuple(spans)
 
@@ -1041,6 +1107,8 @@ def detect_temporal_graphics_and_overlays(
     """
     if not video_path.is_file():
         raise VisualSaliencyError(f"Video file not found: {video_path}")
+    if clip_in_ms < 0:
+        raise ValueError(f"clip_in_ms ({clip_in_ms}) must be >= 0")
     if clip_out_ms <= clip_in_ms:
         raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
     if sample_step_ms < 100:
@@ -1052,10 +1120,16 @@ def detect_temporal_graphics_and_overlays(
     if not cap.isOpened():
         raise VisualSaliencyError(f"OpenCV could not open video: {video_path}")
 
+    # Never oversample low-FPS proxies (e.g. 1 fps director_proxy_mp4) into duplicate pairs.
+    stream_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    effective_step_ms = sample_step_ms
+    if math.isfinite(stream_fps) and 0.0 < stream_fps < (1000.0 / float(sample_step_ms)):
+        effective_step_ms = max(sample_step_ms, int(math.ceil(1000.0 / stream_fps)))
+
     grid_rows, grid_cols = 16, 12
     grays: list[tuple[int, NDArray[np.uint8]]] = []
     try:
-        for t_ms in range(clip_in_ms, clip_out_ms, sample_step_ms):
+        for t_ms in range(clip_in_ms, clip_out_ms, effective_step_ms):
             cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
             ok, frame = cap.read()
             if not ok or frame is None:
@@ -1086,50 +1160,56 @@ def detect_temporal_graphics_and_overlays(
     row_edges = np.linspace(0, gh, grid_rows + 1, dtype=np.int32)
     col_edges = np.linspace(0, gw, grid_cols + 1, dtype=np.int32)
 
-    candidate_grid = np.zeros((n_frames, grid_rows, grid_cols), dtype=np.uint8)
+    sobel_xs: list[NDArray[np.float32]] = []
+    sobel_ys: list[NDArray[np.float32]] = []
+    struct_grid = np.zeros((n_frames, grid_rows, grid_cols), dtype=np.uint8)
     for fi in range(n_frames):
         cur = grays[fi][1]
-        sobel_x = np.abs(cv2.Sobel(cur, cv2.CV_32F, 1, 0, ksize=3))
-        sobel_y = np.abs(cv2.Sobel(cur, cv2.CV_32F, 0, 1, ksize=3))
-        if fi == 0:
-            diff_img = cv2.absdiff(cur, grays[1][1])
-        elif fi == n_frames - 1:
-            diff_img = cv2.absdiff(cur, grays[fi - 1][1])
-        else:
-            diff_img = np.minimum(
-                cv2.absdiff(cur, grays[fi - 1][1]),
-                cv2.absdiff(cur, grays[fi + 1][1]),
-            )
+        sx = np.abs(cv2.Sobel(cur, cv2.CV_32F, 1, 0, ksize=3)).astype(np.float32)
+        sy = np.abs(cv2.Sobel(cur, cv2.CV_32F, 0, 1, ksize=3)).astype(np.float32)
+        sobel_xs.append(sx)
+        sobel_ys.append(sy)
         for r in range(grid_rows):
             r0, r1 = int(row_edges[r]), int(row_edges[r + 1])
             for c in range(grid_cols):
                 c0, c1 = int(col_edges[c]), int(col_edges[c + 1])
-                cell_diff = float(diff_img[r0:r1, c0:c1].mean())
-                if cell_diff > 4.5:
+                cell_vx = float((sx[r0:r1, c0:c1] > 55.0).mean())
+                if cell_vx < 0.020:
                     continue
-                cell_vx = float((sobel_x[r0:r1, c0:c1] > 35.0).mean())
-                if cell_vx < 0.022:
-                    continue
-                cell_hy = float((sobel_y[r0:r1, c0:c1] > 35.0).mean())
-                if cell_hy < 0.018:
+                cell_hy = float((sy[r0:r1, c0:c1] > 55.0).mean())
+                if cell_hy < 0.016:
                     continue
                 cell_g = cur[r0:r1, c0:c1]
-                contrast = float(np.percentile(cell_g, 95) - np.percentile(cell_g, 5))
-                if contrast >= 50.0:
-                    candidate_grid[fi, r, c] = 1
+                contrast = float(np.percentile(cell_g, 98) - np.percentile(cell_g, 2))
+                if contrast >= 65.0:
+                    struct_grid[fi, r, c] = 1
 
-    # Enforce temporal persistence streak >= min_persist_frames per cell.
-    persisted = np.zeros_like(candidate_grid)
+    # Pairwise transition stability: edge[k] requires frames k and k+1 both structured AND identical
+    # within <= 4.5 gray levels. Prevents chaining distinct short flashes [A, A, B, B].
+    edge_grid = np.zeros((n_frames - 1, grid_rows, grid_cols), dtype=np.uint8)
+    for k in range(n_frames - 1):
+        diff_img = cv2.absdiff(grays[k][1], grays[k + 1][1])
+        for r in range(grid_rows):
+            r0, r1 = int(row_edges[r]), int(row_edges[r + 1])
+            for c in range(grid_cols):
+                if struct_grid[k, r, c] == 0 or struct_grid[k + 1, r, c] == 0:
+                    continue
+                c0, c1 = int(col_edges[c]), int(col_edges[c + 1])
+                if float(diff_img[r0:r1, c0:c1].mean()) <= 4.5:
+                    edge_grid[k, r, c] = 1
+
+    min_edges = min_persist_frames - 1
+    persisted = np.zeros((n_frames, grid_rows, grid_cols), dtype=np.uint8)
     for r in range(grid_rows):
         for c in range(grid_cols):
             run_start = -1
-            for fi in range(n_frames + 1):
-                active = fi < n_frames and candidate_grid[fi, r, c] == 1
+            for k in range(n_frames):
+                active = k < (n_frames - 1) and edge_grid[k, r, c] == 1
                 if active and run_start < 0:
-                    run_start = fi
+                    run_start = k
                 elif not active and run_start >= 0:
-                    if (fi - run_start) >= min_persist_frames:
-                        persisted[run_start:fi, r, c] = 1
+                    if (k - run_start) >= min_edges:
+                        persisted[run_start : k + 1, r, c] = 1
                     run_start = -1
 
     raw_hits: list[tuple[int, int, tuple[float, float, float, float]]] = []
@@ -1140,10 +1220,13 @@ def detect_temporal_graphics_and_overlays(
         # Skip global full-frame textured freezes (> 88% of all cells active).
         if float(mask.mean()) >= 0.88:
             continue
-        # Bridge 1-cell interior horizontal gaps inside charts/slides without expanding outer edges.
+        # Bridge 1-cell interior gaps inside charts/slides without expanding outer boundaries.
         bridged = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
         t_rel = grays[fi][0]
-        t_end = min(clip_dur, t_rel + sample_step_ms)
+        t_end = min(clip_dur, t_rel + effective_step_ms)
+        cur_gray = grays[fi][1]
+        cur_sx = sobel_xs[fi]
+        cur_sy = sobel_ys[fi]
         num_labels, labels = cv2.connectedComponents(bridged, connectivity=8)
         for lbl in range(1, num_labels):
             ys, xs = np.where(labels == lbl)
@@ -1154,11 +1237,38 @@ def detect_temporal_graphics_and_overlays(
             x1 = min(1.0, (int(xs.max()) + 1) / float(grid_cols) + 0.01)
             y1 = min(1.0, (int(ys.max()) + 1) / float(grid_rows) + 0.01)
             bw, bh = x1 - x0, y1 - y0
-            if bw < 0.12 or bh < 0.045 or (bw * bh) > 0.72:
+            if bw < 0.20 or bh < 0.045 or (bw * bh) > 0.72:
+                continue
+            # Component-level digital-graphic verification (calibrated against studio bricks,
+            # bookshelves, and desk mic/mug props): requires crisp digital contrast, flat canvas
+            # regions, strong 2D sharp ink/bar strokes, and low-entropy synthetic palette.
+            px0, px1 = max(0, int(round(x0 * gw))), min(gw, int(round(x1 * gw)))
+            py0, py1 = max(0, int(round(y0 * gh))), min(gh, int(round(y1 * gh)))
+            roi_g = cur_gray[py0:py1, px0:px1]
+            if roi_g.size < 64:
+                continue
+            roi_sx = cur_sx[py0:py1, px0:px1]
+            roi_sy = cur_sy[py0:py1, px0:px1]
+            spread = float(np.percentile(roi_g, 98) - np.percentile(roi_g, 2))
+            if spread < 110.0:
+                continue
+            grad_mag = np.hypot(roi_sx, roi_sy)
+            flat_share = float((grad_mag < 12.0).mean())
+            if flat_share < 0.45:
+                continue
+            sharp_x = float((roi_sx > 90.0).mean())
+            sharp_y = float((roi_sy > 90.0).mean())
+            if sharp_x < 0.030 or sharp_y < 0.025:
+                continue
+            hist = np.histogram(roi_g, bins=16, range=(0, 256))[0]
+            top2_share = float(np.sort(hist)[-2:].sum()) / float(roi_g.size)
+            if top2_share < 0.65:
                 continue
             box = (x0, y0, x1, y1)
             if any(
-                fs < t_end and fe > t_rel and _box_iou(box, fbox) > 0.55
+                fs < t_end
+                and fe > t_rel
+                and (_box_iou(box, fbox) > 0.50 or _box_containment(box, fbox) > 0.70)
                 for fs, fe, fbox in face_boxes_norm
             ):
                 continue
@@ -1169,6 +1279,7 @@ def detect_temporal_graphics_and_overlays(
         kind=ProtectedRegionKind.GRAPHIC_OR_CHART,
         prefix="temporal_graphic",
         description="Temporally persistent slide, chart, or graphic overlay",
+        max_gap_ms=max(1_200, effective_step_ms * 2),
     )
 
 
@@ -1185,6 +1296,7 @@ def analyze_visual_saliency(
     sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
     source_dimensions: tuple[int, int] | None = None,
     focus_points: Sequence[Any] = (),
+    face_boxes_norm: Sequence[tuple[int, int, tuple[float, float, float, float]]] = (),
     enable_temporal_graphics: bool = True,
 ) -> VisualSaliencyTimeline:
     """Run unified zero-VRAM visual intelligence (Tier 0/1 + optional CPU-ONNX detectors).
@@ -1208,6 +1320,7 @@ def analyze_visual_saliency(
             sample_step_ms=sample_step_ms,
             source_dimensions=source_dimensions,
             focus_points=focus_points,
+            face_boxes_norm=face_boxes_norm,
         )
         backends.append("temporal_graphic_persistence")
         regions.extend(temp_regions)
@@ -1459,12 +1572,14 @@ def resolve_chunk_safe_y_centers(
     has_end_card: bool,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     hysteresis_ms: int = DEFAULT_HYSTERESIS_MS,
 ) -> tuple[int, ...]:
     """Compute hysteresis-stabilized safe Y pixel centers for V8 Skia & HyperFrames chunks.
 
-    Returns exact default ``y_center_px`` (or ``height // 2`` in split-screen) whenever
-    ``protected_boxes_ms`` is empty or clear.
+    ``protected_boxes_ms`` triggers escape away from ``y_center_px``; ``avoid_boxes_ms`` (e.g.
+    tracked speaker faces and active HookTitle banners) prevents escaped captions from landing on
+    faces or top banners, preferring wide clear gaps between obstacles.
     """
     if height <= 0:
         raise ValueError(f"height must be > 0, got {height}")
@@ -1478,15 +1593,40 @@ def resolve_chunk_safe_y_centers(
     min_y = int(round(height * 0.14))
     max_y = int(round(height * 0.86))
 
-    def _band_overlap(cy: int, active_obs: Sequence[tuple[int, int]]) -> int:
+    def _band_overlap(cy: int, obstacles: Sequence[tuple[int, int]]) -> int:
         c_top = cy - half_band
         c_bot = cy + half_band
         total = 0
-        for o_top, o_bot in active_obs:
+        for o_top, o_bot in obstacles:
             ov = min(c_bot, o_bot) - max(c_top, o_top)
             if ov > 0:
                 total += ov
         return total
+
+    def _gap_midpoints(obstacles: Sequence[tuple[int, int]]) -> list[int]:
+        if not obstacles:
+            return []
+        ordered = sorted(obstacles)
+        merged: list[list[int]] = [[ordered[0][0], ordered[0][1]]]
+        for o_top, o_bot in ordered[1:]:
+            if o_top <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], o_bot)
+            else:
+                merged.append([o_top, o_bot])
+        mids: list[int] = []
+        # Check open band above the first obstacle, gaps between obstacles, and below the last.
+        bounds = (
+            [(min_y - half_band, merged[0][0])]
+            + [(merged[i][1], merged[i + 1][0]) for i in range(len(merged) - 1)]
+            + [(merged[-1][1], max_y + half_band)]
+        )
+        for g_top, g_bot in bounds:
+            if (g_bot - g_top) >= 2 * half_band:
+                mid_y = (g_top + g_bot) // 2
+                clamped = max(min_y, min(max_y, mid_y))
+                if clamped not in mids:
+                    mids.append(clamped)
+        return mids
 
     resolved: list[int] = []
     held_y: int | None = None
@@ -1521,13 +1661,19 @@ def resolve_chunk_safe_y_centers(
             for ps, pe, ptop, pbot in protected_boxes_ms
             if pe > chunk.start_ms and ps < chunk.end_ms and pbot > ptop
         ]
+        active_avoid = [
+            (int(atop), int(abot))
+            for a_s, a_e, atop, abot in avoid_boxes_ms
+            if a_e > chunk.start_ms and a_s < chunk.end_ms and abot > atop
+        ]
+        all_obstacles = [*active_obs, *active_avoid]
         default_ov = _band_overlap(y_center_px, active_obs)
         if default_ov == 0:
             if (
                 held_y is not None
                 and last_collision_end_ms >= 0
                 and (chunk.start_ms - last_collision_end_ms) < hysteresis_ms
-                and _band_overlap(held_y, active_obs) == 0
+                and _band_overlap(held_y, all_obstacles) == 0
             ):
                 resolved.append(held_y)
             else:
@@ -1536,17 +1682,26 @@ def resolve_chunk_safe_y_centers(
             continue
 
         last_collision_end_ms = max(last_collision_end_ms, chunk.end_ms)
-        min_obs_top = min(o_top for o_top, _ in active_obs)
-        above_obs = max(min_y, min(max_y, min_obs_top - half_band - int(round(32 * scale_y))))
+        colliding_lower = [
+            o_top for o_top, o_bot in active_obs if o_bot > (y_center_px - half_band)
+        ]
+        ref_top = min(colliding_lower) if colliding_lower else min(t for t, _ in active_obs)
+        above_obs = max(min_y, min(max_y, ref_top - half_band - int(round(32 * scale_y))))
         candidates: list[int] = []
         if held_y is not None:
             candidates.append(held_y)
-        for cand in (top_candidate, mid_candidate, above_obs, y_center_px):
+        for cand in (
+            top_candidate,
+            mid_candidate,
+            *_gap_midpoints(all_obstacles),
+            above_obs,
+            y_center_px,
+        ):
             clamped = max(min_y, min(max_y, cand))
             if clamped not in candidates:
                 candidates.append(clamped)
 
-        best_y = min(candidates, key=lambda cy: _band_overlap(cy, active_obs))
+        best_y = min(candidates, key=lambda cy: _band_overlap(cy, all_obstacles))
         held_y = best_y if best_y != y_center_px else None
         resolved.append(best_y)
 
@@ -1561,13 +1716,14 @@ def solve_overlay_card_placements(
     locked_crops: Sequence[_LockedCropLike] = (),
     source_height: int = 1080,
     split_windows_ms: Sequence[tuple[int, int]] = (),
+    hook_window_ms: tuple[int, int] | None = None,
+    end_card_start_ms: int | None = None,
 ) -> tuple[tuple[VisualInterrupt, ...], tuple[OverlayCardDecision, ...]]:
     """Jointly place or suppress ``VisualInterrupt`` cards against all visual hazards.
 
-    Checks faces, active hand demonstrations, burned-in text/slides/charts, closeup shot scale,
-    hand-gesture safe_overlay_zone, and dual-speaker split-screen windows. Relocates ``top`` <->
-    ``chest`` when the alternate zone is clear, or suppresses with an explicit decision record
-    when both zones collide (zero silent face/hand/graphic overlap).
+    Checks faces (closeup AND medium-shot intersecting card zones), active hand demonstrations,
+    burned-in text/slides/charts, hand-gesture ``safe_overlay_zone``, dual-speaker split-screen
+    windows, active HookTitle banners, and closing End Cards.
     """
     if source_height <= 0:
         raise ValueError(f"source_height must be > 0, got {source_height}")
@@ -1591,8 +1747,29 @@ def solve_overlay_card_placements(
             )
             continue
 
+        if end_card_start_ms is not None and vi.end_ms > end_card_start_ms:
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=vi.position,
+                    final_position=None,
+                    action="suppressed",
+                    reason="end_card_active",
+                    colliding_regions=("end_card",),
+                )
+            )
+            continue
+
         top_hazards: list[str] = []
         chest_hazards: list[str] = []
+
+        if (
+            hook_window_ms is not None
+            and hook_window_ms[0] < vi.end_ms
+            and hook_window_ms[1] > vi.start_ms
+        ):
+            top_hazards.append("hook_title_banner")
 
         for reg in protected_regions:
             if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
@@ -1610,6 +1787,18 @@ def solve_overlay_card_placements(
         overlapping_crops = [
             c for c in locked_crops if c.start_ms < vi.end_ms and c.end_ms > vi.start_ms
         ]
+        for c_idx, crop in enumerate(overlapping_crops):
+            if crop.face_height_px <= 0:
+                continue
+            fy0 = max(0.0, (crop.face_center_y_px - crop.face_height_px * 0.50) / src_h_f)
+            fy1 = min(1.0, (crop.face_center_y_px + crop.face_height_px * 0.50) / src_h_f)
+            if fy1 > fy0:
+                fbox = (0.20, fy0, 0.80, fy1)
+                if _boxes_intersect(CARD_TOP_ZONE_BOX, fbox):
+                    top_hazards.append(f"tracked_face_{c_idx:02d}")
+                if _boxes_intersect(CARD_CHEST_ZONE_BOX, fbox):
+                    chest_hazards.append(f"tracked_face_{c_idx:02d}")
+
         is_closeup = any(
             c.face_height_px > 0 and (c.face_height_px / src_h_f) >= _CLOSEUP_FACE_SHARE
             for c in overlapping_crops

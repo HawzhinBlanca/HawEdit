@@ -708,6 +708,7 @@ def _resolve_chunk_y_center(
     has_end_card: bool,
     split_screen_windows_ms: Sequence[tuple[int, int]],
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> int:
     if protected_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
@@ -720,6 +721,7 @@ def _resolve_chunk_y_center(
             has_end_card=has_end_card,
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
+            avoid_boxes_ms=face_boxes_ms,
         )[0]
     if split_screen_windows_ms:
         mid = (chunk.start_ms + chunk.end_ms) // 2
@@ -2101,6 +2103,7 @@ def _render_single_surface(
     hook_y_top_px: float = 250.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid frame dimensions {width}x{height}")
@@ -2116,6 +2119,14 @@ def _render_single_surface(
     if protected_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        if hook_title_ckb and hook_title_ckb.strip():
+            h_end = (
+                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+            )
+            if h_end > 0:
+                h_top = max(0, int(round(hook_y_top_px)))
+                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -2124,6 +2135,7 @@ def _render_single_surface(
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
+            avoid_boxes_ms=avoid_boxes,
         )
     else:
         chunk_y_centers = tuple(
@@ -2256,6 +2268,7 @@ def render_tiktok_preview_png(
     background_rgba: tuple[int, int, int, int] = (18, 20, 28, 255),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> Path:
     """Render one 1080×1920 PNG preview frame directly via Skia."""
     skia, surface = _render_single_surface(
@@ -2274,6 +2287,7 @@ def render_tiktok_preview_png(
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
         protected_boxes_ms=protected_boxes_ms,
+        face_boxes_ms=face_boxes_ms,
     )
     encoded = surface.makeImageSnapshot().encodeToData(skia.kPNG, 100)
     if encoded is None:
@@ -2301,6 +2315,7 @@ def render_tiktok_overlay_video(
     hook_y_top_px: float = 250.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
@@ -2331,6 +2346,14 @@ def render_tiktok_overlay_video(
     if protected_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        if hook_title_ckb and hook_title_ckb.strip():
+            h_end = (
+                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+            )
+            if h_end > 0:
+                h_top = max(0, int(round(hook_y_top_px)))
+                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -2339,6 +2362,7 @@ def render_tiktok_overlay_video(
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
+            avoid_boxes_ms=avoid_boxes,
         )
     else:
         chunk_y_centers = tuple(
@@ -2581,6 +2605,7 @@ def build_viral_tiktok_ass(
     hook_y_top_px: float = 210.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
@@ -2776,14 +2801,37 @@ def build_viral_tiktok_ass(
     if protected_boxes_ms and chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        @dataclass(frozen=True, slots=True)
+        class _ClampedChunkSpan:
+            start_ms: int
+            end_ms: int
+
+        clamped_spans = tuple(
+            _ClampedChunkSpan(
+                start_ms=clamp(ch.start_ms),
+                end_ms=max(clamp(ch.start_ms) + 1, clamp(ch.end_ms)),
+            )
+            for ch in chunks
+        )
+        ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        if hook_title_ckb and hook_title_ckb.strip():
+            h_end_ass = (
+                min(HOOK_DURATION_MS, clip_duration_ms)
+                if clip_duration_ms is not None
+                else HOOK_DURATION_MS
+            )
+            if h_end_ass > 0:
+                h_top_ass = max(0, int(round(hook_y_top_px)))
+                ass_avoid.append((0, h_end_ass, h_top_ass, min(play_res_y, h_top_ass + 180)))
         chunk_safe_ys = resolve_chunk_safe_y_centers(
-            chunks,
+            clamped_spans,
             y_center_px=default_ass_y,
             height=play_res_y,
             duration_ms=clip_duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
             protected_boxes_ms=protected_boxes_ms,
+            avoid_boxes_ms=ass_avoid,
         )
 
     for c_idx, chunk in enumerate(chunks):
