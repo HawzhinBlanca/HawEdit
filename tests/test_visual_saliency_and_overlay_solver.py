@@ -1731,6 +1731,26 @@ def test_d411_adversarial_fixes_confidential_yaw_vfr_and_junctions(
         got_idx = int(fr[0, 0, 0])
         assert abs(vfr_pts[got_idx] - t_ms) <= 35.0
 
+    # VFR seek-overshoot guard: when OpenCV estimates seek from average FPS and overshoots
+    # clip_in_ms=2000 by +1900ms, _iter_sampled_video_frames backs off and yields zero duplicates.
+    class _OvershootVfrCap(_FakeCap):
+        def set(self, prop: int, val: float) -> bool:
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self._idx = int(val) - 1
+            elif prop == cv2.CAP_PROP_POS_MSEC:
+                # Mimic OpenCV VFR overshoot: seek by average fps (~19.74) instead of true 10fps.
+                est_idx = min(len(self._pts) - 1, max(0, int(round(val * 19.74 / 1000.0))))
+                self._idx = est_idx - 1
+            return True
+
+    ov_out = list(_iter_sampled_video_frames(_OvershootVfrCap(vfr_pts, 19.74), 2_000, 9_000, 500))
+    assert len(ov_out) == 14
+    for t_ms, fr in ov_out:
+        got_idx = int(fr[0, 0, 0])
+        assert abs(vfr_pts[got_idx] - t_ms) <= 50.0
+    ov_indices = [int(fr[0, 0, 0]) for _, fr in ov_out]
+    assert len(set(ov_indices)) == len(ov_indices)
+
     # Broken PTS fallback -> completes via CAP_PROP_POS_MSEC seeking.
     broken_out = list(
         _iter_sampled_video_frames(_FakeCap(cfr8_pts, 8.0, broken_pts=True), 0, 2_000, 500)

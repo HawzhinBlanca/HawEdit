@@ -479,6 +479,36 @@ def _iter_sampled_video_frames(
     stalled_grabs = 0
     default_tol_ms = min(50.0, 500.0 / stream_fps)
 
+    # Guard against VFR seek overshoot: OpenCV's FFmpeg backend estimates seek position from
+    # average container FPS and can land >1 s past clip_in_ms on VFR MP4s, causing repeated
+    # identical frames if we do not back off to <= clip_in_ms before grabbing forward.
+    if clip_in_ms > 0:
+        if not cap.grab():
+            return
+        landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+        if math.isfinite(landed_pts) and landed_pts > float(clip_in_ms) + default_tol_ms:
+            seek_ms = float(clip_in_ms)
+            for _ in range(8):
+                overshoot = landed_pts - float(clip_in_ms)
+                seek_ms = max(0.0, seek_ms - max(overshoot, 1_000.0))
+                if seek_ms <= 0.0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                else:
+                    cap.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
+                if not cap.grab():
+                    return
+                landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+                if (
+                    not math.isfinite(landed_pts)
+                    or landed_pts <= float(clip_in_ms) + default_tol_ms
+                    or seek_ms <= 0.0
+                ):
+                    break
+        if math.isfinite(landed_pts):
+            cur_pts_ms = landed_pts
+        else:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(clip_in_ms))
+
     timestamps = list(range(clip_in_ms, clip_out_ms, step_ms))
     for idx, t_ms in enumerate(timestamps):
         tol_ms = (
@@ -515,6 +545,8 @@ def _iter_sampled_video_frames(
             return
         if eof:
             break
+        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + max(tol_ms, float(step_ms)):
+            continue
         if cur_frame is None:
             ok, raw_frame = cap.retrieve()
             if not ok or raw_frame is None:
