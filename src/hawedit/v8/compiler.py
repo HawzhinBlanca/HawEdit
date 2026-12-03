@@ -348,6 +348,10 @@ class V8CompileConfig:
     measure_vmaf: bool = False
     crf_override: int | None = None
     confidential: bool = False
+    graphic_det_onnx: Path | None = None
+    graphic_det_sha256: str | None = None
+    pose_onnx: Path | None = None
+    pose_onnx_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if self.director_backend not in _DIRECTOR_BACKENDS:
@@ -414,6 +418,22 @@ class V8CompileConfig:
                     )
                 except ValueError as exc:
                     raise V8CompileError(str(exc)) from exc
+        if self.graphic_det_sha256 is not None and self.graphic_det_onnx is None:
+            raise V8CompileError("graphic_det_sha256 requires graphic_det_onnx to be set")
+        if self.pose_onnx_sha256 is not None and self.pose_onnx is None:
+            raise V8CompileError("pose_onnx_sha256 requires pose_onnx to be set")
+        if self.graphic_det_onnx is not None or self.pose_onnx is not None:
+            from hawedit.visual_saliency import VisualSaliencyError, verify_onnx_model_file
+
+            try:
+                if self.graphic_det_onnx is not None:
+                    verify_onnx_model_file(
+                        self.graphic_det_onnx, expected_sha256=self.graphic_det_sha256
+                    )
+                if self.pose_onnx is not None:
+                    verify_onnx_model_file(self.pose_onnx, expected_sha256=self.pose_onnx_sha256)
+            except (VisualSaliencyError, ValueError, TypeError) as exc:
+                raise V8CompileError(f"Visual saliency ONNX preflight failed: {exc}") from exc
         try:
             get_client_style_preset(self.style_preset, accent_hex_override=self.brand_accent_hex)
         except ValueError as exc:
@@ -951,6 +971,7 @@ class DefaultV8SubtitleRenderer:
         self._hook_y_top_px = 135.0
         self._split_screen_windows_ms: tuple[tuple[int, int], ...] = ()
         self._face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
+        self._protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._hard_breaks_ms: tuple[int, ...] = ()
         self._cold_open_end_ms: int | None = None
         self._ffmpeg = ffmpeg
@@ -1034,6 +1055,15 @@ class DefaultV8SubtitleRenderer:
             boxes.append((int(crop.start_ms), int(crop.end_ms), f_top_px, f_bot_px))
         self._face_boxes_ms = tuple(boxes)
 
+    def set_protected_boxes(
+        self,
+        boxes_ms: Sequence[tuple[int, int, int, int]],
+    ) -> None:
+        """Set non-face protected vertical boxes ``(start_ms, end_ms, top_px, bot_px)``."""
+        self._protected_boxes_ms = tuple(
+            (int(s), int(e), int(t), int(b)) for s, e, t, b in boxes_ms if e > s and b > t
+        )
+
     def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
         self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
 
@@ -1086,6 +1116,7 @@ class DefaultV8SubtitleRenderer:
                 hook_title_ckb=eff_hook_title,
                 hook_y_top_px=min(self._hook_y_top_px, self._height - 1),
                 split_screen_windows_ms=self._split_screen_windows_ms,
+                protected_boxes_ms=self._protected_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
@@ -1121,6 +1152,7 @@ class DefaultV8SubtitleRenderer:
                     hook_y_top_px=self._hook_y_top_px,
                     split_screen_windows_ms=self._split_screen_windows_ms,
                     face_boxes_ms=self._face_boxes_ms,
+                    protected_boxes_ms=self._protected_boxes_ms,
                     visual_interrupts=vis_interrupts,
                     style_preset=self._style_preset,
                     speaker_bio=self._speaker_bio,
@@ -1149,6 +1181,7 @@ class DefaultV8SubtitleRenderer:
                 y_center_px=self._y_center_px,
                 hook_y_top_px=self._hook_y_top_px,
                 split_screen_windows_ms=self._split_screen_windows_ms,
+                protected_boxes_ms=self._protected_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 ffmpeg=self._ffmpeg,
                 style_preset=self._style_preset,
@@ -1279,14 +1312,21 @@ class DefaultV8ActiveSpeakerTracker:
                         active_tracks.clear()
                         cut_idx += 1
 
-                    raw_boxes: list[tuple[float, float, float, float]] = []
+                    raw_boxes: list[
+                        tuple[float, float, float, float, tuple[float, ...] | None]
+                    ] = []
                     if yunet_detector is not None:
                         _, y_faces = yunet_detector.detect(frame)
                         if y_faces is not None:
                             faces_rows: Any = y_faces
                             for row in faces_rows:
+                                lm: tuple[float, ...] | None = None
+                                if len(row) >= 14:
+                                    cand_lm = tuple(float(row[i]) for i in range(4, 14))
+                                    if all(math.isfinite(v) for v in cand_lm):
+                                        lm = cand_lm
                                 raw_boxes.append(
-                                    (float(row[0]), float(row[1]), float(row[2]), float(row[3]))
+                                    (float(row[0]), float(row[1]), float(row[2]), float(row[3]), lm)
                                 )
                     else:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -1304,9 +1344,9 @@ class DefaultV8ActiveSpeakerTracker:
                             minSize=(min_side, min_side),
                         )
                         for bx, by, bw, bh in f_hits:
-                            raw_boxes.append((float(bx), float(by), float(bw), float(bh)))
+                            raw_boxes.append((float(bx), float(by), float(bw), float(bh), None))
                         for bx, by, bw, bh in p_hits:
-                            raw_boxes.append((float(bx), float(by), float(bw), float(bh)))
+                            raw_boxes.append((float(bx), float(by), float(bw), float(bh), None))
                         for bx, by, bw, bh in pf_hits:
                             raw_boxes.append(
                                 (
@@ -1314,18 +1354,19 @@ class DefaultV8ActiveSpeakerTracker:
                                     float(by),
                                     float(bw),
                                     float(bh),
+                                    None,
                                 )
                             )
 
                     # Deduplicate overlapping frontal/profile boxes (NMS IoU > 0.40) and
                     # discard spurious top-edge artifacts.
                     raw_boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
-                    deduped: list[tuple[float, float, float, float]] = []
-                    for bx, by, bw, bh in raw_boxes:
+                    deduped: list[tuple[float, float, float, float, tuple[float, ...] | None]] = []
+                    for bx, by, bw, bh, lm in raw_boxes:
                         if bw <= 16.0 or bh <= 16.0 or (by + bh * 0.5) < proxy_h * 0.06:
                             continue
                         overlap = False
-                        for kx, ky, kw, kh in deduped:
+                        for kx, ky, kw, kh, _ in deduped:
                             ix0, iy0 = max(bx, kx), max(by, ky)
                             ix1, iy1 = min(bx + bw, kx + kw), min(by + bh, ky + kh)
                             inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
@@ -1334,10 +1375,10 @@ class DefaultV8ActiveSpeakerTracker:
                                 overlap = True
                                 break
                         if not overlap:
-                            deduped.append((bx, by, bw, bh))
+                            deduped.append((bx, by, bw, bh, lm))
 
                     used_ids: set[int] = set()
-                    for fx, fy, fw, fh in deduped:
+                    for fx, fy, fw, fh, lm in deduped:
                         cx = max(0.0, min(float(proxy_w - 1), fx + fw * 0.5))
                         cy = max(0.0, min(float(proxy_h - 1), fy + fh * 0.5))
                         best_tid: int | None = None
@@ -1362,6 +1403,7 @@ class DefaultV8ActiveSpeakerTracker:
                                 cy=cy,
                                 w=fw,
                                 h=fh,
+                                landmarks=lm,
                             )
                         )
             finally:
@@ -3493,6 +3535,8 @@ def compile_v8_clip(
                 out_dir / f"{clip_id}.visual.json",
                 json.dumps(visual_groundings.to_dict(), ensure_ascii=False, indent=2) + "\n",
             )
+        eff_detections: tuple[FaceDetectionFrame, ...] = ()
+        eff_scores: tuple[ActiveSpeakerScore, ...] = ()
         if (
             prepared is not None
             and isinstance(active_tracker, DefaultV8ActiveSpeakerTracker)
@@ -3523,6 +3567,75 @@ def compile_v8_clip(
                         eff_scores,
                         prepared.silence_plan.retained_intervals_ms,
                     )
+
+        # D-410: Zero-VRAM visual saliency (YuNet 5-pt landmark reactions, temporal graphics/slides,
+        # and optional CPU-ONNX PP-OCRv5 det + RTMPose/RTMW gesture regions).
+        saliency_timeline: Any = None
+        if use_real_media and prepared is not None:
+            sal_video = effective_proxy_mp4 if effective_proxy_mp4 is not None else source_mp4
+            sal_in_ms = 0 if effective_proxy_mp4 is not None else clip_in_ms
+            sal_out_ms = sal_in_ms + effective_duration_ms
+            if sal_video.is_file() and sal_out_ms > sal_in_ms:
+                from hawedit.visual_saliency import VisualSaliencyError, analyze_visual_saliency
+
+                try:
+                    saliency_timeline = analyze_visual_saliency(
+                        sal_video,
+                        sal_in_ms,
+                        sal_out_ms,
+                        detections=eff_detections,
+                        graphic_det_onnx=active_cfg.graphic_det_onnx,
+                        expected_graphic_sha256=active_cfg.graphic_det_sha256,
+                        pose_onnx=active_cfg.pose_onnx,
+                        expected_pose_sha256=active_cfg.pose_onnx_sha256,
+                    )
+                except (VisualSaliencyError, ValueError) as exc:
+                    raise V8CompileError(
+                        f"Zero-VRAM visual saliency analysis failed: {exc}"
+                    ) from exc
+                if saliency_timeline.reaction_spans:
+                    from hawedit.v8.visual_aware import VisualGroundings
+
+                    lm_reactions = tuple(
+                        (sp.start_ms, sp.end_ms, f"landmark_{sp.kind}")
+                        for sp in saliency_timeline.reaction_spans
+                    )
+                    if visual_groundings is None:
+                        visual_groundings = VisualGroundings(
+                            sv6d_lines=(),
+                            gesture_intervals_ms=(),
+                            models_used=("yunet_landmark_kinematics",),
+                            reaction_intervals_ms=lm_reactions,
+                        )
+                    else:
+                        visual_groundings = replace(
+                            visual_groundings,
+                            reaction_intervals_ms=(
+                                *visual_groundings.reaction_intervals_ms,
+                                *lm_reactions,
+                            ),
+                        )
+                    write_text_atomic(
+                        out_dir / f"{clip_id}.visual.json",
+                        json.dumps(visual_groundings.to_dict(), ensure_ascii=False, indent=2)
+                        + "\n",
+                    )
+                if saliency_timeline.protected_regions or saliency_timeline.reaction_spans:
+                    write_text_atomic(
+                        out_dir / f"{clip_id}.saliency.json",
+                        json.dumps(saliency_timeline.to_dict(), ensure_ascii=False, indent=2)
+                        + "\n",
+                    )
+
+        if (
+            prepared is not None
+            and isinstance(active_tracker, DefaultV8ActiveSpeakerTracker)
+            and effective_locked_crops
+        ):
+            p_w, p_h = active_tracker.last_proxy_dims or (
+                prepared.source_width,
+                prepared.source_height,
+            )
             shot_profiles = apply_visual_groundings_to_profiles(
                 analyze_shot_visual_profiles(
                     eff_detections,
@@ -3705,6 +3818,16 @@ def compile_v8_clip(
             active_sub.set_face_boxes(
                 effective_locked_crops, prepared.source_width, prepared.source_height
             )
+            if saliency_timeline is not None and saliency_timeline.protected_regions:
+                from hawedit.visual_saliency import project_regions_to_vertical_boxes
+
+                active_sub.set_protected_boxes(
+                    project_regions_to_vertical_boxes(
+                        saliency_timeline.protected_regions,
+                        canvas_height=active_cfg.height,
+                        default_duration_ms=effective_duration_ms,
+                    )
+                )
             active_sub.set_split_screen_windows(split_timings)
             if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
                 active_sub.set_hook_y_top_px(76.0)
@@ -4117,49 +4240,17 @@ def compile_v8_clip(
                 and effective_locked_crops
                 and effective_script.visual_interrupts
             ):
-                src_h_f = float(prepared.source_height)
-                placed_vis = []
-                changed_vis = False
-                for vi in effective_script.visual_interrupts:
-                    new_pos = vi.position
-                    mid_ms = (vi.start_ms + vi.end_ms) // 2
-                    prof = next(
-                        (p for p in shot_profiles if p.start_ms <= mid_ms < p.end_ms),
-                        None,
-                    )
-                    cov = next(
-                        (c for c in effective_locked_crops if c.start_ms <= vi.start_ms < c.end_ms),
-                        effective_locked_crops[0],
-                    )
-                    is_closeup_face = (
-                        cov.face_height_px > 0 and (cov.face_height_px / src_h_f) >= 0.22
-                    )
-                    if is_closeup_face and new_pos in ("top", "chest"):
-                        # Respect visual_aware shot profile: never place/keep a closeup card on
-                        # active gesturing hands when chest is unsafe (zone != 'chest').
-                        if prof is not None and prof.safe_overlay_zone != "chest":
-                            changed_vis = True
-                            continue
-                        if new_pos == "top":
-                            new_pos = "chest"
-                            changed_vis = True
-                    elif (
-                        new_pos == "chest"
-                        and not is_closeup_face
-                        and prof is not None
-                        and prof.safe_overlay_zone == "top"
-                    ):
-                        new_pos = "top"
-                        changed_vis = True
-                    placed_vis.append(
-                        VisualInterrupt(
-                            start_ms=vi.start_ms,
-                            end_ms=vi.end_ms,
-                            text_ckb=vi.text_ckb,
-                            position=new_pos,
-                        )
-                    )
-                if changed_vis:
+                from hawedit.visual_saliency import solve_overlay_card_placements
+
+                placed_vis, _ = solve_overlay_card_placements(
+                    effective_script.visual_interrupts,
+                    saliency_timeline.protected_regions if saliency_timeline is not None else (),
+                    shot_profiles=shot_profiles,
+                    locked_crops=effective_locked_crops,
+                    source_height=prepared.source_height,
+                    split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
+                )
+                if placed_vis != effective_script.visual_interrupts:
                     effective_script = DirectorScript(
                         clip_id=effective_script.clip_id,
                         hook_title_ckb=effective_script.hook_title_ckb,
@@ -4167,7 +4258,7 @@ def compile_v8_clip(
                         cuts=effective_script.cuts,
                         camera_moves=effective_script.camera_moves,
                         caption_beats=effective_script.caption_beats,
-                        visual_interrupts=tuple(placed_vis),
+                        visual_interrupts=placed_vis,
                         cold_open_span_ms=effective_script.cold_open_span_ms,
                     )
             repaired = apply_word_repairs(effective_words, effective_script.word_repairs)

@@ -321,26 +321,41 @@ def _build_overlay_payload(
     hook_y_top_px: float,
     split_screen_windows_ms: Sequence[tuple[int, int]],
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None,
     progress_bar: bool = True,
 ) -> dict[str, Any]:
-    chunk_items: list[dict[str, Any]] = []
-    for ch in chunks:
-        chunk_items.append(
-            {
-                "start_ms": int(ch.start_ms),
-                "end_ms": int(ch.end_ms),
-                "words": [
-                    {
-                        "text": w.text,
-                        "start_ms": int(w.start_ms),
-                        "end_ms": int(w.end_ms),
-                        "is_power": bool(w.is_power_word),
-                    }
-                    for w in ch.words
-                ],
-            }
+    chunk_safe_ys: tuple[int, ...] = ()
+    if protected_boxes_ms and chunks:
+        from hawedit.visual_saliency import resolve_chunk_safe_y_centers
+
+        chunk_safe_ys = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=y_center_px,
+            height=height,
+            duration_ms=duration_ms,
+            has_end_card=end_card is not None,
+            split_screen_windows_ms=split_screen_windows_ms,
+            protected_boxes_ms=protected_boxes_ms,
         )
+    chunk_items: list[dict[str, Any]] = []
+    for idx, ch in enumerate(chunks):
+        item: dict[str, Any] = {
+            "start_ms": int(ch.start_ms),
+            "end_ms": int(ch.end_ms),
+            "words": [
+                {
+                    "text": w.text,
+                    "start_ms": int(w.start_ms),
+                    "end_ms": int(w.end_ms),
+                    "is_power": bool(w.is_power_word),
+                }
+                for w in ch.words
+            ],
+        }
+        if idx < len(chunk_safe_ys) and chunk_safe_ys[idx] != y_center_px:
+            item["safe_y_px"] = int(chunk_safe_ys[idx])
+        chunk_items.append(item)
 
     interrupt_items: list[dict[str, Any]] = []
     for s_ms, e_ms, text_ckb, pos in visual_interrupts:
@@ -523,6 +538,7 @@ def build_hyperframes_overlay_html(
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
 ) -> str:
@@ -550,6 +566,7 @@ def build_hyperframes_overlay_html(
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
         face_boxes_ms=face_boxes_ms,
+        protected_boxes_ms=protected_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
     )
@@ -1795,14 +1812,18 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const enterP = clamp01((tMs - ch.start_ms) / 125);
           const scale = 0.92 + 0.08 * easeOutBack(enterP);
           const dy = (1 - easeOutCubic(enterP)) * 14;
-          const capY = resolveCaptionY(tMs, isSplit);
+          const capY =
+            !isSplit && typeof ch.safe_y_px === "number"
+              ? ch.safe_y_px
+              : resolveCaptionY(tMs, isSplit);
           capWrap.style.top = capY + "px";
           capWrap.style.opacity = easeOutCubic(enterP).toFixed(4);
           capWrap.style.transform =
             "translateY(calc(-50% + " + dy.toFixed(1) + "px)) scale(" + scale.toFixed(4) + ")";
-          captionScrim.style.opacity = isSplit
-            ? "0"
-            : (easeOutCubic(enterP) * 0.85).toFixed(4);
+          captionScrim.style.opacity =
+            isSplit || capY < DATA.height * 0.55
+              ? "0"
+              : (easeOutCubic(enterP) * 0.85).toFixed(4);
 
           const actIdx = resolveActiveWordIndex(ch.words, tMs, ch.end_ms);
           if (actIdx >= 0 && wordRects[actIdx]) {{
@@ -1931,6 +1952,7 @@ def render_hyperframes_overlay_video(
     hook_y_top_px: float = 160.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
     cli_path: Path | None = None,
@@ -1980,6 +2002,7 @@ def render_hyperframes_overlay_video(
         hook_y_top_px=hook_y_top_px,
         split_screen_windows_ms=split_screen_windows_ms,
         face_boxes_ms=face_boxes_ms,
+        protected_boxes_ms=protected_boxes_ms,
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
     )

@@ -707,7 +707,20 @@ def _resolve_chunk_y_center(
     duration_ms: int | None,
     has_end_card: bool,
     split_screen_windows_ms: Sequence[tuple[int, int]],
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> int:
+    if protected_boxes_ms:
+        from hawedit.visual_saliency import resolve_chunk_safe_y_centers
+
+        return resolve_chunk_safe_y_centers(
+            (chunk,),
+            y_center_px=y_center_px,
+            height=height,
+            duration_ms=duration_ms,
+            has_end_card=has_end_card,
+            split_screen_windows_ms=split_screen_windows_ms,
+            protected_boxes_ms=protected_boxes_ms,
+        )[0]
     if split_screen_windows_ms:
         mid = (chunk.start_ms + chunk.end_ms) // 2
         in_end_card = (
@@ -2087,6 +2100,7 @@ def _render_single_surface(
     background_rgba: tuple[int, int, int, int],
     hook_y_top_px: float = 250.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid frame dimensions {width}x{height}")
@@ -2099,20 +2113,34 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    layouts = [
-        shaper.layout_chunk(
-            c,
-            width=width,
-            y_center_px=_resolve_chunk_y_center(
+    if protected_boxes_ms:
+        from hawedit.visual_saliency import resolve_chunk_safe_y_centers
+
+        chunk_y_centers = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=y_center_px,
+            height=height,
+            duration_ms=duration_ms,
+            has_end_card=norm_end_card is not None,
+            split_screen_windows_ms=split_screen_windows_ms,
+            protected_boxes_ms=protected_boxes_ms,
+        )
+    else:
+        chunk_y_centers = tuple(
+            _resolve_chunk_y_center(
                 c,
                 y_center_px=y_center_px,
                 height=height,
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
-            ),
+            )
+            for c in chunks
         )
-        for c in chunks
+
+    layouts = [
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
     hook = (
         shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
@@ -2227,6 +2255,7 @@ def render_tiktok_preview_png(
     y_center_px: int = DEFAULT_Y_CENTER_PX,
     background_rgba: tuple[int, int, int, int] = (18, 20, 28, 255),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
 ) -> Path:
     """Render one 1080×1920 PNG preview frame directly via Skia."""
     skia, surface = _render_single_surface(
@@ -2244,6 +2273,7 @@ def render_tiktok_preview_png(
         y_center_px=y_center_px,
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
+        protected_boxes_ms=protected_boxes_ms,
     )
     encoded = surface.makeImageSnapshot().encodeToData(skia.kPNG, 100)
     if encoded is None:
@@ -2270,6 +2300,7 @@ def render_tiktok_overlay_video(
     y_center_px: int = DEFAULT_Y_CENTER_PX,
     hook_y_top_px: float = 250.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
@@ -2297,20 +2328,34 @@ def render_tiktok_overlay_video(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    layouts = [
-        shaper.layout_chunk(
-            c,
-            width=width,
-            y_center_px=_resolve_chunk_y_center(
+    if protected_boxes_ms:
+        from hawedit.visual_saliency import resolve_chunk_safe_y_centers
+
+        chunk_y_centers = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=y_center_px,
+            height=height,
+            duration_ms=duration_ms,
+            has_end_card=norm_end_card is not None,
+            split_screen_windows_ms=split_screen_windows_ms,
+            protected_boxes_ms=protected_boxes_ms,
+        )
+    else:
+        chunk_y_centers = tuple(
+            _resolve_chunk_y_center(
                 c,
                 y_center_px=y_center_px,
                 height=height,
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
-            ),
+            )
+            for c in chunks
         )
-        for c in chunks
+
+    layouts = [
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
     hook = (
         shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
@@ -2535,6 +2580,7 @@ def build_viral_tiktok_ass(
     hook_title_ckb: str | None = None,
     hook_y_top_px: float = 210.0,
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
@@ -2725,12 +2771,31 @@ def build_viral_tiktok_ass(
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
     split_pos = rf"\an5\pos({play_res_x // 2},{play_res_y // 2})"
+    default_ass_y = max(1, play_res_y - margin_v)
+    chunk_safe_ys: tuple[int, ...] = ()
+    if protected_boxes_ms and chunks:
+        from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
-    for chunk in chunks:
+        chunk_safe_ys = resolve_chunk_safe_y_centers(
+            chunks,
+            y_center_px=default_ass_y,
+            height=play_res_y,
+            duration_ms=clip_duration_ms,
+            has_end_card=norm_end_card is not None,
+            split_screen_windows_ms=split_screen_windows_ms,
+            protected_boxes_ms=protected_boxes_ms,
+        )
+
+    for c_idx, chunk in enumerate(chunks):
         c_start, c_end = clamp(chunk.start_ms), clamp(chunk.end_ms)
         if c_end <= c_start:
             continue
-        pos_tag = split_pos if _in_split(c_start, c_end) else ""
+        if _in_split(c_start, c_end):
+            pos_tag = split_pos
+        elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:
+            pos_tag = rf"\an5\pos({play_res_x // 2},{chunk_safe_ys[c_idx]})"
+        else:
+            pos_tag = ""
         if len(chunk.words) == 1:
             w = chunk.words[0]
             accent = (

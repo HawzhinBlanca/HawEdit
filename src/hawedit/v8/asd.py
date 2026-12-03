@@ -110,6 +110,7 @@ class FaceDetectionFrame:
     w: float
     h: float
     mouth_activity: float = 0.0
+    landmarks: tuple[float, ...] | None = None
 
     def __post_init__(self) -> None:
         _req_int(self.at_ms, "at_ms")
@@ -119,6 +120,14 @@ class FaceDetectionFrame:
         _req_float(self.w, "w", min_val=0.0, gt=True)
         _req_float(self.h, "h", min_val=0.0, gt=True)
         _req_float(self.mouth_activity, "mouth_activity", min_val=0.0)
+        if self.landmarks is not None:
+            if not isinstance(self.landmarks, tuple) or len(self.landmarks) != 10:
+                raise ValueError(
+                    "landmarks must be None or a 10-float tuple (YuNet 5 keypoints), "
+                    f"got {self.landmarks!r}"
+                )
+            for idx, coord in enumerate(self.landmarks):
+                _req_float(coord, f"landmarks[{idx}]")
 
 
 @dataclass(frozen=True, slots=True)

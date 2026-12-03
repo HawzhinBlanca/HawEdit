@@ -412,6 +412,9 @@ def detect_protected_visual_regions(
     face_center_y: int | None = None,
     face_height: int | None = None,
     sample_step_ms: int = 1000,
+    graphic_det_onnx: Path | None = None,
+    expected_graphic_sha256: str | None = None,
+    enable_temporal_graphics: bool = True,
 ) -> tuple[ProtectedContentRegion, ...]:
     """Detect lower-third teaser pills, wide table objects, and low face boxes in 9:16 crops.
 
@@ -630,4 +633,46 @@ def detect_protected_visual_regions(
             max_gap_ms=sample_step_ms,
         )
     )
+    if enable_temporal_graphics or graphic_det_onnx is not None:
+        from hawedit.visual_saliency import (
+            PpOcrDetOnnxDetector,
+            detect_temporal_graphics_and_overlays,
+        )
+
+        if enable_temporal_graphics:
+            face_boxes_norm = [
+                (
+                    0 if r.start_ms is None else r.start_ms,
+                    (clip_out_ms - clip_in_ms) if r.end_ms is None else r.end_ms,
+                    r.box,
+                )
+                for r in regions
+                if r.kind == ProtectedRegionKind.SPEAKER_FACE
+            ]
+            regions.extend(
+                detect_temporal_graphics_and_overlays(
+                    source_video,
+                    clip_in_ms,
+                    clip_out_ms,
+                    sample_step_ms=sample_step_ms,
+                    source_dimensions=source_dimensions,
+                    focus_points=focus_points,
+                    face_boxes_norm=face_boxes_norm,
+                )
+            )
+        if graphic_det_onnx is not None:
+            det = PpOcrDetOnnxDetector(
+                graphic_det_onnx,
+                expected_sha256=expected_graphic_sha256,
+            )
+            regions.extend(
+                det.detect_video_regions(
+                    source_video,
+                    clip_in_ms,
+                    clip_out_ms,
+                    sample_step_ms=sample_step_ms,
+                    source_dimensions=source_dimensions,
+                    focus_points=focus_points,
+                )
+            )
     return tuple(regions)

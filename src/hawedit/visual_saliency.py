@@ -1,0 +1,1678 @@
+"""Content-aware zero-VRAM visual intelligence and unified 2D overlay solver (D-410).
+
+Provides a strictly fail-stop, zero-GPU-VRAM visual perception and overlay-placement layer
+shared across HawEdit Core (``caption_layout``) and V8 (``compiler``, ``tiktok_subs``,
+``hyperframes_subs``):
+
+1. **Optional Apache-2.0 CPU-ONNX detectors** (``onnxruntime`` ``CPUExecutionProvider`` only,
+   live SHA-256 verification via ``atomic_fs.sha256_file``, zero silent fallbacks):
+   - ``PpOcrDetOnnxDetector``: script-agnostic DBNet text/graphic box detection ONLY
+     (``PP-OCRv5_mobile_det.onnx``). Explicitly never invokes MSA Arabic recognition, which
+     silently drops Sorani Kurdish glyphs (``ڕ ڵ ۆ ێ ە پ چ ژ گ``).
+   - ``RtmPoseOnnxDetector``: SimCC / heatmap upper-body & hand/wrist keypoint detector
+     (``RTMPose`` / ``RTMW-m``; COCO-17 and COCO-WholeBody-133 compatible; verify training
+     dataset provenance against ``D-002`` before pinning external weights).
+2. **Tier 0/1 zero-dependency deterministic visual intelligence** (works with 0 external weights):
+   - ``compute_landmark_reaction_energy``: YuNet 5-point facial landmark kinematics (smile
+     expansion, vertical head nod, roll tilt).
+   - ``detect_temporal_graphics_and_overlays``: color-agnostic temporal persistence + 2D
+     structured edge/contrast detector for burned-in slides, charts, infographics, and PiP cards
+     (rejects moving speakers and plain studio desks/horizontal desk seams).
+3. **Unified 2D spatial-temporal overlay & card placement solver**:
+   - ``solve_caption_band_layout``: safe-Y caption band solver with 1,500 ms temporal hysteresis,
+     zero mid-chunk jumps, Kurdish Invariant #1 text-immutability proof, and explicit
+     ``CaptionPlacement.NEEDS_REVIEW`` reporting every colliding region ID.
+   - ``resolve_chunk_safe_y_centers``: shared vertical pixel safe-Y resolver with hysteresis for
+     both V8 Skia (``tiktok_subs``) and HyperFrames (``hyperframes_subs``).
+   - ``solve_overlay_card_placements``: unified ``VisualInterrupt`` card router (``top`` <->
+     ``chest`` relocation or explicit suppression when all zones collide with faces, active hand
+     gestures, graphics/slides, or dual-speaker split-screen seams).
+"""
+
+from __future__ import annotations
+
+import hmac
+import importlib
+import math
+import os
+from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Literal, Protocol
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from hawedit.atomic_fs import sha256_file
+from hawedit.caption_layout import (
+    BOTTOM_BAND_BOX,
+    MID_UPPER_BAND_BOX,
+    TOP_BAND_BOX,
+    CaptionLayoutCue,
+    CaptionLayoutError,
+    CaptionLayoutPlan,
+    CaptionPlacement,
+)
+from hawedit.captions import (
+    DEFAULT_MAX_CHARS_PER_LINE,
+    DEFAULT_MAX_LINE_WIDTH_PX,
+    POPUP_MAX_WORDS,
+    chunk_caption_events,
+)
+from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
+from hawedit.transcripts import Word
+from hawedit.v8.schema import VisualInterrupt, VisualInterruptPosition
+
+__all__ = [
+    "ALLOWED_ONNX_PROVIDERS",
+    "CARD_CHEST_ZONE_BOX",
+    "CARD_TOP_ZONE_BOX",
+    "DEFAULT_HYSTERESIS_MS",
+    "DEFAULT_SAMPLE_STEP_MS",
+    "LandmarkReactionSpan",
+    "OverlayCardDecision",
+    "PoseFrameObservation",
+    "PpOcrDetOnnxDetector",
+    "RtmPoseOnnxDetector",
+    "TextGraphicBox",
+    "VisualSaliencyError",
+    "VisualSaliencyTimeline",
+    "analyze_visual_saliency",
+    "compute_landmark_reaction_energy",
+    "detect_temporal_graphics_and_overlays",
+    "project_regions_to_vertical_boxes",
+    "resolve_chunk_safe_y_centers",
+    "solve_caption_band_layout",
+    "solve_overlay_card_placements",
+    "verify_onnx_model_file",
+]
+
+ALLOWED_ONNX_PROVIDERS: Final[tuple[str, ...]] = ("CPUExecutionProvider",)
+DEFAULT_HYSTERESIS_MS: Final[int] = 1_500
+DEFAULT_SAMPLE_STEP_MS: Final[int] = 500
+
+# Normalized 9:16 portrait card zones matching V8 Skia & HyperFrames overlay geometry.
+CARD_TOP_ZONE_BOX: Final[tuple[float, float, float, float]] = (0.08, 0.08, 0.92, 0.24)
+CARD_CHEST_ZONE_BOX: Final[tuple[float, float, float, float]] = (0.08, 0.48, 0.92, 0.64)
+
+_IMAGENET_MEAN: Final[tuple[float, float, float]] = (0.485, 0.456, 0.406)
+_IMAGENET_STD: Final[tuple[float, float, float]] = (0.229, 0.224, 0.225)
+_END_CARD_DURATION_MS: Final[int] = 2_600
+_CLOSEUP_FACE_SHARE: Final[float] = 0.22
+
+ReactionKind = Literal["smile_reaction", "head_nod", "expressive_shift"]
+CardAction = Literal["kept", "relocated", "suppressed"]
+
+
+class VisualSaliencyError(RuntimeError):
+    """Strict fail-stop error for visual saliency verification, decoding, or ONNX inference."""
+
+
+class _FaceDetectionLike(Protocol):
+    @property
+    def at_ms(self) -> int: ...
+
+    @property
+    def track_id(self) -> int: ...
+
+    @property
+    def cx(self) -> float: ...
+
+    @property
+    def cy(self) -> float: ...
+
+    @property
+    def w(self) -> float: ...
+
+    @property
+    def h(self) -> float: ...
+
+    @property
+    def landmarks(self) -> tuple[float, ...] | None: ...
+
+
+class _ChunkLike(Protocol):
+    @property
+    def start_ms(self) -> int: ...
+
+    @property
+    def end_ms(self) -> int: ...
+
+
+class _ShotProfileLike(Protocol):
+    @property
+    def start_ms(self) -> int: ...
+
+    @property
+    def end_ms(self) -> int: ...
+
+    @property
+    def shot_scale(self) -> str: ...
+
+    @property
+    def safe_overlay_zone(self) -> str: ...
+
+
+class _LockedCropLike(Protocol):
+    @property
+    def start_ms(self) -> int: ...
+
+    @property
+    def end_ms(self) -> int: ...
+
+    @property
+    def face_center_y_px(self) -> int: ...
+
+    @property
+    def face_height_px(self) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class TextGraphicBox:
+    """Normalized ``[0, 1]`` bounding box returned by a script-agnostic text/graphic detector."""
+
+    box: tuple[float, float, float, float]
+    score: float
+
+    def __post_init__(self) -> None:
+        x0, y0, x1, y1 = self.box
+        if not all(math.isfinite(c) for c in self.box):
+            raise ValueError(f"TextGraphicBox coordinates must be finite: {self.box!r}")
+        if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+            raise ValueError(f"Invalid normalized TextGraphicBox coordinates: {self.box!r}")
+        if not math.isfinite(self.score) or not (0.0 <= self.score <= 1.0):
+            raise ValueError(f"TextGraphicBox score must be in [0, 1], got {self.score!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class PoseFrameObservation:
+    """Upper-body / hand keypoint observation from CPU-ONNX RTMPose / RTMW."""
+
+    at_ms: int
+    keypoints_norm: tuple[tuple[float, float, float], ...]
+    hand_boxes_norm: tuple[tuple[float, float, float, float], ...]
+    gesture_energy: float
+    active_gesture: bool
+
+
+@dataclass(frozen=True, slots=True)
+class LandmarkReactionSpan:
+    """Sustained facial expression or head-motion reaction extracted from YuNet 5-pt landmarks."""
+
+    start_ms: int
+    end_ms: int
+    track_id: int
+    peak_energy: float
+    kind: ReactionKind
+
+    def __post_init__(self) -> None:
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise ValueError(f"Invalid reaction span [{self.start_ms}, {self.end_ms}] ms")
+        if not math.isfinite(self.peak_energy) or not (0.0 <= self.peak_energy <= 1.0):
+            raise ValueError(f"peak_energy must be in [0, 1], got {self.peak_energy!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class VisualSaliencyTimeline:
+    """Unified zero-VRAM visual saliency bundle for a clip or episode segment."""
+
+    protected_regions: tuple[ProtectedContentRegion, ...]
+    reaction_spans: tuple[LandmarkReactionSpan, ...]
+    pose_observations: tuple[PoseFrameObservation, ...]
+    emphasis_peaks_ms: tuple[int, ...]
+    backends_used: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "backends_used": list(self.backends_used),
+            "protected_regions": [r.to_dict() for r in self.protected_regions],
+            "reaction_spans": [
+                {
+                    "start_ms": s.start_ms,
+                    "end_ms": s.end_ms,
+                    "track_id": s.track_id,
+                    "peak_energy": round(s.peak_energy, 4),
+                    "kind": s.kind,
+                }
+                for s in self.reaction_spans
+            ],
+            "emphasis_peaks_ms": list(self.emphasis_peaks_ms),
+            "pose_frame_count": len(self.pose_observations),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayCardDecision:
+    """Traceable placement decision for one ``VisualInterrupt`` card."""
+
+    original_start_ms: int
+    original_end_ms: int
+    original_position: VisualInterruptPosition
+    final_position: VisualInterruptPosition | None
+    action: CardAction
+    reason: str
+    colliding_regions: tuple[str, ...] = ()
+
+
+def _boxes_intersect(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    *,
+    pad: float = 0.0,
+) -> bool:
+    ax0, ay0, ax1, ay1 = a
+    bx0, by0, bx1, by1 = b
+    return not (ax1 + pad <= bx0 or bx1 + pad <= ax0 or ay1 + pad <= by0 or by1 + pad <= ay0)
+
+
+def _box_iou(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+) -> float:
+    ix0 = max(a[0], b[0])
+    iy0 = max(a[1], b[1])
+    ix1 = min(a[2], b[2])
+    iy1 = min(a[3], b[3])
+    inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+    if inter <= 0.0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    denom = area_a + area_b - inter
+    return inter / denom if denom > 0.0 else 0.0
+
+
+def _coalesce_boxes(
+    samples: Sequence[tuple[int, int, tuple[float, float, float, float]]],
+    *,
+    kind: ProtectedRegionKind,
+    prefix: str,
+    description: str,
+    max_gap_ms: int = 1_200,
+    iou_merge_thresh: float = 0.25,
+) -> tuple[ProtectedContentRegion, ...]:
+    """Merge temporally adjacent spatially overlapping box observations into timed regions."""
+    if not samples:
+        return ()
+    ordered = sorted(samples, key=lambda item: (item[0], item[2][1], item[2][0]))
+    clusters: list[list[Any]] = []  # [s_ms, e_ms, box]
+    for s_ms, e_ms, box in ordered:
+        if e_ms <= s_ms:
+            continue
+        merged = False
+        for cl in clusters:
+            cl_e = int(cl[1])
+            cl_box: tuple[float, float, float, float] = cl[2]
+            if s_ms <= cl_e + max_gap_ms and (
+                _box_iou(cl_box, box) >= iou_merge_thresh
+                or _boxes_intersect(cl_box, box, pad=0.015)
+            ):
+                cl[1] = max(cl_e, e_ms)
+                cl[2] = (
+                    min(cl_box[0], box[0]),
+                    min(cl_box[1], box[1]),
+                    max(cl_box[2], box[2]),
+                    max(cl_box[3], box[3]),
+                )
+                merged = True
+                break
+        if not merged:
+            clusters.append([s_ms, e_ms, box])
+    return tuple(
+        ProtectedContentRegion(
+            region_id=f"{prefix}_{idx:02d}",
+            kind=kind,
+            box=cl[2],
+            description=description,
+            start_ms=int(cl[0]),
+            end_ms=int(cl[1]),
+        )
+        for idx, cl in enumerate(clusters)
+    )
+
+
+def verify_onnx_model_file(
+    model_path: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> tuple[Path, str]:
+    """Verify an ONNX model path exists, is non-empty, and matches ``expected_sha256``.
+
+    Strict fail-stop: never silently proceeds on missing, empty, unreadable, or tampered files.
+    """
+    if not isinstance(model_path, Path):
+        raise TypeError(f"model_path must be a Path, got {type(model_path).__name__}")
+    resolved = model_path.resolve()
+    if not resolved.is_file():
+        raise VisualSaliencyError(f"ONNX model file not found: {resolved}")
+    size_bytes = resolved.stat().st_size
+    if size_bytes <= 0:
+        raise VisualSaliencyError(f"ONNX model file is empty (0 bytes): {resolved}")
+    actual_sha = sha256_file(resolved)
+    if expected_sha256 is not None:
+        norm = expected_sha256.strip().lower()
+        if len(norm) != 64 or any(c not in "0123456789abcdef" for c in norm):
+            raise ValueError(
+                f"expected_sha256 must be a 64-char lowercase hex digest, got {expected_sha256!r}"
+            )
+        if not hmac.compare_digest(actual_sha, norm):
+            raise VisualSaliencyError(
+                f"ONNX SHA-256 mismatch for {resolved.name}: "
+                f"expected {norm[:12]}..., got {actual_sha[:12]}..."
+            )
+    return resolved, actual_sha
+
+
+def _create_cpu_onnx_session(
+    model_path: Path,
+    *,
+    expected_sha256: str | None = None,
+    intra_op_threads: int | None = None,
+) -> tuple[Any, Path, str]:
+    """Create a strictly CPU-only ``onnxruntime.InferenceSession`` (0 MiB GPU VRAM)."""
+    resolved, actual_sha = verify_onnx_model_file(model_path, expected_sha256=expected_sha256)
+    try:
+        ort = importlib.import_module("onnxruntime")
+    except ImportError as exc:
+        raise VisualSaliencyError(
+            f"onnxruntime is required for CPU-ONNX visual saliency ({resolved.name}): {exc}"
+        ) from exc
+
+    threads = (
+        intra_op_threads
+        if intra_op_threads is not None and intra_op_threads >= 1
+        else min(4, max(1, os.cpu_count() or 2))
+    )
+    try:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = int(threads)
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        session = ort.InferenceSession(
+            str(resolved),
+            sess_options=opts,
+            providers=list(ALLOWED_ONNX_PROVIDERS),
+        )
+    except Exception as exc:
+        raise VisualSaliencyError(f"Failed to load CPU-ONNX model {resolved.name}: {exc}") from exc
+
+    active_providers = tuple(session.get_providers())
+    if "CPUExecutionProvider" not in active_providers:
+        raise VisualSaliencyError(
+            f"CPUExecutionProvider unavailable for {resolved.name}; active={active_providers!r}"
+        )
+    return session, resolved, actual_sha
+
+
+def _crop_frame_if_needed(
+    frame_bgr: NDArray[np.uint8],
+    *,
+    t_ms: int,
+    source_dimensions: tuple[int, int] | None,
+    focus_points: Sequence[Any],
+) -> NDArray[np.uint8]:
+    """Apply vertical 9:16 crop matching ``caption_layout`` when source metadata is supplied."""
+    if source_dimensions is None:
+        return frame_bgr
+    src_w, src_h = source_dimensions
+    fh, fw = frame_bgr.shape[:2]
+    if src_w <= 0 or src_h <= 0 or fw <= 0 or fh <= 0:
+        return frame_bgr
+    crop_w = min(fw, max(2, int(round(fh * 9.0 / 16.0))))
+    if crop_w >= fw:
+        return frame_bgr
+    fx_px = fw // 2
+    if focus_points:
+        best = min(focus_points, key=lambda p: abs(int(p.t_ms) - t_ms))
+        fx_px = int(round(int(best.x_px) * (fw / float(src_w))))
+    x0 = max(0, min(fw - crop_w, fx_px - crop_w // 2))
+    cropped: NDArray[np.uint8] = frame_bgr[:, x0 : x0 + crop_w]
+    return cropped
+
+
+def _static_hw_from_onnx_shape(shape: Sequence[Any]) -> tuple[int, int] | None:
+    """Return static ``(H, W)`` if ONNX NCHW input declares concrete positive spatial dims."""
+    if len(shape) != 4:
+        return None
+    h_dim, w_dim = shape[2], shape[3]
+    if isinstance(h_dim, int) and isinstance(w_dim, int) and h_dim > 0 and w_dim > 0:
+        return int(h_dim), int(w_dim)
+    return None
+
+
+def _sigmoid_if_unbounded(arr: NDArray[np.float32]) -> NDArray[np.float32]:
+    """Apply sigmoid only when model outputs raw logits outside ``[0, 1]``."""
+    lo = float(arr.min())
+    hi = float(arr.max())
+    if lo < -0.01 or hi > 1.01:
+        clipped = np.clip(arr, -40.0, 40.0)
+        out: NDArray[np.float32] = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
+        return out
+    return np.clip(arr, 0.0, 1.0).astype(np.float32)
+
+
+class PpOcrDetOnnxDetector:
+    """Apache-2.0 CPU-ONNX DBNet text/graphic box detector (e.g. ``PP-OCRv5_mobile_det.onnx``).
+
+    Detection ONLY (script-agnostic boxes) — never runs MSA Arabic text recognition, which drops
+    Sorani Kurdish characters (``ڕ ڵ ۆ ێ ە پ چ ژ گ``).
+    """
+
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        expected_sha256: str | None = None,
+        max_side_len: int = 640,
+        bin_thresh: float = 0.30,
+        box_thresh: float = 0.55,
+        unclip_pad: float = 0.012,
+        min_width_frac: float = 0.03,
+        min_height_frac: float = 0.015,
+    ) -> None:
+        if max_side_len < 32:
+            raise ValueError(f"max_side_len must be >= 32, got {max_side_len}")
+        if not (0.0 < bin_thresh < 1.0) or not (0.0 < box_thresh <= 1.0):
+            raise ValueError("bin_thresh must be in (0, 1) and box_thresh in (0, 1]")
+        session, resolved, actual_sha = _create_cpu_onnx_session(
+            model_path, expected_sha256=expected_sha256
+        )
+        inputs = session.get_inputs()
+        if not inputs:
+            raise VisualSaliencyError(f"ONNX detector {resolved.name} declares zero inputs")
+        in_shape = inputs[0].shape
+        if len(in_shape) != 4:
+            raise VisualSaliencyError(
+                f"PP-OCRv5 det ONNX expects 4D NCHW input, got shape {in_shape!r}"
+            )
+        ch_dim = in_shape[1]
+        if isinstance(ch_dim, int) and ch_dim != 3:
+            raise VisualSaliencyError(f"PP-OCRv5 det ONNX expects 3 input channels, got {ch_dim}")
+        self._session = session
+        self._input_name: str = str(inputs[0].name)
+        self._static_hw = _static_hw_from_onnx_shape(in_shape)
+        self.model_path = resolved
+        self.model_sha256 = actual_sha
+        self._max_side_len = int(max_side_len)
+        self._bin_thresh = float(bin_thresh)
+        self._box_thresh = float(box_thresh)
+        self._unclip_pad = float(unclip_pad)
+        self._min_width_frac = float(min_width_frac)
+        self._min_height_frac = float(min_height_frac)
+
+    def _preprocess(self, frame_bgr: NDArray[np.uint8]) -> NDArray[np.float32]:
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or frame_bgr.size == 0:
+            raise VisualSaliencyError(
+                f"Expected non-empty HxWx3 BGR frame, got shape {frame_bgr.shape!r}"
+            )
+        fh, fw = frame_bgr.shape[:2]
+        if self._static_hw is not None:
+            th, tw = self._static_hw
+        else:
+            scale = min(1.0, self._max_side_len / float(max(fh, fw)))
+            th = max(32, int(round((fh * scale) / 32.0)) * 32)
+            tw = max(32, int(round((fw * scale) / 32.0)) * 32)
+        resized = cv2.resize(frame_bgr, (tw, th), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        mean = np.array(_IMAGENET_MEAN, dtype=np.float32)
+        std = np.array(_IMAGENET_STD, dtype=np.float32)
+        norm = (rgb - mean) / std
+        nchw: NDArray[np.float32] = np.transpose(norm, (2, 0, 1))[np.newaxis, ...].astype(
+            np.float32
+        )
+        return nchw
+
+    def detect_frame(self, frame_bgr: NDArray[np.uint8]) -> tuple[TextGraphicBox, ...]:
+        """Run CPU-ONNX DBNet detection on a single BGR frame."""
+        tensor = self._preprocess(frame_bgr)
+        try:
+            outputs = self._session.run(None, {self._input_name: tensor})
+        except Exception as exc:
+            raise VisualSaliencyError(
+                f"PP-OCRv5 det ONNX inference failed on {self.model_path.name}: {exc}"
+            ) from exc
+        if not outputs:
+            raise VisualSaliencyError(
+                f"PP-OCRv5 det ONNX returned zero output tensors ({self.model_path.name})"
+            )
+        raw = np.asarray(outputs[0], dtype=np.float32)
+        if raw.size == 0 or not bool(np.isfinite(raw).all()):
+            raise VisualSaliencyError(
+                f"PP-OCRv5 det ONNX produced empty or non-finite output ({self.model_path.name})"
+            )
+        if raw.ndim == 4 and raw.shape[0] == 1 and raw.shape[1] >= 1:
+            prob_map = raw[0, 0]
+        elif raw.ndim == 3 and raw.shape[0] == 1:
+            prob_map = raw[0]
+        elif raw.ndim == 2:
+            prob_map = raw
+        else:
+            raise VisualSaliencyError(
+                f"Unexpected PP-OCRv5 det output shape {raw.shape!r} ({self.model_path.name})"
+            )
+        prob = _sigmoid_if_unbounded(prob_map)
+        mh, mw = prob.shape
+        if mh <= 0 or mw <= 0:
+            raise VisualSaliencyError(f"Degenerate probability map shape {prob.shape!r}")
+        mask = (prob >= self._bin_thresh).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boxes: list[TextGraphicBox] = []
+        for cnt in contours:
+            bx, by, bw, bh = cv2.boundingRect(cnt)
+            if bw <= 0 or bh <= 0:
+                continue
+            roi = prob[by : by + bh, bx : bx + bw]
+            score = float(roi.mean()) if roi.size > 0 else 0.0
+            if score < self._box_thresh:
+                continue
+            x0 = max(0.0, bx / float(mw) - self._unclip_pad)
+            y0 = max(0.0, by / float(mh) - self._unclip_pad)
+            x1 = min(1.0, (bx + bw) / float(mw) + self._unclip_pad)
+            y1 = min(1.0, (by + bh) / float(mh) + self._unclip_pad)
+            if (x1 - x0) < self._min_width_frac or (y1 - y0) < self._min_height_frac:
+                continue
+            boxes.append(TextGraphicBox(box=(x0, y0, x1, y1), score=min(1.0, max(0.0, score))))
+        boxes.sort(key=lambda b: (b.box[1], b.box[0], b.box[3], b.box[2]))
+        return tuple(boxes)
+
+    def detect_video_regions(
+        self,
+        video_path: Path,
+        clip_in_ms: int,
+        clip_out_ms: int,
+        *,
+        sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
+        source_dimensions: tuple[int, int] | None = None,
+        focus_points: Sequence[Any] = (),
+    ) -> tuple[ProtectedContentRegion, ...]:
+        """Sample video frames at ``sample_step_ms`` and emit coalesced on-screen text regions."""
+        if not video_path.is_file():
+            raise VisualSaliencyError(f"Video file not found: {video_path}")
+        if clip_out_ms <= clip_in_ms:
+            raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
+        if sample_step_ms < 100:
+            raise ValueError(f"sample_step_ms ({sample_step_ms}) must be >= 100")
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise VisualSaliencyError(f"OpenCV could not open video: {video_path}")
+        raw_hits: list[tuple[int, int, tuple[float, float, float, float]]] = []
+        decoded = 0
+        try:
+            for t_ms in range(clip_in_ms, clip_out_ms, sample_step_ms):
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                decoded += 1
+                cropped = _crop_frame_if_needed(
+                    frame.astype(np.uint8, copy=False),
+                    t_ms=t_ms,
+                    source_dimensions=source_dimensions,
+                    focus_points=focus_points,
+                )
+                t_rel = t_ms - clip_in_ms
+                t_end = min(clip_out_ms - clip_in_ms, t_rel + sample_step_ms)
+                for hit in self.detect_frame(cropped):
+                    raw_hits.append((t_rel, t_end, hit.box))
+        finally:
+            cap.release()
+
+        if decoded == 0:
+            raise VisualSaliencyError(
+                f"Decoded zero frames from {video_path} across [{clip_in_ms}, {clip_out_ms}] ms"
+            )
+        return _coalesce_boxes(
+            raw_hits,
+            kind=ProtectedRegionKind.SOURCE_ON_SCREEN_TEXT,
+            prefix="onnx_text",
+            description="CPU-ONNX script-agnostic burned-in text/graphic region",
+        )
+
+
+class RtmPoseOnnxDetector:
+    """CPU-ONNX upper-body & hand/wrist pose detector (RTMPose / RTMW SimCC or heatmap).
+
+    Supports COCO-17 (wrists ``9, 10``) and COCO-WholeBody-133 (wrists ``9, 10`` + left hand
+    ``91..111`` + right hand ``112..132``). Verify training-dataset licensing against ``D-002``
+    before pinning external pre-trained weights in production.
+    """
+
+    def __init__(
+        self,
+        model_path: Path,
+        *,
+        expected_sha256: str | None = None,
+        keypoint_thresh: float = 0.35,
+        gesture_energy_thresh: float = 0.18,
+    ) -> None:
+        if not (0.0 < keypoint_thresh <= 1.0):
+            raise ValueError(f"keypoint_thresh must be in (0, 1], got {keypoint_thresh!r}")
+        if not (0.0 < gesture_energy_thresh <= 1.0):
+            raise ValueError(
+                f"gesture_energy_thresh must be in (0, 1], got {gesture_energy_thresh!r}"
+            )
+        session, resolved, actual_sha = _create_cpu_onnx_session(
+            model_path, expected_sha256=expected_sha256
+        )
+        inputs = session.get_inputs()
+        if not inputs:
+            raise VisualSaliencyError(f"Pose ONNX {resolved.name} declares zero inputs")
+        in_shape = inputs[0].shape
+        if len(in_shape) != 4:
+            raise VisualSaliencyError(f"RTMPose ONNX expects 4D NCHW input, got shape {in_shape!r}")
+        ch_dim = in_shape[1]
+        if isinstance(ch_dim, int) and ch_dim != 3:
+            raise VisualSaliencyError(f"RTMPose ONNX expects 3 input channels, got {ch_dim}")
+        self._session = session
+        self._input_name: str = str(inputs[0].name)
+        self._input_hw: tuple[int, int] = _static_hw_from_onnx_shape(in_shape) or (256, 192)
+        self.model_path = resolved
+        self.model_sha256 = actual_sha
+        self._keypoint_thresh = float(keypoint_thresh)
+        self._gesture_energy_thresh = float(gesture_energy_thresh)
+
+    def _preprocess(self, frame_bgr: NDArray[np.uint8]) -> NDArray[np.float32]:
+        if frame_bgr.ndim != 3 or frame_bgr.shape[2] != 3 or frame_bgr.size == 0:
+            raise VisualSaliencyError(
+                f"Expected non-empty HxWx3 BGR frame, got shape {frame_bgr.shape!r}"
+            )
+        in_h, in_w = self._input_hw
+        resized = cv2.resize(frame_bgr, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        mean = np.array(_IMAGENET_MEAN, dtype=np.float32)
+        std = np.array(_IMAGENET_STD, dtype=np.float32)
+        norm = (rgb - mean) / std
+        nchw: NDArray[np.float32] = np.transpose(norm, (2, 0, 1))[np.newaxis, ...].astype(
+            np.float32
+        )
+        return nchw
+
+    @staticmethod
+    def _decode_scores(peaks: NDArray[np.float32]) -> NDArray[np.float32]:
+        lo = float(peaks.min())
+        hi = float(peaks.max())
+        if lo < -0.01 or hi > 1.01:
+            clipped = np.clip(peaks, -40.0, 40.0)
+            out: NDArray[np.float32] = (1.0 / (1.0 + np.exp(-clipped))).astype(np.float32)
+            return out
+        return np.clip(peaks, 0.0, 1.0).astype(np.float32)
+
+    def _extract_hand_boxes(
+        self, keypoints: Sequence[tuple[float, float, float]]
+    ) -> tuple[tuple[float, float, float, float], ...]:
+        boxes: list[tuple[float, float, float, float]] = []
+        n_kpts = len(keypoints)
+        if n_kpts >= 133:
+            for start_i, end_i in ((91, 112), (112, 133)):
+                pts = [
+                    (x, y) for x, y, sc in keypoints[start_i:end_i] if sc >= self._keypoint_thresh
+                ]
+                if len(pts) >= 3:
+                    xs = [p[0] for p in pts]
+                    ys = [p[1] for p in pts]
+                    x0 = max(0.0, min(xs) - 0.03)
+                    y0 = max(0.0, min(ys) - 0.03)
+                    x1 = min(1.0, max(xs) + 0.03)
+                    y1 = min(1.0, max(ys) + 0.03)
+                    if x1 > x0 and y1 > y0:
+                        boxes.append((x0, y0, x1, y1))
+        if not boxes and n_kpts >= 11:
+            # COCO-17 left/right wrists are indices 9 and 10.
+            for wrist_idx in (9, 10):
+                wx, wy, wsc = keypoints[wrist_idx]
+                if wsc >= self._keypoint_thresh:
+                    x0 = max(0.0, wx - 0.075)
+                    y0 = max(0.0, wy - 0.06)
+                    x1 = min(1.0, wx + 0.075)
+                    y1 = min(1.0, wy + 0.06)
+                    if x1 > x0 and y1 > y0:
+                        boxes.append((x0, y0, x1, y1))
+        return tuple(boxes)
+
+    def detect_frame(self, frame_bgr: NDArray[np.uint8], *, at_ms: int = 0) -> PoseFrameObservation:
+        """Decode upper-body & hand keypoints from one BGR frame."""
+        tensor = self._preprocess(frame_bgr)
+        try:
+            outputs = self._session.run(None, {self._input_name: tensor})
+        except Exception as exc:
+            raise VisualSaliencyError(
+                f"RTMPose ONNX inference failed on {self.model_path.name}: {exc}"
+            ) from exc
+        if not outputs:
+            raise VisualSaliencyError(
+                f"RTMPose ONNX returned zero tensors ({self.model_path.name})"
+            )
+
+        keypoints: list[tuple[float, float, float]] = []
+        if len(outputs) >= 2:
+            simcc_x = np.asarray(outputs[0], dtype=np.float32)
+            simcc_y = np.asarray(outputs[1], dtype=np.float32)
+            if (
+                simcc_x.size == 0
+                or simcc_y.size == 0
+                or not bool(np.isfinite(simcc_x).all())
+                or not bool(np.isfinite(simcc_y).all())
+            ):
+                raise VisualSaliencyError(
+                    f"RTMPose SimCC produced non-finite output ({self.model_path.name})"
+                )
+            if (
+                simcc_x.ndim != 3
+                or simcc_y.ndim != 3
+                or simcc_x.shape[0] != 1
+                or simcc_x.shape[:2] != simcc_y.shape[:2]
+            ):
+                raise VisualSaliencyError(
+                    f"RTMPose SimCC shape mismatch: x={simcc_x.shape!r}, y={simcc_y.shape!r}"
+                )
+            n_kpts = int(simcc_x.shape[1])
+            if n_kpts < 11:
+                raise VisualSaliencyError(
+                    f"RTMPose SimCC requires >= 11 keypoints (COCO wrists), got {n_kpts}"
+                )
+            bx = simcc_x[0]
+            by = simcc_y[0]
+            ix = np.argmax(bx, axis=-1)
+            iy = np.argmax(by, axis=-1)
+            px = np.max(bx, axis=-1).astype(np.float32)
+            py = np.max(by, axis=-1).astype(np.float32)
+            scores = np.minimum(self._decode_scores(px), self._decode_scores(py))
+            w_denom = float(max(1, bx.shape[-1] - 1))
+            h_denom = float(max(1, by.shape[-1] - 1))
+            for k in range(n_kpts):
+                keypoints.append(
+                    (
+                        float(max(0.0, min(1.0, ix[k] / w_denom))),
+                        float(max(0.0, min(1.0, iy[k] / h_denom))),
+                        float(scores[k]),
+                    )
+                )
+        else:
+            hm = np.asarray(outputs[0], dtype=np.float32)
+            if hm.size == 0 or not bool(np.isfinite(hm).all()):
+                raise VisualSaliencyError(
+                    f"RTMPose heatmap produced empty/non-finite output ({self.model_path.name})"
+                )
+            if hm.ndim != 4 or hm.shape[0] != 1 or hm.shape[1] < 11:
+                raise VisualSaliencyError(
+                    f"Unexpected RTMPose heatmap shape {hm.shape!r} ({self.model_path.name})"
+                )
+            n_kpts, mh, mw = int(hm.shape[1]), int(hm.shape[2]), int(hm.shape[3])
+            flat = hm[0].reshape(n_kpts, -1)
+            idx = np.argmax(flat, axis=-1)
+            peaks = np.max(flat, axis=-1).astype(np.float32)
+            scores = self._decode_scores(peaks)
+            w_denom = float(max(1, mw - 1))
+            h_denom = float(max(1, mh - 1))
+            for k in range(n_kpts):
+                py_i, px_i = divmod(int(idx[k]), mw)
+                keypoints.append(
+                    (
+                        float(max(0.0, min(1.0, px_i / w_denom))),
+                        float(max(0.0, min(1.0, py_i / h_denom))),
+                        float(scores[k]),
+                    )
+                )
+
+        hand_boxes = self._extract_hand_boxes(keypoints)
+        return PoseFrameObservation(
+            at_ms=int(at_ms),
+            keypoints_norm=tuple(keypoints),
+            hand_boxes_norm=hand_boxes,
+            gesture_energy=0.0,
+            active_gesture=False,
+        )
+
+    def detect_video_gestures(
+        self,
+        video_path: Path,
+        clip_in_ms: int,
+        clip_out_ms: int,
+        *,
+        sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
+        source_dimensions: tuple[int, int] | None = None,
+        focus_points: Sequence[Any] = (),
+    ) -> tuple[tuple[PoseFrameObservation, ...], tuple[ProtectedContentRegion, ...]]:
+        """Track temporal wrist/hand gesture energy and emit protected demonstration regions."""
+        if not video_path.is_file():
+            raise VisualSaliencyError(f"Video file not found: {video_path}")
+        if clip_out_ms <= clip_in_ms:
+            raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
+        if sample_step_ms < 100:
+            raise ValueError(f"sample_step_ms ({sample_step_ms}) must be >= 100")
+
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise VisualSaliencyError(f"OpenCV could not open video: {video_path}")
+
+        observations: list[PoseFrameObservation] = []
+        raw_hand_hits: list[tuple[int, int, tuple[float, float, float, float]]] = []
+        prev_obs: PoseFrameObservation | None = None
+        decoded = 0
+        try:
+            for t_ms in range(clip_in_ms, clip_out_ms, sample_step_ms):
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                decoded += 1
+                cropped = _crop_frame_if_needed(
+                    frame.astype(np.uint8, copy=False),
+                    t_ms=t_ms,
+                    source_dimensions=source_dimensions,
+                    focus_points=focus_points,
+                )
+                t_rel = t_ms - clip_in_ms
+                obs = self.detect_frame(cropped, at_ms=t_rel)
+                energy = 0.0
+                if prev_obs is not None and len(obs.keypoints_norm) >= 11:
+                    k_cur = obs.keypoints_norm
+                    k_prv = prev_obs.keypoints_norm
+                    # Normalize wrist travel by shoulder width (COCO 5, 6) when confident.
+                    scale = 0.25
+                    if (
+                        k_cur[5][2] >= self._keypoint_thresh
+                        and k_cur[6][2] >= self._keypoint_thresh
+                    ):
+                        sh_dist = math.hypot(k_cur[6][0] - k_cur[5][0], k_cur[6][1] - k_cur[5][1])
+                        scale = max(0.08, sh_dist)
+                    max_disp = 0.0
+                    for w_idx in (9, 10):
+                        if (
+                            k_cur[w_idx][2] >= self._keypoint_thresh
+                            and k_prv[w_idx][2] >= self._keypoint_thresh
+                        ):
+                            disp = math.hypot(
+                                k_cur[w_idx][0] - k_prv[w_idx][0],
+                                k_cur[w_idx][1] - k_prv[w_idx][1],
+                            )
+                            max_disp = max(max_disp, disp / scale)
+                    energy = min(1.0, max_disp / 0.55)
+                active = energy >= self._gesture_energy_thresh
+                scored = PoseFrameObservation(
+                    at_ms=obs.at_ms,
+                    keypoints_norm=obs.keypoints_norm,
+                    hand_boxes_norm=obs.hand_boxes_norm,
+                    gesture_energy=energy,
+                    active_gesture=active,
+                )
+                observations.append(scored)
+                if active and scored.hand_boxes_norm:
+                    t_end = min(clip_out_ms - clip_in_ms, t_rel + sample_step_ms)
+                    for hbox in scored.hand_boxes_norm:
+                        raw_hand_hits.append((t_rel, t_end, hbox))
+                prev_obs = scored
+        finally:
+            cap.release()
+
+        if decoded == 0:
+            raise VisualSaliencyError(
+                f"Decoded zero frames from {video_path} across [{clip_in_ms}, {clip_out_ms}] ms"
+            )
+        regions = _coalesce_boxes(
+            raw_hand_hits,
+            kind=ProtectedRegionKind.DEMONSTRATION,
+            prefix="onnx_hand_gesture",
+            description="CPU-ONNX RTMPose/RTMW active hand gesture region",
+        )
+        return tuple(observations), regions
+
+
+def compute_landmark_reaction_energy(
+    detections: Sequence[_FaceDetectionLike],
+    *,
+    energy_threshold: float = 0.45,
+    max_gap_ms: int = 700,
+) -> tuple[LandmarkReactionSpan, ...]:
+    """Compute zero-VRAM facial reaction spans from YuNet 5-point landmarks.
+
+    Expects ``landmarks = (re_x, re_y, le_x, le_y, nose_x, nose_y, rm_x, rm_y, lm_x, lm_y)``.
+    Returns ``()`` cleanly when detections carry no landmark coordinates.
+    """
+    if not (0.0 < energy_threshold <= 1.0):
+        raise ValueError(f"energy_threshold must be in (0, 1], got {energy_threshold!r}")
+    by_track: dict[int, list[_FaceDetectionLike]] = defaultdict(list)
+    for det in detections:
+        lm = det.landmarks
+        if lm is not None and len(lm) == 10 and all(math.isfinite(v) for v in lm):
+            by_track[det.track_id].append(det)
+
+    spans: list[LandmarkReactionSpan] = []
+    for track_id, track_dets in sorted(by_track.items()):
+        ordered = sorted(track_dets, key=lambda d: d.at_ms)
+        if len(ordered) < 2:
+            continue
+        mouth_ratios: list[float] = []
+        pitch_ratios: list[float] = []
+        roll_rads: list[float] = []
+        for det in ordered:
+            lm = det.landmarks
+            assert lm is not None
+            re_x, re_y, le_x, le_y, nose_x, nose_y, rm_x, rm_y, lm_x, lm_y = lm
+            iod = max(4.0, math.hypot(le_x - re_x, le_y - re_y))
+            mouth_ratios.append(math.hypot(lm_x - rm_x, lm_y - rm_y) / iod)
+            pitch_ratios.append((nose_y - 0.5 * (re_y + le_y)) / iod)
+            roll_rads.append(math.atan2(le_y - re_y, le_x - re_x))
+
+        base_mouth = float(np.median(mouth_ratios))
+        base_pitch = float(np.median(pitch_ratios))
+        base_roll = float(np.median(roll_rads))
+
+        peaks: list[tuple[int, float, ReactionKind]] = []
+        for idx, det in enumerate(ordered):
+            smile_e = max(0.0, mouth_ratios[idx] - base_mouth) / 0.22
+            if idx > 0 and (det.at_ms - ordered[idx - 1].at_ms) <= 1_000:
+                nod_raw = max(
+                    abs(pitch_ratios[idx] - pitch_ratios[idx - 1]),
+                    abs(pitch_ratios[idx] - base_pitch) * 0.75,
+                )
+            else:
+                nod_raw = abs(pitch_ratios[idx] - base_pitch)
+            nod_e = nod_raw / 0.14
+            tilt_e = abs(roll_rads[idx] - base_roll) / 0.22
+            energy = min(1.0, max(smile_e, nod_e, tilt_e))
+            if energy >= energy_threshold:
+                kind: ReactionKind
+                if smile_e >= nod_e and smile_e >= tilt_e:
+                    kind = "smile_reaction"
+                elif nod_e >= tilt_e:
+                    kind = "head_nod"
+                else:
+                    kind = "expressive_shift"
+                peaks.append((det.at_ms, energy, kind))
+
+        if not peaks:
+            continue
+        # Coalesce adjacent reaction timestamps for this track.
+        s_ms, best_e, best_k = peaks[0]
+        e_ms = s_ms + 300
+        for t_ms, en, kd in peaks[1:]:
+            if t_ms <= e_ms + max_gap_ms:
+                e_ms = max(e_ms, t_ms + 300)
+                if en > best_e:
+                    best_e, best_k = en, kd
+            else:
+                spans.append(
+                    LandmarkReactionSpan(
+                        start_ms=s_ms,
+                        end_ms=e_ms,
+                        track_id=track_id,
+                        peak_energy=best_e,
+                        kind=best_k,
+                    )
+                )
+                s_ms, e_ms, best_e, best_k = t_ms, t_ms + 300, en, kd
+        spans.append(
+            LandmarkReactionSpan(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                track_id=track_id,
+                peak_energy=best_e,
+                kind=best_k,
+            )
+        )
+    spans.sort(key=lambda s: (s.start_ms, s.track_id))
+    return tuple(spans)
+
+
+def detect_temporal_graphics_and_overlays(
+    video_path: Path,
+    clip_in_ms: int,
+    clip_out_ms: int,
+    *,
+    sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
+    min_persist_frames: int = 3,
+    source_dimensions: tuple[int, int] | None = None,
+    focus_points: Sequence[Any] = (),
+    face_boxes_norm: Sequence[tuple[int, int, tuple[float, float, float, float]]] = (),
+) -> tuple[ProtectedContentRegion, ...]:
+    """Detect color-agnostic temporally persistent charts, slides, and graphic overlays.
+
+    Requires ALL FOUR properties on a spatial grid cell over ``>= min_persist_frames`` consecutive
+    samples:
+    1. Low temporal pixel difference (``<= 4.5`` grayscale units — rejects moving speakers).
+    2. Strong BOTH vertical (``|Sobel_x| > 35`` >= 2.2%) AND horizontal (``|Sobel_y| > 35``
+       >= 1.8%) edge density — rejects plain desks AND horizontal desk seams/grooves.
+    3. Crisp local intensity contrast (``p95 - p5 >= 50.0``) — rejects soft studio bokeh.
+    4. Bounded overlay footprint (``w >= 0.12``, ``h >= 0.045``, ``area <= 0.72``) and non-face.
+    """
+    if not video_path.is_file():
+        raise VisualSaliencyError(f"Video file not found: {video_path}")
+    if clip_out_ms <= clip_in_ms:
+        raise ValueError(f"clip_out_ms ({clip_out_ms}) must be > clip_in_ms ({clip_in_ms})")
+    if sample_step_ms < 100:
+        raise ValueError(f"sample_step_ms ({sample_step_ms}) must be >= 100")
+    if min_persist_frames < 2:
+        raise ValueError(f"min_persist_frames ({min_persist_frames}) must be >= 2")
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise VisualSaliencyError(f"OpenCV could not open video: {video_path}")
+
+    grid_rows, grid_cols = 16, 12
+    grays: list[tuple[int, NDArray[np.uint8]]] = []
+    try:
+        for t_ms in range(clip_in_ms, clip_out_ms, sample_step_ms):
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                continue
+            cropped = _crop_frame_if_needed(
+                frame.astype(np.uint8, copy=False),
+                t_ms=t_ms,
+                source_dimensions=source_dimensions,
+                focus_points=focus_points,
+            )
+            fh, fw = cropped.shape[:2]
+            target_wh = (360, 640) if fh >= fw else (640, 360)
+            resized = cv2.resize(cropped, target_wh, interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY).astype(np.uint8)
+            grays.append((t_ms - clip_in_ms, gray))
+    finally:
+        cap.release()
+
+    if not grays:
+        raise VisualSaliencyError(
+            f"Decoded zero frames from {video_path} across [{clip_in_ms}, {clip_out_ms}] ms"
+        )
+    if len(grays) < min_persist_frames:
+        return ()
+
+    n_frames = len(grays)
+    gh, gw = grays[0][1].shape
+    row_edges = np.linspace(0, gh, grid_rows + 1, dtype=np.int32)
+    col_edges = np.linspace(0, gw, grid_cols + 1, dtype=np.int32)
+
+    candidate_grid = np.zeros((n_frames, grid_rows, grid_cols), dtype=np.uint8)
+    for fi in range(n_frames):
+        cur = grays[fi][1]
+        sobel_x = np.abs(cv2.Sobel(cur, cv2.CV_32F, 1, 0, ksize=3))
+        sobel_y = np.abs(cv2.Sobel(cur, cv2.CV_32F, 0, 1, ksize=3))
+        if fi == 0:
+            diff_img = cv2.absdiff(cur, grays[1][1])
+        elif fi == n_frames - 1:
+            diff_img = cv2.absdiff(cur, grays[fi - 1][1])
+        else:
+            diff_img = np.minimum(
+                cv2.absdiff(cur, grays[fi - 1][1]),
+                cv2.absdiff(cur, grays[fi + 1][1]),
+            )
+        for r in range(grid_rows):
+            r0, r1 = int(row_edges[r]), int(row_edges[r + 1])
+            for c in range(grid_cols):
+                c0, c1 = int(col_edges[c]), int(col_edges[c + 1])
+                cell_diff = float(diff_img[r0:r1, c0:c1].mean())
+                if cell_diff > 4.5:
+                    continue
+                cell_vx = float((sobel_x[r0:r1, c0:c1] > 35.0).mean())
+                if cell_vx < 0.022:
+                    continue
+                cell_hy = float((sobel_y[r0:r1, c0:c1] > 35.0).mean())
+                if cell_hy < 0.018:
+                    continue
+                cell_g = cur[r0:r1, c0:c1]
+                contrast = float(np.percentile(cell_g, 95) - np.percentile(cell_g, 5))
+                if contrast >= 50.0:
+                    candidate_grid[fi, r, c] = 1
+
+    # Enforce temporal persistence streak >= min_persist_frames per cell.
+    persisted = np.zeros_like(candidate_grid)
+    for r in range(grid_rows):
+        for c in range(grid_cols):
+            run_start = -1
+            for fi in range(n_frames + 1):
+                active = fi < n_frames and candidate_grid[fi, r, c] == 1
+                if active and run_start < 0:
+                    run_start = fi
+                elif not active and run_start >= 0:
+                    if (fi - run_start) >= min_persist_frames:
+                        persisted[run_start:fi, r, c] = 1
+                    run_start = -1
+
+    raw_hits: list[tuple[int, int, tuple[float, float, float, float]]] = []
+    clip_dur = clip_out_ms - clip_in_ms
+    close_kernel = np.ones((3, 3), dtype=np.uint8)
+    for fi in range(n_frames):
+        mask = persisted[fi]
+        # Skip global full-frame textured freezes (> 88% of all cells active).
+        if float(mask.mean()) >= 0.88:
+            continue
+        # Bridge 1-cell interior horizontal gaps inside charts/slides without expanding outer edges.
+        bridged = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, close_kernel)
+        t_rel = grays[fi][0]
+        t_end = min(clip_dur, t_rel + sample_step_ms)
+        num_labels, labels = cv2.connectedComponents(bridged, connectivity=8)
+        for lbl in range(1, num_labels):
+            ys, xs = np.where(labels == lbl)
+            if ys.size == 0:
+                continue
+            x0 = max(0.0, int(xs.min()) / float(grid_cols) - 0.01)
+            y0 = max(0.0, int(ys.min()) / float(grid_rows) - 0.01)
+            x1 = min(1.0, (int(xs.max()) + 1) / float(grid_cols) + 0.01)
+            y1 = min(1.0, (int(ys.max()) + 1) / float(grid_rows) + 0.01)
+            bw, bh = x1 - x0, y1 - y0
+            if bw < 0.12 or bh < 0.045 or (bw * bh) > 0.72:
+                continue
+            box = (x0, y0, x1, y1)
+            if any(
+                fs < t_end and fe > t_rel and _box_iou(box, fbox) > 0.55
+                for fs, fe, fbox in face_boxes_norm
+            ):
+                continue
+            raw_hits.append((t_rel, t_end, box))
+
+    return _coalesce_boxes(
+        raw_hits,
+        kind=ProtectedRegionKind.GRAPHIC_OR_CHART,
+        prefix="temporal_graphic",
+        description="Temporally persistent slide, chart, or graphic overlay",
+    )
+
+
+def analyze_visual_saliency(
+    video_path: Path,
+    clip_in_ms: int,
+    clip_out_ms: int,
+    *,
+    detections: Sequence[_FaceDetectionLike] = (),
+    graphic_det_onnx: Path | None = None,
+    expected_graphic_sha256: str | None = None,
+    pose_onnx: Path | None = None,
+    expected_pose_sha256: str | None = None,
+    sample_step_ms: int = DEFAULT_SAMPLE_STEP_MS,
+    source_dimensions: tuple[int, int] | None = None,
+    focus_points: Sequence[Any] = (),
+    enable_temporal_graphics: bool = True,
+) -> VisualSaliencyTimeline:
+    """Run unified zero-VRAM visual intelligence (Tier 0/1 + optional CPU-ONNX detectors).
+
+    Strict fail-stop: if ``graphic_det_onnx`` or ``pose_onnx`` is supplied, it MUST verify and
+    execute on ``CPUExecutionProvider``; failures raise ``VisualSaliencyError``.
+    """
+    backends: list[str] = []
+    regions: list[ProtectedContentRegion] = []
+    pose_obs: tuple[PoseFrameObservation, ...] = ()
+
+    reaction_spans = compute_landmark_reaction_energy(detections)
+    if reaction_spans:
+        backends.append("yunet_landmark_kinematics")
+
+    if enable_temporal_graphics:
+        temp_regions = detect_temporal_graphics_and_overlays(
+            video_path,
+            clip_in_ms,
+            clip_out_ms,
+            sample_step_ms=sample_step_ms,
+            source_dimensions=source_dimensions,
+            focus_points=focus_points,
+        )
+        backends.append("temporal_graphic_persistence")
+        regions.extend(temp_regions)
+
+    if graphic_det_onnx is not None:
+        det = PpOcrDetOnnxDetector(
+            graphic_det_onnx,
+            expected_sha256=expected_graphic_sha256,
+        )
+        onnx_text_regions = det.detect_video_regions(
+            video_path,
+            clip_in_ms,
+            clip_out_ms,
+            sample_step_ms=sample_step_ms,
+            source_dimensions=source_dimensions,
+            focus_points=focus_points,
+        )
+        backends.append("ppocr_det_cpu_onnx")
+        regions.extend(onnx_text_regions)
+
+    if pose_onnx is not None:
+        pose = RtmPoseOnnxDetector(
+            pose_onnx,
+            expected_sha256=expected_pose_sha256,
+        )
+        pose_obs, hand_regions = pose.detect_video_gestures(
+            video_path,
+            clip_in_ms,
+            clip_out_ms,
+            sample_step_ms=sample_step_ms,
+            source_dimensions=source_dimensions,
+            focus_points=focus_points,
+        )
+        backends.append("rtmpose_cpu_onnx")
+        regions.extend(hand_regions)
+
+    peak_times: set[int] = set()
+    for sp in reaction_spans:
+        peak_times.add((sp.start_ms + sp.end_ms) // 2)
+    for po in pose_obs:
+        if po.active_gesture:
+            peak_times.add(po.at_ms)
+
+    return VisualSaliencyTimeline(
+        protected_regions=tuple(regions),
+        reaction_spans=reaction_spans,
+        pose_observations=pose_obs,
+        emphasis_peaks_ms=tuple(sorted(peak_times)),
+        backends_used=tuple(backends),
+    )
+
+
+def project_regions_to_vertical_boxes(
+    regions: Sequence[ProtectedContentRegion],
+    *,
+    canvas_height: int = 1920,
+    include_kinds: Sequence[ProtectedRegionKind] = (
+        ProtectedRegionKind.GRAPHIC_OR_CHART,
+        ProtectedRegionKind.SOURCE_ON_SCREEN_TEXT,
+        ProtectedRegionKind.DEMONSTRATION,
+        ProtectedRegionKind.TABLE_OBJECT,
+    ),
+    default_duration_ms: int | None = None,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Project normalized regions into ``(start_ms, end_ms, top_px, bot_px)`` boxes."""
+    if canvas_height <= 0:
+        raise ValueError(f"canvas_height must be > 0, got {canvas_height}")
+    allowed = frozenset(include_kinds)
+    boxes: list[tuple[int, int, int, int]] = []
+    for reg in regions:
+        if reg.kind not in allowed:
+            continue
+        s_ms = 0 if reg.start_ms is None else int(reg.start_ms)
+        if reg.end_ms is not None:
+            e_ms = int(reg.end_ms)
+        elif default_duration_ms is not None and default_duration_ms > s_ms:
+            e_ms = int(default_duration_ms)
+        else:
+            continue
+        if e_ms <= s_ms:
+            continue
+        top_px = max(0, min(canvas_height, int(round(reg.box[1] * canvas_height))))
+        bot_px = max(top_px, min(canvas_height, int(round(reg.box[3] * canvas_height))))
+        if bot_px > top_px:
+            boxes.append((s_ms, e_ms, top_px, bot_px))
+    boxes.sort(key=lambda b: (b[0], b[2], b[3]))
+    return tuple(boxes)
+
+
+def solve_caption_band_layout(
+    words: Sequence[Word],
+    protected_regions: Sequence[ProtectedContentRegion],
+    *,
+    hysteresis_ms: int = DEFAULT_HYSTERESIS_MS,
+    max_words_per_cue: int = POPUP_MAX_WORDS,
+    max_chars_per_line: int = DEFAULT_MAX_CHARS_PER_LINE,
+    max_line_width_px: int = DEFAULT_MAX_LINE_WIDTH_PX,
+    ffmpeg: Path | None = None,
+) -> CaptionLayoutPlan:
+    """Unified 2D caption band solver with temporal hysteresis and zero mid-chunk jumping.
+
+    Preserves Kurdish Invariant #1 (exact surface words) and escalates unresolvable 3-band
+    collisions to ``CaptionPlacement.NEEDS_REVIEW`` with every colliding region ID reported.
+    """
+    if hysteresis_ms < 0:
+        raise ValueError(f"hysteresis_ms must be >= 0, got {hysteresis_ms}")
+    if not words:
+        return CaptionLayoutPlan(
+            cues=(),
+            total_cues=0,
+            repositioned_to_top_count=0,
+            unresolvable_conflicts=(),
+            canonical_text="",
+            status="approved",
+            note="No words to lay out.",
+        )
+
+    canonical_text = " ".join(w.w for w in words)
+    chunked = chunk_caption_events(
+        words,
+        max_words=max_words_per_cue,
+        max_chars=max_chars_per_line,
+        max_width_px=max_line_width_px,
+        ffmpeg=ffmpeg,
+    )
+    protected_kinds = frozenset(
+        (
+            ProtectedRegionKind.DEMONSTRATION,
+            ProtectedRegionKind.GRAPHIC_OR_CHART,
+            ProtectedRegionKind.SOURCE_ON_SCREEN_TEXT,
+            ProtectedRegionKind.TABLE_OBJECT,
+            ProtectedRegionKind.SPEAKER_FACE,
+            ProtectedRegionKind.LISTENER_FACE,
+        )
+    )
+    band_boxes: dict[CaptionPlacement, tuple[float, float, float, float]] = {
+        CaptionPlacement.BOTTOM: BOTTOM_BAND_BOX,
+        CaptionPlacement.TOP: TOP_BAND_BOX,
+        CaptionPlacement.MID_UPPER: MID_UPPER_BAND_BOX,
+    }
+
+    planned_cues: list[CaptionLayoutCue] = []
+    unresolvable_conflicts: list[str] = []
+    top_count = 0
+    prev_band = CaptionPlacement.BOTTOM
+    last_bottom_collision_end_ms = -1
+
+    for idx, cue_words in enumerate(chunked):
+        cue_id = f"cue_{idx:03d}"
+        cue_start = cue_words[0].start_ms
+        cue_end = cue_words[-1].end_ms
+        cue_text = " ".join(w.w for w in cue_words)
+
+        active = [
+            r
+            for r in protected_regions
+            if r.kind in protected_kinds
+            and (r.start_ms is None or r.start_ms < cue_end)
+            and (r.end_ms is None or r.end_ms > cue_start)
+        ]
+        bot_col = [r.region_id for r in active if _boxes_intersect(BOTTOM_BAND_BOX, r.box)]
+        top_col = [r.region_id for r in active if _boxes_intersect(TOP_BAND_BOX, r.box)]
+        mid_col = [r.region_id for r in active if _boxes_intersect(MID_UPPER_BAND_BOX, r.box)]
+        collisions_by_band = {
+            CaptionPlacement.BOTTOM: bot_col,
+            CaptionPlacement.TOP: top_col,
+            CaptionPlacement.MID_UPPER: mid_col,
+        }
+
+        chosen: CaptionPlacement
+        colliding_ids: tuple[str, ...] = ()
+        if not bot_col:
+            # Hysteresis: keep relocated TOP/MID_UPPER band across brief obstacle gaps if clear.
+            in_hold = (
+                prev_band in (CaptionPlacement.TOP, CaptionPlacement.MID_UPPER)
+                and last_bottom_collision_end_ms >= 0
+                and (cue_start - last_bottom_collision_end_ms) < hysteresis_ms
+                and not collisions_by_band[prev_band]
+            )
+            chosen = prev_band if in_hold else CaptionPlacement.BOTTOM
+            prev_band = chosen
+        else:
+            last_bottom_collision_end_ms = max(last_bottom_collision_end_ms, cue_end)
+            if (
+                prev_band in (CaptionPlacement.TOP, CaptionPlacement.MID_UPPER)
+                and not (collisions_by_band[prev_band])
+            ):
+                chosen = prev_band
+            elif not top_col:
+                chosen = CaptionPlacement.TOP
+                prev_band = CaptionPlacement.TOP
+            elif not mid_col:
+                chosen = CaptionPlacement.MID_UPPER
+                prev_band = CaptionPlacement.MID_UPPER
+            else:
+                chosen = CaptionPlacement.NEEDS_REVIEW
+                colliding_ids = tuple(sorted(set(bot_col + top_col + mid_col)))
+                unresolvable_conflicts.append(
+                    f"{cue_id} conflicts with regions {list(colliding_ids)}"
+                )
+
+        if chosen == CaptionPlacement.TOP:
+            top_count += 1
+        box = band_boxes.get(chosen, BOTTOM_BAND_BOX)
+        planned_cues.append(
+            CaptionLayoutCue(
+                cue_id=cue_id,
+                start_ms=cue_start,
+                end_ms=cue_end,
+                words=tuple(cue_words),
+                text=cue_text,
+                placement=chosen,
+                box=box,
+                colliding_regions=colliding_ids,
+            )
+        )
+
+    reconstructed = " ".join(c.text for c in planned_cues)
+    if reconstructed != canonical_text:
+        raise CaptionLayoutError(
+            f"Canonical text changed during unified caption solve! "
+            f"Expected {canonical_text!r}, got {reconstructed!r}"
+        )
+
+    status = "needs_review" if unresolvable_conflicts else "approved"
+    note = (
+        f"Unified 2D solver avoided protected regions ({top_count} cues at top, "
+        f"hysteresis={hysteresis_ms}ms)."
+        if not unresolvable_conflicts
+        else f"Warning: {len(unresolvable_conflicts)} cues have unresolvable 3-band conflicts."
+    )
+    return CaptionLayoutPlan(
+        cues=tuple(planned_cues),
+        total_cues=len(planned_cues),
+        repositioned_to_top_count=top_count,
+        unresolvable_conflicts=tuple(unresolvable_conflicts),
+        canonical_text=canonical_text,
+        status=status,
+        note=note,
+    )
+
+
+def resolve_chunk_safe_y_centers(
+    chunks: Sequence[_ChunkLike],
+    *,
+    y_center_px: int,
+    height: int,
+    duration_ms: int | None,
+    has_end_card: bool,
+    split_screen_windows_ms: Sequence[tuple[int, int]] = (),
+    protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    hysteresis_ms: int = DEFAULT_HYSTERESIS_MS,
+) -> tuple[int, ...]:
+    """Compute hysteresis-stabilized safe Y pixel centers for V8 Skia & HyperFrames chunks.
+
+    Returns exact default ``y_center_px`` (or ``height // 2`` in split-screen) whenever
+    ``protected_boxes_ms`` is empty or clear.
+    """
+    if height <= 0:
+        raise ValueError(f"height must be > 0, got {height}")
+    if hysteresis_ms < 0:
+        raise ValueError(f"hysteresis_ms must be >= 0, got {hysteresis_ms}")
+
+    scale_y = height / 1920.0
+    half_band = int(round(115 * scale_y))
+    top_candidate = int(round(height * 0.22))
+    mid_candidate = int(round(height * 0.36))
+    min_y = int(round(height * 0.14))
+    max_y = int(round(height * 0.86))
+
+    def _band_overlap(cy: int, active_obs: Sequence[tuple[int, int]]) -> int:
+        c_top = cy - half_band
+        c_bot = cy + half_band
+        total = 0
+        for o_top, o_bot in active_obs:
+            ov = min(c_bot, o_bot) - max(c_top, o_top)
+            if ov > 0:
+                total += ov
+        return total
+
+    resolved: list[int] = []
+    held_y: int | None = None
+    last_collision_end_ms = -1
+
+    for chunk in chunks:
+        mid = (chunk.start_ms + chunk.end_ms) // 2
+        in_end_card = (
+            has_end_card
+            and duration_ms is not None
+            and mid >= max(0, duration_ms - _END_CARD_DURATION_MS)
+        )
+        c_dur = max(1, chunk.end_ms - chunk.start_ms)
+        if (
+            split_screen_windows_ms
+            and not in_end_card
+            and any(
+                s_ms <= mid < e_ms
+                or (min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) * 3 >= c_dur
+                for s_ms, e_ms in split_screen_windows_ms
+            )
+        ):
+            resolved.append(height // 2)
+            continue
+
+        if not protected_boxes_ms:
+            resolved.append(y_center_px)
+            continue
+
+        active_obs = [
+            (int(ptop), int(pbot))
+            for ps, pe, ptop, pbot in protected_boxes_ms
+            if pe > chunk.start_ms and ps < chunk.end_ms and pbot > ptop
+        ]
+        default_ov = _band_overlap(y_center_px, active_obs)
+        if default_ov == 0:
+            if (
+                held_y is not None
+                and last_collision_end_ms >= 0
+                and (chunk.start_ms - last_collision_end_ms) < hysteresis_ms
+                and _band_overlap(held_y, active_obs) == 0
+            ):
+                resolved.append(held_y)
+            else:
+                held_y = None
+                resolved.append(y_center_px)
+            continue
+
+        last_collision_end_ms = max(last_collision_end_ms, chunk.end_ms)
+        min_obs_top = min(o_top for o_top, _ in active_obs)
+        above_obs = max(min_y, min(max_y, min_obs_top - half_band - int(round(32 * scale_y))))
+        candidates: list[int] = []
+        if held_y is not None:
+            candidates.append(held_y)
+        for cand in (top_candidate, mid_candidate, above_obs, y_center_px):
+            clamped = max(min_y, min(max_y, cand))
+            if clamped not in candidates:
+                candidates.append(clamped)
+
+        best_y = min(candidates, key=lambda cy: _band_overlap(cy, active_obs))
+        held_y = best_y if best_y != y_center_px else None
+        resolved.append(best_y)
+
+    return tuple(resolved)
+
+
+def solve_overlay_card_placements(
+    interrupts: Sequence[VisualInterrupt],
+    protected_regions: Sequence[ProtectedContentRegion],
+    *,
+    shot_profiles: Sequence[_ShotProfileLike] = (),
+    locked_crops: Sequence[_LockedCropLike] = (),
+    source_height: int = 1080,
+    split_windows_ms: Sequence[tuple[int, int]] = (),
+) -> tuple[tuple[VisualInterrupt, ...], tuple[OverlayCardDecision, ...]]:
+    """Jointly place or suppress ``VisualInterrupt`` cards against all visual hazards.
+
+    Checks faces, active hand demonstrations, burned-in text/slides/charts, closeup shot scale,
+    hand-gesture safe_overlay_zone, and dual-speaker split-screen windows. Relocates ``top`` <->
+    ``chest`` when the alternate zone is clear, or suppresses with an explicit decision record
+    when both zones collide (zero silent face/hand/graphic overlap).
+    """
+    if source_height <= 0:
+        raise ValueError(f"source_height must be > 0, got {source_height}")
+
+    placed: list[VisualInterrupt] = []
+    decisions: list[OverlayCardDecision] = []
+    src_h_f = float(source_height)
+
+    for vi in interrupts:
+        if any(s < vi.end_ms and e > vi.start_ms for s, e in split_windows_ms):
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=vi.position,
+                    final_position=None,
+                    action="suppressed",
+                    reason="split_screen_active",
+                    colliding_regions=("split_screen",),
+                )
+            )
+            continue
+
+        top_hazards: list[str] = []
+        chest_hazards: list[str] = []
+
+        for reg in protected_regions:
+            if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
+                continue
+            if reg.end_ms is not None and reg.end_ms <= vi.start_ms:
+                continue
+            if _boxes_intersect(CARD_TOP_ZONE_BOX, reg.box):
+                top_hazards.append(reg.region_id)
+            if _boxes_intersect(CARD_CHEST_ZONE_BOX, reg.box):
+                chest_hazards.append(reg.region_id)
+
+        overlapping_profs = [
+            p for p in shot_profiles if p.start_ms < vi.end_ms and p.end_ms > vi.start_ms
+        ]
+        overlapping_crops = [
+            c for c in locked_crops if c.start_ms < vi.end_ms and c.end_ms > vi.start_ms
+        ]
+        is_closeup = any(
+            c.face_height_px > 0 and (c.face_height_px / src_h_f) >= _CLOSEUP_FACE_SHARE
+            for c in overlapping_crops
+        ) or any(p.shot_scale == "closeup" for p in overlapping_profs)
+
+        if is_closeup:
+            top_hazards.append("closeup_face_zone")
+            if any(p.safe_overlay_zone != "chest" for p in overlapping_profs):
+                chest_hazards.append("closeup_active_hand_gesture")
+        elif any(p.safe_overlay_zone == "top" for p in overlapping_profs):
+            chest_hazards.append("active_hand_gesture_chest")
+
+        hazards_by_zone: dict[VisualInterruptPosition, list[str]] = {
+            "top": top_hazards,
+            "chest": chest_hazards,
+        }
+        req_pos: VisualInterruptPosition = vi.position
+        alt_pos: VisualInterruptPosition = "chest" if req_pos == "top" else "top"
+
+        if not hazards_by_zone[req_pos]:
+            placed.append(vi)
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=req_pos,
+                    final_position=req_pos,
+                    action="kept",
+                    reason="preferred_zone_clear",
+                )
+            )
+        elif not hazards_by_zone[alt_pos]:
+            placed.append(
+                VisualInterrupt(
+                    start_ms=vi.start_ms,
+                    end_ms=vi.end_ms,
+                    text_ckb=vi.text_ckb,
+                    position=alt_pos,
+                )
+            )
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=req_pos,
+                    final_position=alt_pos,
+                    action="relocated",
+                    reason=f"avoided_{req_pos}_collision",
+                    colliding_regions=tuple(sorted(set(hazards_by_zone[req_pos]))),
+                )
+            )
+        else:
+            all_col = tuple(sorted(set(top_hazards + chest_hazards)))
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=req_pos,
+                    final_position=None,
+                    action="suppressed",
+                    reason="all_card_zones_occluded",
+                    colliding_regions=all_col,
+                )
+            )
+
+    return tuple(placed), tuple(decisions)
