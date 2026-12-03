@@ -1257,3 +1257,624 @@ class TestSemiMarkovCameraPlanner:
                 assert all(
                     alt.camera_id != prev_shot.camera_id for alt in rec.feasible_alternatives
                 )
+
+    def test_no_eyeline_bridge_flash_hack_even_with_tiny_min_hold(self) -> None:
+        # Regression test for #251/#252: two same-eyeline ("right") shots transitioning at 5000ms
+        # alongside an opposing-eyeline ("left") wide shot must NEVER insert a brief bridge flash
+        # shot to replace one eyeline violation with two coherent cuts (triangle inequality!).
+        cam_a = CameraSourceOption(
+            camera_id="cam_track_1_medium_right",
+            track_id="speaker_1",
+            scale="medium",
+            start_ms=0,
+            end_ms=5_000,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        cam_b = CameraSourceOption(
+            camera_id="cam_track_3_closeup_right",
+            track_id="speaker_2",
+            scale="closeup",
+            start_ms=5_000,
+            end_ms=10_000,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        cam_bridge = CameraSourceOption(
+            camera_id="cam_wide_left",
+            track_id="wide_bridge",
+            scale="wide",
+            start_ms=0,
+            end_ms=10_000,
+            speaker_visible_score=0.50,
+            face_identity_confidence=0.90,
+            eyeline_dir="left",
+            is_reverse_angle=True,
+        )
+        turns = (
+            SpeakerTurnSpan(0, 5_000, "speaker_1"),
+            SpeakerTurnSpan(5_000, 10_000, "speaker_2"),
+        )
+
+        # Even with an adversarial 50ms min_hold_ms, triangle inequality forbids a bridge flash!
+        for hold in (50, 1_500):
+            plan = plan_camera_semi_markov(
+                10_000,
+                (cam_a, cam_b, cam_bridge),
+                turns,
+                min_hold_ms=hold,
+                max_hold_ms=6_000,
+                allow_anticipatory_cuts=True,
+                step_ms=50 if hold == 50 else 250,
+            )
+            assert all(s.duration_ms > 500 for s in plan.shots)
+            assert [s.camera_id for s in plan.shots] == [
+                "cam_track_1_medium_right",
+                "cam_track_3_closeup_right",
+            ]
+            for rec in plan.decision_log[1:]:
+                assert rec.transition_score < 0.0
+
+    def test_no_self_j_cut_ping_pong_flash_hack_even_with_tiny_min_hold(self) -> None:
+        # Regression test for #251/#252: cutting away briefly to another camera and cutting right
+        # back to harvest a J-cut transition bonus on the same speaker must NEVER beat holding
+        # the speaker camera — even when min_hold_ms is adversarially tiny (40ms).
+        cam_spk = CameraSourceOption(
+            camera_id="cam_track_7_medium_right",
+            track_id="speaker_7",
+            scale="medium",
+            start_ms=0,
+            end_ms=5_500,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        cam_other = CameraSourceOption(
+            camera_id="cam_track_8_wide_left",
+            track_id="speaker_8",
+            scale="wide",
+            start_ms=0,
+            end_ms=5_500,
+            speaker_visible_score=0.70,
+            face_identity_confidence=0.90,
+            eyeline_dir="left",
+            is_reverse_angle=True,
+        )
+        # Two consecutive turns by speaker_7 (with an escalation beat at 3000ms) that previously
+        # baited a 40-150ms flash away to cam_track_8_wide_left and J-cut return to speaker_7!
+        turns = (
+            SpeakerTurnSpan(0, 2_800, "speaker_7"),
+            SpeakerTurnSpan(3_000, 5_500, "speaker_7"),
+        )
+        beats = (EditorialBeatMarker(at_ms=3_000, role="escalation"),)
+
+        for hold in (40, 1_500):
+            plan = plan_camera_semi_markov(
+                5_500,
+                (cam_spk, cam_other),
+                turns,
+                beats=beats,
+                min_hold_ms=hold,
+                max_hold_ms=6_000,
+                allow_anticipatory_cuts=True,
+                step_ms=50 if hold == 40 else 250,
+            )
+            assert all(s.duration_ms > 500 for s in plan.shots)
+            assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan.shots] == [
+                ("cam_track_7_medium_right", 0, 5_500)
+            ]
+            assert plan.j_cut_count == 0
+            assert plan.l_cut_count == 0
+
+        # Also prove no bridge-J-cut hack when forced across two same-track closeup cameras
+        # at a non-speaker-change turn boundary (must take direct cut, zero bridge flash!).
+        cam_cu_1 = CameraSourceOption(
+            camera_id="cam_cu_1",
+            track_id="speaker_7",
+            scale="closeup",
+            start_ms=0,
+            end_ms=3_000,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        cam_cu_2 = CameraSourceOption(
+            camera_id="cam_cu_2",
+            track_id="speaker_7",
+            scale="closeup",
+            start_ms=3_000,
+            end_ms=5_500,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        plan_jump = plan_camera_semi_markov(
+            5_500,
+            (cam_cu_1, cam_cu_2, cam_other),
+            turns,
+            beats=beats,
+            min_hold_ms=40,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+            step_ms=50,
+        )
+        assert all(s.duration_ms > 500 for s in plan_jump.shots)
+        assert [s.camera_id for s in plan_jump.shots] == ["cam_cu_1", "cam_cu_2"]
+
+    def test_forced_short_availability_window_keeps_global_min_hold_1500ms(self) -> None:
+        # Regression test for #252: a genuinely forced 600ms camera window [4000, 4600] succeeds
+        # WITHOUT shrinking global min_hold_ms below 1500ms, while discretionary cuts inside long
+        # availability windows still strictly obey >= 1500ms and unforced short blips are ignored.
+        cam_a_part1 = CameraSourceOption(
+            camera_id="cam_a",
+            track_id="host",
+            scale="closeup",
+            start_ms=0,
+            end_ms=4_000,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        cam_forced_short = CameraSourceOption(
+            camera_id="cam_bridge_forced",
+            track_id="guest",
+            scale="medium",
+            start_ms=4_000,
+            end_ms=4_600,  # Forced 600ms window (< min_hold_ms=1500)
+            speaker_visible_score=0.90,
+            face_identity_confidence=0.92,
+            eyeline_dir="left",
+            is_reverse_angle=True,
+        )
+        cam_a_part2 = CameraSourceOption(
+            camera_id="cam_a",
+            track_id="host",
+            scale="closeup",
+            start_ms=4_600,
+            end_ms=9_000,
+            speaker_visible_score=0.95,
+            face_identity_confidence=0.95,
+            eyeline_dir="right",
+            is_reverse_angle=False,
+        )
+        # Unforced 200ms blip overlapping cam_a_part2 must NOT be flashed to!
+        cam_unforced_blip = CameraSourceOption(
+            camera_id="cam_blip",
+            track_id="guest",
+            scale="closeup",
+            start_ms=6_500,
+            end_ms=6_700,
+            speaker_visible_score=0.99,
+            face_identity_confidence=0.99,
+            eyeline_dir="left",
+            is_reverse_angle=True,
+        )
+        turns = (
+            SpeakerTurnSpan(0, 4_000, "host"),
+            SpeakerTurnSpan(4_000, 4_600, "guest"),
+            SpeakerTurnSpan(4_600, 6_500, "host"),
+            SpeakerTurnSpan(6_500, 6_700, "guest"),
+            SpeakerTurnSpan(6_700, 9_000, "host"),
+        )
+
+        plan = plan_camera_semi_markov(
+            9_000,
+            (cam_a_part1, cam_forced_short, cam_a_part2, cam_unforced_blip),
+            turns,
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan.shots] == [
+            ("cam_a", 0, 4_000),
+            ("cam_bridge_forced", 4_000, 4_600),
+            ("cam_a", 4_600, 9_000),
+        ]
+        # Unforced 200ms blip was never selected.
+        assert all(s.camera_id != "cam_blip" for s in plan.shots)
+
+        # Same-camera forced short framing signature segment also succeeds at min_hold_ms=1500.
+        sig_cams = (
+            CameraSourceOption(
+                camera_id="cam_sig",
+                track_id="host",
+                scale="medium",
+                start_ms=0,
+                end_ms=4_000,
+                speaker_visible_score=0.95,
+                face_identity_confidence=0.95,
+                eyeline_dir="right",
+                is_reverse_angle=False,
+            ),
+            CameraSourceOption(
+                camera_id="cam_sig",
+                track_id="host",
+                scale="closeup",
+                start_ms=4_000,
+                end_ms=4_600,
+                speaker_visible_score=0.95,
+                face_identity_confidence=0.95,
+                eyeline_dir="right",
+                is_reverse_angle=False,
+            ),
+            CameraSourceOption(
+                camera_id="cam_sig",
+                track_id="host",
+                scale="medium",
+                start_ms=4_600,
+                end_ms=8_600,
+                speaker_visible_score=0.95,
+                face_identity_confidence=0.95,
+                eyeline_dir="right",
+                is_reverse_angle=False,
+            ),
+        )
+        sig_plan = plan_camera_semi_markov(
+            8_600,
+            sig_cams,
+            (SpeakerTurnSpan(0, 8_600, "host"),),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.scale, s.start_ms, s.end_ms) for s in sig_plan.shots] == [
+            ("medium", 0, 4_000),
+            ("closeup", 4_000, 4_600),
+            ("medium", 4_600, 8_600),
+        ]
+
+    def test_overlapping_min_hold_runs_spanning_under_2x_min_hold_succeed(self) -> None:
+        # Regression test for #258 Defect 1: overlapping >= min_hold_ms camera runs whose
+        # combined span is < 2 * min_hold_ms must succeed via forced tail segment rather than
+        # crashing EditorialCameraError("infeasible").
+        plan_2cam = plan_camera_semi_markov(
+            2_600,
+            (
+                CameraSourceOption(
+                    "cam_a", "spk1", "closeup", 0, 1_600, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_b", "spk2", "closeup", 1_000, 2_600, 0.95, 0.95, "left", True
+                ),
+            ),
+            (SpeakerTurnSpan(0, 1_600, "spk1"), SpeakerTurnSpan(1_600, 2_600, "spk2")),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan_2cam.shots] == [
+            ("cam_a", 0, 1_600),
+            ("cam_b", 1_600, 2_600),
+        ]
+
+        # 4-camera overlapping chain mirroring V8 compiler locked crops + face detection overlap.
+        plan_4cam = plan_camera_semi_markov(
+            10_000,
+            (
+                CameraSourceOption("cam_0", "t0", "medium", 0, 3_000, 0.9, 0.9, "right", False),
+                CameraSourceOption("cam_1", "t1", "medium", 3_000, 4_800, 0.9, 0.9, "right", False),
+                CameraSourceOption("cam_2", "t2", "closeup", 3_800, 5_600, 0.9, 0.9, "left", True),
+                CameraSourceOption(
+                    "cam_3", "t3", "medium", 5_600, 10_000, 0.9, 0.9, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 3_000, "t0"),
+                SpeakerTurnSpan(3_000, 4_800, "t1"),
+                SpeakerTurnSpan(4_800, 5_600, "t2"),
+                SpeakerTurnSpan(5_600, 10_000, "t3"),
+            ),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert plan_4cam.shots[0].start_ms == 0 and plan_4cam.shots[-1].end_ms == 10_000
+        assert all(s.duration_ms >= 800 for s in plan_4cam.shots)
+
+    def test_forced_short_segment_blocks_sub_run_50ms_flash_splits_and_blips(self) -> None:
+        # Regression test for #258 Defect 2 (Repro A): short run [0, 1000] must NOT be split into
+        # a 50ms flash [0, 50] merely because cam_2 appears at 50ms.
+        plan_a = plan_camera_semi_markov(
+            4_000,
+            (
+                CameraSourceOption(
+                    "cam_1",
+                    "spk1",
+                    "wide",
+                    0,
+                    1_000,
+                    0.9,
+                    0.95,
+                    "right",
+                    False,
+                    visible_track_ids=("spk1", "spk2"),
+                ),
+                CameraSourceOption("cam_2", "spk2", "closeup", 50, 1_000, 0.95, 0.95, "left", True),
+                CameraSourceOption(
+                    "cam_3", "spk3", "closeup", 1_000, 4_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (SpeakerTurnSpan(0, 1_000, "spk1"), SpeakerTurnSpan(1_000, 4_000, "spk3")),
+            reactions=(ContemporaneousReaction(50, 950, 50, 950, "spk2", 0.95, "laugh"),),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan_a.shots] == [
+            ("cam_1", 0, 1_000),
+            ("cam_3", 1_000, 4_000),
+        ]
+
+        # Regression test for #258 Defect 2 (Repro B): unforced 50ms blip inside a 1000ms short
+        # run must NOT cause a 50ms flash bridge before cam_2.
+        plan_b = plan_camera_semi_markov(
+            8_000,
+            (
+                CameraSourceOption(
+                    "cam_0", "spk0", "closeup", 0, 3_000, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_1",
+                    "spk1",
+                    "wide",
+                    3_000,
+                    4_000,
+                    0.90,
+                    0.95,
+                    "right",
+                    False,
+                    visible_track_ids=("spk1", "spk2"),
+                ),
+                CameraSourceOption(
+                    "cam_blip", "spk_b", "wide", 3_950, 4_000, 0.95, 0.95, "left", True
+                ),
+                CameraSourceOption(
+                    "cam_2", "spk2", "closeup", 4_000, 8_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 3_000, "spk0"),
+                SpeakerTurnSpan(3_000, 4_000, "spk1"),
+                SpeakerTurnSpan(4_000, 8_000, "spk2"),
+            ),
+            reactions=(ContemporaneousReaction(4_400, 6_000, 4_400, 6_000, "spk2", 0.95, "laugh"),),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+        )
+        assert all(s.camera_id != "cam_blip" for s in plan_b.shots)
+        assert all(s.duration_ms >= 1_000 for s in plan_b.shots)
+
+    def test_no_lj_cut_bridge_flash_exploits_even_at_adversarial_min_hold(self) -> None:
+        # Regression tests for #258 Defect 3 (Repros 3D, 3A, 3B): brief/flash shots (< 1.0s)
+        # cannot earn L-cut or J-cut bonuses, preventing 2-cut flash bridges on reaction J-cuts
+        # or 2-leg L+J bridges even when min_hold_ms is adversarially tiny (40-200ms).
+
+        # Repro 3D: same-track closeup jump + reaction J-cut at min_hold_ms=40 and 200.
+        for hold in (40, 200):
+            plan_3d = plan_camera_semi_markov(
+                10_000,
+                (
+                    CameraSourceOption(
+                        "cam_cu_1", "spk1", "closeup", 0, 5_000, 0.95, 0.95, "right", False
+                    ),
+                    CameraSourceOption(
+                        "cam_cu_2", "spk1", "closeup", 5_000, 10_000, 0.95, 0.95, "right", False
+                    ),
+                    CameraSourceOption(
+                        "cam_w", "spk2", "wide", 0, 10_000, 0.70, 0.90, "left", True
+                    ),
+                ),
+                (SpeakerTurnSpan(0, 10_000, "spk1"),),
+                reactions=(
+                    ContemporaneousReaction(5_450, 7_000, 5_450, 7_000, "spk1", 0.95, "laugh"),
+                ),
+                min_hold_ms=hold,
+                max_hold_ms=6_000,
+                allow_anticipatory_cuts=True,
+                step_ms=50,
+            )
+            assert all(s.duration_ms > 500 for s in plan_3d.shots)
+            assert [s.camera_id for s in plan_3d.shots] == ["cam_cu_1", "cam_cu_2"]
+
+        # Repro 3A: wide-to-closeup eyeline + reaction J-cut at min_hold_ms=50.
+        plan_3a = plan_camera_semi_markov(
+            10_000,
+            (
+                CameraSourceOption(
+                    "cam_a",
+                    "spk1",
+                    "wide",
+                    0,
+                    5_000,
+                    0.90,
+                    0.95,
+                    "right",
+                    False,
+                    visible_track_ids=("spk1", "spk2"),
+                ),
+                CameraSourceOption("cam_w", "spk_w", "wide", 0, 10_000, 0.70, 0.90, "left", True),
+                CameraSourceOption(
+                    "cam_b", "spk2", "closeup", 4_950, 10_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (SpeakerTurnSpan(0, 5_000, "spk1"), SpeakerTurnSpan(5_000, 10_000, "spk2")),
+            reactions=(ContemporaneousReaction(5_400, 7_000, 5_400, 7_000, "spk2", 0.95, "laugh"),),
+            min_hold_ms=50,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+            step_ms=50,
+        )
+        assert all(s.duration_ms > 500 for s in plan_3a.shots)
+        assert all(s.camera_id != "cam_w" for s in plan_3a.shots)
+
+        # Repro 3B: L-cut + J-cut 2-leg bridge flash at min_hold_ms=50.
+        plan_3b = plan_camera_semi_markov(
+            10_000,
+            (
+                CameraSourceOption(
+                    "cam_a", "spk1", "closeup", 0, 5_000, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_w",
+                    "spk_w",
+                    "wide",
+                    0,
+                    10_000,
+                    0.85,
+                    0.90,
+                    "left",
+                    True,
+                    visible_track_ids=("spk_w", "spk2"),
+                ),
+                CameraSourceOption(
+                    "cam_b", "spk3", "closeup", 4_950, 10_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 4_400, "spk1"),
+                SpeakerTurnSpan(4_400, 5_400, "spk2"),
+                SpeakerTurnSpan(5_400, 10_000, "spk3"),
+            ),
+            beats=(
+                EditorialBeatMarker(at_ms=4_300, role="punchline"),
+                EditorialBeatMarker(at_ms=5_400, role="escalation"),
+            ),
+            min_hold_ms=50,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+            step_ms=50,
+        )
+        assert all(s.duration_ms > 500 for s in plan_3b.shots)
+
+    def test_lexicographic_dp_resolves_multi_cam_forced_tail_and_prevents_unforced_tail_flashes(
+        self,
+    ) -> None:
+        # Regression test for #261 Defect 1 (Repro X2): 2+ cameras covering a forced overlapping
+        # tail [1600, 2600] must compete on total_score rather than mutually annihilating!
+        plan_x2 = plan_camera_semi_markov(
+            2_600,
+            (
+                CameraSourceOption(
+                    "cam_a", "spk1", "closeup", 0, 1_600, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_b", "spk2", "closeup", 1_000, 2_600, 0.95, 0.95, "left", True
+                ),
+                CameraSourceOption(
+                    "cam_c", "spk3", "wide", 1_000, 2_600, 0.85, 0.90, "center", True
+                ),
+            ),
+            (SpeakerTurnSpan(0, 1_600, "spk1"), SpeakerTurnSpan(1_600, 2_600, "spk2")),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan_x2.shots] == [
+            ("cam_a", 0, 1_600),
+            ("cam_b", 1_600, 2_600),
+        ]
+
+        # Regression test for #261 Defect 1 (Repro X3 shape): 3-person podcast where BOTH t2
+        # and t3 overlap [3800, 5600] while t1 runs [3000, 4800].
+        plan_x3 = plan_camera_semi_markov(
+            10_000,
+            (
+                CameraSourceOption("cam_0", "t0", "medium", 0, 3_000, 0.9, 0.9, "right", False),
+                CameraSourceOption("cam_1", "t1", "medium", 3_000, 4_800, 0.9, 0.9, "right", False),
+                CameraSourceOption("cam_2", "t2", "closeup", 3_800, 5_600, 0.9, 0.9, "left", True),
+                CameraSourceOption(
+                    "cam_3", "t3", "medium", 3_800, 5_600, 0.85, 0.9, "center", True
+                ),
+                CameraSourceOption(
+                    "cam_4", "t4", "medium", 5_600, 10_000, 0.9, 0.9, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 3_000, "t0"),
+                SpeakerTurnSpan(3_000, 4_800, "t1"),
+                SpeakerTurnSpan(4_800, 5_600, "t2"),
+                SpeakerTurnSpan(5_600, 10_000, "t4"),
+            ),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan_x3.shots] == [
+            ("cam_0", 0, 3_000),
+            ("cam_1", 3_000, 4_800),
+            ("cam_2", 4_800, 5_600),
+            ("cam_4", 5_600, 10_000),
+        ]
+
+        # Regression test for #261 Defect 2 (Repro X4): two cameras ending 50ms apart MUST
+        # use a >= 1500ms tiling (short_count=0) instead of a 50ms tail flash!
+        plan_x4 = plan_camera_semi_markov(
+            8_000,
+            (
+                CameraSourceOption(
+                    "cam_1", "spk1", "closeup", 0, 3_000, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption("cam_2", "spk2", "closeup", 0, 3_050, 0.95, 0.95, "left", True),
+                CameraSourceOption(
+                    "cam_3", "spk3", "closeup", 3_050, 8_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 3_000, "spk1"),
+                SpeakerTurnSpan(3_000, 3_050, "spk2"),
+                SpeakerTurnSpan(3_050, 8_000, "spk3"),
+            ),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert all(s.duration_ms >= 1_500 for s in plan_x4.shots)
+
+        # Regression test for #261 Defect 2 (Repro X5): cam_1=[0,3000], cam_2=[1500,3050] on
+        # 3050ms clip MUST split cleanly at >= 1500ms (zero 50ms flash)!
+        plan_x5 = plan_camera_semi_markov(
+            3_050,
+            (
+                CameraSourceOption(
+                    "cam_1", "spk1", "closeup", 0, 3_000, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_2", "spk2", "closeup", 1_500, 3_050, 0.95, 0.95, "left", True
+                ),
+            ),
+            (SpeakerTurnSpan(0, 3_000, "spk1"), SpeakerTurnSpan(3_000, 3_050, "spk2")),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert all(s.duration_ms >= 1_500 for s in plan_x5.shots)
+        assert plan_x5.shots[0].start_ms == 0 and plan_x5.shots[-1].end_ms == 3_050
+
+        # Minimizing sum(deficit^2) prefers a balanced 600ms forced hold over a 100ms sliver.
+        plan_balanced = plan_camera_semi_markov(
+            8_000,
+            (
+                CameraSourceOption(
+                    "cam_1", "spk1", "closeup", 0, 3_000, 0.95, 0.95, "right", False
+                ),
+                CameraSourceOption(
+                    "cam_2", "spk2", "closeup", 2_500, 3_100, 0.95, 0.95, "left", True
+                ),
+                CameraSourceOption(
+                    "cam_3", "spk3", "closeup", 3_100, 8_000, 0.95, 0.95, "right", False
+                ),
+            ),
+            (
+                SpeakerTurnSpan(0, 3_000, "spk1"),
+                SpeakerTurnSpan(3_000, 3_100, "spk2"),
+                SpeakerTurnSpan(3_100, 8_000, "spk3"),
+            ),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+        )
+        assert [(s.camera_id, s.start_ms, s.end_ms) for s in plan_balanced.shots] == [
+            ("cam_1", 0, 2_500),
+            ("cam_2", 2_500, 3_100),
+            ("cam_3", 3_100, 8_000),
+        ]

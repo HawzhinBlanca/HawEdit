@@ -30,6 +30,7 @@ from hawedit.v8.compiler import (
     V8CompileConfig,
     V8CompileError,
     V8CompileResult,
+    _absorb_crop_micro_slivers,
     _plan_semi_markov_camera_for_clip,
     _project_crops_to_intervals,
     _snap_silence_plan_with_cut_picker,
@@ -1288,3 +1289,120 @@ def test_export_v8_editorial_artifacts_refuses_invalid_platform_profile_in_words
     rc = main(["otio-export", str(res.output_mp4)])
     assert rc == 2
     assert "Unsupported platform_profile" in capsys.readouterr().err
+
+
+def test_semi_markov_micro_sliver_absorption_preserves_min_hold_and_zero_flash_cuts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live 4K QA regression (#251/#253): 39 ms silence-trim sliver must never collapse
+    eff_min_hold or emit <= 250 ms flash-cuts."""
+    import hawedit.editorial_camera as ec_mod
+
+    # 39 ms micro-sliver sandwiched between 3.5 s and 4.5 s segments on two same-side right-eyeline
+    # speakers + an opposing left-eyeline listener (exact geometry that triggered 46 ms bridge
+    # flashes when eff_min_hold collapsed to 39 ms).
+    crops = (
+        LockedCropWindow(0, 3_500, 480, 420, 220, active_track_id=1),
+        LockedCropWindow(3_500, 3_539, 1_450, 420, 120, active_track_id=2),
+        LockedCropWindow(3_539, 8_039, 500, 420, 280, active_track_id=3),
+    )
+    absorbed = _absorb_crop_micro_slivers(crops)
+    assert len(absorbed) == 2
+    assert absorbed[0].start_ms == 0
+    assert absorbed[-1].end_ms == 8_039
+    assert absorbed[0].end_ms == absorbed[1].start_ms
+    assert all((c.end_ms - c.start_ms) >= 300 for c in absorbed)
+
+    # Leading & trailing micro-slivers are also absorbed cleanly while >= 300 ms cuts survive.
+    edge_crops = (
+        LockedCropWindow(0, 45, 500, 420, 220, active_track_id=1),
+        LockedCropWindow(45, 3_045, 500, 420, 220, active_track_id=1),
+        LockedCropWindow(3_045, 6_000, 500, 420, 220, active_track_id=1),
+        LockedCropWindow(6_000, 6_040, 1_400, 420, 220, active_track_id=2),
+    )
+    edge_absorbed = _absorb_crop_micro_slivers(edge_crops)
+    assert len(edge_absorbed) == 2
+    assert (edge_absorbed[0].start_ms, edge_absorbed[0].end_ms) == (0, 3_045)
+    assert (edge_absorbed[1].start_ms, edge_absorbed[1].end_ms) == (3_045, 6_040)
+
+    # Spy on plan_camera_semi_markov to confirm min_hold_ms stays anchored at 1500 ms.
+    seen_min_holds: list[int] = []
+    real_planner = ec_mod.plan_camera_semi_markov
+
+    def _spy_planner(*args: Any, **kwargs: Any) -> Any:
+        seen_min_holds.append(int(kwargs["min_hold_ms"]))
+        return real_planner(*args, **kwargs)
+
+    monkeypatch.setattr(ec_mod, "plan_camera_semi_markov", _spy_planner)
+
+    detections = tuple(
+        d
+        for t in range(0, 8_039, 250)
+        for d in (
+            FaceDetectionFrame(
+                at_ms=t,
+                track_id=1 if t < 3_539 else 3,
+                cx=490.0,
+                cy=420.0,
+                w=200.0,
+                h=220.0 if t < 3_539 else 280.0,
+            ),
+            FaceDetectionFrame(at_ms=t, track_id=2, cx=1_450.0, cy=420.0, w=120.0, h=120.0),
+        )
+    )
+    scores = tuple(
+        ActiveSpeakerScore(
+            at_ms=t,
+            track_id=1 if t < 3_539 else 3,
+            score=0.92,
+            is_speaking=True,
+            backend="mouth_av_corr",
+        )
+        for t in range(0, 8_039, 250)
+    )
+    plan, planned_crops = _plan_semi_markov_camera_for_clip(
+        duration_ms=8_039,
+        locked_crops=crops,
+        detections=detections,
+        scores=scores,
+    )
+    assert seen_min_holds == [1_500]
+    assert all(shot.duration_ms > 250 for shot in plan.shots)
+    assert all(shot.duration_ms >= 1_500 for shot in plan.shots)
+    assert planned_crops[0].start_ms == 0
+    assert planned_crops[-1].end_ms == 8_039
+    assert all((c.end_ms - c.start_ms) > 250 for c in planned_crops)
+
+    # Forced short (>= 300 ms, < 1500 ms) exclusive availability segment succeeds cleanly at
+    # global min_hold_ms=1500 without collapsing global min_hold or emitting <= 250 ms flashes.
+    forced_crops = (
+        LockedCropWindow(0, 3_000, 480, 420, 220, active_track_id=1),
+        LockedCropWindow(3_000, 3_600, 1_450, 420, 220, active_track_id=2),
+        LockedCropWindow(3_600, 7_600, 480, 420, 220, active_track_id=1),
+    )
+    forced_plan, forced_out = _plan_semi_markov_camera_for_clip(
+        duration_ms=7_600,
+        locked_crops=forced_crops,
+    )
+    assert seen_min_holds == [1_500, 1_500]
+    assert [(s.start_ms, s.end_ms) for s in forced_plan.shots] == [
+        (0, 3_000),
+        (3_000, 3_600),
+        (3_600, 7_600),
+    ]
+    assert all((c.end_ms - c.start_ms) >= 600 for c in forced_out)
+
+    # Finding #4 (#258): an isolated < 300 ms window across a coverage gap must NOT stop
+    # absorption of later contiguous < 300 ms slivers.
+    gapped_crops = (
+        LockedCropWindow(0, 100, 500, 420, 220, active_track_id=1),
+        LockedCropWindow(500, 2_500, 500, 420, 220, active_track_id=1),
+        LockedCropWindow(2_500, 2_650, 1_400, 420, 220, active_track_id=2),
+        LockedCropWindow(2_650, 6_000, 500, 420, 220, active_track_id=1),
+    )
+    gapped_absorbed = _absorb_crop_micro_slivers(gapped_crops)
+    assert [(c.start_ms, c.end_ms, c.active_track_id) for c in gapped_absorbed] == [
+        (0, 100, 1),
+        (500, 2_500, 1),
+        (2_500, 6_000, 1),
+    ]

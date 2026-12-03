@@ -56,20 +56,29 @@ _ANTICIPATORY_BEAT_ROLES: Final[frozenset[str]] = frozenset(
 )
 _ESTABLISHING_BEAT_ROLES: Final[frozenset[str]] = frozenset({"setup", "intro", "establishing"})
 
-# Scoring weights calibrated so unmotivated cuts ALWAYS have strictly negative transition cost
-# (preventing ping-pong), while verified reactions, coherent eyelines, and beat-backed L/J-cuts
-# win cleanly over naive straight cuts.
-_SPEAKER_VISIBILITY_RATE: Final[float] = 3.0
-_OFF_SPEAKER_PENALTY_RATE: Final[float] = -1.8
-_REACTION_CLOSE_RATE: Final[float] = 6.5
-_REACTION_WIDE_RATE: Final[float] = 3.5
-_CUT_BASE_PENALTY: Final[float] = -1.50
-_EYELINE_COHERENT_BONUS: Final[float] = 0.45
+# Scoring weights calibrated with two hard mathematical invariants:
+# 1. Triangle inequality: EVERY direct cut penalty (including eyeline violation -3.70 and
+#    same-track jump cut -3.85) is strictly better than 2 coherent cuts (-4.00), making
+#    2-cut eyeline-bridge flash hacks mathematically unprofitable at any duration.
+# 2. Strictly negative net transition cost: EVERY L-cut / J-cut bonus is capped strictly below
+#    abs(best single-cut cost) (1.90 < 2.00), so every transition has score <= -0.10 < 0 and
+#    self-J-cut ping-pong (cutting away and back) can NEVER beat holding the active camera.
+_SPEAKER_VISIBILITY_RATE: Final[float] = 1.60
+_OFF_SPEAKER_PENALTY_RATE: Final[float] = -0.90
+_REACTION_CLOSE_RATE: Final[float] = 5.20
+_REACTION_WIDE_RATE: Final[float] = 2.80
+_CUT_BASE_PENALTY: Final[float] = -2.40
+_EYELINE_COHERENT_BONUS: Final[float] = 0.40
 _EYELINE_CENTER_BONUS: Final[float] = 0.10
-_EYELINE_VIOLATION_PENALTY: Final[float] = -3.00
-_SAME_TRACK_SAME_SCALE_JUMP_PENALTY: Final[float] = -3.50
-_SAME_TRACK_SCALE_STEP_PENALTY: Final[float] = -0.40
-_DURATION_RHYTHM_WEIGHT: Final[float] = 0.10
+_EYELINE_VIOLATION_PENALTY: Final[float] = -1.30
+_SAME_TRACK_SAME_SCALE_JUMP_PENALTY: Final[float] = -1.45
+_SAME_TRACK_SCALE_STEP_PENALTY: Final[float] = -0.35
+_MAX_ANTICIPATORY_BONUS: Final[float] = 1.90
+# Minimum held-shot duration on BOTH sides of an L-cut or J-cut transition so brief/flash
+# shots (< 1.0 s) or forced short segments can never earn anticipatory bonuses (eliminating
+# 2-leg L/J-cut bridge-flash exploits while keeping all normal >= 1.5 s L/J-cuts intact).
+_MIN_ANTICIPATORY_SHOT_HOLD_MS: Final[int] = 1_000
+_DURATION_RHYTHM_WEIGHT: Final[float] = 0.04
 
 
 class EditorialCameraError(ValueError):
@@ -501,6 +510,11 @@ def _evaluate_transition(
     if not allow_anticipatory_cuts:
         return (base_score, "straight", 0, 0, eye_violation, "straight cut")
 
+    if (cut_ms - prev_start_ms) < _MIN_ANTICIPATORY_SHOT_HOLD_MS or (
+        next_end_ms - cut_ms
+    ) < _MIN_ANTICIPATORY_SHOT_HOLD_MS:
+        return (base_score, "straight", 0, 0, eye_violation, "straight cut")
+
     prev_spans = tuple((o.start_ms, o.end_ms) for o in prev_channel.options)
     next_spans = tuple((o.start_ms, o.end_ms) for o in next_channel.options)
 
@@ -513,10 +527,12 @@ def _evaluate_transition(
     best_handle = 0
     best_reason = "straight cut"
 
-    # 1. Check verified L-cut: hold previous picture past incoming speaker turn start.
+    # 1. Check verified L-cut: hold previous picture past a genuine speaker-change turn start.
     if l_cut_lead_ms > 0:
-        for turn in turns:
+        for turn_idx, turn in enumerate(turns):
             if turn.start_ms <= 0:
+                continue
+            if turn_idx > 0 and turns[turn_idx - 1].speaker_track_id == turn.speaker_track_id:
                 continue
             handle = cut_ms - turn.start_ms
             if not (min_l_handle <= handle <= l_cut_lead_ms):
@@ -543,7 +559,7 @@ def _evaluate_transition(
             )
             if has_outgoing_beat or has_outgoing_reaction:
                 handle_s = handle / 1000.0
-                bonus = 1.05 + 4.85 * handle_s
+                bonus = min(_MAX_ANTICIPATORY_BONUS, 0.40 + 2.65 * handle_s)
                 if bonus > best_bonus:
                     best_bonus = bonus
                     best_type = "l_cut"
@@ -554,10 +570,12 @@ def _evaluate_transition(
                         f"{turn.speaker_track_id} speech start ({turn.start_ms}ms)"
                     )
 
-    # 2. Check verified J-cut: pre-cut video before incoming speaker turn or reaction.
+    # 2. Check verified J-cut: pre-cut video before a genuine speaker change or reaction.
     if j_cut_lead_ms > 0:
-        for turn in turns:
+        for turn_idx, turn in enumerate(turns):
             if turn.start_ms <= 0:
+                continue
+            if turn_idx > 0 and turns[turn_idx - 1].speaker_track_id == turn.speaker_track_id:
                 continue
             handle = turn.start_ms - cut_ms
             if not (min_j_handle <= handle <= j_cut_lead_ms):
@@ -585,7 +603,10 @@ def _evaluate_transition(
                 and turn.start_ms - 300 <= b.at_ms <= turn.start_ms + 800
                 for b in beats
             )
-            bonus = (1.15 if has_incoming_beat else 0.90) + 4.80 * handle_s
+            bonus = min(
+                _MAX_ANTICIPATORY_BONUS,
+                (0.45 if has_incoming_beat else 0.35) + 2.65 * handle_s,
+            )
             if bonus > best_bonus:
                 best_bonus = bonus
                 best_type = "j_cut"
@@ -617,7 +638,10 @@ def _evaluate_transition(
                 if not _intervals_cover(next_spans, cut_ms, rx.start_ms):
                     continue
                 handle_s = handle / 1000.0
-                bonus = 1.00 + 4.80 * handle_s * max(0.5, float(rx.energy))
+                bonus = min(
+                    _MAX_ANTICIPATORY_BONUS,
+                    0.40 + 2.65 * handle_s * max(0.5, float(rx.energy)),
+                )
                 if bonus > best_bonus:
                     best_bonus = bonus
                     best_type = "j_cut"
@@ -783,15 +807,15 @@ def _build_channels(
                     role = beat.role.lower()
                     if role in _PUNCHLINE_BEAT_ROLES:
                         if active.scale == "closeup":
-                            cell_score += 0.45
+                            cell_score += 0.30
                         elif active.scale == "medium":
-                            cell_score += 0.25
+                            cell_score += 0.15
                     elif role in _ESTABLISHING_BEAT_ROLES and active.scale in {
                         "wide",
                         "medium",
                         "split_50_50",
                     }:
-                        cell_score += 0.25
+                        cell_score += 0.15
 
             emission_prefix.append(emission_prefix[-1] + cell_score)
             reaction_ms_prefix.append(reaction_ms_prefix[-1] + rx_ms)
@@ -1048,6 +1072,8 @@ def plan_camera_semi_markov(
             "all camera_options were pruned (weak identity or missing simultaneous pixels)"
         )
 
+    effective_min_hold = min(min_hold_ms, duration_ms)
+
     # Construct exact discrete time grid: uniform step_ms + editorial anchor timestamps.
     grid_points: set[int] = set(range(0, duration_ms, step_ms))
     grid_points.add(0)
@@ -1060,6 +1086,10 @@ def plan_camera_semi_markov(
     for opt in valid_options:
         _add_point(opt.start_ms)
         _add_point(opt.end_ms)
+        # Ensure exact >= effective_min_hold split boundaries adjacent to source-cut edges
+        # are reachable even when opt.start_ms / opt.end_ms are not aligned to step_ms.
+        _add_point(opt.end_ms - effective_min_hold)
+        _add_point(opt.start_ms + effective_min_hold)
     for turn in ordered_turns:
         _add_point(turn.start_ms)
         _add_point(turn.end_ms)
@@ -1098,47 +1128,107 @@ def plan_camera_semi_markov(
                 f"no valid non-pruned camera covers [{grid_ms[cell_idx]}, {grid_ms[cell_idx + 1]}]"
             )
 
-    effective_min_hold = min(min_hold_ms, duration_ms)
     # If only one valid camera survived pruning, allow holding it continuously rather than
     # synthesizing a self-cut or failing when no alternative camera exists.
     effective_max_hold = (
         max(max_hold_ms, duration_ms) if n_cams == 1 else max(max_hold_ms, effective_min_hold)
     )
 
-    # Semi-Markov DP tables:
-    # dp[j][c] = best cumulative score ending a shot at grid_ms[j] on camera c.
+    # Precompute maximal contiguous consistent-framing runs and per-channel run-end boundaries.
+    # Combined with the exact lexicographic DP objective `(-short_count, -sum_deficit_sq, score)`:
+    # - Whenever ANY >= effective_min_hold tiling exists, `short_count == 0` strictly dominates
+    #   every short edge (zero unforced flashes).
+    # - Whenever a short shot is genuinely forced by source availability, all covering channels
+    #   compete cleanly on `(-sum_deficit_sq, total_score)` with zero mutual annihilation, and
+    #   minimizing `sum(deficit^2)` prevents tiny slivers whenever a longer forced hold exists.
+    run_bounds: list[list[tuple[int, int]]] = []
+    run_end_points: list[list[bool]] = []
+    allowed_short_starts: list[bool] = [False] * m_pts
+    allowed_short_ends: list[bool] = [False] * m_pts
+    allowed_short_starts[0] = True
+    allowed_short_ends[m_pts - 1] = True
+    for ch in channels:
+        bounds: list[tuple[int, int]] = [(-1, -1)] * (m_pts - 1)
+        end_pts: list[bool] = [False] * m_pts
+        idx = 0
+        while idx < m_pts - 1:
+            if ch.cell_option[idx] is None:
+                idx += 1
+                continue
+            r_start = idx
+            r_end = idx + 1
+            while (
+                r_end < m_pts - 1
+                and ch.cell_option[r_end] is not None
+                and ch.signature_break_prefix[r_end + 1] == ch.signature_break_prefix[r_end]
+            ):
+                r_end += 1
+            end_pts[r_end] = True
+            allowed_short_starts[r_start] = True
+            allowed_short_starts[r_end] = True
+            allowed_short_ends[r_end] = True
+            for k in range(r_start, r_end):
+                bounds[k] = (r_start, r_end)
+            idx = r_end
+        run_bounds.append(bounds)
+        run_end_points.append(end_pts)
+
+    def _is_boundary_short_edge(c_idx: int, i: int, j: int) -> bool:
+        """True iff [grid_ms[i], grid_ms[j]) is an availability-bounded short edge on `c_idx`:
+        runs all the way to `c_idx`'s own hard run end (`j == r1`), and starts at `c_idx`'s own
+        hard run start (`i == r0`) or at another channel's hard run-end boundary."""
+        ch_cand = channels[c_idx]
+        if not _channel_covers_range(ch_cand, i, j):
+            return False
+        r0, r1 = run_bounds[c_idx][i]
+        if r0 < 0 or j != r1:
+            return False
+        return i == r0 or any(
+            other_c != c_idx and run_end_points[other_c][i] for other_c in range(n_cams)
+        )
+
+    # Exact lexicographic Semi-Markov DP tables:
+    # dp[j][c] = (-short_count, -sum_deficit_sq, total_score), or None when unreachable.
     # back[j][c] stores (prev_i, prev_c, shot_score, trans_score, cut_type,
     #                    av_offset, handle, eye_viol, cut_reason).
-    neg_inf = -math.inf
-    dp: list[list[float]] = [[neg_inf] * n_cams for _ in range(m_pts)]
+    dp: list[list[tuple[int, int, float] | None]] = [[None] * n_cams for _ in range(m_pts)]
     back: list[list[tuple[int, int, float, float, CutType, int, int, bool, str] | None]] = [
         [None] * n_cams for _ in range(m_pts)
     ]
 
     for j in range(1, m_pts):
         t_end = grid_ms[j]
-        # Scan backward over start indices i such that shot duration in [min_hold, max_hold].
+        # Scan backward over start indices i such that shot duration <= effective_max_hold.
         for i in range(j - 1, -1, -1):
             t_start = grid_ms[i]
             shot_dur = t_end - t_start
-            if shot_dur < effective_min_hold:
-                continue
             if shot_dur > effective_max_hold:
                 break
+            is_short = shot_dur < effective_min_hold
+            if is_short and not (allowed_short_starts[i] and allowed_short_ends[j]):
+                continue
 
+            step_short = 1 if is_short else 0
+            step_deficit = (effective_min_hold - shot_dur) if is_short else 0
+            step_deficit_sq = step_deficit * step_deficit
             prior = _duration_prior(shot_dur, effective_min_hold, effective_max_hold)
 
             for c in range(n_cams):
                 ch = channels[c]
-                if not _channel_covers_range(ch, i, j):
+                if is_short:
+                    if not _is_boundary_short_edge(c, i, j):
+                        continue
+                elif not _channel_covers_range(ch, i, j):
                     continue
                 cur_opt = ch.cell_option[i]
                 assert cur_opt is not None
                 shot_score = (ch.emission_prefix[j] - ch.emission_prefix[i]) + prior
 
                 if i == 0:
-                    if shot_score > dp[j][c]:
-                        dp[j][c] = shot_score
+                    cand_key = (-step_short, -step_deficit_sq, shot_score)
+                    cur_best = dp[j][c]
+                    if cur_best is None or cand_key > cur_best:
+                        dp[j][c] = cand_key
                         back[j][c] = (
                             0,
                             -1,
@@ -1160,8 +1250,8 @@ def plan_camera_semi_markov(
                         # Same camera with unchanged framing signature extends its shot directly
                         # instead of inserting a synthetic self-cut.
                         continue
-                    prev_total = dp[i][prev_c]
-                    if prev_total == neg_inf:
+                    prev_key = dp[i][prev_c]
+                    if prev_key is None:
                         continue
                     prev_back = back[i][prev_c]
                     assert prev_back is not None
@@ -1186,9 +1276,14 @@ def plan_camera_semi_markov(
                         l_cut_lead_ms=l_cut_lead_ms,
                         j_cut_lead_ms=j_cut_lead_ms,
                     )
-                    cand_total = prev_total + tr_score + shot_score
-                    if cand_total > dp[j][c]:
-                        dp[j][c] = cand_total
+                    cand_key = (
+                        prev_key[0] - step_short,
+                        prev_key[1] - step_deficit_sq,
+                        prev_key[2] + tr_score + shot_score,
+                    )
+                    cur_best = dp[j][c]
+                    if cur_best is None or cand_key > cur_best:
+                        dp[j][c] = cand_key
                         back[j][c] = (
                             i,
                             prev_c,
@@ -1202,17 +1297,19 @@ def plan_camera_semi_markov(
                         )
 
     best_final_c = -1
-    best_final_score = neg_inf
+    best_final_key: tuple[int, int, float] | None = None
     for c in range(n_cams):
-        if dp[m_pts - 1][c] > best_final_score:
-            best_final_score = dp[m_pts - 1][c]
+        cand_final = dp[m_pts - 1][c]
+        if cand_final is not None and (best_final_key is None or cand_final > best_final_key):
+            best_final_key = cand_final
             best_final_c = c
 
-    if best_final_c < 0 or not math.isfinite(best_final_score):
+    if best_final_c < 0 or best_final_key is None or not math.isfinite(best_final_key[2]):
         raise EditorialCameraError(
             f"infeasible semi-Markov camera plan for duration_ms={duration_ms} under "
             f"hold bounds [{min_hold_ms}, {max_hold_ms}]"
         )
+    best_final_score = best_final_key[2]
 
     # Backtrack optimal shot sequence.
     reversed_path: list[tuple[int, int, int, float, float, CutType, int, int, bool, str, int]] = []
@@ -1304,7 +1401,10 @@ def plan_camera_semi_markov(
             if alt_c == c_idx:
                 continue
             alt_ch = channels[alt_c]
-            if not _channel_covers_range(alt_ch, si, ei):
+            if (t1 - t0) < effective_min_hold:
+                if not _is_boundary_short_edge(alt_c, si, ei):
+                    continue
+            elif not _channel_covers_range(alt_ch, si, ei):
                 continue
             alt_opt = alt_ch.cell_option[si]
             assert alt_opt is not None

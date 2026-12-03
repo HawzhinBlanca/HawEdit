@@ -3418,6 +3418,76 @@ def _median_float(values: Sequence[float]) -> float:
     return 0.5 * (ordered[mid - 1] + ordered[mid])
 
 
+_SEMI_MARKOV_MIN_SLIVER_MS: Final[int] = 300
+
+
+def _absorb_crop_micro_slivers(
+    windows: Sequence[LockedCropWindow],
+    *,
+    min_sliver_ms: int = _SEMI_MARKOV_MIN_SLIVER_MS,
+) -> list[LockedCropWindow]:
+    """Absorb contiguous < min_sliver_ms micro-slivers into adjacent locked crop windows.
+
+    Preserves >= min_sliver_ms shot boundaries (so multi-track visibility stops cleanly at real
+    shot cuts) while preventing silence-trim micro-slivers from triggering <= 200 ms flash cuts.
+    """
+    items = list(windows)
+    while len(items) > 1:
+        sliver_idx = -1
+        sliver_dur = min_sliver_ms
+        for idx, win in enumerate(items):
+            dur = win.end_ms - win.start_ms
+            if dur >= sliver_dur:
+                continue
+            cand_left = idx > 0 and items[idx - 1].end_ms == win.start_ms
+            cand_right = idx + 1 < len(items) and win.end_ms == items[idx + 1].start_ms
+            if not cand_left and not cand_right:
+                continue
+            sliver_dur = dur
+            sliver_idx = idx
+        if sliver_idx < 0:
+            break
+        sliver = items[sliver_idx]
+        can_left = sliver_idx > 0 and items[sliver_idx - 1].end_ms == sliver.start_ms
+        can_right = sliver_idx + 1 < len(items) and sliver.end_ms == items[sliver_idx + 1].start_ms
+        if can_left and can_right:
+            left = items[sliver_idx - 1]
+            right = items[sliver_idx + 1]
+            left_same = left.active_track_id == sliver.active_track_id
+            right_same = right.active_track_id == sliver.active_track_id
+            if right_same and not left_same:
+                absorb_left = False
+            elif left_same and not right_same:
+                absorb_left = True
+            else:
+                absorb_left = (left.end_ms - left.start_ms) >= (right.end_ms - right.start_ms)
+        else:
+            absorb_left = can_left
+
+        if absorb_left:
+            left = items[sliver_idx - 1]
+            items[sliver_idx - 1] = LockedCropWindow(
+                start_ms=left.start_ms,
+                end_ms=sliver.end_ms,
+                focus_x_px=left.focus_x_px,
+                face_center_y_px=left.face_center_y_px,
+                face_height_px=left.face_height_px,
+                active_track_id=left.active_track_id,
+            )
+        else:
+            right = items[sliver_idx + 1]
+            items[sliver_idx + 1] = LockedCropWindow(
+                start_ms=sliver.start_ms,
+                end_ms=right.end_ms,
+                focus_x_px=right.focus_x_px,
+                face_center_y_px=right.face_center_y_px,
+                face_height_px=right.face_height_px,
+                active_track_id=right.active_track_id,
+            )
+        del items[sliver_idx]
+    return items
+
+
 def _plan_semi_markov_camera_for_clip(
     *,
     duration_ms: int,
@@ -3462,6 +3532,8 @@ def _plan_semi_markov_camera_for_clip(
                     active_track_id=crop.active_track_id,
                 )
             )
+
+    clamped = _absorb_crop_micro_slivers(clamped)
 
     pw = float(proxy_width if proxy_width and proxy_width > 0 else source_width)
     ph = float(proxy_height if proxy_height and proxy_height > 0 else source_height)
@@ -3660,8 +3732,9 @@ def _plan_semi_markov_camera_for_clip(
                     )
                 )
 
-    min_seg = min((c.end_ms - c.start_ms for c in clamped), default=duration_ms)
-    eff_min_hold = max(1, min(1_500, min_seg))
+    # Keep global min_hold_ms anchored at 1500 ms (never collapse globally to a micro-sliver);
+    # forced short availability windows >= 300 ms are handled directly by the DP itself.
+    eff_min_hold = min(1_500, duration_ms)
     eff_max_hold = max(6_000, duration_ms)
     try:
         plan = plan_camera_semi_markov(
@@ -3680,11 +3753,20 @@ def _plan_semi_markov_camera_for_clip(
         overlaps = [
             crop for crop in clamped if crop.end_ms > shot.start_ms and crop.start_ms < shot.end_ms
         ]
+        shot_windows: list[LockedCropWindow] = []
         if not overlaps:
             fx, cy, fh, raw_tid = fallback_track_geom[shot.track_id]
-            sub_items = [(shot.start_ms, shot.end_ms, fx, cy, fh, raw_tid)]
+            shot_windows.append(
+                LockedCropWindow(
+                    start_ms=shot.start_ms,
+                    end_ms=shot.end_ms,
+                    focus_x_px=fx,
+                    face_center_y_px=cy,
+                    face_height_px=fh,
+                    active_track_id=raw_tid,
+                )
+            )
         else:
-            sub_items = []
             for crop in overlaps:
                 sub_s = max(shot.start_ms, crop.start_ms)
                 sub_e = min(shot.end_ms, crop.end_ms)
@@ -3694,27 +3776,7 @@ def _plan_semi_markov_camera_for_clip(
                     (crop.start_ms, crop.end_ms, shot.track_id),
                     fallback_track_geom[shot.track_id],
                 )
-                sub_items.append((sub_s, sub_e, fx, cy, fh, raw_tid))
-        for sub_s, sub_e, fx, cy, fh, raw_tid in sub_items:
-            if (
-                planned_crops
-                and planned_crops[-1].end_ms == sub_s
-                and planned_crops[-1].focus_x_px == fx
-                and planned_crops[-1].face_center_y_px == cy
-                and planned_crops[-1].face_height_px == fh
-                and planned_crops[-1].active_track_id == raw_tid
-            ):
-                prev_crop = planned_crops[-1]
-                planned_crops[-1] = LockedCropWindow(
-                    start_ms=prev_crop.start_ms,
-                    end_ms=sub_e,
-                    focus_x_px=fx,
-                    face_center_y_px=cy,
-                    face_height_px=fh,
-                    active_track_id=raw_tid,
-                )
-            else:
-                planned_crops.append(
+                shot_windows.append(
                     LockedCropWindow(
                         start_ms=sub_s,
                         end_ms=sub_e,
@@ -3724,6 +3786,28 @@ def _plan_semi_markov_camera_for_clip(
                         active_track_id=raw_tid,
                     )
                 )
+        # Absorb < 300 ms intra-shot L/J-cut overhangs into the shot's dominant framing so
+        # per-segment back-projection never introduces a <= 200 ms micro-step before a cut.
+        for win in _absorb_crop_micro_slivers(shot_windows):
+            if (
+                planned_crops
+                and planned_crops[-1].end_ms == win.start_ms
+                and planned_crops[-1].focus_x_px == win.focus_x_px
+                and planned_crops[-1].face_center_y_px == win.face_center_y_px
+                and planned_crops[-1].face_height_px == win.face_height_px
+                and planned_crops[-1].active_track_id == win.active_track_id
+            ):
+                prev_crop = planned_crops[-1]
+                planned_crops[-1] = LockedCropWindow(
+                    start_ms=prev_crop.start_ms,
+                    end_ms=win.end_ms,
+                    focus_x_px=win.focus_x_px,
+                    face_center_y_px=win.face_center_y_px,
+                    face_height_px=win.face_height_px,
+                    active_track_id=win.active_track_id,
+                )
+            else:
+                planned_crops.append(win)
     return plan, tuple(planned_crops)
 
 
