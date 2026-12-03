@@ -4324,9 +4324,13 @@ def compile_v8_clip(
                     active_sub._cold_open_end_ms
                     if isinstance(active_sub, DefaultV8SubtitleRenderer)
                     else (
-                        effective_script.cold_open_span_ms[1]
-                        if effective_script.cold_open_span_ms is not None
-                        else None
+                        co_end_ms
+                        if co_end_ms is not None
+                        else (
+                            effective_script.cold_open_span_ms[1]
+                            if effective_script.cold_open_span_ms is not None
+                            else None
+                        )
                     )
                 )
                 hook_end_ms = (

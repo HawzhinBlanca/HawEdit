@@ -1286,10 +1286,11 @@ def detect_temporal_graphics_and_overlays(
             if top2_share < 0.65:
                 continue
             # Require multi-element internal graphic complexity (>= 6 vertical-edge crossings per
-            # row at p75) so single smooth desk silhouettes like a white mug + handle (<= 4) fail.
+            # row at p90) so single smooth desk silhouettes like a white mug + handle (<= 4) fail
+            # while padded single-line text slides (p90 >= 24) remain detected.
             strong_x = (roi_sx > 80.0).astype(np.int8)
             starts = np.maximum(0, np.diff(np.pad(strong_x, ((0, 0), (1, 0))), axis=1))
-            if float(np.percentile(starts.sum(axis=1), 75)) < 6.0:
+            if float(np.percentile(starts.sum(axis=1), 90)) < 6.0:
                 continue
             box = (x0, y0, x1, y1)
             if any(

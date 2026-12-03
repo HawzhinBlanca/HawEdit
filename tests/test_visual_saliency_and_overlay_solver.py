@@ -1335,6 +1335,25 @@ def test_round2_adversarial_mug_vertical_framing_preclip_hysteresis_and_neg_boun
             == ()
         ), f"{label} must not false-trigger"
 
+    # 1b. Padded single-line burned-in text slide (540x160 card on 1920x1080) MUST be detected!
+    slide_frames: list[np.ndarray[Any, Any]] = []
+    for idx in range(12):
+        fr = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        cv2.circle(fr, (880 + (idx % 4) * 50, 340), 75, (165, 130, 115), -1)
+        cv2.rectangle(fr, (690, 740), (1230, 900), (242, 242, 242), -1)
+        cv2.putText(fr, "GDP +42% 2026", (730, 840), cv2.FONT_HERSHEY_SIMPLEX, 1.7, (15, 15, 15), 4)
+        slide_frames.append(fr)
+    slide_vid = _write_mp4(tmp_path / "padded_text_slide.mp4", slide_frames, fps=4.0)
+    slide_regs = detect_temporal_graphics_and_overlays(
+        slide_vid,
+        0,
+        3_000,
+        sample_step_ms=500,
+        min_persist_frames=3,
+        source_dimensions=(1920, 1080),
+    )
+    assert len(slide_regs) >= 1 and slide_regs[0].box[1] >= 0.60
+
     # 2. solve_overlay_card_placements uses exact 9:16 vertical_framing projection when
     # source_width is supplied:
     # - face_center_y=600, face_height=110 on 1920x1080 renders at y=0.305..0.455 (clear of chest!)
@@ -1358,19 +1377,31 @@ def test_round2_adversarial_mug_vertical_framing_preclip_hysteresis_and_neg_boun
     )
     assert len(placed_h) == 1 and placed_h[0].position == "top" and dec_h[0].action == "relocated"
 
-    # 3. Exact 9:16 crop_windows aligns zoomed vertical Y with face_boxes_norm (suppresses face).
+    # 3. Exact 9:16 crop_windows aligns zoomed vertical Y with face_boxes_norm (non-vacuous:
+    # verify positive control WITH no face guard detects >= 1 region, then face guard suppresses!).
     zoomed_frames: list[np.ndarray[Any, Any]] = []
     for _ in range(12):
-        fr = np.full((360, 640, 3), 24, dtype=np.uint8)
-        # Put a high-contrast chart-like patch at raw source y=173..227 (520..680 on 1080p)
-        cv2.rectangle(fr, (250, 173), (390, 227), (242, 242, 242), -1)
-        for bx in range(260, 380, 18):
-            cv2.rectangle(fr, (bx, 180), (bx + 10, 220), (20, 60, 185), -1)
-            cv2.rectangle(fr, (bx, 180), (bx + 10, 220), (10, 10, 10), 1)
+        fr = np.full((1080, 1920, 3), 24, dtype=np.uint8)
+        # 2-tone crisp chart-like patch sitting right at raw source y=520..680 inside 9:16 crop
+        cv2.rectangle(fr, (780, 520), (1140, 680), (242, 242, 242), -1)
+        for bx, bh in ((800, 45), (855, 95), (910, 125), (965, 70), (1020, 110), (1075, 60)):
+            cv2.rectangle(fr, (bx, 668 - bh), (bx + 32, 668), (15, 15, 15), -1)
+        for gy in (555, 595, 635):
+            cv2.line(fr, (790, gy), (1130, gy), (15, 15, 15), 2)
         zoomed_frames.append(fr)
     z_vid = _write_mp4(tmp_path / "zoomed_face.mp4", zoomed_frames, fps=4.0)
     # Using exact 9:16 vertical_framing crop window matching (1920x1080, face_y=600, face_h=110)
     # -> crop_w=412, crop_h=732, top_v=322 -> face projects to [0.237, 0.477] inside crop window!
+    z_unguarded = detect_temporal_graphics_and_overlays(
+        z_vid,
+        0,
+        3_000,
+        sample_step_ms=500,
+        min_persist_frames=3,
+        source_dimensions=(1920, 1080),
+        crop_windows=((0, 3_000, 754, 322, 412, 732),),
+    )
+    assert len(z_unguarded) >= 1
     z_regs = detect_temporal_graphics_and_overlays(
         z_vid,
         0,
