@@ -448,14 +448,21 @@ def _iter_sampled_video_frames(
     clip_out_ms: int,
     step_ms: int,
 ) -> Iterator[tuple[int, NDArray[np.uint8]]]:
-    """Yield ``(t_ms, frame_bgr)`` using single-seek + sequential ``grab()`` on >= 8 fps streams.
+    """Yield ``(t_ms, frame_bgr)`` via PTS-driven sequential ``grab()`` on >= 8 fps streams.
 
-    Avoids O(N * GOP) keyframe re-decodes on long-GOP 4K/1440p broadcast files (2.2x-4.4x speedup
-    measured on real Zar Podcast 4K/1440p excerpts) while retaining exact ``CAP_PROP_POS_MSEC``
-    seeking for low-FPS proxies (< 8 fps) and multi-second jumps (> 5 s).
+    Avoids O(N * GOP) keyframe re-decodes on long-GOP 4K/1440p broadcast files while tracking real
+    demuxer ``CAP_PROP_POS_MSEC`` timestamps so both CFR sub-frame steps (``step_ms < 1000/fps``)
+    and VFR streams stay drift-free without truncating clip tails. Falls back to exact
+    ``CAP_PROP_POS_MSEC`` seeking for low-FPS proxies (< 8 fps), > 5 s steps, or missing PTS.
     """
     stream_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-    use_sequential = math.isfinite(stream_fps) and stream_fps >= 8.0 and step_ms <= 5_000
+    use_sequential = (
+        math.isfinite(stream_fps)
+        and stream_fps >= 8.0
+        and step_ms <= 5_000
+        and hasattr(cap, "grab")
+        and hasattr(cap, "retrieve")
+    )
     if not use_sequential:
         for t_ms in range(clip_in_ms, clip_out_ms, step_ms):
             cap.set(cv2.CAP_PROP_POS_MSEC, float(t_ms))
@@ -466,25 +473,54 @@ def _iter_sampled_video_frames(
         return
 
     cap.set(cv2.CAP_PROP_POS_MSEC, float(clip_in_ms))
-    prev_target = int(round(clip_in_ms * stream_fps / 1000.0))
-    first = True
-    for t_ms in range(clip_in_ms, clip_out_ms, step_ms):
-        target = int(round(t_ms * stream_fps / 1000.0))
-        if not first:
-            delta = max(1, target - prev_target)
-            eof = False
-            for _ in range(delta - 1):
-                if not cap.grab():
-                    eof = True
-                    break
-            if eof:
+    cur_pts_ms: float | None = None
+    prev_pts_ms: float | None = None
+    cur_frame: NDArray[np.uint8] | None = None
+    stalled_grabs = 0
+    default_tol_ms = min(50.0, 500.0 / stream_fps)
+
+    timestamps = list(range(clip_in_ms, clip_out_ms, step_ms))
+    for idx, t_ms in enumerate(timestamps):
+        tol_ms = (
+            min(65.0, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
+            if cur_pts_ms is not None and prev_pts_ms is not None and cur_pts_ms > prev_pts_ms
+            else default_tol_ms
+        )
+        eof = False
+        pts_broken = False
+        while cur_pts_ms is None or cur_pts_ms < float(t_ms) - tol_ms:
+            if not cap.grab():
+                eof = True
                 break
-        first = False
-        prev_target = target
-        ok, frame = cap.read()
-        if not ok or frame is None:
+            next_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
+            if not math.isfinite(next_pts) or (cur_pts_ms is not None and next_pts <= cur_pts_ms):
+                stalled_grabs += 1
+                if stalled_grabs >= 3:
+                    pts_broken = True
+                    break
+            else:
+                stalled_grabs = 0
+                prev_pts_ms = cur_pts_ms
+                cur_pts_ms = next_pts
+                cur_frame = None
+                if prev_pts_ms is not None and cur_pts_ms > prev_pts_ms:
+                    tol_ms = min(65.0, max(4.0, 0.5 * (cur_pts_ms - prev_pts_ms)))
+        if pts_broken:
+            for rem_ms in timestamps[idx:]:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(rem_ms))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                yield rem_ms, frame.astype(np.uint8, copy=False)
+            return
+        if eof:
             break
-        yield t_ms, frame.astype(np.uint8, copy=False)
+        if cur_frame is None:
+            ok, raw_frame = cap.retrieve()
+            if not ok or raw_frame is None:
+                break
+            cur_frame = raw_frame.astype(np.uint8, copy=False)
+        yield t_ms, cur_frame
 
 
 def _crop_frame_if_needed(
@@ -1076,13 +1112,14 @@ def compute_landmark_reaction_energy(
             lm = det.landmarks
             assert lm is not None
             re_x, re_y, le_x, le_y, nose_x, nose_y, rm_x, rm_y, lm_x, lm_y = lm
-            # Normalize by vertical face box height (yaw-invariant) instead of inter-ocular distance
-            # (which collapses toward 0 in 3/4 & profile podcast views and causes false head_nod).
+            # Vertical pitch divides by yaw-invariant vertical face height; horizontal mouth width
+            # divides by horizontal inter-ocular distance (cos(yaw)/cos(yaw) = 1 across 0..60 deg)
+            # and is gated on frontal/3/4 views so extreme profile turns (iod -> 0) never explode.
             face_h = max(8.0, float(det.h))
             iod = math.hypot(le_x - re_x, le_y - re_y)
             frontal = iod >= 0.22 * max(1.0, float(det.w))
             is_frontal.append(frontal)
-            mouth_ratios.append(math.hypot(lm_x - rm_x, lm_y - rm_y) / face_h)
+            mouth_ratios.append(math.hypot(lm_x - rm_x, lm_y - rm_y) / max(1.0, iod))
             pitch_ratios.append((nose_y - 0.5 * (re_y + le_y)) / face_h)
             roll_rads.append(math.atan2(le_y - re_y, le_x - re_x))
 
@@ -1103,7 +1140,7 @@ def compute_landmark_reaction_energy(
         peaks: list[tuple[int, float, ReactionKind]] = []
         for idx, det in enumerate(ordered):
             if is_frontal[idx] and frontal_mouths:
-                smile_e = max(0.0, mouth_ratios[idx] - base_mouth) / 0.11
+                smile_e = max(0.0, mouth_ratios[idx] - base_mouth) / 0.22
                 d_roll = (roll_rads[idx] - base_roll + math.pi) % (2.0 * math.pi) - math.pi
                 tilt_e = abs(d_roll) / 0.22
             else:

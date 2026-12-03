@@ -333,11 +333,12 @@ class V8EpisodeConfig:
                 self.omni_url is not None and self.omni_url.strip()
             ):
                 try:
-                    validate_local_endpoint_url(
+                    validated_omni = validate_local_endpoint_url(
                         eff_omni, label="V8EpisodeConfig.omni_url", require_loopback=True
                     )
                 except ValueError as exc:
                     raise V8EpisodeError(str(exc)) from exc
+                object.__setattr__(self, "omni_url", validated_omni)
             for raw_url in (*self.asr_urls, *self.align_urls):
                 for part in raw_url.split("|"):
                     tok = part.strip()
@@ -1304,6 +1305,38 @@ def compile_v8_episode(
     if clip_compiler is None and cfg.enable_local_vlm:
         preflight_local_video_awareness(device="auto")
 
+    use_semantic_multicut = story_recipes is not None or (
+        sentence_ranges is None
+        and (
+            cfg.story_mode == "semantic-multicut"
+            or (
+                cfg.story_mode == "auto"
+                and cfg.director in ("gemini", "local-omni")
+                and gemini_discoverer is None
+            )
+        )
+    )
+    if cfg.confidential and (
+        use_semantic_multicut
+        or cfg.director == "local-omni"
+        or (cfg.omni_url is not None and cfg.omni_url.strip())
+    ):
+        from hawedit.http_transport import validate_local_endpoint_url
+        from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
+
+        eff_omni = (
+            cfg.omni_url.strip()
+            if cfg.omni_url is not None and cfg.omni_url.strip()
+            else (os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL)
+        )
+        try:
+            pinned_omni = validate_local_endpoint_url(
+                eff_omni, label="V8EpisodeConfig.omni_url", require_loopback=True
+            )
+        except ValueError as exc:
+            raise V8EpisodeError(str(exc)) from exc
+        cfg = dataclasses.replace(cfg, omni_url=pinned_omni)
+
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = out_dir / ".work"
     media_id = _safe_media_id(source.stem)
@@ -1347,17 +1380,6 @@ def compile_v8_episode(
     )
 
     # 2. Select top viral arcs (override | V10.2 semantic-multicut | legacy Path A / offline).
-    use_semantic_multicut = story_recipes is not None or (
-        sentence_ranges is None
-        and (
-            cfg.story_mode == "semantic-multicut"
-            or (
-                cfg.story_mode == "auto"
-                and cfg.director in ("gemini", "local-omni")
-                and gemini_discoverer is None
-            )
-        )
-    )
     if use_semantic_multicut:
         if cfg.director == "gemini":
             story_backend: Literal["gemini", "local-omni"] = "gemini"

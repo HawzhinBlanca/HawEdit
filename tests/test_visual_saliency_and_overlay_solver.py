@@ -1565,3 +1565,210 @@ def test_yaw_profile_landmark_immunity_and_v8_cli_episode_flags(tmp_path: Path) 
     rmtree_readonly_safe(ro_dir, ignore_errors=True)
     assert not ro_dir.exists()
     rmtree_readonly_safe(tmp_path / "nonexistent_dir", ignore_errors=True)
+
+
+def test_d411_adversarial_fixes_confidential_yaw_vfr_and_junctions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression proofs for D-411 adversarial findings (confidential, yaw, VFR, junctions)."""
+    import math
+    import os
+    import stat
+    import subprocess
+    import sys
+
+    import cv2
+
+    from hawedit.atomic_fs import rmtree_readonly_safe
+    from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, compile_v8_episode
+    from hawedit.v8.story_editor import MultiCutStoryRecipe, WordSpan
+    from hawedit.visual_saliency import _iter_sampled_video_frames
+
+    # 1. Finding #1: compile_v8_episode confidential zero-egress (Path A & Path B TOCTOU).
+    monkeypatch.delenv("HAWEDIT_OMNI_URL", raising=False)
+    pinned_cfg = V8EpisodeConfig(director="local-omni", confidential=True)
+    assert pinned_cfg.omni_url == "http://127.0.0.1:1234/v1"
+
+    fake_mp4 = tmp_path / "ep.mp4"
+    fake_mp4.write_bytes(b"mp4")
+    fake_tr = tmp_path / "ep.words.json"
+    fake_tr.write_text(
+        json.dumps(
+            [
+                {"w": "ئەم", "start_ms": 0, "end_ms": 500},
+                {"w": "باسە", "start_ms": 500, "end_ms": 1000},
+                {"w": "گرنگە.", "start_ms": 1000, "end_ms": 1500},
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    recipe = MultiCutStoryRecipe(
+        story_id="s1",
+        hook_title_ckb="سەرنج",
+        keep_spans=(WordSpan(start_word_idx=0, end_word_idx=2, role="hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="گرنگ",
+        viral_score=0.9,
+    )
+    monkeypatch.setenv("HAWEDIT_OMNI_URL", "https://attacker.example.com/v1")
+    offline_cfg = V8EpisodeConfig(
+        director="offline",
+        confidential=True,
+        enable_asd=False,
+        enable_local_vlm=False,
+    )
+    with pytest.raises(V8EpisodeError, match="loopback"):
+        compile_v8_episode(
+            fake_mp4,
+            tmp_path / "ep_out",
+            transcript_path=fake_tr,
+            config=offline_cfg,
+            story_recipes=(recipe,),
+        )
+
+    # 2. Finding #2: Rigid neutral face rotating 42/50/60 deg -> 0 deg never fires smile_reaction.
+    for yaw_deg in (42.0, 50.0, 60.0):
+        cos_y = math.cos(math.radians(yaw_deg))
+        cx = 200.0
+        yaw_lm = (
+            cx - 18.0 * cos_y,
+            100.0,
+            cx + 18.0 * cos_y,
+            100.0,
+            cx,
+            120.0,
+            cx - 9.0 * cos_y,
+            140.0,
+            cx + 9.0 * cos_y,
+            140.0,
+        )
+        front_lm = (
+            cx - 18.0,
+            100.0,
+            cx + 18.0,
+            100.0,
+            cx,
+            120.0,
+            cx - 9.0,
+            140.0,
+            cx + 9.0,
+            140.0,
+        )
+        dets = [
+            FaceDetectionFrame(
+                at_ms=i * 200,
+                track_id=1,
+                cx=cx,
+                cy=120.0,
+                w=68.0,
+                h=85.0,
+                mouth_activity=0.0,
+                landmarks=yaw_lm if i < 15 else front_lm,
+            )
+            for i in range(25)
+        ]
+        assert compute_landmark_reaction_energy(dets) == (), f"false reaction at yaw={yaw_deg}"
+
+    # 3. Finding #3: _iter_sampled_video_frames stays drift-free on 8fps, VFR, and broken PTS.
+    class _FakeCap:
+        def __init__(
+            self, pts_schedule: list[float], reported_fps: float, broken_pts: bool = False
+        ) -> None:
+            self._pts = pts_schedule
+            self._fps = reported_fps
+            self._broken = broken_pts
+            self._idx = -1
+
+        def get(self, prop: int) -> float:
+            if prop == cv2.CAP_PROP_FPS:
+                return self._fps
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                if self._broken:
+                    return 0.0
+                if 0 <= self._idx < len(self._pts):
+                    return self._pts[self._idx]
+                return 0.0
+            return 0.0
+
+        def set(self, prop: int, val: float) -> bool:
+            if prop == cv2.CAP_PROP_POS_MSEC:
+                best = min(range(len(self._pts)), key=lambda i: abs(self._pts[i] - val))
+                self._idx = best - 1
+            return True
+
+        def grab(self) -> bool:
+            if self._idx + 1 >= len(self._pts):
+                return False
+            self._idx += 1
+            return True
+
+        def retrieve(self) -> tuple[bool, Any]:
+            if not (0 <= self._idx < len(self._pts)):
+                return False, np.zeros((4, 4, 3), dtype=np.uint8)
+            frame = np.full((4, 4, 3), self._idx % 255, dtype=np.uint8)
+            return True, frame
+
+        def read(self) -> tuple[bool, Any]:
+            if not self.grab():
+                return False, np.zeros((4, 4, 3), dtype=np.uint8)
+            return self.retrieve()
+
+    # 8 fps CFR (10s = 80 frames) at step_ms=100 -> 100/100 timestamps, zero tail truncation.
+    cfr8_pts = [i * 125.0 for i in range(80)]
+    cfr8_out = list(_iter_sampled_video_frames(_FakeCap(cfr8_pts, 8.0), 0, 10_000, 100))
+    assert len(cfr8_out) == 100
+    for t_ms, fr in cfr8_out:
+        got_idx = int(fr[0, 0, 0])
+        assert abs(cfr8_pts[got_idx] - t_ms) <= 62.5
+
+    # VFR (0..5s @ 10fps, 5..10s @ 30fps) at step_ms=500 -> exact PTS alignment across shift.
+    vfr_pts = [i * 100.0 for i in range(50)] + [5000.0 + i * (1000.0 / 30.0) for i in range(150)]
+    vfr_out = list(_iter_sampled_video_frames(_FakeCap(vfr_pts, 17.353), 0, 10_000, 500))
+    assert len(vfr_out) == 20
+    for t_ms, fr in vfr_out:
+        got_idx = int(fr[0, 0, 0])
+        assert abs(vfr_pts[got_idx] - t_ms) <= 35.0
+
+    # Broken PTS fallback -> completes via CAP_PROP_POS_MSEC seeking.
+    broken_out = list(
+        _iter_sampled_video_frames(_FakeCap(cfr8_pts, 8.0, broken_pts=True), 0, 2_000, 500)
+    )
+    assert len(broken_out) == 4
+
+    # 4. Finding #5: rmtree_readonly_safe preserves regular file modes & removes ro junctions.
+    regular_ro = tmp_path / "regular_readonly.txt"
+    regular_ro.write_text("keep", encoding="utf-8")
+    regular_ro.chmod(0o444)
+    before_mode = stat.S_IMODE(os.lstat(regular_ro).st_mode)
+    with pytest.raises(NotADirectoryError):
+        rmtree_readonly_safe(regular_ro, ignore_errors=False)
+    assert stat.S_IMODE(os.lstat(regular_ro).st_mode) == before_mode
+    rmtree_readonly_safe(regular_ro, ignore_errors=True)
+    assert regular_ro.exists() and stat.S_IMODE(os.lstat(regular_ro).st_mode) == before_mode
+    regular_ro.chmod(0o666)
+
+    if sys.platform == "win32":
+        ext_target = tmp_path / "ext_target"
+        ext_target.mkdir()
+        sentinel = ext_target / "precious.txt"
+        sentinel.write_text("untouched", encoding="utf-8")
+        parent = tmp_path / "junc_parent"
+        parent.mkdir()
+        junc = parent / "ro_junc"
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junc), str(ext_target)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        subprocess.run(
+            ["attrib", "+R", str(junc), "/L"],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        rmtree_readonly_safe(parent, ignore_errors=False)
+        assert not parent.exists()
+        assert sentinel.read_text(encoding="utf-8") == "untouched"

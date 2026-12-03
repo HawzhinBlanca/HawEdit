@@ -562,6 +562,36 @@ def rename_directory_noreplace(source: Path, destination: Path) -> None:
         raise OSError(error, os.strerror(error), destination)
 
 
+def _unlink_reparse_or_link(entry: Path) -> None:
+    """Remove a symlink or Windows NTFS junction without traversing or modifying its target."""
+    try:
+        os.unlink(entry)
+        return
+    except OSError:
+        pass
+    try:
+        os.rmdir(entry)
+        return
+    except OSError:
+        if os.name != "nt":
+            raise
+    # Windows read-only NTFS junctions (`attrib +R /L`) require clearing FILE_ATTRIBUTE_READONLY
+    # on the reparse point itself (GetFileAttributesW/SetFileAttributesW never follow junctions).
+    import ctypes
+
+    windll = getattr(ctypes, "windll", None)
+    if windll is not None:
+        k32 = windll.kernel32
+        raw = str(entry)
+        attrs = int(k32.GetFileAttributesW(raw))
+        if attrs != -1 and (attrs & 0x1):
+            k32.SetFileAttributesW(raw, attrs & ~0x1)
+    try:
+        os.rmdir(entry)
+    except OSError:
+        os.unlink(entry)
+
+
 def rmtree_readonly_safe(path: Path, *, ignore_errors: bool = False) -> None:
     """Remove a directory tree even when staged entries were marked read-only (0o444 on Windows).
 
@@ -578,10 +608,13 @@ def rmtree_readonly_safe(path: Path, *, ignore_errors: bool = False) -> None:
         raise
     if stat.S_ISLNK(root_stat.st_mode) or is_reparse_point(root_stat):
         try:
-            os.unlink(path)
+            _unlink_reparse_or_link(path)
         except OSError:
             if not ignore_errors:
                 raise
+        return
+    if not stat.S_ISDIR(root_stat.st_mode):
+        shutil.rmtree(path, ignore_errors=ignore_errors)
         return
     with suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
@@ -597,10 +630,7 @@ def rmtree_readonly_safe(path: Path, *, ignore_errors: bool = False) -> None:
             if stat.S_ISLNK(entry_stat.st_mode) or is_reparse_point(entry_stat):
                 # Never traverse or chmod external symlink/NTFS-junction targets; remove link only.
                 with suppress(OSError):
-                    try:
-                        os.unlink(entry)
-                    except OSError:
-                        os.rmdir(entry)
+                    _unlink_reparse_or_link(entry)
                 continue
             with suppress(OSError):
                 os.chmod(entry, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
