@@ -488,15 +488,21 @@ def _iter_sampled_video_frames(
         landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
         if math.isfinite(landed_pts) and landed_pts > float(clip_in_ms) + default_tol_ms:
             seek_ms = float(clip_in_ms)
-            for _ in range(8):
+            prev_landed = landed_pts
+            for attempt in range(8):
                 overshoot = landed_pts - float(clip_in_ms)
-                seek_ms = max(0.0, seek_ms - max(overshoot, 1_000.0))
+                step_back = max(overshoot, 1_000.0 * float(1 << attempt))
+                if attempt > 0 and landed_pts >= prev_landed - default_tol_ms:
+                    seek_ms = min(seek_ms * 0.5, max(0.0, seek_ms - step_back))
+                else:
+                    seek_ms = max(0.0, seek_ms - step_back)
                 if seek_ms <= 0.0:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
                 else:
                     cap.set(cv2.CAP_PROP_POS_MSEC, seek_ms)
                 if not cap.grab():
                     return
+                prev_landed = landed_pts
                 landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
                 if (
                     not math.isfinite(landed_pts)
@@ -504,6 +510,15 @@ def _iter_sampled_video_frames(
                     or seek_ms <= 0.0
                 ):
                     break
+            if (
+                math.isfinite(landed_pts)
+                and landed_pts > float(clip_in_ms) + default_tol_ms
+                and seek_ms > 0.0
+            ):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+                if not cap.grab():
+                    return
+                landed_pts = float(cap.get(cv2.CAP_PROP_POS_MSEC))
         if math.isfinite(landed_pts):
             cur_pts_ms = landed_pts
         else:
@@ -545,7 +560,7 @@ def _iter_sampled_video_frames(
             return
         if eof:
             break
-        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + max(tol_ms, float(step_ms)):
+        if cur_pts_ms is not None and cur_pts_ms > float(t_ms) + max(tol_ms, 0.5 * float(step_ms)):
             continue
         if cur_frame is None:
             ok, raw_frame = cap.retrieve()

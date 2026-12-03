@@ -1751,6 +1751,30 @@ def test_d411_adversarial_fixes_confidential_yaw_vfr_and_junctions(
     ov_indices = [int(fr[0, 0, 0]) for _, fr in ov_out]
     assert len(set(ov_indices)) == len(ov_indices)
 
+    # Phase-locked VFR seek overshoot (lands past clip_in_ms on every non-zero seek) falls back
+    # cleanly to frame 0 and decodes the full span with zero missing frames.
+    class _PhaseLockedVfrCap(_FakeCap):
+        def set(self, prop: int, val: float) -> bool:
+            if prop == cv2.CAP_PROP_POS_FRAMES:
+                self._idx = int(val) - 1
+            elif prop == cv2.CAP_PROP_POS_MSEC:
+                # Always overshoot past 5000ms until backoff reaches frame 0.
+                self._idx = 0 - 1 if val <= 0.0 else 55 - 1
+            return True
+
+    pl_out = list(_iter_sampled_video_frames(_PhaseLockedVfrCap(vfr_pts, 20.0), 4_000, 7_000, 500))
+    assert len(pl_out) == 6
+    for t_ms, fr in pl_out:
+        got_idx = int(fr[0, 0, 0])
+        assert abs(vfr_pts[got_idx] - t_ms) <= 50.0
+
+    # Non-zero-start stream (first PTS 3000ms > clip_in_ms=0) never emits early or duplicates.
+    nz_pts = [3_000.0 + i * 100.0 for i in range(25)]
+    nz_out = list(_iter_sampled_video_frames(_FakeCap(nz_pts, 10.0), 0, 5_000, 500))
+    assert [t for t, _ in nz_out] == [3_000, 3_500, 4_000, 4_500]
+    nz_indices = [int(fr[0, 0, 0]) for _, fr in nz_out]
+    assert len(set(nz_indices)) == len(nz_indices)
+
     # Broken PTS fallback -> completes via CAP_PROP_POS_MSEC seeking.
     broken_out = list(
         _iter_sampled_video_frames(_FakeCap(cfr8_pts, 8.0, broken_pts=True), 0, 2_000, 500)
