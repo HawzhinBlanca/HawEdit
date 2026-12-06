@@ -1253,6 +1253,14 @@ def crop_filter(
     base_crop_w, base_crop_h = vertical_crop_size(
         source_width, source_height, target_width, target_height
     )
+    # D-417: Already-vertical portrait sources (<= 1.12x target 9:16 aspect) pass through at full
+    # frame without face-tightening upscale crop or blur bars.
+    target_aspect = target_width / float(target_height)
+    is_already_portrait = (
+        source_height > source_width
+        and (source_width / float(source_height)) <= target_aspect * 1.12
+    )
+    eff_max_vertical_zoom = 1.0 if is_already_portrait else max_vertical_zoom
 
     init_face_y = (
         per_shot_boxes[0][2]
@@ -1271,7 +1279,7 @@ def crop_filter(
         init_face_y,
         init_face_h,
         target_face_height_share=target_face_height_share,
-        max_vertical_zoom=max_vertical_zoom,
+        max_vertical_zoom=eff_max_vertical_zoom,
     )
 
     scale_flags = ":flags=lanczos" if lanczos else ""
@@ -1317,7 +1325,7 @@ def crop_filter(
                 eff_y,
                 eff_h,
                 target_face_height_share=target_face_height_share,
-                max_vertical_zoom=max_vertical_zoom,
+                max_vertical_zoom=eff_max_vertical_zoom,
             )
             shot_dims.append((sw, sh, eff_y))
     else:

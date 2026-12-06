@@ -748,12 +748,15 @@ def _call_structured_llm(
             "model": resolved_model,
             "temperature": 0.0 if local_reasoning_effort == "none" else 0.2,
             "max_tokens": local_max_tokens,
-            "reasoning_effort": local_reasoning_effort,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        from hawedit.v8._llm_http import MODEL_PARAM_CACHE, is_unsupported_param_response
+
+        if not MODEL_PARAM_CACHE.is_unsupported(resolved_url, resolved_model, "reasoning_effort"):
+            req_obj["reasoning_effort"] = local_reasoning_effort
         # llama.cpp/LM Studio deadlocks when combining `<think>` reasoning with strict
         # `json_schema` grammar constraints; omit `response_format` when reasoning is enabled.
         # Passing `schema={}` in non-reasoning mode uses a minimal `{type: "object"}` anchor that
@@ -769,6 +772,13 @@ def _call_structured_llm(
             }
         payload = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
         status, body = tx(f"{resolved_url}/chat/completions", payload, {})
+        if "reasoning_effort" in req_obj and is_unsupported_param_response(
+            status, body, "reasoning_effort"
+        ):
+            MODEL_PARAM_CACHE.mark_unsupported(resolved_url, resolved_model, "reasoning_effort")
+            req_obj.pop("reasoning_effort", None)
+            payload = json.dumps(req_obj, ensure_ascii=False).encode("utf-8")
+            status, body = tx(f"{resolved_url}/chat/completions", payload, {})
         if status in (408, 504) or (status == 0 and "timed out" in body.lower()):
             raise _LocalTimeout(f"Local model {resolved_model} timed out on the request")
         if status == 400 and any(

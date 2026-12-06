@@ -181,6 +181,109 @@ class ClientStylePreset:
             ),
         }
 
+    def to_full_dict(self) -> dict[str, Any]:
+        """Lossless serialization for portable Style Pack .zip archives (D-417)."""
+        return {
+            "name": self.name,
+            "display_name": self.display_name,
+            "description": self.description,
+            "active_pill_hex": self.active_pill_hex,
+            "active_pill_alpha": self.active_pill_alpha,
+            "active_text_hex": self.active_text_hex,
+            "active_pill_border_hex": self.active_pill_border_hex,
+            "active_pill_border_width_px": self.active_pill_border_width_px,
+            "active_pill_border_alpha": self.active_pill_border_alpha,
+            "power_pill_hex": self.power_pill_hex,
+            "power_text_hex": self.power_text_hex,
+            "inactive_text_hex": self.inactive_text_hex,
+            "inactive_outline_hex": self.inactive_outline_hex,
+            "hook_fill_rgba": list(self.hook_fill_rgba),
+            "hook_border_hex": self.hook_border_hex,
+            "hook_border_alpha": self.hook_border_alpha,
+            "interrupt_fill_rgba": list(self.interrupt_fill_rgba),
+            "interrupt_top_border_hex": self.interrupt_top_border_hex,
+            "interrupt_chest_border_hex": self.interrupt_chest_border_hex,
+            "progress_bar_hex": self.progress_bar_hex,
+            "allow_camera_moves": self.allow_camera_moves,
+            "max_camera_scale": self.max_camera_scale,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ClientStylePreset:
+        """Strictly parse and validate a portable Style Pack preset dictionary (D-417)."""
+        if not isinstance(data, dict):
+            raise ValueError("ClientStylePreset payload must be a JSON object")
+
+        def _rgba(key: str, default: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+            raw = data.get(key, list(default))
+            if not isinstance(raw, list | tuple) or len(raw) != 4:
+                raise ValueError(f"{key} must be a 4-element RGBA array")
+            vals = tuple(int(v) for v in raw if not isinstance(v, bool) and isinstance(v, int))
+            if len(vals) != 4:
+                raise ValueError(f"{key} entries must be ints in 0..255")
+            return (vals[0], vals[1], vals[2], vals[3])
+
+        active_pill = validate_hex_color(str(data["active_pill_hex"]), field_name="active_pill_hex")
+        power_pill = validate_hex_color(str(data["power_pill_hex"]), field_name="power_pill_hex")
+        border_raw = data.get("active_pill_border_hex")
+        border_hex = (
+            validate_hex_color(str(border_raw), field_name="active_pill_border_hex")
+            if border_raw is not None
+            else None
+        )
+        allow_moves = bool(data.get("allow_camera_moves", True))
+        raw_scale = float(data.get("max_camera_scale", 1.12 if allow_moves else 1.0))
+        if not allow_moves:
+            raw_scale = 1.0
+        return cls(
+            name=str(data["name"]),
+            display_name=str(data.get("display_name") or data["name"]),
+            description=str(data.get("description") or "Cloned HawEdit client style preset"),
+            active_pill_hex=active_pill,
+            active_pill_alpha=int(data.get("active_pill_alpha", 255)),
+            active_text_hex=validate_hex_color(
+                str(data.get("active_text_hex") or pick_contrasting_ink(active_pill)),
+                field_name="active_text_hex",
+            ),
+            active_pill_border_hex=border_hex,
+            active_pill_border_width_px=float(data.get("active_pill_border_width_px", 2.0)),
+            active_pill_border_alpha=int(data.get("active_pill_border_alpha", 95)),
+            power_pill_hex=power_pill,
+            power_text_hex=validate_hex_color(
+                str(data.get("power_text_hex") or pick_contrasting_ink(power_pill)),
+                field_name="power_text_hex",
+            ),
+            inactive_text_hex=validate_hex_color(
+                str(data.get("inactive_text_hex") or "#FFFFFF"),
+                field_name="inactive_text_hex",
+            ),
+            inactive_outline_hex=validate_hex_color(
+                str(data.get("inactive_outline_hex") or "#0B0B0F"),
+                field_name="inactive_outline_hex",
+            ),
+            hook_fill_rgba=_rgba("hook_fill_rgba", (11, 11, 15, 205)),
+            hook_border_hex=validate_hex_color(
+                str(data.get("hook_border_hex") or active_pill),
+                field_name="hook_border_hex",
+            ),
+            hook_border_alpha=int(data.get("hook_border_alpha", 170)),
+            interrupt_fill_rgba=_rgba("interrupt_fill_rgba", (15, 18, 28, 220)),
+            interrupt_top_border_hex=validate_hex_color(
+                str(data.get("interrupt_top_border_hex") or power_pill),
+                field_name="interrupt_top_border_hex",
+            ),
+            interrupt_chest_border_hex=validate_hex_color(
+                str(data.get("interrupt_chest_border_hex") or active_pill),
+                field_name="interrupt_chest_border_hex",
+            ),
+            progress_bar_hex=validate_hex_color(
+                str(data.get("progress_bar_hex") or active_pill),
+                field_name="progress_bar_hex",
+            ),
+            allow_camera_moves=allow_moves,
+            max_camera_scale=raw_scale,
+        )
+
 
 CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
     "viral_gold": ClientStylePreset(
@@ -306,14 +409,29 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
 }
 
 
+_CUSTOM_STYLE_PRESETS: dict[str, ClientStylePreset] = {}
+
+
+def register_custom_style_preset(preset: ClientStylePreset) -> ClientStylePreset:
+    """Register a validated cloned :class:`ClientStylePreset` for lookup by name (D-417)."""
+    if not isinstance(preset, ClientStylePreset):
+        raise TypeError(f"Expected ClientStylePreset, got {type(preset).__name__}")
+    _CUSTOM_STYLE_PRESETS[preset.name] = preset
+    return preset
+
+
 def get_client_style_preset(
     name: str, *, accent_hex_override: str | None = None
 ) -> ClientStylePreset:
-    """Look up a curated :class:`ClientStylePreset` by name with optional brand accent override."""
-    if not isinstance(name, str) or name not in CLIENT_STYLE_PRESETS:
+    """Look up a curated or registered :class:`ClientStylePreset` by name."""
+    if not isinstance(name, str) or (
+        name not in CLIENT_STYLE_PRESETS and name not in _CUSTOM_STYLE_PRESETS
+    ):
         valid = ", ".join(CLIENT_STYLE_PRESETS)
         raise ValueError(f"unknown style preset {name!r}; expected one of: {valid}")
-    preset = CLIENT_STYLE_PRESETS[name]
+    preset = (
+        CLIENT_STYLE_PRESETS[name] if name in CLIENT_STYLE_PRESETS else _CUSTOM_STYLE_PRESETS[name]
+    )
     if accent_hex_override is None:
         return preset
 

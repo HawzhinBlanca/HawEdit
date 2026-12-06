@@ -1,0 +1,716 @@
+"""Pure-Python native NLE project exporters for HawEdit V8/V9 clips (D-417).
+
+Generates lossless, editable timelines for:
+- **CapCut / Jianying Desktop** (``draft_content.json`` + ``draft_meta_info.json`` in
+  ``<clip_id>.capcut.zip``, plus optional direct local Drafts folder install).
+- **Adobe Premiere Pro / DaVinci Resolve** (FCP7 XML / XMEML v5 ``<clip_id>.premiere.xml``).
+- **Final Cut Pro** (FCPXML 1.10 ``<clip_id>.fcpxml``).
+
+Zero external dependencies (stdlib ``json``, ``xml.etree.ElementTree``, ``zipfile``).
+Strict fail-stop on missing source media, malformed word manifests, or path-escape attempts.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from itertools import pairwise
+from pathlib import Path
+from typing import Any, Final, Literal
+from urllib.parse import quote
+
+from hawedit.atomic_fs import write_text_atomic
+
+__all__ = [
+    "NLEExportError",
+    "NLEExportResult",
+    "NLEFormat",
+    "detect_local_capcut_drafts_root",
+    "export_all_nle_projects",
+    "export_nle_project",
+]
+
+NLEFormat = Literal["capcut", "premiere", "fcpxml"]
+_VALID_NLE_FORMATS: Final[frozenset[str]] = frozenset({"capcut", "premiere", "fcpxml"})
+_SRT_TC_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
+)
+_SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class NLEExportError(RuntimeError):
+    """Raised when an NLE project export cannot be built cleanly (strict fail-stop)."""
+
+
+@dataclass(frozen=True, slots=True)
+class _SubtitleCue:
+    index: int
+    start_ms: int
+    end_ms: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class _ClipNLEModel:
+    clip_id: str
+    media_path: Path
+    duration_ms: int
+    fps: float
+    width: int
+    height: int
+    hook_title_ckb: str
+    segments_ms: tuple[tuple[int, int], ...]
+    cues: tuple[_SubtitleCue, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NLEExportResult:
+    """Audit record for a written native NLE project artifact."""
+
+    clip_id: str
+    fmt: NLEFormat
+    output_path: Path
+    segment_count: int
+    subtitle_cue_count: int
+    capcut_draft_dir: Path | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clip_id": self.clip_id,
+            "format": self.fmt,
+            "output_path": str(self.output_path),
+            "segment_count": self.segment_count,
+            "subtitle_cue_count": self.subtitle_cue_count,
+            "capcut_draft_dir": (
+                str(self.capcut_draft_dir) if self.capcut_draft_dir is not None else None
+            ),
+        }
+
+
+def _resolve_clip_id_and_dir(clip_target: Path) -> tuple[str, Path]:
+    name = clip_target.name
+    for suffix in (
+        ".v8.clean.mp4",
+        ".v8.mp4",
+        ".words.json",
+        ".director.json",
+        ".v8.srt",
+        ".v8.otio",
+        ".editorial_plan.json",
+    ):
+        if name.endswith(suffix):
+            return name[: -len(suffix)], clip_target.parent
+    return clip_target.stem, clip_target.parent
+
+
+def _tc_to_ms(h: str, m: str, s: str, ms: str) -> int:
+    return ((int(h) * 3600) + (int(m) * 60) + int(s)) * 1000 + int(ms)
+
+
+def _parse_srt_cues(srt_path: Path) -> tuple[_SubtitleCue, ...]:
+    raw = srt_path.read_text(encoding="utf-8-sig")
+    cues: list[_SubtitleCue] = []
+    for block in re.split(r"\r?\n\r?\n+", raw.strip()):
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        tc_idx = next((i for i, ln in enumerate(lines) if _SRT_TC_RE.match(ln) is not None), None)
+        if tc_idx is None:
+            continue
+        m = _SRT_TC_RE.match(lines[tc_idx])
+        if m is None:
+            continue
+        start_ms = _tc_to_ms(m.group(1), m.group(2), m.group(3), m.group(4))
+        end_ms = _tc_to_ms(m.group(5), m.group(6), m.group(7), m.group(8))
+        body = " ".join(lines[tc_idx + 1 :]).strip()
+        if body and end_ms > start_ms:
+            cues.append(
+                _SubtitleCue(index=len(cues) + 1, start_ms=start_ms, end_ms=end_ms, text=body)
+            )
+    return tuple(cues)
+
+
+def _cues_from_words_json(raw_words: Sequence[Mapping[str, Any]]) -> tuple[_SubtitleCue, ...]:
+    cues: list[_SubtitleCue] = []
+    buf_words: list[str] = []
+    buf_start: int | None = None
+    buf_end = 0
+    for item in raw_words:
+        tok = str(item.get("w", "")).strip()
+        if not tok:
+            continue
+        ws = int(item["start_ms"])
+        we = int(item["end_ms"])
+        if buf_start is None:
+            buf_start = ws
+        buf_words.append(tok)
+        buf_end = max(buf_end, we)
+        if len(buf_words) >= 2:
+            if buf_end > buf_start:
+                cues.append(
+                    _SubtitleCue(
+                        index=len(cues) + 1,
+                        start_ms=buf_start,
+                        end_ms=buf_end,
+                        text=" ".join(buf_words),
+                    )
+                )
+            buf_words = []
+            buf_start = None
+            buf_end = 0
+    if buf_words and buf_start is not None and buf_end > buf_start:
+        cues.append(
+            _SubtitleCue(
+                index=len(cues) + 1,
+                start_ms=buf_start,
+                end_ms=buf_end,
+                text=" ".join(buf_words),
+            )
+        )
+    return tuple(cues)
+
+
+def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
+    clip_id, base_dir = _resolve_clip_id_and_dir(clip_target)
+    words_path = base_dir / f"{clip_id}.words.json"
+    clean_mp4 = base_dir / f"{clip_id}.v8.clean.mp4"
+    burned_mp4 = base_dir / f"{clip_id}.v8.mp4"
+    director_path = base_dir / f"{clip_id}.director.json"
+    srt_path = base_dir / f"{clip_id}.v8.srt"
+
+    # Prefer subtitle-free clean base so the NLE user gets editable Kurdish text layers on top.
+    if clean_mp4.is_file() and clean_mp4.stat().st_size > 0:
+        media_path = clean_mp4.resolve()
+    elif burned_mp4.is_file() and burned_mp4.stat().st_size > 0:
+        media_path = burned_mp4.resolve()
+    else:
+        raise NLEExportError(
+            f"Missing rendered clip MP4 for {clip_id} (checked {clean_mp4} and {burned_mp4})"
+        )
+
+    if not words_path.is_file() or words_path.stat().st_size == 0:
+        raise NLEExportError(f"Missing or empty word manifest for NLE export: {words_path}")
+    try:
+        meta = json.loads(words_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NLEExportError(f"Invalid word manifest {words_path}: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise NLEExportError(f"Word manifest {words_path} must be a JSON object")
+
+    raw_words = meta.get("words")
+    if not isinstance(raw_words, list) or not raw_words:
+        raise NLEExportError(f"Word manifest {words_path} contains no words")
+
+    try:
+        max_word_end = max(int(w["end_ms"]) for w in raw_words if isinstance(w, Mapping))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise NLEExportError(f"Malformed word timing in {words_path}: {exc}") from exc
+
+    raw_dur = meta.get("duration_ms", max_word_end)
+    if isinstance(raw_dur, bool) or not isinstance(raw_dur, int) or raw_dur <= 0:
+        duration_ms = max(1, max_word_end)
+    else:
+        duration_ms = raw_dur
+
+    raw_fps = meta.get("fps", 25.0)
+    fps = (
+        float(raw_fps)
+        if not isinstance(raw_fps, bool)
+        and isinstance(raw_fps, int | float)
+        and math.isfinite(float(raw_fps))
+        and float(raw_fps) > 0.0
+        else 25.0
+    )
+    raw_w = meta.get("width", 1080)
+    raw_h = meta.get("height", 1920)
+    width = (
+        int(raw_w) if not isinstance(raw_w, bool) and isinstance(raw_w, int) and raw_w > 0 else 1080
+    )
+    height = (
+        int(raw_h) if not isinstance(raw_h, bool) and isinstance(raw_h, int) and raw_h > 0 else 1920
+    )
+
+    hook_title = clip_id
+    if director_path.is_file():
+        try:
+            d_doc = json.loads(director_path.read_text(encoding="utf-8"))
+            if isinstance(d_doc, dict) and isinstance(d_doc.get("hook_title_ckb"), str):
+                stripped = d_doc["hook_title_ckb"].strip()
+                if stripped:
+                    hook_title = stripped
+        except (OSError, ValueError):
+            pass
+
+    raw_cuts = meta.get("seam_cuts_ms")
+    cut_pts = sorted(
+        {
+            int(c)
+            for c in (raw_cuts if isinstance(raw_cuts, list) else ())
+            if isinstance(c, int) and not isinstance(c, bool) and 0 < c < duration_ms
+        }
+    )
+    bounds = [0, *cut_pts, duration_ms]
+    segments = tuple((a, b) for a, b in pairwise(bounds) if b > a)
+
+    if srt_path.is_file() and srt_path.stat().st_size > 0:
+        cues = _parse_srt_cues(srt_path)
+    else:
+        cues = _cues_from_words_json([w for w in raw_words if isinstance(w, Mapping)])
+
+    return _ClipNLEModel(
+        clip_id=clip_id,
+        media_path=media_path,
+        duration_ms=duration_ms,
+        fps=fps,
+        width=width,
+        height=height,
+        hook_title_ckb=hook_title,
+        segments_ms=segments,
+        cues=cues,
+    )
+
+
+def _file_uri(path: Path, *, fcp7_localhost: bool = False) -> str:
+    posix = path.resolve().as_posix()
+    encoded = quote(posix, safe="/:")
+    if not encoded.startswith("/"):
+        encoded = "/" + encoded
+    return f"file://localhost{encoded}" if fcp7_localhost else f"file://{encoded}"
+
+
+def _ms_to_frames(ms: int, fps: float) -> int:
+    return max(0, round((ms / 1000.0) * fps))
+
+
+def _rational_time_str(ms: int, fps: float) -> str:
+    tb = max(1, round(fps))
+    frames = _ms_to_frames(ms, float(tb))
+    return f"{frames}/{tb}s"
+
+
+def detect_local_capcut_drafts_root() -> Path | None:
+    """Return the local CapCut Desktop drafts directory if it exists on this host."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app:
+            candidates.append(
+                Path(local_app) / "CapCut" / "User Data" / "Projects" / "com.lveditor.draft"
+            )
+            candidates.append(
+                Path(local_app) / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+            )
+    else:
+        home = Path.home()
+        candidates.append(
+            home / "Movies" / "CapCut" / "User Data" / "Projects" / "com.lveditor.draft"
+        )
+        candidates.append(
+            home / "Movies" / "JianyingPro" / "User Data" / "Projects" / "com.lveditor.draft"
+        )
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[str, Any]]:
+    draft_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:capcut:{model.clip_id}")).upper()
+    vid_mat_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:vid:{model.clip_id}")).upper()
+    total_us = model.duration_ms * 1_000
+
+    video_segments: list[dict[str, Any]] = []
+    for idx, (seg_s, seg_e) in enumerate(model.segments_ms):
+        s_us = seg_s * 1_000
+        dur_us = (seg_e - seg_s) * 1_000
+        video_segments.append(
+            {
+                "id": str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:vseg:{model.clip_id}:{idx}")
+                ).upper(),
+                "material_id": vid_mat_id,
+                "source_timerange": {"start": s_us, "duration": dur_us},
+                "target_timerange": {"start": s_us, "duration": dur_us},
+                "speed": 1.0,
+                "volume": 1.0,
+                "visible": True,
+                "render_index": 0,
+            }
+        )
+
+    text_materials: list[dict[str, Any]] = []
+    text_segments: list[dict[str, Any]] = []
+    for cue in model.cues:
+        t_mat_id = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:tmat:{model.clip_id}:{cue.index}")
+        ).upper()
+        t_seg_id = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:tseg:{model.clip_id}:{cue.index}")
+        ).upper()
+        cue_start_us = cue.start_ms * 1_000
+        cue_dur_us = max(1_000, (cue.end_ms - cue.start_ms) * 1_000)
+        styled_content = json.dumps(
+            {
+                "text": cue.text,
+                "styles": [
+                    {
+                        "fill": {"content": {"solid": {"color": [1.0, 1.0, 1.0]}}},
+                        "font": {"id": "", "path": "Vazirmatn"},
+                        "size": 9.0,
+                        "range": [0, len(cue.text)],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        )
+        text_materials.append(
+            {
+                "id": t_mat_id,
+                "type": "subtitle",
+                "content": styled_content,
+                "font_title": "Vazirmatn",
+                "alignment": 1,
+                "text_color": "#FFFFFF",
+                "background_alpha": 0.75,
+                "background_color": "#0B0B0F",
+                "is_rtl": True,
+            }
+        )
+        text_segments.append(
+            {
+                "id": t_seg_id,
+                "material_id": t_mat_id,
+                "target_timerange": {"start": cue_start_us, "duration": cue_dur_us},
+                "clip": {"transform": {"x": 0.0, "y": -0.45}},
+                "visible": True,
+                "render_index": 14000,
+            }
+        )
+
+    draft_content: dict[str, Any] = {
+        "id": draft_id,
+        "version": 360000,
+        "name": model.hook_title_ckb,
+        "fps": round(model.fps, 3),
+        "duration": total_us,
+        "canvas_config": {
+            "width": model.width,
+            "height": model.height,
+            "ratio": f"{model.width}:{model.height}",
+        },
+        "materials": {
+            "videos": [
+                {
+                    "id": vid_mat_id,
+                    "type": "video",
+                    "material_name": model.media_path.name,
+                    "path": str(model.media_path),
+                    "width": model.width,
+                    "height": model.height,
+                    "duration": total_us,
+                }
+            ],
+            "audios": [],
+            "texts": text_materials,
+        },
+        "tracks": [
+            {
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:vtrk:{model.clip_id}")).upper(),
+                "type": "video",
+                "attribute": 0,
+                "flag": 0,
+                "segments": video_segments,
+            },
+            {
+                "id": str(uuid.uuid5(uuid.NAMESPACE_URL, f"hawedit:ttrk:{model.clip_id}")).upper(),
+                "type": "text",
+                "attribute": 0,
+                "flag": 0,
+                "segments": text_segments,
+            },
+        ],
+        "extra_info": {
+            "generator": "HawEdit",
+            "schema": "hawedit_capcut_v1",
+            "clip_id": model.clip_id,
+            "language": "ckb",
+        },
+    }
+    draft_meta: dict[str, Any] = {
+        "draft_id": draft_id,
+        "draft_name": f"HawEdit - {model.hook_title_ckb}",
+        "tm_duration": total_us,
+        "draft_materials": [],
+        "draft_removable_storage_device": "",
+    }
+    return draft_content, draft_meta
+
+
+def _build_fcp7_xml(model: _ClipNLEModel) -> str:
+    tb = max(1, round(model.fps))
+    is_ntsc = abs(model.fps - 29.97) < 0.05 or abs(model.fps - 23.976) < 0.05
+    ntsc_str = "TRUE" if is_ntsc else "FALSE"
+    total_frames = max(1, _ms_to_frames(model.duration_ms, float(tb)))
+    file_id = f"file-{model.clip_id}"
+    media_url = _file_uri(model.media_path, fcp7_localhost=True)
+
+    root = ET.Element("xmeml", {"version": "5"})
+    seq = ET.SubElement(root, "sequence", {"id": f"seq-{model.clip_id}"})
+    ET.SubElement(seq, "name").text = model.hook_title_ckb
+    ET.SubElement(seq, "duration").text = str(total_frames)
+    rate = ET.SubElement(seq, "rate")
+    ET.SubElement(rate, "timebase").text = str(tb)
+    ET.SubElement(rate, "ntsc").text = ntsc_str
+
+    media = ET.SubElement(seq, "media")
+    video = ET.SubElement(media, "video")
+    vfmt = ET.SubElement(video, "format")
+    vsc = ET.SubElement(vfmt, "samplecharacteristics")
+    ET.SubElement(vsc, "width").text = str(model.width)
+    ET.SubElement(vsc, "height").text = str(model.height)
+    ET.SubElement(vsc, "pixelaspectratio").text = "square"
+    v_track = ET.SubElement(video, "track")
+
+    audio = ET.SubElement(media, "audio")
+    a_track = ET.SubElement(audio, "track")
+
+    for idx, (seg_s, seg_e) in enumerate(model.segments_ms, start=1):
+        f_in = _ms_to_frames(seg_s, float(tb))
+        f_out = max(f_in + 1, _ms_to_frames(seg_e, float(tb)))
+        v_item = ET.SubElement(v_track, "clipitem", {"id": f"vclip-{idx}"})
+        ET.SubElement(v_item, "name").text = f"{model.clip_id}_seg{idx}"
+        ET.SubElement(v_item, "duration").text = str(total_frames)
+        vr = ET.SubElement(v_item, "rate")
+        ET.SubElement(vr, "timebase").text = str(tb)
+        ET.SubElement(vr, "ntsc").text = ntsc_str
+        ET.SubElement(v_item, "start").text = str(f_in)
+        ET.SubElement(v_item, "end").text = str(f_out)
+        ET.SubElement(v_item, "in").text = str(f_in)
+        ET.SubElement(v_item, "out").text = str(f_out)
+        if idx == 1:
+            f_el = ET.SubElement(v_item, "file", {"id": file_id})
+            ET.SubElement(f_el, "name").text = model.media_path.name
+            ET.SubElement(f_el, "pathurl").text = media_url
+            ET.SubElement(f_el, "duration").text = str(total_frames)
+            fr = ET.SubElement(f_el, "rate")
+            ET.SubElement(fr, "timebase").text = str(tb)
+            ET.SubElement(fr, "ntsc").text = ntsc_str
+        else:
+            ET.SubElement(v_item, "file", {"id": file_id})
+
+        a_item = ET.SubElement(a_track, "clipitem", {"id": f"aclip-{idx}"})
+        ET.SubElement(a_item, "name").text = f"{model.clip_id}_audio{idx}"
+        ET.SubElement(a_item, "start").text = str(f_in)
+        ET.SubElement(a_item, "end").text = str(f_out)
+        ET.SubElement(a_item, "in").text = str(f_in)
+        ET.SubElement(a_item, "out").text = str(f_out)
+        ET.SubElement(a_item, "file", {"id": file_id})
+
+    for cue in model.cues:
+        marker = ET.SubElement(seq, "marker")
+        ET.SubElement(marker, "name").text = cue.text
+        ET.SubElement(marker, "comment").text = "ckb_subtitle"
+        ET.SubElement(marker, "in").text = str(_ms_to_frames(cue.start_ms, float(tb)))
+        ET.SubElement(marker, "out").text = str(_ms_to_frames(cue.end_ms, float(tb)))
+
+    ET.indent(root, space="  ")
+    body = ET.tostring(root, encoding="unicode")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE xmeml>\n' + body + "\n"
+
+
+def _build_fcpxml(model: _ClipNLEModel) -> str:
+    tb = max(1, round(model.fps))
+    total_rt = _rational_time_str(model.duration_ms, float(tb))
+    root = ET.Element("fcpxml", {"version": "1.10"})
+    res = ET.SubElement(root, "resources")
+    ET.SubElement(
+        res,
+        "format",
+        {
+            "id": "r1",
+            "name": f"FFVideoFormat{model.width}x{model.height}p{tb}",
+            "frameDuration": f"1/{tb}s",
+            "width": str(model.width),
+            "height": str(model.height),
+        },
+    )
+    asset = ET.SubElement(
+        res,
+        "asset",
+        {
+            "id": "r2",
+            "name": model.media_path.name,
+            "start": "0s",
+            "duration": total_rt,
+            "hasVideo": "1",
+            "hasAudio": "1",
+            "format": "r1",
+        },
+    )
+    ET.SubElement(
+        asset,
+        "media-rep",
+        {
+            "kind": "original-media",
+            "src": _file_uri(model.media_path, fcp7_localhost=False),
+        },
+    )
+
+    lib = ET.SubElement(root, "library")
+    ev = ET.SubElement(lib, "event", {"name": "HawEdit"})
+    proj = ET.SubElement(ev, "project", {"name": model.hook_title_ckb})
+    seq = ET.SubElement(
+        proj,
+        "sequence",
+        {"format": "r1", "duration": total_rt, "tcStart": "0s", "tcFormat": "NDF"},
+    )
+    spine = ET.SubElement(seq, "spine")
+    for idx, (seg_s, seg_e) in enumerate(model.segments_ms, start=1):
+        clip_el = ET.SubElement(
+            spine,
+            "asset-clip",
+            {
+                "ref": "r2",
+                "name": f"{model.clip_id}_seg{idx}",
+                "offset": _rational_time_str(seg_s, float(tb)),
+                "start": _rational_time_str(seg_s, float(tb)),
+                "duration": _rational_time_str(max(1, seg_e - seg_s), float(tb)),
+                "format": "r1",
+            },
+        )
+        for cue in model.cues:
+            if seg_s <= cue.start_ms < seg_e:
+                ET.SubElement(
+                    clip_el,
+                    "marker",
+                    {
+                        "start": _rational_time_str(cue.start_ms, float(tb)),
+                        "duration": _rational_time_str(
+                            max(1, cue.end_ms - cue.start_ms), float(tb)
+                        ),
+                        "value": cue.text,
+                    },
+                )
+
+    ET.indent(root, space="  ")
+    body = ET.tostring(root, encoding="unicode")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + body + "\n"
+
+
+def export_nle_project(
+    clip_target: Path,
+    *,
+    fmt: NLEFormat,
+    out_dir: Path | None = None,
+    write_capcut_draft: bool = False,
+    capcut_drafts_root: Path | None = None,
+) -> NLEExportResult:
+    """Export one finished V8 clip to a native CapCut, Premiere (FCP7 XML), or FCPXML project."""
+    if fmt not in _VALID_NLE_FORMATS:
+        raise NLEExportError(f"Unsupported NLE export format: {fmt!r}")
+
+    model = _load_clip_nle_model(clip_target)
+    dest_dir = out_dir if out_dir is not None else clip_target.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    if fmt == "capcut":
+        draft_content, draft_meta = _build_capcut_documents(model)
+        content_txt = json.dumps(draft_content, ensure_ascii=False, indent=2) + "\n"
+        meta_txt = json.dumps(draft_meta, ensure_ascii=False, indent=2) + "\n"
+        target_zip = dest_dir / f"{model.clip_id}.capcut.zip"
+        with tempfile.NamedTemporaryFile(dir=dest_dir, suffix=".zip", delete=False) as tmp:
+            staged = Path(tmp.name)
+        try:
+            with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("draft_content.json", content_txt.encode("utf-8"))
+                zf.writestr("draft_meta_info.json", meta_txt.encode("utf-8"))
+            staged.replace(target_zip)
+        finally:
+            staged.unlink(missing_ok=True)
+
+        draft_dir: Path | None = None
+        if write_capcut_draft:
+            root = (
+                capcut_drafts_root
+                if capcut_drafts_root is not None
+                else detect_local_capcut_drafts_root()
+            )
+            if root is None or not root.is_dir():
+                raise NLEExportError(
+                    "CapCut drafts directory not found; pass --capcut-drafts-root explicitly"
+                )
+            safe_id = _SAFE_NAME_RE.sub("_", model.clip_id).strip("_")[:48] or "clip"
+            digest = hashlib.sha256(model.clip_id.encode("utf-8")).hexdigest()[:8]
+            root_resolved = root.resolve()
+            candidate_dir = (root_resolved / f"HawEdit_{safe_id}_{digest}").resolve()
+            if not candidate_dir.is_relative_to(root_resolved):
+                raise NLEExportError(f"Refusing CapCut draft path outside root: {candidate_dir}")
+            candidate_dir.mkdir(parents=True, exist_ok=True)
+            draft_meta["draft_fold_path"] = str(candidate_dir)
+            draft_meta["draft_root_path"] = str(root_resolved)
+            write_text_atomic(candidate_dir / "draft_content.json", content_txt)
+            write_text_atomic(
+                candidate_dir / "draft_meta_info.json",
+                json.dumps(draft_meta, ensure_ascii=False, indent=2) + "\n",
+            )
+            draft_dir = candidate_dir
+
+        return NLEExportResult(
+            clip_id=model.clip_id,
+            fmt="capcut",
+            output_path=target_zip,
+            segment_count=len(model.segments_ms),
+            subtitle_cue_count=len(model.cues),
+            capcut_draft_dir=draft_dir,
+        )
+
+    if fmt == "premiere":
+        xml_text = _build_fcp7_xml(model)
+        out_path = dest_dir / f"{model.clip_id}.premiere.xml"
+        write_text_atomic(out_path, xml_text)
+        return NLEExportResult(
+            clip_id=model.clip_id,
+            fmt="premiere",
+            output_path=out_path,
+            segment_count=len(model.segments_ms),
+            subtitle_cue_count=len(model.cues),
+        )
+
+    fcpxml_text = _build_fcpxml(model)
+    out_path = dest_dir / f"{model.clip_id}.fcpxml"
+    write_text_atomic(out_path, fcpxml_text)
+    return NLEExportResult(
+        clip_id=model.clip_id,
+        fmt="fcpxml",
+        output_path=out_path,
+        segment_count=len(model.segments_ms),
+        subtitle_cue_count=len(model.cues),
+    )
+
+
+def export_all_nle_projects(
+    clip_target: Path,
+    *,
+    out_dir: Path | None = None,
+    write_capcut_draft: bool = False,
+    capcut_drafts_root: Path | None = None,
+) -> tuple[NLEExportResult, ...]:
+    """Export CapCut, Premiere FCP7 XML, and Final Cut Pro FCPXML 1.10 in one call."""
+    return (
+        export_nle_project(
+            clip_target,
+            fmt="capcut",
+            out_dir=out_dir,
+            write_capcut_draft=write_capcut_draft,
+            capcut_drafts_root=capcut_drafts_root,
+        ),
+        export_nle_project(clip_target, fmt="premiere", out_dir=out_dir),
+        export_nle_project(clip_target, fmt="fcpxml", out_dir=out_dir),
+    )

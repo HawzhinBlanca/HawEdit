@@ -119,12 +119,30 @@ def _has_explicit_flag(argv: Sequence[str], flag: str) -> bool:
     return False
 
 
+def _resolve_cli_style_preset(args: argparse.Namespace) -> str:
+    pack_path = getattr(args, "style_pack", None)
+    if pack_path is not None:
+        from hawedit.v8.style_cloner import load_style_pack_zip
+        from hawedit.v8.styles import register_custom_style_preset
+
+        loaded = load_style_pack_zip(Path(pack_path))
+        register_custom_style_preset(loaded)
+        return loaded.name
+    return str(args.style_preset)
+
+
 def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--style-preset",
         choices=_STYLE_CHOICES,
         default="viral_gold",
         help="Client subtitle/brand preset (D-388).",
+    )
+    p.add_argument(
+        "--style-pack",
+        type=Path,
+        default=None,
+        help="Optional portable cloned .stylepack.zip overriding --style-preset (D-417).",
     )
     p.add_argument(
         "--brand-accent-hex",
@@ -485,6 +503,11 @@ def build_doctor_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     p.add_argument("--work-dir", type=Path, default=None, help="Drive/path for disk space check.")
     p.add_argument("--omni-url", type=str, default=None, help="Local OpenAI-compatible server URL.")
+    p.add_argument(
+        "--live-check",
+        action="store_true",
+        help="Perform live zero-token cloud API auth/quota metadata probe (D-417).",
+    )
     return p
 
 
@@ -508,6 +531,18 @@ def build_remux_subs_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional fixes JSON exported from client-review.html.",
     )
+    p.add_argument(
+        "--hook-title",
+        type=str,
+        default=None,
+        help="Optional Sorani Kurdish hook banner title override (D-417).",
+    )
+    p.add_argument(
+        "--cover-at",
+        type=float,
+        default=None,
+        help="Optional cover frame timestamp in seconds (default: smart hook cover picker).",
+    )
     p.add_argument("--encoder", type=str, default="h264_nvenc")
     p.add_argument("--measure-vmaf", action="store_true")
     p.add_argument("--keep-overlay", action="store_true")
@@ -519,10 +554,16 @@ def _run_remux_subs_cli(argv: Sequence[str]) -> int:
     args = build_remux_subs_parser().parse_args(list(argv))
     with machine_readable_stdout() as report_stream:
         try:
-            repairs = parse_word_fix_specs(args.fix, corrections_json=args.corrections)
+            repairs = (
+                parse_word_fix_specs(args.fix, corrections_json=args.corrections)
+                if (args.fix or args.corrections is not None)
+                else ()
+            )
             res = remux_v8_clip_subtitles(
                 args.target,
                 repairs,
+                hook_title_ckb=args.hook_title,
+                cover_at_seconds=args.cover_at,
                 measure_vmaf=bool(args.measure_vmaf),
                 encoder=args.encoder,
                 keep_overlay=bool(args.keep_overlay),
@@ -532,6 +573,162 @@ def _run_remux_subs_cli(argv: Sequence[str]) -> int:
             print(f"hawedit.v8 remux-subs error: {exc}", file=sys.stderr)
             return 2
         print(json.dumps(res.to_dict(), ensure_ascii=False), file=report_stream)
+    return 0
+
+
+def build_clone_style_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 clone-style`` AI Style Cloner parser (D-417)."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 clone-style",
+        description="Clone a reference Short/Reel palette & motion style into a .zip style pack.",
+    )
+    p.add_argument("reference", type=Path, help="Reference Short/Reel MP4 video.")
+    p.add_argument("--name", type=str, required=True, help="Slug name for the cloned style preset.")
+    p.add_argument("--out", type=Path, required=True, help="Output .stylepack.zip path.")
+    p.add_argument(
+        "--backend",
+        choices=("offline-cv", "gemini", "local-omni"),
+        default="offline-cv",
+        help="Style extraction backend (default: offline-cv).",
+    )
+    p.add_argument("--display-name", type=str, default=None)
+    return p
+
+
+def _run_clone_style_cli(argv: Sequence[str]) -> int:
+    from hawedit.v8.style_cloner import StyleClonerError, clone_style_from_video
+
+    args = build_clone_style_parser().parse_args(list(argv))
+    with machine_readable_stdout() as report_stream:
+        try:
+            res = clone_style_from_video(
+                args.reference,
+                name=args.name,
+                out_zip=args.out,
+                backend=args.backend,
+                display_name=args.display_name,
+            )
+        except (StyleClonerError, OSError, ValueError) as exc:
+            print(f"hawedit.v8 clone-style error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(res.to_dict(), ensure_ascii=False, indent=2), file=report_stream)
+    return 0
+
+
+def build_collections_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 collections`` thematic series parser (D-417)."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 collections",
+        description="Cluster rendered Kurdish reels into numbered multi-part thematic series.",
+    )
+    p.add_argument("dirs", type=Path, nargs="+", help="One or more episode output directories.")
+    p.add_argument("--out", type=Path, required=True, help="Output collections.json path.")
+    p.add_argument("--min-cluster-size", type=int, default=2)
+    p.add_argument("--similarity-threshold", type=float, default=0.16)
+    p.add_argument(
+        "--stitch-dir",
+        type=Path,
+        default=None,
+        help="Optional directory to render stitched compilation MP4s for each discovered series.",
+    )
+    return p
+
+
+def _run_collections_cli(argv: Sequence[str]) -> int:
+    from hawedit.v8.collections import (
+        CollectionError,
+        build_thematic_collections,
+        stitch_collection_compilation,
+    )
+
+    args = build_collections_parser().parse_args(list(argv))
+    with machine_readable_stdout() as report_stream:
+        try:
+            manifest = build_thematic_collections(
+                args.dirs,
+                out_path=args.out,
+                min_cluster_size=args.min_cluster_size,
+                similarity_threshold=args.similarity_threshold,
+            )
+            stitched: dict[str, str] = {}
+            if args.stitch_dir is not None:
+                args.stitch_dir.mkdir(parents=True, exist_ok=True)
+                for col in manifest.collections:
+                    mp4_out = stitch_collection_compilation(
+                        col, args.stitch_dir / f"{col.collection_id}.compilation.mp4"
+                    )
+                    stitched[col.collection_id] = str(mp4_out)
+            doc = manifest.to_dict()
+            if stitched:
+                doc["stitched_compilations"] = stitched
+        except (CollectionError, OSError, ValueError) as exc:
+            print(f"hawedit.v8 collections error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(doc, ensure_ascii=False, indent=2), file=report_stream)
+    return 0
+
+
+def build_nle_export_parser() -> argparse.ArgumentParser:
+    """Construct the ``python -m hawedit.v8 nle-export`` native NLE project parser (D-417)."""
+    p = argparse.ArgumentParser(
+        prog="python -m hawedit.v8 nle-export",
+        description="Export finished V8 clip to CapCut, Premiere FCP7 XML, or Final Cut FCPXML.",
+    )
+    p.add_argument(
+        "target", type=Path, help="Finished .v8.mp4, .v8.clean.mp4, or .words.json path."
+    )
+    p.add_argument(
+        "--format",
+        choices=("capcut", "premiere", "fcpxml", "all"),
+        default="all",
+        help="Target NLE format (default: all).",
+    )
+    p.add_argument("--out-dir", type=Path, default=None, help="Optional output directory.")
+    p.add_argument(
+        "--write-capcut-draft",
+        action="store_true",
+        help="Also install the CapCut draft directly into the local CapCut drafts folder.",
+    )
+    p.add_argument(
+        "--capcut-drafts-root",
+        type=Path,
+        default=None,
+        help="Optional explicit CapCut drafts folder root.",
+    )
+    return p
+
+
+def _run_nle_export_cli(argv: Sequence[str]) -> int:
+    from hawedit.v8.nle_export import (
+        NLEExportError,
+        export_all_nle_projects,
+        export_nle_project,
+    )
+
+    args = build_nle_export_parser().parse_args(list(argv))
+    with machine_readable_stdout() as report_stream:
+        try:
+            if args.format == "all":
+                results = export_all_nle_projects(
+                    args.target,
+                    out_dir=args.out_dir,
+                    write_capcut_draft=bool(args.write_capcut_draft),
+                    capcut_drafts_root=args.capcut_drafts_root,
+                )
+                payload: dict[str, Any] = {"exports": [r.to_dict() for r in results]}
+            else:
+                res = export_nle_project(
+                    args.target,
+                    fmt=args.format,
+                    out_dir=args.out_dir,
+                    write_capcut_draft=bool(args.write_capcut_draft),
+                    capcut_drafts_root=args.capcut_drafts_root,
+                )
+                payload = res.to_dict()
+        except (NLEExportError, OSError, ValueError) as exc:
+            print(f"hawedit.v8 nle-export error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(payload, ensure_ascii=False, indent=2), file=report_stream)
     return 0
 
 
@@ -922,14 +1119,22 @@ def _run_doctor_cli(argv: Sequence[str]) -> int:
     if args.json:
         with machine_readable_stdout() as report_stream:
             try:
-                report = run_v8_doctor(work_dir=args.work_dir, omni_url=args.omni_url)
+                report = run_v8_doctor(
+                    work_dir=args.work_dir,
+                    omni_url=args.omni_url,
+                    live_check=bool(args.live_check),
+                )
             except (OSError, ValueError) as exc:
                 print(f"hawedit.v8 doctor error: {exc}", file=sys.stderr)
                 return 2
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), file=report_stream)
     else:
         try:
-            report = run_v8_doctor(work_dir=args.work_dir, omni_url=args.omni_url)
+            report = run_v8_doctor(
+                work_dir=args.work_dir,
+                omni_url=args.omni_url,
+                live_check=bool(args.live_check),
+            )
         except (OSError, ValueError) as exc:
             print(f"hawedit.v8 doctor error: {exc}", file=sys.stderr)
             return 2
@@ -1005,7 +1210,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                     args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
                 ),
                 enable_audio_proofread=bool(args.audio_proofread),
-                style_preset=args.style_preset,
+                style_preset=_resolve_cli_style_preset(args),
                 brand_accent_hex=args.brand_accent_hex,
                 speaker_name_ckb=args.speaker_name,
                 speaker_role_ckb=args.speaker_role,
@@ -1106,6 +1311,16 @@ def main(
         return _run_remux_subs_cli(argv_list[1:])
     if argv_list and argv_list[0] == "otio-export":
         return _run_otio_export_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "nle-export":
+        return _run_nle_export_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "clone-style":
+        return _run_clone_style_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "collections":
+        return _run_collections_cli(argv_list[1:])
+    if argv_list and argv_list[0] == "mcp":
+        from hawedit.mcp_server import main as mcp_main
+
+        return mcp_main(argv_list[1:])
     if argv_list and argv_list[0] == "bom-audit":
         return _run_bom_audit_cli(argv_list[1:])
     if argv_list and argv_list[0] == "calibrate":
@@ -1210,7 +1425,7 @@ def main(
                     fast_model=args.fast_model,
                     omni_url=args.omni_url,
                     local_modality=local_modality,
-                    style_preset=args.style_preset,
+                    style_preset=_resolve_cli_style_preset(args),
                     brand_accent_hex=args.brand_accent_hex,
                     speaker_name_ckb=args.speaker_name,
                     speaker_role_ckb=args.speaker_role,
@@ -1278,7 +1493,7 @@ def main(
                     episode_title=f"HawEdit V9 — {clip_id}",
                     source_name=args.source.name,
                     director_backend=result.director_backend,
-                    style_preset=args.style_preset,
+                    style_preset=_resolve_cli_style_preset(args),
                 )
                 pack_dict = pack.to_dict()
         except _V8_CLI_ERRORS as exc:

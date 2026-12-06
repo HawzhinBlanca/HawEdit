@@ -349,13 +349,18 @@ def extract_v8_cover_png(
     mp4_path: Path,
     output_png_path: Path,
     *,
-    at_seconds: float = 0.6,
+    at_seconds: float | None = None,
     ffmpeg: Path | None = None,
 ) -> Path:
-    """Extract a crisp 1080×1920 PNG cover thumbnail from a rendered V8 MP4 at ``at_seconds``."""
+    """Extract a crisp 1080×1920 PNG cover thumbnail from a rendered V8 MP4.
+
+    When ``at_seconds`` is ``None`` (D-417), selects the highest-scoring face/open-eye/sharpness
+    frame in the opening hook window ``[200 ms, min(duration_ms, 3500 ms)]`` via ``cover.py``
+    instead of grabbing a blind fixed timestamp. Pass an explicit ``at_seconds`` for manual picks.
+    """
     if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
         raise DeliveryPackError(f"Cannot extract cover from missing or empty MP4: {mp4_path}")
-    if not math.isfinite(at_seconds) or at_seconds < 0.0:
+    if at_seconds is not None and (not math.isfinite(at_seconds) or at_seconds < 0.0):
         raise DeliveryPackError(f"at_seconds must be non-negative finite, got {at_seconds!r}")
 
     binary = ffmpeg or find_ffmpeg()
@@ -367,9 +372,28 @@ def extract_v8_cover_png(
     except Exception as exc:
         raise DeliveryPackError(f"Failed to probe MP4 duration for cover: {exc}") from exc
 
-    seek_s = at_seconds
-    if duration_ms <= int(round((at_seconds + 0.05) * 1000.0)):
-        seek_s = max(0.0, (duration_ms / 1000.0) * 0.25)
+    if at_seconds is None:
+        from hawedit.cover import CoverSelectionError, sample_cover_candidates
+
+        win_in = min(200, max(0, duration_ms // 10))
+        win_out = min(duration_ms, 3_500) if duration_ms > win_in else duration_ms
+        try:
+            candidates = sample_cover_candidates(
+                mp4_path,
+                in_ms=win_in,
+                out_ms=max(win_in + 100, win_out),
+                max_candidates=1,
+                sample_interval_ms=300,
+            )
+        except (CoverSelectionError, OSError) as exc:
+            raise DeliveryPackError(f"Smart cover selection failed for {mp4_path}: {exc}") from exc
+        if not candidates:
+            raise DeliveryPackError(f"Smart cover selection found zero readable frames: {mp4_path}")
+        seek_s = candidates[0].time_ms / 1000.0
+    else:
+        seek_s = at_seconds
+        if duration_ms <= int(round((at_seconds + 0.05) * 1000.0)):
+            seek_s = max(0.0, (duration_ms / 1000.0) * 0.25)
 
     output_png_path.parent.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
@@ -495,7 +519,7 @@ def write_client_delivery_pack(
     translation_model: str | None = None,
     sentences: Sequence[Sentence] | None = None,
     retained_intervals_ms: Sequence[tuple[int, int]] | None = None,
-    cover_at_seconds: float = 0.6,
+    cover_at_seconds: float | None = None,
     keep_overlay: bool = False,
     ffmpeg: Path | None = None,
     cover_extractor: Callable[[Path, Path, float], Path] | None = None,
@@ -592,10 +616,14 @@ def write_client_delivery_pack(
         )
         write_text_atomic(otio_path, serialize_otio(otio_doc))
 
-    # c) .v8.cover.png at t = 0.6 s
+    # c) .v8.cover.png (D-417: smart hook-window face/sharpness picker when cover_at_seconds=None)
     cover_png_path = out_dir / f"{result.clip_id}.v8.cover.png"
     if cover_extractor is not None:
-        extracted = cover_extractor(result.output_mp4, cover_png_path, cover_at_seconds)
+        extracted = cover_extractor(
+            result.output_mp4,
+            cover_png_path,
+            0.6 if cover_at_seconds is None else cover_at_seconds,
+        )
         if not extracted.is_file() or extracted.stat().st_size == 0:
             raise DeliveryPackError(f"Cover extractor produced missing/empty file: {extracted}")
         cover_png_path = extracted

@@ -301,9 +301,10 @@ def test_repair_kurdish_asr_orthography_real_ai_s86_87() -> None:
     assert result.applied is True
     assert result.rejected_reason is None
     assert result.stutters_removed == 0
-    # s86 fixes (6): ئەگەزانی, مۆدەی(بڵاو), بەیانیەکەی, ڕیستیک, ڕێگریەکانی, زانیاریەکان
+    # s86 fixes (7): ئەگەزانی, مۆدەی(بڵاو), بەیانیەکەی, ڕیستیک, ڕێگریەکانی,
+    # مۆدێڵ -> مۆدێل (D-415), زانیاریەکان
     # s87 fixes (4): ڕێگریانە, ئاینە+چێتە (2 words), ئێ(ئای)
-    assert result.words_polished == 10
+    assert result.words_polished == 11
 
     repaired_s86 = [w.w for w in result.sentences[0].words]
     repaired_s87 = [w.w for w in result.sentences[1].words]
@@ -314,6 +315,7 @@ def test_repair_kurdish_asr_orthography_real_ai_s86_87() -> None:
     assert repaired_s86[15] == "بەیانییەکەی"
     assert repaired_s86[27] == "ڕیستریکت"
     assert repaired_s86[29] == "ڕێگرییەکانی"
+    assert repaired_s86[37] == "مۆدێل"
     assert repaired_s86[51] == "زانیارییەکان"
 
     # Zero false positives on consonant-stem nouns and non-target `ئێ` before `فەیبوو`.

@@ -615,6 +615,76 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         object-fit: cover;
         border-radius: 6px;
         border: 1px solid var(--border);
+        cursor: pointer;
+      }
+      .clip-duration-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 700;
+        background: #141820;
+        color: #f3c64f;
+        border: 1px solid var(--border);
+      }
+      .beta-editor {
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 12px;
+        background: var(--surface);
+        display: grid;
+        gap: 10px;
+      }
+      .editor-tabs {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        border-bottom: 1px solid var(--border);
+        padding-bottom: 8px;
+      }
+      .editor-tab-btn[aria-selected='true'] {
+        border-color: var(--accent);
+        background: #1b2434;
+        font-weight: 700;
+      }
+      .word-chip-grid {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        max-block-size: 190px;
+        overflow-y: auto;
+        padding: 6px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+      }
+      .word-chip {
+        min-block-size: 36px;
+        padding: 4px 10px;
+        font-size: 13px;
+        border-radius: 6px;
+      }
+      .word-chip.dirty {
+        border-color: #f3c64f;
+        background: #2c2410;
+      }
+      .cover-cand-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+      dialog.cover-lightbox {
+        background: #0d1016;
+        color: var(--ink);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px;
+        max-inline-size: min(92vw, 480px);
+      }
+      dialog.cover-lightbox img {
+        inline-size: 100%;
+        block-size: auto;
+        border-radius: 6px;
       }
       .download-bar {
         display: flex;
@@ -1072,6 +1142,90 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 ></div>
               </div>
             </div>
+            <div id="clipEditorPanel" class="beta-editor" hidden>
+              <div class="editor-tabs" role="tablist" aria-label="دەستکاریکەری بێتا">
+                <button
+                  id="editorTabCaptions"
+                  type="button"
+                  role="tab"
+                  class="editor-tab-btn"
+                  aria-selected="true"
+                  aria-controls="editorPaneCaptions"
+                >
+                  ژێرنووس و ناونیشان
+                </button>
+                <button
+                  id="editorTabCover"
+                  type="button"
+                  role="tab"
+                  class="editor-tab-btn"
+                  aria-selected="false"
+                  aria-controls="editorPaneCover"
+                >
+                  کەڤەر
+                </button>
+                <button
+                  id="editorTabFrame"
+                  type="button"
+                  role="tab"
+                  class="editor-tab-btn"
+                  aria-selected="false"
+                  aria-controls="editorPaneFrame"
+                >
+                  فرەیم و NLE
+                </button>
+              </div>
+              <div id="editorPaneCaptions" role="tabpanel" class="stack">
+                <div class="field">
+                  <label for="editorHookInput">ناونیشانی هۆک — Hook Title</label>
+                  <input id="editorHookInput" type="text" dir="auto" maxlength="160" />
+                </div>
+                <p id="editorWordHint" class="muted">
+                  کرتە لە هەر وشەیەک بکە بۆ چاککردنی ١:١، پاشان دوگمەی نوێکردنەوە دابگرە.
+                </p>
+                <div id="editorWordGrid" class="word-chip-grid" dir="rtl" lang="ckb"></div>
+                <div id="editorWordFixRow" class="toolbar" hidden>
+                  <input id="editorWordFixInput" type="text" dir="auto" maxlength="80" />
+                  <button id="editorWordFixApply" type="button">جێگیرکردن</button>
+                </div>
+                <div class="toolbar">
+                  <button id="editorReviseBtn" type="button" class="primary">
+                    نوێکردنەوەی ژێرنووس (~٣ چرکە)
+                  </button>
+                  <span
+                    id="editorReviseStatus"
+                    role="status"
+                    aria-live="polite"
+                    class="muted"
+                  ></span>
+                </div>
+              </div>
+              <div id="editorPaneCover" role="tabpanel" class="stack" hidden>
+                <p class="muted">فرەیمە پێشنیارکراوەکانی کەڤەر (دەموچاو و ڕوونی):</p>
+                <div id="editorCoverCands" class="cover-cand-row"></div>
+                <div class="toolbar">
+                  <button id="editorCoverUseCurrent" type="button">وەرگرتنی فرەیمی ئێستا</button>
+                  <button id="editorCoverAutoBest" type="button">باشترین فرەیم (خۆکار)</button>
+                  <button id="editorCoverLightboxBtn" type="button">پێشبینینی گەورە</button>
+                </div>
+                <p id="editorCoverStatus" role="status" aria-live="polite" class="muted"></p>
+              </div>
+              <div id="editorPaneFrame" role="tabpanel" class="stack" hidden>
+                <p id="editorFrameSummary" class="muted" dir="auto"></p>
+                <div class="toolbar">
+                  <button id="exportCapcutBtn" type="button">CapCut (.zip)</button>
+                  <button id="exportPremiereBtn" type="button">Premiere / Resolve (.xml)</button>
+                  <button id="exportFcpxmlBtn" type="button">Final Cut (.fcpxml)</button>
+                </div>
+                <p id="editorNleStatus" role="status" aria-live="polite" class="muted"></p>
+              </div>
+            </div>
+            <dialog id="coverLightbox" class="cover-lightbox" aria-label="پێشبینینی کەڤەر">
+              <div class="stack">
+                <img id="coverLightboxImg" alt="پێشبینینی گەورەی کەڤەر" />
+                <button id="coverLightboxClose" type="button">داخستن</button>
+              </div>
+            </dialog>
           </div>
         </section>
         <section class="stack rule" aria-labelledby="stagesHeading">
@@ -1706,8 +1860,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           'measuredLoudness',
         ])
           $(id).textContent = unknown;
-        message('previewError', '');
-        message('previewStatus', '');
+        $('previewError').textContent = '';
+        $('previewStatus').textContent = '';
+        $('clipEditorPanel').hidden = true;
+        $('editorWordGrid').replaceChildren();
+        $('editorCoverCands').replaceChildren();
+        $('editorWordFixRow').hidden = true;
+        state.editorState = null;
+        state.editorPendingRepairs = new Map();
+        state.editorSelectedWord = null;
       }
       function closeJobEvents() {
         if (state.eventSource) {
@@ -1925,12 +2086,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             title.textContent =
               index + 1 + ' · ' + (clip.hook_title_ckb || clip.headline || clip.clip_id);
             meta.append(title);
+            const badgesRow = document.createElement('div');
+            badgesRow.className = 'toolbar';
+            if (Number.isFinite(clip.duration_s) && clip.duration_s > 0) {
+              const dur = document.createElement('span');
+              dur.className = 'clip-duration-badge';
+              dur.dir = 'ltr';
+              dur.textContent = clip.duration_s.toFixed(1) + 's';
+              badgesRow.append(dur);
+            }
             if (typeof clip.grill_passed === 'boolean') {
               const badge = document.createElement('span');
               badge.className = 'grill-badge ' + (clip.grill_passed ? 'pass' : 'fail');
               badge.textContent = clip.grill_passed ? 'GRILL PASSED ✓' : 'GRILL FAILED';
-              meta.append(badge);
+              badgesRow.append(badge);
             }
+            if (badgesRow.childNodes.length) meta.append(badgesRow);
             cardInner.append(meta);
             button.append(cardInner);
             button.addEventListener('click', () => selectClip(clip, button));
@@ -2016,6 +2187,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('player').poster = clip.cover_url;
         }
         renderClipDownloads(clip);
+        loadClipEditor(jobId, clip, epoch);
         const path =
           '/api/jobs/' +
           encodeURIComponent(jobId) +
@@ -2058,6 +2230,246 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           clearTimeout(timer);
         }
       }
+      function switchEditorTab(tabKey) {
+        const tabs = [
+          ['captions', 'editorTabCaptions', 'editorPaneCaptions'],
+          ['cover', 'editorTabCover', 'editorPaneCover'],
+          ['frame', 'editorTabFrame', 'editorPaneFrame'],
+        ];
+        for (const [key, btnId, paneId] of tabs) {
+          const active = key === tabKey;
+          $(btnId).setAttribute('aria-selected', String(active));
+          $(paneId).hidden = !active;
+        }
+      }
+      function renderEditorWords() {
+        const grid = $('editorWordGrid');
+        grid.replaceChildren();
+        const ed = state.editorState;
+        if (!ed || !Array.isArray(ed.words)) return;
+        for (const w of ed.words) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          const fixed = state.editorPendingRepairs.get(w.index);
+          btn.className = 'word-chip' + (fixed ? ' dirty' : '');
+          btn.textContent = fixed ? fixed.repaired : w.w;
+          btn.title = (w.start_ms / 1000).toFixed(2) + 's';
+          btn.addEventListener('click', () => {
+            state.editorSelectedWord = w;
+            $('editorWordFixInput').value = fixed ? fixed.repaired : w.w;
+            $('editorWordFixRow').hidden = false;
+            $('editorWordFixInput').focus();
+            const p = $('player');
+            if (!p.hidden && p.hasAttribute('src')) {
+              p.currentTime = Math.max(0, w.start_ms / 1000);
+            }
+          });
+          grid.append(btn);
+        }
+      }
+      async function loadClipEditor(jobId, clip, epoch) {
+        state.editorState = null;
+        state.editorPendingRepairs = new Map();
+        state.editorSelectedWord = null;
+        $('clipEditorPanel').hidden = true;
+        $('editorReviseStatus').textContent = '';
+        $('editorCoverStatus').textContent = '';
+        $('editorNleStatus').textContent = '';
+        try {
+          const data = await api(
+            '/api/jobs/' +
+              encodeURIComponent(jobId) +
+              '/clips/' +
+              encodeURIComponent(clip.clip_id) +
+              '/editor-state',
+          );
+          if (epoch !== state.previewEpoch) return;
+          state.editorState = data;
+          $('clipEditorPanel').hidden = false;
+          switchEditorTab('captions');
+          $('editorHookInput').value = data.hook_title_ckb || clip.hook_title_ckb || '';
+          $('editorReviseBtn').disabled = !data.can_remux_subs;
+          $('editorWordHint').textContent = data.can_remux_subs
+            ? 'کرتە لە هەر وشەیەک بکە بۆ چاککردنی ١:١، پاشان دوگمەی نوێکردنەوە دابگرە.'
+            : 'ئەم بڕگەیە .v8.clean.mp4 ی نییە (بە --pro یان --keep-clean-base دروستی بکە).';
+          renderEditorWords();
+          const cRow = $('editorCoverCands');
+          cRow.replaceChildren();
+          const cands = Array.isArray(data.cover_candidates) ? data.cover_candidates : [];
+          for (const c of cands) {
+            const cBtn = document.createElement('button');
+            cBtn.type = 'button';
+            cBtn.dir = 'ltr';
+            cBtn.textContent = c.time_s.toFixed(2) + 's · score ' + Math.round(c.score);
+            cBtn.addEventListener('click', () => applyCoverUpdate(jobId, clip, c.time_s));
+            cRow.append(cBtn);
+          }
+          const nShots = Array.isArray(data.camera_shots) ? data.camera_shots.length : 0;
+          const nSplits = Array.isArray(data.split_screen_windows_ms)
+            ? data.split_screen_windows_ms.length
+            : 0;
+          $('editorFrameSummary').textContent =
+            'دیمەنەکان: ' +
+            nShots +
+            ' · شاشەی دووبەش: ' +
+            nSplits +
+            ' · وەشان: rev ' +
+            (data.revision || 1);
+        } catch {}
+      }
+      async function applyCoverUpdate(jobId, clip, atSeconds) {
+        $('editorCoverStatus').textContent = 'نوێکردنەوەی کەڤەر…';
+        try {
+          const res = await api(
+            '/api/jobs/' +
+              encodeURIComponent(jobId) +
+              '/clips/' +
+              encodeURIComponent(clip.clip_id) +
+              '/cover',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ at_seconds: atSeconds }),
+            },
+          );
+          if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
+            $('clipCoverImg').src = res.cover_url;
+            $('clipCoverImg').hidden = false;
+            $('player').poster = res.cover_url;
+            $('coverLightboxImg').src = res.cover_url;
+          }
+          $('editorCoverStatus').textContent = 'کەڤەر بە سەرکەوتوویی نوێ کرایەوە ✓';
+        } catch (err) {
+          $('editorCoverStatus').textContent = 'هەڵە: ' + err.message;
+        }
+      }
+      async function applySubtitleRevision() {
+        if (!state.job || !state.clip || !state.editorState) return;
+        const jobId = state.job.job_id;
+        const clip = state.clip;
+        const repairs = Array.from(state.editorPendingRepairs.values());
+        const newHook = $('editorHookInput').value.trim();
+        const origHook = (state.editorState.hook_title_ckb || '').trim();
+        const body = { repairs };
+        if (newHook && newHook !== origHook) body.hook_title_ckb = newHook;
+        if (!repairs.length && !body.hook_title_ckb) {
+          $('editorReviseStatus').textContent = 'هیچ گۆڕانکارییەک دیاری نەکراوە.';
+          return;
+        }
+        $('editorReviseBtn').disabled = true;
+        $('editorReviseStatus').textContent = 'ڕێندەرکردنەوەی ژێرنووس و پشکنینی کوالێتی…';
+        try {
+          const res = await api(
+            '/api/jobs/' +
+              encodeURIComponent(jobId) +
+              '/clips/' +
+              encodeURIComponent(clip.clip_id) +
+              '/revise',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            },
+          );
+          clip.hook_title_ckb = res.hook_title_ckb;
+          clip.grill_passed = res.grill_passed;
+          $('headlineText').textContent = res.hook_title_ckb || clip.clip_id;
+          if (typeof res.preview_url === 'string' && res.preview_url.startsWith('/api/')) {
+            $('player').src = res.preview_url;
+            $('player').load();
+          }
+          if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
+            $('clipCoverImg').src = res.cover_url;
+            $('player').poster = res.cover_url;
+          }
+          state.editorPendingRepairs = new Map();
+          state.editorState.hook_title_ckb = res.hook_title_ckb;
+          state.editorState.revision = res.revision;
+          $('editorReviseStatus').textContent =
+            'وەشانی rev ' + res.revision + ' پشتڕاست کرایەوە (' + res.elapsed_s + 's) ✓';
+        } catch (err) {
+          $('editorReviseStatus').textContent = 'هەڵە: ' + err.message;
+        } finally {
+          $('editorReviseBtn').disabled = !state.editorState?.can_remux_subs;
+        }
+      }
+      async function triggerNleExport(fmt) {
+        if (!state.job || !state.clip) return;
+        $('editorNleStatus').textContent = 'دروستکردنی پرۆژەی ' + fmt + '…';
+        try {
+          const res = await api(
+            '/api/jobs/' +
+              encodeURIComponent(state.job.job_id) +
+              '/clips/' +
+              encodeURIComponent(state.clip.clip_id) +
+              '/export-nle',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ format: fmt }),
+            },
+          );
+          $('editorNleStatus').textContent =
+            fmt +
+            ' ئامادەیە (' +
+            res.segment_count +
+            ' بڕگە، ' +
+            res.subtitle_cue_count +
+            ' ژێرنووس) ✓';
+          if (typeof res.download_url === 'string' && res.download_url.startsWith('/api/')) {
+            const a = document.createElement('a');
+            a.href = res.download_url;
+            a.download = '';
+            document.body.append(a);
+            a.click();
+            a.remove();
+          }
+        } catch (err) {
+          $('editorNleStatus').textContent = 'هەڵە: ' + err.message;
+        }
+      }
+      $('editorTabCaptions').addEventListener('click', () => switchEditorTab('captions'));
+      $('editorTabCover').addEventListener('click', () => switchEditorTab('cover'));
+      $('editorTabFrame').addEventListener('click', () => switchEditorTab('frame'));
+      $('editorWordFixApply').addEventListener('click', () => {
+        const w = state.editorSelectedWord;
+        if (!w) return;
+        const val = $('editorWordFixInput').value.trim();
+        if (!val || /\s/.test(val)) {
+          $('editorReviseStatus').textContent = 'تەنها یەک وشە بنووسە (بێ بۆشایی).';
+          return;
+        }
+        if (val === w.w) state.editorPendingRepairs.delete(w.index);
+        else
+          state.editorPendingRepairs.set(w.index, {
+            word_index: w.index,
+            original: w.w,
+            repaired: val,
+          });
+        $('editorWordFixRow').hidden = true;
+        renderEditorWords();
+      });
+      $('editorReviseBtn').addEventListener('click', applySubtitleRevision);
+      $('editorCoverUseCurrent').addEventListener('click', () => {
+        if (!state.job || !state.clip) return;
+        const t = Number.isFinite($('player').currentTime) ? $('player').currentTime : 0.6;
+        applyCoverUpdate(state.job.job_id, state.clip, Math.max(0, Number(t.toFixed(3))));
+      });
+      $('editorCoverAutoBest').addEventListener('click', () => {
+        if (!state.job || !state.clip) return;
+        applyCoverUpdate(state.job.job_id, state.clip, null);
+      });
+      $('editorCoverLightboxBtn').addEventListener('click', () => {
+        const src = $('clipCoverImg').getAttribute('src');
+        if (!src) return;
+        $('coverLightboxImg').src = src;
+        if (typeof $('coverLightbox').showModal === 'function') $('coverLightbox').showModal();
+      });
+      $('clipCoverImg').addEventListener('click', () => $('editorCoverLightboxBtn').click());
+      $('coverLightboxClose').addEventListener('click', () => $('coverLightbox').close());
+      $('exportCapcutBtn').addEventListener('click', () => triggerNleExport('capcut'));
+      $('exportPremiereBtn').addEventListener('click', () => triggerNleExport('premiere'));
+      $('exportFcpxmlBtn').addEventListener('click', () => triggerNleExport('fcpxml'));
       function recordedDate(value) {
         if (typeof value !== 'number' || !Number.isFinite(value) || value < 0)
           return unknown;

@@ -2,13 +2,71 @@
 
 from __future__ import annotations
 
+import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 
 from hawedit.http_transport import open_without_redirects
 
-__all__ = ["make_bytes_http_transport", "make_text_http_transport"]
+__all__ = [
+    "MODEL_PARAM_CACHE",
+    "ModelParamCapabilityCache",
+    "is_unsupported_param_response",
+    "make_bytes_http_transport",
+    "make_text_http_transport",
+]
+
+
+class ModelParamCapabilityCache:
+    """Thread-safe cache of rejected local-LLM request parameters per ``(endpoint, model)``."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._unsupported: dict[tuple[str, str], set[str]] = {}
+
+    @staticmethod
+    def _key(endpoint: str, model_id: str) -> tuple[str, str]:
+        return (endpoint.strip().rstrip("/").lower(), model_id.strip().lower())
+
+    def is_unsupported(self, endpoint: str, model_id: str, param: str) -> bool:
+        key = self._key(endpoint, model_id)
+        with self._lock:
+            return param in self._unsupported.get(key, ())
+
+    def mark_unsupported(self, endpoint: str, model_id: str, param: str) -> None:
+        key = self._key(endpoint, model_id)
+        with self._lock:
+            self._unsupported.setdefault(key, set()).add(param)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._unsupported.clear()
+
+
+MODEL_PARAM_CACHE = ModelParamCapabilityCache()
+
+
+def is_unsupported_param_response(status: int, body: str, param: str) -> bool:
+    """Return True when an OpenAI-compatible/Ollama server rejects ``param`` with HTTP 400/422."""
+    if status not in (400, 422):
+        return False
+    lower = body.lower()
+    if param.lower() not in lower:
+        return False
+    return any(
+        marker in lower
+        for marker in (
+            "unknown",
+            "unsupported",
+            "unrecognized",
+            "invalid",
+            "not allowed",
+            "extra inputs are not permitted",
+            "unexpected",
+            "does not support",
+        )
+    )
 
 
 def make_bytes_http_transport(

@@ -646,7 +646,11 @@ def _check_wsl_asr(
     )
 
 
-def _check_gemini_director() -> DoctorCheck:
+def _check_gemini_director(
+    *,
+    live_check: bool = False,
+    timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
+) -> DoctorCheck:
     t0 = time.perf_counter()
     try:
         secret = read_credential(GEMINI_API_KEY)
@@ -663,22 +667,103 @@ def _check_gemini_director() -> DoctorCheck:
             elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    configured = bool(secret and secret.strip())
-    elapsed = (time.perf_counter() - t0) * 1000.0
-    if configured:
+    cleaned_secret = secret.strip() if secret else ""
+    if not cleaned_secret:
+        return DoctorCheck(
+            name="gemini_director",
+            status="warn",
+            summary=f"{GEMINI_API_KEY} not configured (cloud Gemini director unavailable)",
+            details={"configured": False, "credential_name": GEMINI_API_KEY},
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    if not live_check:
         return DoctorCheck(
             name="gemini_director",
             status="ok",
             summary=f"{GEMINI_API_KEY} configured (secret redacted)",
             details={"configured": True, "credential_name": GEMINI_API_KEY},
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    # D-417: Optional live zero-token model metadata probe to catch revoked keys or quota blocks.
+    from hawedit.v8.director import DEFAULT_GEMINI_DIRECTOR_MODEL
+
+    probe_url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{DEFAULT_GEMINI_DIRECTOR_MODEL}"
+    )
+    req = urllib.request.Request(
+        probe_url,
+        headers={"x-goog-api-key": cleaned_secret, "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with open_without_redirects(req, timeout=timeout_s) as resp:
+            http_status = int(resp.status)
+            resp.read(4096)
+    except urllib.error.HTTPError as exc:
+        http_status = int(exc.code)
+        elapsed = (time.perf_counter() - t0) * 1000.0
+        if http_status in (401, 403):
+            return DoctorCheck(
+                name="gemini_director",
+                status="fail",
+                summary=f"{GEMINI_API_KEY} live auth rejected (HTTP {http_status})",
+                details={
+                    "configured": True,
+                    "live_checked": True,
+                    "http_status": http_status,
+                    "credential_name": GEMINI_API_KEY,
+                },
+                elapsed_ms=elapsed,
+            )
+        if http_status == 429:
+            return DoctorCheck(
+                name="gemini_director",
+                status="warn",
+                summary=f"{GEMINI_API_KEY} live check rate-limited / quota exhausted (HTTP 429)",
+                details={
+                    "configured": True,
+                    "live_checked": True,
+                    "http_status": http_status,
+                    "credential_name": GEMINI_API_KEY,
+                },
+                elapsed_ms=elapsed,
+            )
+        return DoctorCheck(
+            name="gemini_director",
+            status="warn",
+            summary=f"{GEMINI_API_KEY} live probe returned HTTP {http_status}",
+            details={
+                "configured": True,
+                "live_checked": True,
+                "http_status": http_status,
+                "credential_name": GEMINI_API_KEY,
+            },
             elapsed_ms=elapsed,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return DoctorCheck(
+            name="gemini_director",
+            status="warn",
+            summary=f"{GEMINI_API_KEY} live probe unreachable: {_bounded_text(str(exc))}",
+            details={
+                "configured": True,
+                "live_checked": True,
+                "error": _bounded_text(str(exc)),
+                "credential_name": GEMINI_API_KEY,
+            },
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
     return DoctorCheck(
         name="gemini_director",
-        status="warn",
-        summary=f"{GEMINI_API_KEY} not configured (cloud Gemini director unavailable)",
-        details={"configured": False, "credential_name": GEMINI_API_KEY},
-        elapsed_ms=elapsed,
+        status="ok",
+        summary=f"{GEMINI_API_KEY} configured & live auth verified (HTTP {http_status})",
+        details={
+            "configured": True,
+            "live_checked": True,
+            "http_status": http_status,
+            "credential_name": GEMINI_API_KEY,
+        },
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
     )
 
 
@@ -1200,6 +1285,7 @@ def run_v8_doctor(
     wsl_asr_urls: Sequence[str] = DEFAULT_WSL_ASR_URLS,
     min_disk_gb: float = DEFAULT_MIN_DISK_GB,
     http_timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
+    live_check: bool = False,
 ) -> DoctorReport:
     """Run all 7 read-only V8/V9 team preflight probes in parallel (< 3 s)."""
     if not math.isfinite(min_disk_gb) or min_disk_gb <= 0.0:
@@ -1216,7 +1302,9 @@ def run_v8_doctor(
         fut_ffmpeg = pool.submit(_check_ffmpeg_rtl, resolved_ffmpeg)
         fut_skia = pool.submit(_check_skia_harfbuzz, fonts_dir)
         fut_asr = pool.submit(_check_wsl_asr, tuple(wsl_asr_urls), timeout_s=http_timeout_s)
-        fut_gemini = pool.submit(_check_gemini_director)
+        fut_gemini = pool.submit(
+            _check_gemini_director, live_check=live_check, timeout_s=http_timeout_s
+        )
         fut_omni = pool.submit(_check_local_omni_director, omni_url, timeout_s=http_timeout_s)
         fut_disk = pool.submit(_check_disk_space, work_dir, min_disk_gb=min_disk_gb)
         fut_hf = pool.submit(probe_hyperframes_readiness)

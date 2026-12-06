@@ -5214,7 +5214,12 @@ def compile_v8_clip(
                 else None
             )
             pre_split_windows: tuple[tuple[int, int], ...] = ()
-            can_render_pre_split = not (
+            is_portrait_src = (
+                prepared is not None
+                and prepared.source_height > prepared.source_width
+                and (prepared.source_width / float(prepared.source_height)) <= 0.65
+            )
+            can_render_pre_split = not is_portrait_src and not (
                 prepared is not None
                 and prepared.silence_plan is not None
                 and prepared.silence_plan.total_removed_ms > 0
@@ -5577,9 +5582,13 @@ def compile_v8_clip(
         cfr_visual_cuts_ms = tuple(sorted(cfr_visual_cuts_set))
 
         # render_clip only composites split_screen_windows when not framed_before_silence
-        # (non-assembly silence_plan frames before trim); keep subtitle split_windows in lockstep
-        # so captions never jump to y=50% for a split-screen that was not rendered.
-        can_render_split = not (
+        # (non-assembly silence_plan frames before trim) and not an already-vertical 9:16 source.
+        is_portrait_src = (
+            prepared is not None
+            and prepared.source_height > prepared.source_width
+            and (prepared.source_width / float(prepared.source_height)) <= 0.65
+        )
+        can_render_split = not is_portrait_src and not (
             prepared is not None
             and prepared.silence_plan is not None
             and prepared.silence_plan.total_removed_ms > 0
@@ -7150,6 +7159,8 @@ def remux_v8_clip_subtitles(
     clip_target: Path,
     repairs: Sequence[WordRepair],
     *,
+    hook_title_ckb: str | None = None,
+    cover_at_seconds: float | None = None,
     measure_vmaf: bool = False,
     encoder: str = "h264_nvenc",
     keep_overlay: bool = False,
@@ -7158,13 +7169,19 @@ def remux_v8_clip_subtitles(
     fonts_dir: Path | None = None,
     subtitle_renderer: V8SubtitleRendererProtocol | None = None,
 ) -> RemuxSubsResult:
-    """Apply 1:1 Kurdish word fixes and re-composite subtitles onto ``.v8.clean.mp4`` (D-401)."""
+    """Apply 1:1 Kurdish word fixes and/or hook title edits onto ``.v8.clean.mp4`` (D-401/D-417)."""
     from hawedit.delivery import build_srt
     from hawedit.v8.delivery_pack import extract_v8_cover_png, write_social_handoff
 
     t0 = time.monotonic()
-    if not repairs:
-        raise V8CompileError("remux_v8_clip_subtitles requires at least one WordRepair")
+    clean_hook_override = hook_title_ckb.strip() if hook_title_ckb is not None else None
+    if hook_title_ckb is not None and not clean_hook_override:
+        raise V8CompileError("hook_title_ckb override must not be empty")
+    if not repairs and clean_hook_override is None and cover_at_seconds is None:
+        raise V8CompileError(
+            "remux_v8_clip_subtitles requires at least one WordRepair, hook_title_ckb, or "
+            "cover_at_seconds"
+        )
 
     clip_id, out_dir, mp4_path, clean_base_path, words_json_path, script_path = (
         _resolve_remux_paths(clip_target)
@@ -7256,7 +7273,7 @@ def remux_v8_clip_subtitles(
             )
         )
 
-    new_words = apply_word_repairs(words, validated_repairs)
+    new_words = apply_word_repairs(words, validated_repairs) if validated_repairs else words
     prior_script_repairs = tuple(script.word_repairs)
     merged_repairs_map: dict[int, WordRepair] = {r.word_index: r for r in prior_script_repairs}
     for vr in validated_repairs:
@@ -7267,7 +7284,14 @@ def remux_v8_clip_subtitles(
             repaired=vr.repaired,
             reason=vr.reason,
         )
-    synced_hook_title = _sync_hook_title_for_repairs(script.hook_title_ckb, validated_repairs)
+    base_hook_title = (
+        clean_hook_override if clean_hook_override is not None else script.hook_title_ckb
+    )
+    synced_hook_title = (
+        _sync_hook_title_for_repairs(base_hook_title, validated_repairs)
+        if validated_repairs
+        else base_hook_title
+    )
     updated_script = replace(
         script,
         hook_title_ckb=synced_hook_title,
@@ -7628,7 +7652,12 @@ def remux_v8_clip_subtitles(
             # Stage .v8.cover.png (from staged_mp4) and .v8.social.zip BEFORE promoting
             # live mp4_path so any FFmpeg/IO failure leaves live deliverables untouched.
             staged_cover = sub_stage_dir / "s.png"
-            extract_v8_cover_png(staged_mp4, staged_cover, at_seconds=0.6, ffmpeg=ffmpeg)
+            extract_v8_cover_png(
+                staged_mp4,
+                staged_cover,
+                at_seconds=cover_at_seconds,
+                ffmpeg=ffmpeg,
+            )
 
             post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
             variant_root = (sub_stage_dir / "v").resolve()

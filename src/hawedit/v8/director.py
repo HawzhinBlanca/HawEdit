@@ -1529,6 +1529,8 @@ class LocalOmniDirector:
         strict_schema = _openai_strict_schema(schema)
         response: dict[str, Any] | None = None
 
+        from hawedit.v8._llm_http import MODEL_PARAM_CACHE, is_unsupported_param_response
+
         while True:
             user_content = _build_omni_user_content(
                 user_prompt,
@@ -1539,7 +1541,6 @@ class LocalOmniDirector:
             payload: dict[str, Any] = {
                 "model": model_id,
                 "temperature": 0.1,
-                "reasoning_effort": "none",
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
@@ -1553,7 +1554,15 @@ class LocalOmniDirector:
                     },
                 },
             }
+            if not MODEL_PARAM_CACHE.is_unsupported(self.base_url, model_id, "reasoning_effort"):
+                payload["reasoning_effort"] = "none"
             status, text, url = self._send_json("/chat/completions", payload)
+            if "reasoning_effort" in payload and is_unsupported_param_response(
+                status, text, "reasoning_effort"
+            ):
+                MODEL_PARAM_CACHE.mark_unsupported(self.base_url, model_id, "reasoning_effort")
+                payload.pop("reasoning_effort", None)
+                status, text, url = self._send_json("/chat/completions", payload)
             if status == 200:
                 response = self._decode_json_object(text, url=url)
                 break

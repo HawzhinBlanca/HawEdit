@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import uuid
+import zipfile
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import suppress
@@ -118,12 +119,20 @@ _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
     "saliency": ("saliency", "application/json; charset=utf-8"),
     "saliency_json": ("saliency", "application/json; charset=utf-8"),
     "saliency.json": ("saliency", "application/json; charset=utf-8"),
+    "capcut_zip": ("capcut_zip", "application/zip"),
+    "capcut": ("capcut_zip", "application/zip"),
+    "premiere_xml": ("premiere_xml", "application/xml; charset=utf-8"),
+    "premiere": ("premiere_xml", "application/xml; charset=utf-8"),
+    "fcpxml": ("fcpxml", "application/xml; charset=utf-8"),
 }
 _V8_ALLOWED_FILE_SUFFIXES: Final[tuple[tuple[str, str], ...]] = (
     (".v8.mp4", "video/mp4"),
     (".v8.srt", "application/x-subrip; charset=utf-8"),
     (".v8.edl", "text/plain; charset=utf-8"),
     (".v8.social.zip", "application/zip"),
+    (".capcut.zip", "application/zip"),
+    (".premiere.xml", "application/xml; charset=utf-8"),
+    (".fcpxml", "application/xml; charset=utf-8"),
     (".v8.otio", "application/json; charset=utf-8"),
     (".v8.cover.png", "image/png"),
     (".grill.json", "application/json; charset=utf-8"),
@@ -2347,12 +2356,509 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 self._json_reply(exc.status, {"error": str(exc), "code": exc.code})
             return
 
+        post_parts = path.split("/")
+        if (
+            len(post_parts) == 7
+            and post_parts[1:3] == ["api", "jobs"]
+            and post_parts[4] == "clips"
+            and post_parts[6] in {"revise", "cover", "export-nle"}
+        ):
+            if not self._local_write():
+                return
+            action = post_parts[6]
+            if action == "revise":
+                self._handle_v8_clip_revise(post_parts[3], post_parts[5])
+            elif action == "cover":
+                self._handle_v8_clip_cover(post_parts[3], post_parts[5])
+            else:
+                self._handle_v8_clip_export_nle(post_parts[3], post_parts[5])
+            return
+
         self.send_response(404)
         self.end_headers()
         self.wfile.write(b"Not Found")
 
     def do_HEAD(self) -> None:
         self.do_GET()
+
+    def _resolve_v8_clip_target(
+        self, raw_job_id: str, raw_clip_id: str
+    ) -> tuple[str, str, Path, Path, dict[str, Any]] | None:
+        try:
+            job_id = unquote(raw_job_id, errors="strict")
+            clip_id = unquote(raw_clip_id, errors="strict")
+            validate_media_id(job_id)
+            validate_media_id(clip_id)
+        except (UnicodeError, ValueError):
+            self._json_reply(400, {"error": "Malformed studio identifier encoding"})
+            return None
+        try:
+            report_bytes, _ = _read_safe_job_file_bytes(
+                JOB_MANAGER._jobs_dir, job_id, ("report.json",), max_bytes=_V8_SMALL_ARTIFACT_LIMIT
+            )
+            report_doc = json.loads(report_bytes.decode("utf-8"))
+        except (ArtifactError, ValueError):
+            self._json_reply(404, {"error": "V8 episode report not found for job"})
+            return None
+        v8_meta = report_doc.get("v8_episode") if isinstance(report_doc, dict) else None
+        clips_map = v8_meta.get("clips") if isinstance(v8_meta, dict) else None
+        clip_artifacts = clips_map.get(clip_id) if isinstance(clips_map, dict) else None
+        rel_mp4 = clip_artifacts.get("mp4") if isinstance(clip_artifacts, dict) else None
+        if not isinstance(rel_mp4, str) or not rel_mp4:
+            self._json_reply(404, {"error": "V8 clip artifact not found in job report"})
+            return None
+        try:
+            mp4_path = _resolve_safe_job_file(
+                JOB_MANAGER._jobs_dir, job_id, tuple(rel_mp4.split("/"))
+            )
+            job_dir = (JOB_MANAGER._jobs_dir / job_id).resolve()
+        except ArtifactError as exc:
+            self._json_reply(exc.status, {"error": str(exc)})
+            return None
+        return job_id, clip_id, job_dir, mp4_path, report_doc
+
+    def _update_v8_report_doc(self, job_dir: Path, job_id: str, report_doc: dict[str, Any]) -> None:
+        write_text_atomic(
+            job_dir / "report.json",
+            json.dumps(report_doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        )
+        # Sync updated clip metadata into any in-memory live job record cleanly.
+        v8_meta = report_doc.get("v8_episode")
+        clip_meta_map = v8_meta.get("clip_meta") if isinstance(v8_meta, dict) else None
+        clips_art_map = v8_meta.get("clips") if isinstance(v8_meta, dict) else None
+        if not isinstance(clip_meta_map, dict):
+            return
+        encoded_job_id = quote(job_id, safe="")
+        with JOB_MANAGER._lock:
+            live = JOB_MANAGER._jobs.get(job_id)
+            if isinstance(live, dict) and isinstance(live.get("clips"), list):
+                for entry in live["clips"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    cid = str(entry.get("clip_id", ""))
+                    cm = clip_meta_map.get(cid)
+                    if isinstance(cm, dict):
+                        for field in (
+                            "hook_title_ckb",
+                            "grill_passed",
+                            "grill_summary",
+                            "sha256",
+                            "revision",
+                        ):
+                            if field in cm:
+                                entry[field] = cm[field]
+                        if "hook_title_ckb" in cm:
+                            entry["headline"] = cm["hook_title_ckb"]
+                    art = clips_art_map.get(cid) if isinstance(clips_art_map, dict) else None
+                    if isinstance(art, dict):
+                        encoded_cid = quote(cid, safe="")
+                        dl = entry.setdefault("download_urls", {})
+                        if isinstance(dl, dict):
+                            for kind in ("capcut_zip", "premiere_xml", "fcpxml"):
+                                if kind in art:
+                                    dl[kind] = (
+                                        f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}"
+                                        f"/artifacts/{kind}"
+                                    )
+
+    def _serve_v8_clip_editor_state(self, raw_job_id: str, raw_clip_id: str) -> None:
+        resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
+        if resolved is None:
+            return
+        job_id, clip_id, _job_dir, mp4_path, report_doc = resolved
+        clip_dir = mp4_path.parent
+        words_path = clip_dir / f"{clip_id}.words.json"
+        director_path = clip_dir / f"{clip_id}.director.json"
+        clean_path = clip_dir / f"{clip_id}.v8.clean.mp4"
+        cam_path = clip_dir / f"{clip_id}.camera_plan.json"
+
+        words_list: list[dict[str, Any]] = []
+        duration_ms = 0
+        locked_crops: list[dict[str, Any]] = []
+        split_windows: list[list[int]] = []
+        if words_path.is_file():
+            try:
+                wdoc = json.loads(words_path.read_text(encoding="utf-8"))
+                if isinstance(wdoc, dict):
+                    raw_w = wdoc.get("words")
+                    if isinstance(raw_w, list):
+                        for idx, item in enumerate(raw_w):
+                            if isinstance(item, Mapping):
+                                words_list.append(
+                                    {
+                                        "index": idx,
+                                        "w": str(item.get("w", "")),
+                                        "start_ms": int(item.get("start_ms", 0)),
+                                        "end_ms": int(item.get("end_ms", 0)),
+                                    }
+                                )
+                    raw_d = wdoc.get("duration_ms")
+                    if isinstance(raw_d, int) and not isinstance(raw_d, bool) and raw_d > 0:
+                        duration_ms = raw_d
+                    if isinstance(wdoc.get("locked_crops"), list):
+                        locked_crops = [c for c in wdoc["locked_crops"] if isinstance(c, dict)]
+                    if isinstance(wdoc.get("split_screen_windows_ms"), list):
+                        split_windows = [
+                            [int(p[0]), int(p[1])]
+                            for p in wdoc["split_screen_windows_ms"]
+                            if isinstance(p, list) and len(p) == 2
+                        ]
+            except (OSError, ValueError):
+                pass
+
+        hook_title_ckb = clip_id
+        if director_path.is_file():
+            try:
+                ddoc = json.loads(director_path.read_text(encoding="utf-8"))
+                if isinstance(ddoc, dict) and isinstance(ddoc.get("hook_title_ckb"), str):
+                    hook_title_ckb = ddoc["hook_title_ckb"]
+            except (OSError, ValueError):
+                pass
+
+        camera_shots: list[dict[str, Any]] = []
+        if cam_path.is_file():
+            try:
+                cdoc = json.loads(cam_path.read_text(encoding="utf-8"))
+                if isinstance(cdoc, dict) and isinstance(cdoc.get("shots"), list):
+                    camera_shots = [s for s in cdoc["shots"] if isinstance(s, dict)]
+            except (OSError, ValueError):
+                pass
+
+        cover_candidates: list[dict[str, Any]] = []
+        if mp4_path.is_file() and mp4_path.stat().st_size > 1024:
+            try:
+                from hawedit.cover import CoverSelectionError, sample_cover_candidates
+
+                win_end = min(duration_ms, 5_000) if duration_ms > 400 else 5_000
+                cands = sample_cover_candidates(
+                    mp4_path, in_ms=200, out_ms=win_end, max_candidates=5, sample_interval_ms=350
+                )
+                cover_candidates = [
+                    {
+                        "time_ms": c.time_ms,
+                        "time_s": round(c.time_ms / 1000.0, 2),
+                        "score": c.score,
+                        "face_share": c.face_share,
+                        "eyes_count": c.eyes_count,
+                    }
+                    for c in cands
+                ]
+            except (CoverSelectionError, OSError, ValueError):
+                cover_candidates = []
+
+        v8_meta = report_doc.get("v8_episode", {})
+        c_meta = v8_meta.get("clip_meta", {}).get(clip_id, {}) if isinstance(v8_meta, dict) else {}
+        c_arts = v8_meta.get("clips", {}).get(clip_id, {}) if isinstance(v8_meta, dict) else {}
+        encoded_job_id = quote(job_id, safe="")
+        encoded_cid = quote(clip_id, safe="")
+        dl_urls = {
+            k: f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/artifacts/{k}"
+            for k in (
+                "mp4",
+                "social_zip",
+                "srt",
+                "edl",
+                "otio",
+                "capcut_zip",
+                "premiere_xml",
+                "fcpxml",
+            )
+            if isinstance(c_arts, dict) and k in c_arts
+        }
+        self._json_reply(
+            200,
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "revision": int(c_meta.get("revision", 1)) if isinstance(c_meta, dict) else 1,
+                "hook_title_ckb": hook_title_ckb,
+                "can_remux_subs": clean_path.is_file() and clean_path.stat().st_size > 0,
+                "duration_ms": duration_ms,
+                "words": words_list,
+                "locked_crops": locked_crops,
+                "split_screen_windows_ms": split_windows,
+                "camera_shots": camera_shots,
+                "cover_candidates": cover_candidates,
+                "download_urls": dl_urls,
+            },
+        )
+
+    def _handle_v8_clip_revise(self, raw_job_id: str, raw_clip_id: str) -> None:
+        resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
+        if resolved is None:
+            return
+        job_id, clip_id, job_dir, mp4_path, report_doc = resolved
+        try:
+            payload = self._read_json()
+        except UploadError as exc:
+            self._json_reply(400, {"error": str(exc)})
+            return
+
+        allowed = {"repairs", "hook_title_ckb", "cover_at_seconds", "enable_grill"}
+        unknown = set(payload) - allowed
+        if unknown:
+            self._json_reply(
+                400, {"error": f"Unsupported revise fields: {', '.join(sorted(unknown))}"}
+            )
+            return
+
+        from hawedit.v8.compiler import ReelQualityError, V8CompileError, remux_v8_clip_subtitles
+        from hawedit.v8.schema import WordRepair
+
+        repairs: list[WordRepair] = []
+        raw_repairs = payload.get("repairs")
+        if raw_repairs is not None:
+            if not isinstance(raw_repairs, list) or len(raw_repairs) > 128:
+                self._json_reply(400, {"error": "repairs must be a bounded list of word repairs"})
+                return
+            for item in raw_repairs:
+                if not isinstance(item, Mapping):
+                    self._json_reply(400, {"error": "Each repair must be an object"})
+                    return
+                idx = item.get("word_index")
+                rep = item.get("repaired")
+                orig = item.get("original", "")
+                if (
+                    isinstance(idx, bool)
+                    or not isinstance(idx, int)
+                    or idx < 0
+                    or not isinstance(rep, str)
+                    or not rep.strip()
+                    or len(rep.strip()) > 80
+                    or not isinstance(orig, str)
+                ):
+                    self._json_reply(400, {"error": "Malformed WordRepair payload"})
+                    return
+                repairs.append(
+                    WordRepair(
+                        word_index=idx,
+                        original=orig.strip(),
+                        repaired=rep.strip(),
+                        reason="studio_editor",
+                    )
+                )
+
+        try:
+            hook_override = _validate_bounded_opt_text(
+                payload.get("hook_title_ckb"), "hook_title_ckb", max_len=160
+            )
+        except ValueError as exc:
+            self._json_reply(400, {"error": str(exc)})
+            return
+
+        raw_cover_at = payload.get("cover_at_seconds")
+        cover_at: float | None = None
+        if raw_cover_at is not None:
+            if (
+                isinstance(raw_cover_at, bool)
+                or not isinstance(raw_cover_at, int | float)
+                or not math.isfinite(float(raw_cover_at))
+                or float(raw_cover_at) < 0.0
+            ):
+                self._json_reply(400, {"error": "cover_at_seconds must be a non-negative number"})
+                return
+            cover_at = float(raw_cover_at)
+
+        enable_grill = payload.get("enable_grill", True)
+        if not isinstance(enable_grill, bool):
+            self._json_reply(400, {"error": "enable_grill must be a boolean"})
+            return
+
+        if not repairs and hook_override is None and cover_at is None:
+            self._json_reply(
+                400,
+                {"error": "Provide at least one word repair, hook_title_ckb, or cover_at_seconds"},
+            )
+            return
+
+        try:
+            res = remux_v8_clip_subtitles(
+                mp4_path,
+                repairs,
+                hook_title_ckb=hook_override,
+                cover_at_seconds=cover_at,
+                enable_grill=enable_grill,
+            )
+        except (V8CompileError, ReelQualityError) as exc:
+            self._json_reply(422, {"error": str(exc), "code": "remux_failed"})
+            return
+
+        mp4_sha = hashlib.sha256(res.mp4_path.read_bytes()).hexdigest()
+        v8_meta = report_doc.setdefault("v8_episode", {})
+        clip_meta_map = v8_meta.setdefault("clip_meta", {})
+        c_meta = clip_meta_map.setdefault(clip_id, {})
+        prev_rev = int(c_meta.get("revision", 1)) if isinstance(c_meta.get("revision"), int) else 1
+        new_rev = prev_rev + 1
+        c_meta["revision"] = new_rev
+        c_meta["sha256"] = mp4_sha
+        c_meta["grill_passed"] = bool(res.grill_passed)
+        if hook_override is not None:
+            c_meta["hook_title_ckb"] = hook_override
+        self._update_v8_report_doc(job_dir, job_id, report_doc)
+
+        encoded_job_id = quote(job_id, safe="")
+        encoded_cid = quote(clip_id, safe="")
+        self._json_reply(
+            200,
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "revision": new_rev,
+                "sha256": mp4_sha,
+                "grill_passed": bool(res.grill_passed),
+                "repairs_applied": len(res.repairs_applied),
+                "hook_title_ckb": c_meta.get("hook_title_ckb", clip_id),
+                "preview_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/preview?rev={new_rev}"
+                ),
+                "cover_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png?rev={new_rev}"
+                ),
+                "elapsed_s": round(res.wall_seconds, 2),
+            },
+        )
+
+    def _handle_v8_clip_cover(self, raw_job_id: str, raw_clip_id: str) -> None:
+        resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
+        if resolved is None:
+            return
+        job_id, clip_id, job_dir, mp4_path, report_doc = resolved
+        try:
+            payload = self._read_json()
+        except UploadError as exc:
+            self._json_reply(400, {"error": str(exc)})
+            return
+        unknown = set(payload) - {"at_seconds"}
+        if unknown:
+            self._json_reply(
+                400, {"error": f"Unsupported cover fields: {', '.join(sorted(unknown))}"}
+            )
+            return
+        raw_at = payload.get("at_seconds")
+        at_seconds: float | None = None
+        if raw_at is not None:
+            if (
+                isinstance(raw_at, bool)
+                or not isinstance(raw_at, int | float)
+                or not math.isfinite(float(raw_at))
+                or float(raw_at) < 0.0
+            ):
+                self._json_reply(400, {"error": "at_seconds must be a non-negative number or null"})
+                return
+            at_seconds = float(raw_at)
+
+        from hawedit.v8.delivery_pack import DeliveryPackError, extract_v8_cover_png
+
+        cover_path = mp4_path.parent / f"{clip_id}.v8.cover.png"
+        staged_cover = mp4_path.parent / f".cov_{uuid.uuid4().hex[:8]}.png"
+        try:
+            extract_v8_cover_png(mp4_path, staged_cover, at_seconds=at_seconds)
+            cover_bytes = staged_cover.read_bytes()
+            cover_sha = hashlib.sha256(cover_bytes).hexdigest()
+            staged_cover.replace(cover_path)
+            # Refresh cover.png inside .v8.social.zip if present (fail-stop on corrupt zip).
+            social_zip = mp4_path.with_suffix(".social.zip")
+            if social_zip.is_file():
+                staged_zip = mp4_path.parent / f".soc_{uuid.uuid4().hex[:8]}.zip"
+                try:
+                    with (
+                        zipfile.ZipFile(social_zip, "r") as zin,
+                        zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+                    ):
+                        for info in zin.infolist():
+                            if info.filename != "cover.png":
+                                zout.writestr(info, zin.read(info.filename))
+                        zout.writestr("cover.png", cover_bytes)
+                    staged_zip.replace(social_zip)
+                finally:
+                    staged_zip.unlink(missing_ok=True)
+        except (DeliveryPackError, zipfile.BadZipFile, OSError) as exc:
+            self._json_reply(422, {"error": f"Cover extraction failed: {exc}"})
+            return
+        finally:
+            staged_cover.unlink(missing_ok=True)
+
+        rel_cov = _job_relative_parts(job_dir, cover_path)
+        if rel_cov is not None:
+            report_doc.setdefault("v8_episode", {}).setdefault("clips", {}).setdefault(clip_id, {})[
+                "cover"
+            ] = "/".join(rel_cov)
+            self._update_v8_report_doc(job_dir, job_id, report_doc)
+
+        encoded_job_id = quote(job_id, safe="")
+        encoded_cid = quote(clip_id, safe="")
+        self._json_reply(
+            200,
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "at_seconds": at_seconds,
+                "cover_sha256": cover_sha,
+                "cover_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png?v={cover_sha[:12]}"
+                ),
+            },
+        )
+
+    def _handle_v8_clip_export_nle(self, raw_job_id: str, raw_clip_id: str) -> None:
+        resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
+        if resolved is None:
+            return
+        job_id, clip_id, job_dir, mp4_path, report_doc = resolved
+        try:
+            payload = self._read_json()
+        except UploadError as exc:
+            self._json_reply(400, {"error": str(exc)})
+            return
+        unknown = set(payload) - {"format", "write_capcut_draft"}
+        if unknown:
+            self._json_reply(
+                400, {"error": f"Unsupported export-nle fields: {', '.join(sorted(unknown))}"}
+            )
+            return
+        raw_fmt = payload.get("format")
+        if raw_fmt not in ("capcut", "premiere", "fcpxml"):
+            self._json_reply(400, {"error": "format must be 'capcut', 'premiere', or 'fcpxml'"})
+            return
+        write_draft = payload.get("write_capcut_draft", False)
+        if not isinstance(write_draft, bool):
+            self._json_reply(400, {"error": "write_capcut_draft must be a boolean"})
+            return
+
+        from hawedit.v8.nle_export import NLEExportError, export_nle_project
+
+        try:
+            nle_res = export_nle_project(
+                mp4_path,
+                fmt=raw_fmt,
+                out_dir=mp4_path.parent,
+                write_capcut_draft=write_draft,
+            )
+        except (NLEExportError, OSError, ValueError) as exc:
+            self._json_reply(422, {"error": str(exc)})
+            return
+
+        kind_map = {"capcut": "capcut_zip", "premiere": "premiere_xml", "fcpxml": "fcpxml"}
+        art_kind = kind_map[raw_fmt]
+        rel_out = _job_relative_parts(job_dir, nle_res.output_path)
+        if rel_out is not None:
+            report_doc.setdefault("v8_episode", {}).setdefault("clips", {}).setdefault(clip_id, {})[
+                art_kind
+            ] = "/".join(rel_out)
+            self._update_v8_report_doc(job_dir, job_id, report_doc)
+
+        encoded_job_id = quote(job_id, safe="")
+        encoded_cid = quote(clip_id, safe="")
+        self._json_reply(
+            200,
+            {
+                **nle_res.to_dict(),
+                "artifact_kind": art_kind,
+                "download_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/artifacts/{art_kind}"
+                ),
+            },
+        )
 
     def _serve_v8_doctor(self, *, refresh: bool = False) -> None:
         global _V8_DOCTOR_CACHE
@@ -2650,7 +3156,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self._json_reply(404, {"error": "Requested V8 clip artifact was not found"})
             return
         rel_parts = tuple(rel_str.split("/"))
-        if canonical_kind in {"mp4", "social_zip"}:
+        if canonical_kind in {"mp4", "social_zip", "capcut_zip"}:
             self._stream_safe_v8_artifact(
                 job_id,
                 rel_parts,
@@ -2826,6 +3332,15 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             and components[6] == "cover.png"
         ):
             self._serve_v8_clip_artifact(components[3], components[5], "cover")
+            return
+
+        if (
+            len(components) == 7
+            and components[1:3] == ["api", "jobs"]
+            and components[4] == "clips"
+            and components[6] == "editor-state"
+        ):
+            self._serve_v8_clip_editor_state(components[3], components[5])
             return
 
         if (

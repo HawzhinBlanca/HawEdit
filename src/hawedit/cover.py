@@ -281,6 +281,75 @@ def select_cover_frame(
         cap.release()
 
 
+def sample_cover_candidates(
+    video_path: Path,
+    *,
+    in_ms: int = 200,
+    out_ms: int | None = None,
+    max_candidates: int = 5,
+    sample_interval_ms: int = 350,
+    min_separation_ms: int = 500,
+) -> tuple[CoverCandidate, ...]:
+    """Return up to ``max_candidates`` well-spaced, highest-scoring cover frame candidates."""
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if sample_interval_ms <= 0:
+        raise ValueError(f"sample_interval_ms must be positive, got {sample_interval_ms}")
+    if max_candidates <= 0:
+        raise ValueError(f"max_candidates must be positive, got {max_candidates}")
+
+    frontal_cascade, eye_cascade = _load_cascades()
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise CoverSelectionError(f"Could not open video {video_path}")
+
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        video_duration_ms = int((total_frames / fps) * 1000.0) if fps > 0 else 0
+        effective_out_ms = out_ms if out_ms is not None else video_duration_ms
+        if effective_out_ms <= in_ms:
+            effective_out_ms = max(in_ms + 1_000, video_duration_ms)
+
+        scored: list[CoverCandidate] = []
+        fallback_times: list[int] = []
+        current_ms = max(0, in_ms)
+        while current_ms <= effective_out_ms:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(current_ms))
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            fallback_times.append(current_ms)
+            cand = score_cover_frame(frame, current_ms, frontal_cascade, eye_cascade)
+            if cand is not None:
+                scored.append(cand)
+            current_ms += sample_interval_ms
+
+        scored.sort(key=lambda c: (-c.score, c.time_ms))
+        chosen: list[CoverCandidate] = []
+        for cand in scored:
+            if all(abs(cand.time_ms - prev.time_ms) >= min_separation_ms for prev in chosen):
+                chosen.append(cand)
+                if len(chosen) >= max_candidates:
+                    break
+
+        if not chosen and fallback_times:
+            step = max(1, len(fallback_times) // max_candidates)
+            for t_ms in fallback_times[::step][:max_candidates]:
+                chosen.append(
+                    CoverCandidate(
+                        time_ms=t_ms,
+                        face_share=0.0,
+                        sharpness=0.0,
+                        eyes_count=0,
+                        score=0.0,
+                    )
+                )
+        return tuple(chosen)
+    finally:
+        cap.release()
+
+
 def generate_title_variants(
     base_title_ckb: str,
     hook_type: str | None = None,

@@ -308,8 +308,10 @@ def test_pace_viral_captions_extends_micro_duration_cps_without_overlap() -> Non
     for prev, nxt in pairwise(paced):
         assert prev.end_ms <= nxt.start_ms
     assert paced[-1].end_ms <= duration_ms
-    # Tight-gap Chunk 1 extends right up to Chunk 2's start (2250 ms), never past it.
-    assert paced[1].end_ms == paced[2].start_ms == 2_250
+    # Tight-gap Chunk 1 clamps cleanly at Chunk 2's start (2170 ms after D-416's 80 ms CPS lead-in
+    # from 2250 ms), preserving strict non-overlap while keeping Chunk 2 readable (<= 24 CPS).
+    assert paced[1].end_ms == paced[2].start_ms == 2_170
+    assert measure_subtitle_readability((paced[2],)).max_cps <= 24.0
 
 
 def test_hyperframes_extended_chunk_hold_keeps_active_pill_anchored() -> None:
