@@ -2422,44 +2422,84 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             job_dir / "report.json",
             json.dumps(report_doc, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         )
-        # Sync updated clip metadata into any in-memory live job record cleanly.
+        # Sync updated clip metadata into any in-memory live JobInfo and persisted job.json.
         v8_meta = report_doc.get("v8_episode")
         clip_meta_map = v8_meta.get("clip_meta") if isinstance(v8_meta, dict) else None
         clips_art_map = v8_meta.get("clips") if isinstance(v8_meta, dict) else None
-        if not isinstance(clip_meta_map, dict):
+        if not isinstance(clip_meta_map, dict) and not isinstance(clips_art_map, dict):
             return
         encoded_job_id = quote(job_id, safe="")
+
+        def _sync_clips(entries: list[dict[str, Any]]) -> bool:
+            changed = False
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("clip_id", ""))
+                cm = clip_meta_map.get(cid) if isinstance(clip_meta_map, dict) else None
+                if isinstance(cm, dict):
+                    for field in (
+                        "hook_title_ckb",
+                        "grill_passed",
+                        "grill_summary",
+                        "sha256",
+                        "revision",
+                        "cover_url",
+                    ):
+                        if field in cm and entry.get(field) != cm[field]:
+                            entry[field] = cm[field]
+                            changed = True
+                    if "hook_title_ckb" in cm and entry.get("headline") != cm["hook_title_ckb"]:
+                        entry["headline"] = cm["hook_title_ckb"]
+                        changed = True
+                art = clips_art_map.get(cid) if isinstance(clips_art_map, dict) else None
+                if isinstance(art, dict):
+                    encoded_cid = quote(cid, safe="")
+                    dl = entry.setdefault("download_urls", {})
+                    if isinstance(dl, dict):
+                        for kind in ("capcut_zip", "premiere_xml", "fcpxml"):
+                            if kind in art:
+                                url = (
+                                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}"
+                                    f"/artifacts/{kind}"
+                                )
+                                if dl.get(kind) != url:
+                                    dl[kind] = url
+                                    changed = True
+            return changed
+
+        snap: tuple[str, str, int] | None = None
+        live_handled = False
         with JOB_MANAGER._lock:
             live = JOB_MANAGER._jobs.get(job_id)
-            if isinstance(live, dict) and isinstance(live.get("clips"), list):
-                for entry in live["clips"]:
-                    if not isinstance(entry, dict):
-                        continue
-                    cid = str(entry.get("clip_id", ""))
-                    cm = clip_meta_map.get(cid)
-                    if isinstance(cm, dict):
-                        for field in (
-                            "hook_title_ckb",
-                            "grill_passed",
-                            "grill_summary",
-                            "sha256",
-                            "revision",
-                        ):
-                            if field in cm:
-                                entry[field] = cm[field]
-                        if "hook_title_ckb" in cm:
-                            entry["headline"] = cm["hook_title_ckb"]
-                    art = clips_art_map.get(cid) if isinstance(clips_art_map, dict) else None
-                    if isinstance(art, dict):
-                        encoded_cid = quote(cid, safe="")
-                        dl = entry.setdefault("download_urls", {})
-                        if isinstance(dl, dict):
-                            for kind in ("capcut_zip", "premiere_xml", "fcpxml"):
-                                if kind in art:
-                                    dl[kind] = (
-                                        f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}"
-                                        f"/artifacts/{kind}"
-                                    )
+            if isinstance(live, JobInfo) and isinstance(live.clips, list):
+                live_handled = True
+                if _sync_clips(live.clips):
+                    live.updated_at = time.time()
+                    with suppress(ValueError):
+                        snap = JOB_MANAGER._snapshot_job_locked(live)
+            elif isinstance(live, dict) and isinstance(live.get("clips"), list):
+                live_handled = True
+                _sync_clips(live["clips"])
+        if snap is not None:
+            with suppress(OSError, StudioStorageError, ValueError):
+                JOB_MANAGER._persist_job_snapshot(*snap)
+        elif not live_handled:
+            job_json = job_dir / "job.json"
+            if job_json.is_file():
+                with suppress(OSError, ValueError):
+                    disk_doc = json.loads(job_json.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(disk_doc, dict)
+                        and isinstance(disk_doc.get("clips"), list)
+                        and _sync_clips(disk_doc["clips"])
+                    ):
+                        disk_doc["updated_at"] = time.time()
+                        write_text_atomic(
+                            job_json,
+                            json.dumps(disk_doc, ensure_ascii=False, indent=2, allow_nan=False)
+                            + "\n",
+                        )
 
     def _serve_v8_clip_editor_state(self, raw_job_id: str, raw_clip_id: str) -> None:
         resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
@@ -2683,7 +2723,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self._json_reply(422, {"error": str(exc), "code": "remux_failed"})
             return
 
-        mp4_sha = hashlib.sha256(res.mp4_path.read_bytes()).hexdigest()
+        mp4_sha = sha256_file(res.mp4_path)
         v8_meta = report_doc.setdefault("v8_episode", {})
         clip_meta_map = v8_meta.setdefault("clip_meta", {})
         c_meta = clip_meta_map.setdefault(clip_id, {})
@@ -2757,7 +2797,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             cover_sha = hashlib.sha256(cover_bytes).hexdigest()
             staged_cover.replace(cover_path)
             # Refresh cover.png inside .v8.social.zip if present (fail-stop on corrupt zip).
-            social_zip = mp4_path.with_suffix(".social.zip")
+            social_zip = mp4_path.parent / f"{clip_id}.v8.social.zip"
             if social_zip.is_file():
                 staged_zip = mp4_path.parent / f".soc_{uuid.uuid4().hex[:8]}.zip"
                 try:
@@ -2778,15 +2818,16 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         finally:
             staged_cover.unlink(missing_ok=True)
 
-        rel_cov = _job_relative_parts(job_dir, cover_path)
-        if rel_cov is not None:
-            report_doc.setdefault("v8_episode", {}).setdefault("clips", {}).setdefault(clip_id, {})[
-                "cover"
-            ] = "/".join(rel_cov)
-            self._update_v8_report_doc(job_dir, job_id, report_doc)
-
         encoded_job_id = quote(job_id, safe="")
         encoded_cid = quote(clip_id, safe="")
+        cover_url = f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png?v={cover_sha[:12]}"
+        rel_cov = _job_relative_parts(job_dir, cover_path)
+        if rel_cov is not None:
+            v8_ep = report_doc.setdefault("v8_episode", {})
+            v8_ep.setdefault("clips", {}).setdefault(clip_id, {})["cover"] = "/".join(rel_cov)
+            v8_ep.setdefault("clip_meta", {}).setdefault(clip_id, {})["cover_url"] = cover_url
+            self._update_v8_report_doc(job_dir, job_id, report_doc)
+
         self._json_reply(
             200,
             {
@@ -2794,9 +2835,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 "clip_id": clip_id,
                 "at_seconds": at_seconds,
                 "cover_sha256": cover_sha,
-                "cover_url": (
-                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png?v={cover_sha[:12]}"
-                ),
+                "cover_url": cover_url,
             },
         )
 

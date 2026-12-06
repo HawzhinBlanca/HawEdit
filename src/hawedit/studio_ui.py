@@ -2384,8 +2384,17 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             },
           );
           clip.hook_title_ckb = res.hook_title_ckb;
+          clip.headline = res.hook_title_ckb;
           clip.grill_passed = res.grill_passed;
           $('headlineText').textContent = res.hook_title_ckb || clip.clip_id;
+          const activeBtn = $('clipTabs').querySelector('button[aria-pressed="true"]');
+          if (activeBtn) {
+            const cardTitle = activeBtn.querySelector('.clip-card-meta > span');
+            if (cardTitle) {
+              const cardIdx = Array.prototype.indexOf.call($('clipTabs').children, activeBtn) + 1;
+              cardTitle.textContent = cardIdx + ' · ' + (res.hook_title_ckb || clip.clip_id);
+            }
+          }
           if (typeof res.preview_url === 'string' && res.preview_url.startsWith('/api/')) {
             $('player').src = res.preview_url;
             $('player').load();
@@ -2459,6 +2468,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ),
           );
           if (typeof res.download_url === 'string' && res.download_url.startsWith('/api/')) {
+            if (typeof res.artifact_kind === 'string' && res.artifact_kind) {
+              if (!state.clip.download_urls || typeof state.clip.download_urls !== 'object') {
+                state.clip.download_urls = {};
+              }
+              state.clip.download_urls[res.artifact_kind] = res.download_url;
+              renderClipDownloads(state.clip);
+            }
             const link = document.createElement('a');
             link.href = res.download_url;
             link.download = '';
@@ -2775,6 +2791,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
         renderPresetPreview();
       }
+      function contrastingInkHex(bgHex) {
+        const raw = String(bgHex || '').replace('#', '');
+        if (!/^[0-9A-Fa-f]{6}$/.test(raw)) return '#0B0B0F';
+        const lin = [0, 2, 4].map((o) => {
+          const c = parseInt(raw.slice(o, o + 2), 16) / 255;
+          return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        });
+        const lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+        return lum > 0.179 ? '#0B0B0F' : '#FFFFFF';
+      }
       function renderPresetPreview() {
         const box = $('presetPreviewBox');
         const active = state.presets.find((p) => p && p.name === state.stylePreset);
@@ -2785,7 +2811,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const customHex = $('optBrandAccent').value.trim();
         const hexOk = /^#[0-9A-Fa-f]{6}$/.test(customHex);
         const pillBg = hexOk ? customHex : active.active_pill_hex || '#FFD700';
-        const pillFg = active.active_text_hex || '#0B0B0F';
+        const pillFg = hexOk ? contrastingInkHex(customHex) : active.active_text_hex || '#0B0B0F';
         const powerBg = active.power_pill_hex || '#B8FF2E';
         const powerFg = active.power_text_hex || '#0B0B0F';
         const barBg = hexOk ? customHex : active.progress_bar_hex || pillBg;
@@ -2824,6 +2850,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ['SRT', dl.srt, true],
           ['EDL', dl.edl, true],
           ['OTIO', dl.otio, true],
+          ['CapCut', dl.capcut_zip, true],
+          ['Premiere XML', dl.premiere_xml, true],
+          ['FCPXML', dl.fcpxml, true],
           ['Social ZIP', dl.social_zip, true],
           ['Cover', clip && clip.cover_url, true],
           ['Director JSON', dl.director_json, true],

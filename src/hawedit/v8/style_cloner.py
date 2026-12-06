@@ -353,6 +353,12 @@ def load_style_pack_zip(pack_zip: Path) -> ClientStylePreset:
         raise StyleClonerError(f"Failed reading style pack {pack_zip}: {exc}") from exc
 
     try:
-        return ClientStylePreset.from_dict(raw_preset)
+        preset = ClientStylePreset.from_dict(raw_preset)
     except (KeyError, TypeError, ValueError) as exc:
         raise StyleClonerError(f"Invalid preset in style pack {pack_zip}: {exc}") from exc
+    contrast = wcag_contrast_ratio(preset.active_text_hex, preset.active_pill_hex)
+    if contrast < 4.5:
+        raise StyleClonerError(
+            f"Style pack {pack_zip.name} fails WCAG AA contrast ({contrast:.2f}:1 < 4.5:1)"
+        )
+    return preset

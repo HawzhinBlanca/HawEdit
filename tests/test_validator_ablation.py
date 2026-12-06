@@ -153,7 +153,14 @@ def test_cli_defaults_validator_off_and_opts_in_with_validate_asr(
         ("explicit_on", ["--validate-asr"]),
     ):
         args = build_parser().parse_args(
-            [str(FIXTURE), "--work-dir", str(tmp_path / suffix), "--omni-asr", *extra]
+            [
+                str(FIXTURE),
+                "--work-dir",
+                str(tmp_path / suffix),
+                "--omni-asr",
+                "--stock-decoder",
+                *extra,
+            ]
         )
         _build_and_run(args)
     assert seen_flags == [False, False, True]

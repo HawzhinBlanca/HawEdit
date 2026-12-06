@@ -601,6 +601,7 @@ def test_v21_episode_asr_urls_wiring_and_cli_flags(
             config=V8EpisodeConfig(
                 asr_urls=("http://127.0.0.1:8000", "http://127.0.0.1:8001"),
                 measure_vmaf=True,
+                enable_local_vlm=False,
             ),
         )
     assert called_eps == [("http://127.0.0.1:8000", "http://127.0.0.1:8001")]

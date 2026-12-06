@@ -244,6 +244,9 @@ def _candidates(
                     "srt",
                     "edl",
                     "otio",
+                    "capcut_zip",
+                    "premiere_xml",
+                    "fcpxml",
                     "director_json",
                     "grill_json",
                 ):
@@ -253,9 +256,16 @@ def _candidates(
                         )
                 clip_entry["download_urls"] = download_urls
                 if isinstance(rel_map.get("cover"), str) and rel_map["cover"]:
-                    clip_entry["cover_url"] = (
-                        f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png"
-                    )
+                    base_cover_url = f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png"
+                    meta_cover = meta.get("cover_url") if isinstance(meta, dict) else None
+                    if (
+                        isinstance(meta_cover, str)
+                        and meta_cover.startswith(base_cover_url)
+                        and len(meta_cover) <= len(base_cover_url) + 32
+                    ):
+                        clip_entry["cover_url"] = meta_cover
+                    else:
+                        clip_entry["cover_url"] = base_cover_url
                 if review_sheet_url is not None:
                     clip_entry["review_sheet_url"] = review_sheet_url
             if isinstance(meta, dict):

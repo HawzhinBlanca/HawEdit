@@ -89,6 +89,31 @@ def _seed_studio_v8_job(
     (job_dir / "report.json").write_text(
         json.dumps(report_doc, ensure_ascii=False), encoding="utf-8"
     )
+    job_info = web.JobInfo(
+        job_id=job_id,
+        status="completed",
+        stage="done",
+        stage_index=1,
+        progress_percent=100,
+        created_at=1_700_000_000.0,
+        updated_at=1_700_000_001.0,
+        source="episode.mp4",
+        headline="ناونیشانی کۆن",
+        options={"engine": "v8"},
+        clips=[
+            {
+                "clip_id": clip_id,
+                "headline": "ناونیشانی کۆن",
+                "hook_title_ckb": "ناونیشانی کۆن",
+                "grill_passed": True,
+                "revision": 1,
+                "download_urls": {"mp4": f"/api/jobs/{job_id}/clips/{clip_id}/artifacts/mp4"},
+            }
+        ],
+    )
+    (job_dir / "job.json").write_text(
+        json.dumps(job_info.to_dict(), ensure_ascii=False), encoding="utf-8"
+    )
     return mp4
 
 
@@ -207,7 +232,27 @@ def test_studio_beta_editor_endpoints_and_nle_downloads(
             assert st_dl == 200
             assert len(raw_dl) > 100
 
-        # 5. Legacy /api/edit_caption still strictly refuses metadata-only edits with HTTP 409.
+        # 5. Persisted job.json reflects revision, cover_url, and NLE download_urls after reload.
+        persisted_job = json.loads(
+            (jobs_dir / "beta-job-01" / "job.json").read_text(encoding="utf-8")
+        )
+        p_clip = persisted_job["clips"][0]
+        assert p_clip["hook_title_ckb"] == "ناونیشانی نوێی بێتا"
+        assert p_clip["headline"] == "ناونیشانی نوێی بێتا"
+        assert p_clip["revision"] == 2
+        assert "/cover.png?v=" in p_clip["cover_url"]
+        for k in ("capcut_zip", "premiere_xml", "fcpxml"):
+            assert p_clip["download_urls"][k].endswith(f"/artifacts/{k}")
+
+        # Historical GET /api/jobs/<id> reload preserves NLE download_urls, cover ?v=, & hook title.
+        st_hist, doc_hist, _ = _req(port, "GET", "/api/jobs/beta-job-01")
+        assert st_hist == 200
+        h_clip = doc_hist["clips"][0]
+        assert h_clip["hook_title_ckb"] == "ناونیشانی نوێی بێتا"
+        assert "/cover.png?v=" in h_clip["cover_url"]
+        for k in ("capcut_zip", "premiere_xml", "fcpxml"):
+            assert h_clip["download_urls"][k].endswith(f"/artifacts/{k}")
+
         assert WordRepair(0, "a", "b", "r").word_index == 0
         assert "editorTabCaptions" in web.DASHBOARD_HTML
         assert "coverLightbox" in web.DASHBOARD_HTML
@@ -215,6 +260,8 @@ def test_studio_beta_editor_endpoints_and_nle_downloads(
         assert '<bdi dir="ltr">Condense to 35–48 s</bdi>' in web.DASHBOARD_HTML
         assert "desc.dir = 'auto';" in web.DASHBOARD_HTML
         assert "renderEditorWords();" in web.DASHBOARD_HTML
+        assert "contrastingInkHex" in web.DASHBOARD_HTML
+        assert "['CapCut', dl.capcut_zip, true]" in web.DASHBOARD_HTML
     finally:
         server.shutdown()
         server.server_close()

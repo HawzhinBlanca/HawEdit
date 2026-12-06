@@ -773,6 +773,12 @@ def test_write_text_atomic_retries_transient_permission_error_on_windows(
             "assert_private_windows_path",
             lambda *_args, **_kwargs: None,
         )
+        # Linux stat_result has no st_birthtime_ns and falls back to st_ctime_ns when os.name=="nt".
+        monkeypatch.setattr(
+            studio_private,
+            "_identity",
+            lambda info: (info.st_dev, info.st_ino, 0),
+        )
     monkeypatch.setattr(time, "sleep", sleeps.append)
     monkeypatch.setattr(Path, "replace", _flaky_replace)
 

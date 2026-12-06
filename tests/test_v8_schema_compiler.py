@@ -870,6 +870,7 @@ def test_compile_v8_clip_strict_fail_stop_bounds(tmp_path: Path) -> None:
             clip_out_ms=10_000,
             words=words,
             out_dir=tmp_path / "u",
+            config=V8CompileConfig(enable_local_vlm=False),
         )
 
     # 2. Critic keeps rejecting after max 1 revision -> loud fail-stop, never loops to rev 2!

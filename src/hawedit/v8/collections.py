@@ -8,6 +8,7 @@ series posting plans, and optionally stitches a seamless mid-form compilation MP
 from __future__ import annotations
 
 import json
+import math
 import re
 import subprocess
 import tempfile
@@ -201,7 +202,7 @@ def _discover_clip_refs(clip_dirs: Sequence[Path]) -> list[CollectionClipRef]:
             raise CollectionError(f"Clip directory does not exist: {root}")
         for words_path in sorted(root.rglob("*.words.json")):
             rel_parts = words_path.relative_to(root).parts[:-1]
-            if any(part in {"quarantine", ".work"} for part in rel_parts):
+            if any(part == "quarantine" or part.startswith(".") for part in rel_parts):
                 continue
             clip_id = words_path.name[: -len(".words.json")]
             if not clip_id or clip_id in seen_ids:
@@ -282,8 +283,16 @@ def build_thematic_collections(
     """Cluster rendered V8 reels across ``clip_dirs`` into cohesive Kurdish multi-part series."""
     if not clip_dirs:
         raise CollectionError("build_thematic_collections requires at least one clip directory")
-    if min_cluster_size < 2:
-        raise CollectionError(f"min_cluster_size must be >= 2, got {min_cluster_size}")
+    if isinstance(min_cluster_size, bool) or min_cluster_size < 2:
+        raise CollectionError(f"min_cluster_size must be >= 2, got {min_cluster_size!r}")
+    if (
+        isinstance(similarity_threshold, bool)
+        or not math.isfinite(similarity_threshold)
+        or not 0.0 <= similarity_threshold <= 1.0
+    ):
+        raise CollectionError(
+            f"similarity_threshold must be finite in [0.0, 1.0], got {similarity_threshold!r}"
+        )
 
     refs = _discover_clip_refs(clip_dirs)
     clusters: list[list[CollectionClipRef]] = []

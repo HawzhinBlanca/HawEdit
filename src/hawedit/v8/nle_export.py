@@ -453,11 +453,49 @@ def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[
     return draft_content, draft_meta
 
 
+def _quantize_segments_to_frames(
+    segments_ms: Sequence[tuple[int, int]],
+    duration_ms: int,
+    tb: int,
+) -> tuple[int, tuple[tuple[int, int, int, int], ...]]:
+    """Quantize millisecond segments onto contiguous integer frames with zero gaps or overlaps."""
+    total_frames = max(1, _ms_to_frames(duration_ms, float(tb)))
+    out: list[tuple[int, int, int, int]] = []
+    prev_e_ms: int | None = None
+    prev_f_out = 0
+    for idx, (seg_s, seg_e) in enumerate(segments_ms):
+        is_last = idx == len(segments_ms) - 1
+        if prev_e_ms is not None and seg_s == prev_e_ms:
+            f_in = prev_f_out
+        else:
+            f_in = max(prev_f_out, _ms_to_frames(seg_s, float(tb)))
+        if is_last and seg_e >= duration_ms:
+            f_out = max(f_in + 1, total_frames)
+        else:
+            f_out = _ms_to_frames(seg_e, float(tb))
+        if f_out <= f_in:
+            if out and prev_e_ms == seg_s:
+                ps, _pe, pfi, pfo = out[-1]
+                out[-1] = (ps, seg_e, pfi, pfo)
+                prev_e_ms = seg_e
+                continue
+            f_out = f_in + 1
+        out.append((seg_s, seg_e, f_in, f_out))
+        prev_e_ms = seg_e
+        prev_f_out = f_out
+    if not out:
+        out.append((0, max(1, duration_ms), 0, total_frames))
+    final_total = max(total_frames, out[-1][3])
+    return final_total, tuple(out)
+
+
 def _build_fcp7_xml(model: _ClipNLEModel) -> str:
     tb = max(1, round(model.fps))
     is_ntsc = abs(model.fps - 29.97) < 0.05 or abs(model.fps - 23.976) < 0.05
     ntsc_str = "TRUE" if is_ntsc else "FALSE"
-    total_frames = max(1, _ms_to_frames(model.duration_ms, float(tb)))
+    total_frames, q_segments = _quantize_segments_to_frames(
+        model.segments_ms, model.duration_ms, tb
+    )
     file_id = f"file-{model.clip_id}"
     media_url = _file_uri(model.media_path, fcp7_localhost=True)
 
@@ -481,9 +519,7 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
     audio = ET.SubElement(media, "audio")
     a_track = ET.SubElement(audio, "track")
 
-    for idx, (seg_s, seg_e) in enumerate(model.segments_ms, start=1):
-        f_in = _ms_to_frames(seg_s, float(tb))
-        f_out = max(f_in + 1, _ms_to_frames(seg_e, float(tb)))
+    for idx, (_seg_s, _seg_e, f_in, f_out) in enumerate(q_segments, start=1):
         v_item = ET.SubElement(v_track, "clipitem", {"id": f"vclip-{idx}"})
         ET.SubElement(v_item, "name").text = f"{model.clip_id}_seg{idx}"
         ET.SubElement(v_item, "duration").text = str(total_frames)
@@ -502,11 +538,26 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
             fr = ET.SubElement(f_el, "rate")
             ET.SubElement(fr, "timebase").text = str(tb)
             ET.SubElement(fr, "ntsc").text = ntsc_str
+            f_media = ET.SubElement(f_el, "media")
+            f_vid = ET.SubElement(f_media, "video")
+            f_vsc = ET.SubElement(f_vid, "samplecharacteristics")
+            ET.SubElement(f_vsc, "width").text = str(model.width)
+            ET.SubElement(f_vsc, "height").text = str(model.height)
+            ET.SubElement(f_vsc, "pixelaspectratio").text = "square"
+            f_aud = ET.SubElement(f_media, "audio")
+            f_asc = ET.SubElement(f_aud, "samplecharacteristics")
+            ET.SubElement(f_asc, "depth").text = "16"
+            ET.SubElement(f_asc, "samplerate").text = "48000"
+            ET.SubElement(f_aud, "channelcount").text = "2"
         else:
             ET.SubElement(v_item, "file", {"id": file_id})
 
         a_item = ET.SubElement(a_track, "clipitem", {"id": f"aclip-{idx}"})
         ET.SubElement(a_item, "name").text = f"{model.clip_id}_audio{idx}"
+        ET.SubElement(a_item, "duration").text = str(total_frames)
+        ar = ET.SubElement(a_item, "rate")
+        ET.SubElement(ar, "timebase").text = str(tb)
+        ET.SubElement(ar, "ntsc").text = ntsc_str
         ET.SubElement(a_item, "start").text = str(f_in)
         ET.SubElement(a_item, "end").text = str(f_out)
         ET.SubElement(a_item, "in").text = str(f_in)
@@ -517,8 +568,10 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
         marker = ET.SubElement(seq, "marker")
         ET.SubElement(marker, "name").text = cue.text
         ET.SubElement(marker, "comment").text = "ckb_subtitle"
-        ET.SubElement(marker, "in").text = str(_ms_to_frames(cue.start_ms, float(tb)))
-        ET.SubElement(marker, "out").text = str(_ms_to_frames(cue.end_ms, float(tb)))
+        m_in = _ms_to_frames(cue.start_ms, float(tb))
+        m_out = max(m_in + 1, _ms_to_frames(cue.end_ms, float(tb)))
+        ET.SubElement(marker, "in").text = str(m_in)
+        ET.SubElement(marker, "out").text = str(m_out)
 
     ET.indent(root, space="  ")
     body = ET.tostring(root, encoding="unicode")
@@ -527,7 +580,10 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
 
 def _build_fcpxml(model: _ClipNLEModel) -> str:
     tb = max(1, round(model.fps))
-    total_rt = _rational_time_str(model.duration_ms, float(tb))
+    total_frames, q_segments = _quantize_segments_to_frames(
+        model.segments_ms, model.duration_ms, tb
+    )
+    total_rt = f"{total_frames}/{tb}s"
     root = ET.Element("fcpxml", {"version": "1.10"})
     res = ET.SubElement(root, "resources")
     ET.SubElement(
@@ -572,29 +628,33 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
         {"format": "r1", "duration": total_rt, "tcStart": "0s", "tcFormat": "NDF"},
     )
     spine = ET.SubElement(seq, "spine")
-    for idx, (seg_s, seg_e) in enumerate(model.segments_ms, start=1):
+    last_idx = len(q_segments)
+    for idx, (seg_s, seg_e, f_in, f_out) in enumerate(q_segments, start=1):
         clip_el = ET.SubElement(
             spine,
             "asset-clip",
             {
                 "ref": "r2",
                 "name": f"{model.clip_id}_seg{idx}",
-                "offset": _rational_time_str(seg_s, float(tb)),
-                "start": _rational_time_str(seg_s, float(tb)),
-                "duration": _rational_time_str(max(1, seg_e - seg_s), float(tb)),
+                "offset": f"{f_in}/{tb}s",
+                "start": f"{f_in}/{tb}s",
+                "duration": f"{f_out - f_in}/{tb}s",
                 "format": "r1",
             },
         )
         for cue in model.cues:
-            if seg_s <= cue.start_ms < seg_e:
+            in_seg = (
+                seg_s <= cue.start_ms <= seg_e if idx == last_idx else seg_s <= cue.start_ms < seg_e
+            )
+            if in_seg:
+                c_in = _ms_to_frames(cue.start_ms, float(tb))
+                c_dur = max(1, _ms_to_frames(cue.end_ms, float(tb)) - c_in)
                 ET.SubElement(
                     clip_el,
                     "marker",
                     {
-                        "start": _rational_time_str(cue.start_ms, float(tb)),
-                        "duration": _rational_time_str(
-                            max(1, cue.end_ms - cue.start_ms), float(tb)
-                        ),
+                        "start": f"{c_in}/{tb}s",
+                        "duration": f"{c_dur}/{tb}s",
                         "value": cue.text,
                     },
                 )

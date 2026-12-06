@@ -214,7 +214,6 @@ def test_extract_lr_asd_crop_500_fuzz_including_far_oob_boxes() -> None:
         assert np.array_equal(got, ref), f"mismatch on {det}"
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows NTFS junction test")
 def test_rmtree_readonly_safe_never_traverses_or_chmods_nested_ntfs_junction(
     tmp_path: Path,
 ) -> None:
@@ -227,13 +226,16 @@ def test_rmtree_readonly_safe_never_traverses_or_chmods_nested_ntfs_junction(
     staged = tmp_path / "staged"
     staged.mkdir()
     junction = staged / "sub_junc"
-    res = subprocess.run(
-        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
+    if os.name == "nt":
+        res = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+    else:
+        junction.symlink_to(outside, target_is_directory=True)
 
     try:
         rmtree_readonly_safe(staged)

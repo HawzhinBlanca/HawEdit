@@ -6,6 +6,7 @@ import io
 import json
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -164,4 +165,49 @@ def test_mcp_subprocess_live_stdio_handshake() -> None:
         {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "no_such_tool"}}
     )
     assert bad is not None and bad["error"]["code"] == -32602
+
+    # Bool / non-mapping repair arguments fail closed with isError=True.
+    bad_rep = dispatch_mcp_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "hawedit_remux_subs",
+                "arguments": {
+                    "clip_target": "x.v8.mp4",
+                    "repairs": [{"word_index": True, "repaired": "وشە"}],
+                },
+            },
+        }
+    )
+    assert bad_rep is not None and bad_rep["result"]["isError"] is True
+
+    # Tool stdout prints are redirected to stderr so JSON-RPC stdout framing never corrupts.
+    import hawedit.mcp_server as mcp_mod
+
+    def _noisy_doctor(_args: Mapping[str, Any]) -> dict[str, Any]:
+        print("NOISY_STDOUT_DEBUG_LINE")
+        return {"ok": True}
+
+    orig_handler = mcp_mod._TOOL_HANDLERS["hawedit_doctor"]
+    mcp_mod._TOOL_HANDLERS["hawedit_doctor"] = _noisy_doctor
+    try:
+        out_buf = io.StringIO()
+        in_buf = io.StringIO(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "hawedit_doctor", "arguments": {}},
+                }
+            )
+            + "\n"
+        )
+        assert serve_stdio(in_stream=in_buf, out_stream=out_buf) == 0
+        parsed = json.loads(out_buf.getvalue().strip())
+        assert parsed["result"]["structuredContent"] == {"ok": True}
+    finally:
+        mcp_mod._TOOL_HANDLERS["hawedit_doctor"] = orig_handler
     assert pytest is not None

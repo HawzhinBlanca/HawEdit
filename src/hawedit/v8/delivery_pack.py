@@ -1151,7 +1151,7 @@ def write_client_review_html(
           </div>
           <div class="cover-wrap">
             <img src="{cover_href}" alt="Cover thumbnail for {clip_id_esc}" loading="lazy">
-            <span class="cover-label">Cover @ 0.6s</span>
+            <span class="cover-label">Smart Cover</span>
           </div>
         </div>
         <div class="stats-grid">
@@ -1252,7 +1252,7 @@ def write_client_review_html(
     .meta-pills strong {{ color: var(--text); }}
     .gallery {{
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
       gap: 22px;
     }}
     .reel-card {{
@@ -1263,6 +1263,7 @@ def write_client_review_html(
       display: flex;
       flex-direction: column;
       gap: 12px;
+      min-width: 0;
     }}
     .reel-head {{
       display: flex;
@@ -1307,9 +1308,10 @@ def write_client_review_html(
     }}
     .media-grid {{
       display: grid;
-      grid-template-columns: 1.45fr 1fr;
+      grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
       gap: 12px;
-      align-items: stretch;
+      align-items: start;
+      min-width: 0;
     }}
     .player-wrap, .cover-wrap {{
       background: #07090d;
@@ -1317,10 +1319,13 @@ def write_client_review_html(
       border-radius: 12px;
       overflow: hidden;
       position: relative;
+      width: 100%;
       aspect-ratio: 9 / 16;
+      min-width: 0;
     }}
     video, .cover-wrap img {{
       width: 100%;
+      max-width: 100%;
       height: 100%;
       object-fit: cover;
       display: block;
@@ -1384,6 +1389,7 @@ def write_client_review_html(
     .cue-cam {{ color: var(--muted); }}
     .dl-row {{ display: flex; flex-wrap: wrap; gap: 7px; padding-top: 4px; }}
     .dl-btn {{
+      display: inline-block;
       text-decoration: none;
       color: var(--text);
       background: var(--surface-2);
@@ -1393,6 +1399,7 @@ def write_client_review_html(
       font-size: 0.78rem;
       font-weight: 600;
     }}
+    header .dl-btn {{ margin: 4px 0 6px; }}
     .dl-btn:hover {{ border-color: var(--accent); color: var(--accent); }}
     .dl-primary {{ background: var(--accent); color: #0b0e14; border-color: var(--accent); }}
     .dl-primary:hover {{ color: #0b0e14; filter: brightness(1.06); }}

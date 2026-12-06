@@ -237,3 +237,50 @@ def test_hyperframes_hook_banner_never_collides_with_captions_on_late_split() ->
     # Face chin at 840 -> chest placement >= 882; 2-line banner bottom (y+188) < caption top (~1218)
     assert hook["y_top_px"] >= 840 + 42
     assert hook["y_top_px"] + 188 <= 1218
+
+
+def test_client_review_html_uses_smart_cover_label_and_overflow_safe_grid(tmp_path: Path) -> None:
+    """D-419: client-review.html labels covers 'Smart Cover' and uses minmax(0, ...) grid tracks."""
+    from hawedit.v8.delivery_pack import ClientDeliveryPack, write_client_review_html
+
+    mp4 = tmp_path / "clip-01.v8.mp4"
+    mp4.write_bytes(b"mp4")
+    cov = tmp_path / "clip-01.v8.cover.png"
+    cov.write_bytes(b"\x89PNG\r\n\x1a\n")
+    srt = tmp_path / "clip-01.v8.srt"
+    srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nسڵاو\n", encoding="utf-8")
+    edl = tmp_path / "clip-01.v8.edl"
+    edl.write_text("TITLE: clip-01\n", encoding="utf-8")
+    otio = tmp_path / "clip-01.v8.otio"
+    otio.write_text("{}\n", encoding="utf-8")
+    dir_p = tmp_path / "clip-01.director.json"
+    dir_p.write_text("{}\n", encoding="utf-8")
+    zip_p = tmp_path / "clip-01.v8.social.zip"
+    zip_p.write_bytes(b"PK")
+    pack = ClientDeliveryPack(
+        clip_id="clip-01",
+        mp4_path=mp4,
+        srt_path=srt,
+        edl_path=edl,
+        otio_path=otio,
+        cover_png_path=cov,
+        director_json_path=dir_p,
+        grill_json_path=None,
+        social_zip_path=zip_p,
+        hook_title_ckb="سڵاو کوردستان",
+        duration_ms=32_000,
+        grill_passed=True,
+        grill_summary="OK",
+        double_cuts_count=0,
+        long_silences_count=0,
+        loudness_lufs=-14.0,
+        true_peak_dbtp=-1.5,
+        face_share=0.95,
+    )
+    out_html = tmp_path / "client-review.html"
+    write_client_review_html([pack], out_html, episode_title="Test")
+    html_text = out_html.read_text(encoding="utf-8")
+    assert "Smart Cover" in html_text
+    assert "Cover @ 0.6s" not in html_text
+    assert "minmax(0, 1.45fr) minmax(0, 1fr)" in html_text
+    assert "minmax(min(100%, 380px), 1fr)" in html_text

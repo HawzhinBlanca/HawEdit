@@ -401,6 +401,7 @@ def test_fix05_native_io_null_overlapped_count_and_bounded_audit_serializes(
     # peer waiting on _WINDOWS_CAPTURE_LOCK must observe _UNCERTAIN once woken.
     fake_wsl = tmp_path / "wsl.exe"
     fake_wsl.write_bytes(b"MZ" + b"\0" * 64)
+    fake_wsl.chmod(0o755)
     uncertain_list: list[object] = []
     monkeypatch.setattr(bounded_audit_io, "_UNCERTAIN", uncertain_list)
 

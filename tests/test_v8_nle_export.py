@@ -145,3 +145,74 @@ def test_nle_export_cli_and_fail_stop_errors(
     # Missing words.json fails closed.
     rc_bad = v8_main(["nle-export", str(tmp_path / "nonexistent.v8.mp4"), "--format", "premiere"])
     assert rc_bad == 2
+
+
+def test_nle_export_zero_frame_gap_spine_and_premiere_audio_media(tmp_path: Path) -> None:
+    """D-419: FCPXML spine & Premiere XMEML maintain 0-frame contiguity and full audio metadata."""
+    # Non-frame-aligned 25 fps cuts (40 ms/frame) that previously drifted by +-1/25s.
+    clip_id = "zar-frame-exact"
+    mp4 = tmp_path / f"{clip_id}.v8.mp4"
+    mp4.write_bytes(b"fake-mp4")
+    (tmp_path / f"{clip_id}.words.json").write_text(
+        json.dumps(
+            {
+                "clip_id": clip_id,
+                "duration_ms": 10_010,
+                "fps": 25.0,
+                "width": 1080,
+                "height": 1920,
+                "seam_cuts_ms": [1_130, 3_250, 3_260, 6_870],
+                "words": [
+                    {"w": "سڵاو", "start_ms": 200, "end_ms": 600, "conf": 0.99},
+                    {"w": "کۆتایی", "start_ms": 9_990, "end_ms": 10_010, "conf": 0.99},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    prem = export_nle_project(mp4, fmt="premiere")
+    root_p = ET.fromstring(prem.output_path.read_text(encoding="utf-8"))
+    seq_p = root_p.find("sequence")
+    assert seq_p is not None
+    # File node must declare both <media><video> and <media><audio>.
+    file_el = seq_p.find(".//file")
+    assert file_el is not None
+    assert file_el.find("media/video/samplecharacteristics") is not None
+    assert file_el.find("media/audio/samplecharacteristics") is not None
+    assert file_el.findtext("media/audio/channelcount") == "2"
+
+    v_clips = seq_p.findall("media/video/track/clipitem")
+    a_clips = seq_p.findall("media/audio/track/clipitem")
+    assert len(v_clips) == len(a_clips) >= 3
+    prev_end = 0
+    for vc, ac in zip(v_clips, a_clips, strict=True):
+        s_f = int(vc.findtext("start") or "-1")
+        e_f = int(vc.findtext("end") or "-1")
+        assert s_f == prev_end
+        assert e_f > s_f
+        assert ac.find("rate") is not None and ac.find("duration") is not None
+        assert int(ac.findtext("start") or "-1") == s_f
+        assert int(ac.findtext("end") or "-1") == e_f
+        prev_end = e_f
+    assert prev_end == int(seq_p.findtext("duration") or "0")
+
+    fcp = export_nle_project(mp4, fmt="fcpxml")
+    root_f = ET.fromstring(fcp.output_path.read_text(encoding="utf-8"))
+    spine_clips = root_f.findall(".//spine/asset-clip")
+    assert len(spine_clips) == len(v_clips)
+    cursor = 0
+    for sc in spine_clips:
+        off_num, off_den = (int(x) for x in sc.attrib["offset"].rstrip("s").split("/"))
+        dur_num, dur_den = (int(x) for x in sc.attrib["duration"].rstrip("s").split("/"))
+        assert off_den == 25 and dur_den == 25
+        assert off_num == cursor
+        assert dur_num >= 1
+        cursor += dur_num
+    seq_f = root_f.find(".//sequence")
+    assert seq_f is not None and seq_f.attrib["duration"] == f"{cursor}/25s"
+    markers = root_f.findall(".//spine/asset-clip/marker")
+    assert len(markers) >= 1
+    for mk in markers:
+        m_num, _ = (int(x) for x in mk.attrib["duration"].rstrip("s").split("/"))
+        assert m_num >= 1

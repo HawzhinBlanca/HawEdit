@@ -67,8 +67,13 @@ def test_style_cloner_roundtrip_wcag_and_zip_slip_guard(
     assert wcag_contrast_ratio(loaded.active_text_hex, loaded.active_pill_hex) >= 4.5
     assert ClientStylePreset.from_dict(loaded.to_full_dict()) == loaded
 
+    from hawedit.v8.styles import _CUSTOM_STYLE_PRESETS
+
     register_custom_style_preset(loaded)
-    assert get_client_style_preset("client_gold") == loaded
+    try:
+        assert get_client_style_preset("client_gold") == loaded
+    finally:
+        _CUSTOM_STYLE_PRESETS.pop(loaded.name, None)
 
     # Direct API fail-stop on zip-slip path traversal archive.
     evil_zip = tmp_path / "evil.stylepack.zip"
@@ -80,6 +85,16 @@ def test_style_cloner_roundtrip_wcag_and_zip_slip_guard(
 
     with pytest.raises(StyleClonerError):
         clone_style_from_video(tmp_path / "missing.mp4", name="bad", out_zip=tmp_path / "b.zip")
+
+    # Tampered style pack with unreadable WCAG contrast (< 4.5:1) fails closed on load.
+    low_contrast = loaded.to_full_dict()
+    low_contrast["active_pill_hex"] = "#101010"
+    low_contrast["active_text_hex"] = "#181818"
+    bad_contrast_zip = tmp_path / "low_contrast.stylepack.zip"
+    with zipfile.ZipFile(bad_contrast_zip, "w") as zf:
+        zf.writestr("preset.json", json.dumps(low_contrast))
+    with pytest.raises(StyleClonerError, match="WCAG"):
+        load_style_pack_zip(bad_contrast_zip)
 
 
 def _seed_cluster_clip(
@@ -138,6 +153,12 @@ def test_thematic_collections_clustering_sorani_series_and_cli(
         "ژیریی دەستکرد چۆن کۆمپیوتەر دەگۆڕێت؟",
         ["ژیریی", "دەستکرد", "کۆمپیوتەر", "مۆدێلەکان"],
     )
+    _seed_cluster_clip(
+        ep1 / ".scratch",
+        "hidden-ai-clip",
+        "ژیریی دەستکرد چۆن کۆمپیوتەر دەگۆڕێت؟",
+        ["ژیریی", "دەستکرد", "کۆمپیوتەر", "مۆدێلەکان"],
+    )
 
     out_json = tmp_path / "nested" / "series" / "collections.json"
     rc = v8_main(["collections", str(ep1), str(ep2), "--out", str(out_json)])
@@ -163,3 +184,6 @@ def test_thematic_collections_clustering_sorani_series_and_cli(
             tmp_path / "out_bad.mp4",
             ffmpeg=Path("ffmpeg"),
         )
+    for bad_sim in (-0.1, 1.5, float("nan"), True):
+        with pytest.raises(CollectionError, match="similarity_threshold"):
+            build_thematic_collections([ep1, ep2], similarity_threshold=bad_sim)

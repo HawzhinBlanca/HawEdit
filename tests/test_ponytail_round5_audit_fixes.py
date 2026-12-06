@@ -479,8 +479,6 @@ def test_r5_06_posix_exclusive_file_lock_retries_and_times_out(tmp_path: Path) -
 def test_r5_07_native_job_tolerates_exited_child_without_poisoning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if os.name != "nt":
-        pytest.skip("Windows Job Object specific")
     job = native_process.NativeJob.__new__(native_process.NativeJob)
     job._pid = 111
     job._job = 1234
@@ -491,7 +489,7 @@ def test_r5_07_native_job_tolerates_exited_child_without_poisoning(
             return 0
 
     job._k = _FakeKernel()
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87, raising=False)
 
     member_calls = iter([(999999,), ()])
     monkeypatch.setattr(job, "members", lambda: next(member_calls))

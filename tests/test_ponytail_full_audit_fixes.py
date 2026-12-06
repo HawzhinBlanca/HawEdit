@@ -1844,9 +1844,9 @@ def test_upload_store_pruned_ready_source_fallback_and_no_receiving_quota_wedge(
         "created_at": time.time(),
         "expires_at": time.time() + 86_400,
     }
-    (store.root / "tickets" / f"{crashed_id}.json").write_text(
-        json.dumps(crashed_ticket), encoding="utf-8"
-    )
+    crashed_path = store.root / "tickets" / f"{crashed_id}.json"
+    crashed_path.write_text(json.dumps(crashed_ticket), encoding="utf-8")
+    crashed_path.chmod(0o600)
     assert store._reserved() == 0
 
 

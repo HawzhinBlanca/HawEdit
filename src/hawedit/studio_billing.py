@@ -685,11 +685,13 @@ class GuardedGeminiTransport:
             }
         )
         try:
+            # pre_check=True refuses tampered journals before egress; post_check is performed
+            # immediately below inside the BEGIN IMMEDIATE reservation transaction.
             status, count_body = self._send(
                 base + ":countTokens",
                 _canonical(count_document).encode("utf-8"),
                 headers,
-                pre_check=False,
+                post_check=False,
             )
         except ExternalReconciliationError:
             raise
@@ -719,37 +721,46 @@ class GuardedGeminiTransport:
             reservation,
             self.policy.authorization_sha256,
         )
-        with self._connection() as db:
-            db.execute("BEGIN IMMEDIATE")
-            snapshot = self._inspect(db, admission=True)
-            existing_call = snapshot.calls.get((request_hash, occurrence))
-            if existing_call is not None and existing_call.response is not None:
-                self._occurrences[request_hash] = occurrence + 1
-                return 200, existing_call.response
-            used = snapshot.used.get(self.policy.authorization_sha256, 0)
-            if (
-                not _integer(used, 0, self.policy.pool_microusd)
-                or used + reservation > self.policy.pool_microusd
-            ):
-                raise ExternalReconciliationError(
-                    "Authorized reservation budget exhausted; no generation sent"
+        pre_insert_checked = False
+        try:
+            with self._connection() as db:
+                db.execute("BEGIN IMMEDIATE")
+                snapshot = self._inspect(db, admission=True)
+                pre_insert_checked = True
+                existing_call = snapshot.calls.get((request_hash, occurrence))
+                if existing_call is not None and existing_call.response is not None:
+                    self._occurrences[request_hash] = occurrence + 1
+                    return 200, existing_call.response
+                used = snapshot.used.get(self.policy.authorization_sha256, 0)
+                if (
+                    not _integer(used, 0, self.policy.pool_microusd)
+                    or used + reservation > self.policy.pool_microusd
+                ):
+                    raise ExternalReconciliationError(
+                        "Authorized reservation budget exhausted; no generation sent"
+                    )
+                if time.time() >= self.policy.expires_at:
+                    raise ExternalReconciliationError(
+                        "Spending policy expired during count; no generation sent"
+                    )
+                db.execute(
+                    "INSERT INTO calls VALUES (?,?,?,?,?,?,?,'intent',NULL,NULL)",
+                    (
+                        call_id,
+                        self.policy.authorization_sha256,
+                        self.job_id,
+                        request_hash,
+                        occurrence,
+                        counted,
+                        reservation,
+                    ),
                 )
-            if time.time() >= self.policy.expires_at:
+        except StudioStorageError as exc:
+            if not pre_insert_checked:
                 raise ExternalReconciliationError(
-                    "Spending policy expired during count; no generation sent"
-                )
-            db.execute(
-                "INSERT INTO calls VALUES (?,?,?,?,?,?,?,'intent',NULL,NULL)",
-                (
-                    call_id,
-                    self.policy.authorization_sha256,
-                    self.job_id,
-                    request_hash,
-                    occurrence,
-                    counted,
-                    reservation,
-                ),
-            )
+                    "Billing journal refused during count; no generation sent"
+                ) from exc
+            raise
 
         # Once intent commits, every missing/invalid response remains uncertain, including a
         # persistence failure after an apparently successful HTTP response. Never blind-retry.

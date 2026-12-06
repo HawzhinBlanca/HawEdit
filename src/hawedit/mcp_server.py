@@ -10,7 +10,9 @@ V8/V13 episodes with strict fail-stop semantics.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -174,6 +176,9 @@ TOOL_DEFINITIONS: Final[tuple[dict[str, Any], ...]] = (
                     "enum": ["reels", "tiktok", "shorts", "generic"],
                 },
                 "pro": {"type": "boolean"},
+                "style_preset": {"type": "string"},
+                "style_pack": {"type": "string"},
+                "no_local_vlm": {"type": "boolean"},
             },
             "required": ["source_mp4", "out_dir"],
             "additionalProperties": False,
@@ -241,16 +246,24 @@ def _tool_remux_subs(args: Mapping[str, Any]) -> dict[str, Any]:
     raw_repairs = args.get("repairs") or []
     if not isinstance(raw_repairs, list):
         raise ValueError("repairs must be a list")
-    repairs = [
-        WordRepair(
-            word_index=int(r["word_index"]),
-            original=str(r.get("original", "")),
-            repaired=str(r["repaired"]),
-            reason="mcp_fix",
+    repairs: list[WordRepair] = []
+    for item in raw_repairs:
+        if not isinstance(item, Mapping):
+            raise ValueError("Each repair entry must be an object")
+        raw_idx = item.get("word_index")
+        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+            raise ValueError(f"repair word_index must be a non-negative integer, got {raw_idx!r}")
+        raw_rep = item.get("repaired")
+        if not isinstance(raw_rep, str) or not raw_rep.strip():
+            raise ValueError("repair 'repaired' must be a non-empty string")
+        repairs.append(
+            WordRepair(
+                word_index=raw_idx,
+                original=str(item.get("original", "")),
+                repaired=raw_rep.strip(),
+                reason="mcp_fix",
+            )
         )
-        for r in raw_repairs
-        if isinstance(r, Mapping)
-    ]
     hook_raw = args.get("hook_title_ckb")
     hook_override = str(hook_raw) if isinstance(hook_raw, str) else None
     cov_raw = args.get("cover_at_seconds")
@@ -318,32 +331,61 @@ def _tool_build_collections(args: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("clip_dirs must be a non-empty list of directory paths")
     out_path = Path(args["out_path"]) if isinstance(args.get("out_path"), str) else None
-    min_sz = int(args.get("min_cluster_size", 2))
-    sim = float(args.get("similarity_threshold", 0.16))
+    raw_min = args.get("min_cluster_size", 2)
+    if isinstance(raw_min, bool) or not isinstance(raw_min, int):
+        raise ValueError(f"min_cluster_size must be an integer, got {raw_min!r}")
+    raw_sim = args.get("similarity_threshold", 0.16)
+    if (
+        isinstance(raw_sim, bool)
+        or not isinstance(raw_sim, int | float)
+        or not math.isfinite(float(raw_sim))
+    ):
+        raise ValueError(f"similarity_threshold must be a finite number, got {raw_sim!r}")
     return build_thematic_collections(
         [Path(d) for d in raw_dirs],
         out_path=out_path,
-        min_cluster_size=min_sz,
-        similarity_threshold=sim,
+        min_cluster_size=raw_min,
+        similarity_threshold=float(raw_sim),
     ).to_dict()
 
 
 def _tool_compile_episode(args: Mapping[str, Any]) -> dict[str, Any]:
     from hawedit.v8.episode import V8EpisodeConfig, compile_v8_episode
+    from hawedit.v8.style_cloner import load_style_pack_zip
+    from hawedit.v8.styles import _CUSTOM_STYLE_PRESETS, register_custom_style_preset
 
     src = Path(_req_str(args, "source_mp4"))
     out_dir = Path(_req_str(args, "out_dir"))
     tr = Path(args["transcript_path"]) if isinstance(args.get("transcript_path"), str) else None
     pro = bool(args.get("pro", False))
+    no_local_vlm = bool(args.get("no_local_vlm", False))
     director_val = str(args.get("director", "offline"))
     if director_val not in ("offline", "gemini", "local-omni"):
         raise ValueError(f"Unsupported director: {director_val!r}")
     platform_val = str(args.get("platform_profile", "reels"))
     if platform_val not in ("reels", "tiktok", "shorts", "generic"):
         raise ValueError(f"Unsupported platform_profile: {platform_val!r}")
-    max_clips = int(args.get("max_clips", 3))
+    raw_max = args.get("max_clips", 3)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not 1 <= raw_max <= 10:
+        raise ValueError(f"max_clips must be an integer in [1, 10], got {raw_max!r}")
+
+    style_preset = (
+        args["style_preset"].strip()
+        if isinstance(args.get("style_preset"), str) and args["style_preset"].strip()
+        else "viral_gold"
+    )
+    registered_pack_name: str | None = None
+    prev_custom = None
+    raw_pack = args.get("style_pack")
+    if isinstance(raw_pack, str) and raw_pack.strip():
+        loaded = load_style_pack_zip(Path(raw_pack.strip()))
+        prev_custom = _CUSTOM_STYLE_PRESETS.get(loaded.name)
+        register_custom_style_preset(loaded)
+        registered_pack_name = loaded.name
+        style_preset = loaded.name
+
     cfg = V8EpisodeConfig(
-        max_clips=max_clips,
+        max_clips=raw_max,
         director=director_val,  # type: ignore[arg-type]
         sub_engine="hyperframes" if pro else "skia",
         condense=True,
@@ -351,9 +393,18 @@ def _tool_compile_episode(args: Mapping[str, Any]) -> dict[str, Any]:
         music_mood="curious" if pro else "none",
         keep_clean_base=True,
         platform_profile=platform_val,  # type: ignore[arg-type]
+        style_preset=style_preset,
+        enable_local_vlm=not no_local_vlm,
     )
-    res = compile_v8_episode(src, out_dir=out_dir, transcript_path=tr, config=cfg)
-    return res.to_dict()
+    try:
+        res = compile_v8_episode(src, out_dir=out_dir, transcript_path=tr, config=cfg)
+        return res.to_dict()
+    finally:
+        if registered_pack_name is not None:
+            if prev_custom is None:
+                _CUSTOM_STYLE_PRESETS.pop(registered_pack_name, None)
+            else:
+                _CUSTOM_STYLE_PRESETS[registered_pack_name] = prev_custom
 
 
 _TOOL_HANDLERS: Final[dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]]] = {
@@ -408,7 +459,9 @@ def dispatch_mcp_message(msg: Mapping[str, Any]) -> dict[str, Any] | None:
         if not isinstance(raw_args, Mapping):
             return _jsonrpc_error(req_id, -32602, "Tool arguments must be an object")
         try:
-            payload = _TOOL_HANDLERS[tool_name](raw_args)
+            # Keep stdout strictly reserved for JSON-RPC 2.0 frames even if a tool logs to stdout.
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = _TOOL_HANDLERS[tool_name](raw_args)
             return _jsonrpc_result(
                 req_id,
                 {
