@@ -2796,17 +2796,26 @@ def _detect_in_span_splice_flashes_ms(
             fps=fps_val,
             timeout_s=max(30.0, total_s * 2.0),
         )
-        flash_pairs = [
-            (t_a, t_b) for t_a, t_b in pairwise(proxy_cuts_ms) if 0 < (t_b - t_a) <= max_scan_win
-        ]
-        if not flash_pairs:
-            return tuple(spans)
-
         splice_est_ms: list[int] = []
         acc_cfr_s = 0.0
         for sp in spans[:-1]:
             acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_val) / fps_val
             splice_est_ms.append(int(round(acc_cfr_s * 1000.0)))
+
+        flash_pairs = [
+            (t_a, t_b) for t_a, t_b in pairwise(proxy_cuts_ms) if 0 < (t_b - t_a) <= max_scan_win
+        ]
+        # D-418: Also detect studio cuts within <= max_scan_win of ANY known editorial splice,
+        # even when the editorial jump-cut itself was below threshold on the uncropped 16:9 proxy
+        # (9:16 vertical face crop magnifies jump-cut MAD > 18 and creates a double-cut flash).
+        splice_near_proxy_cuts: list[tuple[int, int, int]] = []
+        for k, est_ms in enumerate(splice_est_ms):
+            for t_p in proxy_cuts_ms:
+                delta = abs(est_ms - t_p)
+                if 0 < delta <= max_scan_win:
+                    splice_near_proxy_cuts.append((k, est_ms, t_p))
+        if not flash_pairs and not splice_near_proxy_cuts:
+            return tuple(spans)
 
         checked_splices: set[int] = set()
         for t_a, t_b in flash_pairs:
@@ -2842,6 +2851,27 @@ def _detect_in_span_splice_flashes_ms(
                         tail_freeze[k] = max(tail_freeze.get(k, 0), delta)
                     elif right_sp.duration_ms >= min_span_ms and delta <= right_win:
                         head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), delta)
+
+        for k, est_ms, t_p in splice_near_proxy_cuts:
+            if has_real_src:
+                if k in checked_splices:
+                    continue
+                checked_splices.add(k)
+                _scan_source_splice(k)
+            else:
+                left_sp = spans[k]
+                right_sp = spans[k + 1]
+                left_win = (
+                    eff_long_win if left_sp.duration_ms >= long_span_min_ms else flash_window_ms
+                )
+                right_win = (
+                    eff_long_win if right_sp.duration_ms >= long_span_min_ms else flash_window_ms
+                )
+                delta = abs(est_ms - t_p)
+                if t_p < est_ms and left_sp.duration_ms >= min_span_ms and delta <= left_win:
+                    tail_freeze[k] = max(tail_freeze.get(k, 0), delta)
+                elif t_p > est_ms and right_sp.duration_ms >= min_span_ms and delta <= right_win:
+                    head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), delta)
 
     if not head_freeze and not tail_freeze:
         return tuple(spans)
@@ -3930,6 +3960,63 @@ def _snap_split_windows_to_seams(
             continue
         out.append((s, e, top_crop, bot_crop))
         prev_end = e
+    return tuple(out)
+
+
+def _align_broll_windows_to_cuts(
+    broll_items: Sequence[BRollItem],
+    visual_cuts_ms: Sequence[int],
+    duration_ms: int,
+    *,
+    snap_ms: int = 550,
+    trailing_guard_ms: int = 850,
+    min_duration_ms: int = 1_000,
+) -> tuple[BRollItem, ...]:
+    """Snap B-roll entry/exit onto nearby visual cuts with crisp hard-cut edges (D-418).
+
+    Prevents a B-roll cross-fade from straddling a camera or split-screen cut within
+    ``snap_ms`` (which creates ghosting frames and triggers ``double_cuts <= 350 ms``)
+    and keeps B-roll exits clear of the ``0.80 s`` trailing-cut grill window.
+    """
+    if not broll_items or duration_ms <= min_duration_ms:
+        return tuple(broll_items)
+    cuts = sorted({int(c) for c in visual_cuts_ms if 0 < int(c) < duration_ms})
+    max_end = max(0, duration_ms - trailing_guard_ms)
+    out: list[BRollItem] = []
+    for item in broll_items:
+        s = max(0, min(max_end, int(item.start_ms)))
+        e = max(s, min(max_end, int(item.start_ms + item.duration_ms)))
+        hard_in = bool(item.hard_cut_in)
+        hard_out = bool(item.hard_cut_out)
+        if cuts:
+            near_s = min(cuts, key=lambda c: abs(c - s))
+            if abs(near_s - s) <= snap_ms:
+                s = near_s
+                hard_in = True
+            near_e = min(cuts, key=lambda c: abs(c - e))
+            if abs(near_e - e) <= snap_ms and near_e <= max_end:
+                e = near_e
+                hard_out = True
+            # Ensure no second cut remains inside (s, s + 450 ms] or [e - 450 ms, e).
+            inner_s = next((c for c in cuts if s < c <= s + 450), None)
+            if inner_s is not None and (e - inner_s) >= min_duration_ms:
+                s = inner_s
+                hard_in = True
+            inner_e = next((c for c in reversed(cuts) if e - 450 <= c < e), None)
+            if inner_e is not None and (inner_e - s) >= min_duration_ms:
+                e = inner_e
+                hard_out = True
+        if e - s < min_duration_ms:
+            continue
+        out.append(
+            replace(
+                item,
+                start_ms=s,
+                duration_ms=e - s,
+                hard_cut_in=hard_in,
+                hard_cut_out=hard_out,
+            )
+        )
     return tuple(out)
 
 
@@ -5625,6 +5712,22 @@ def compile_v8_clip(
                         for bs, be in banter_ranges
                     )
                 )
+            )
+        if resolved_broll:
+            broll_cut_boundaries = sorted(
+                {
+                    *cfr_visual_cuts_ms,
+                    *(s for s, _, _, _ in split_windows if 0 < s < effective_duration_ms),
+                    *(e for _, e, _, _ in split_windows if 0 < e < effective_duration_ms),
+                    *(
+                        lc.start_ms
+                        for lc in effective_locked_crops
+                        if 0 < lc.start_ms < effective_duration_ms
+                    ),
+                }
+            )
+            resolved_broll = _align_broll_windows_to_cuts(
+                resolved_broll, broll_cut_boundaries, effective_duration_ms
             )
         if isinstance(active_rnd, DefaultV8ClipRenderer):
             active_rnd.set_visual_extras(

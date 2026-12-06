@@ -303,8 +303,8 @@ def test_repair_kurdish_asr_orthography_real_ai_s86_87() -> None:
     assert result.stutters_removed == 0
     # s86 fixes (7): ئەگەزانی, مۆدەی(بڵاو), بەیانیەکەی, ڕیستیک, ڕێگریەکانی,
     # مۆدێڵ -> مۆدێل (D-415), زانیاریەکان
-    # s87 fixes (4): ڕێگریانە, ئاینە+چێتە (2 words), ئێ(ئای)
-    assert result.words_polished == 11
+    # s87 fixes (5): لیمیتیانە (D-418), ڕێگریانە, ئاینە+چێتە (2 words), ئێ(ئای)
+    assert result.words_polished == 12
 
     repaired_s86 = [w.w for w in result.sentences[0].words]
     repaired_s87 = [w.w for w in result.sentences[1].words]
@@ -325,6 +325,7 @@ def test_repair_kurdish_asr_orthography_real_ai_s86_87() -> None:
     assert repaired_s86[5] == "ئەنترۆپیک"
 
     # s87 repairs & zero false positives.
+    assert repaired_s87[5] == "لیمیتانە"
     assert repaired_s87[8] == "ڕێگرییانە"
     assert repaired_s87[15:17] == ["ئای", "نەچێتە"]
     assert repaired_s87[32:34] == ["ئەی", "ئای"]

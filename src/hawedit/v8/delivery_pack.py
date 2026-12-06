@@ -375,16 +375,31 @@ def extract_v8_cover_png(
     if at_seconds is None:
         from hawedit.cover import CoverSelectionError, sample_cover_candidates
 
-        win_in = min(200, max(0, duration_ms // 10))
-        win_out = min(duration_ms, 3_500) if duration_ms > win_in else duration_ms
+        # D-418: Prefer the peak solid-opacity hook banner window [350 ms, 1850 ms] first so the
+        # auto thumbnail never captures a fading-out hook card; widen to [200 ms, 3500 ms] if no
+        # open-eye face is present inside the peak window.
+        peak_in = min(350, max(0, duration_ms // 10))
+        peak_out = min(duration_ms, 1_850) if duration_ms > peak_in else duration_ms
+        wide_in = min(200, max(0, duration_ms // 10))
+        wide_out = min(duration_ms, 3_500) if duration_ms > wide_in else duration_ms
         try:
             candidates = sample_cover_candidates(
                 mp4_path,
-                in_ms=win_in,
-                out_ms=max(win_in + 100, win_out),
+                in_ms=peak_in,
+                out_ms=max(peak_in + 100, peak_out),
                 max_candidates=1,
-                sample_interval_ms=300,
+                sample_interval_ms=250,
             )
+            if (not candidates or candidates[0].eyes_count < 1) and wide_out > peak_out:
+                wide_cands = sample_cover_candidates(
+                    mp4_path,
+                    in_ms=wide_in,
+                    out_ms=max(wide_in + 100, wide_out),
+                    max_candidates=1,
+                    sample_interval_ms=300,
+                )
+                if wide_cands and (not candidates or wide_cands[0].score > candidates[0].score):
+                    candidates = wide_cands
         except (CoverSelectionError, OSError) as exc:
             raise DeliveryPackError(f"Smart cover selection failed for {mp4_path}: {exc}") from exc
         if not candidates:

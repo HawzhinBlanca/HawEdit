@@ -1889,6 +1889,8 @@ class BRollItem:
     position: str = "upper"
     width: int = 920
     ken_burns: bool = False
+    hard_cut_in: bool = False
+    hard_cut_out: bool = False
 
     def __post_init__(self) -> None:
         if not self.path.is_file():
@@ -1922,6 +1924,20 @@ def build_broll_overlay_clause(
     b_st_s = item.start_ms / 1000.0
     b_end_s = b_st_s + b_dur_s
     fade_d = min(0.22, b_dur_s / 3.0)
+    fade_in_d = 0.0 if item.hard_cut_in else fade_d
+    fade_out_d = 0.0 if item.hard_cut_out else fade_d
+    fade_chain = "".join(
+        part
+        for part in (
+            f",fade=t=in:st={b_st_s:.3f}:d={fade_in_d:.3f}:alpha=1" if fade_in_d > 0.0 else "",
+            (
+                f",fade=t=out:st={b_end_s - fade_out_d:.3f}:d={fade_out_d:.3f}:alpha=1"
+                if fade_out_d > 0.0
+                else ""
+            ),
+        )
+    )
+    en_end_s = max(b_st_s + 0.001, b_end_s - 0.001) if item.hard_cut_out else b_end_s
     b_out_tag = f"broll_out_{slot_idx}"
     v_next = f"[v_brolled_{slot_idx}]"
     is_video = item.path.suffix.lower() in _BROLL_VIDEO_SUFFIXES
@@ -1952,13 +1968,11 @@ def build_broll_overlay_clause(
         broll_prep = (
             f"[{input_idx}:v]{prep_core},"
             f"drawbox=x=0:y=1240:w={VERTICAL_WIDTH}:h=380:color=black@0.38:t=fill,"
-            f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB,"
-            f"fade=t=in:st={b_st_s:.3f}:d={fade_d:.3f}:alpha=1,"
-            f"fade=t=out:st={b_end_s - fade_d:.3f}:d={fade_d:.3f}:alpha=1[{b_out_tag}];"
+            f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
         )
         broll_overlay = (
             f"{v_current}[{b_out_tag}]overlay=x=0:y=0:"
-            f"enable='between(t,{b_st_s:.3f},{b_end_s:.3f})':eof_action=pass{v_next};"
+            f"enable='between(t,{b_st_s:.3f},{en_end_s:.3f})':eof_action=pass{v_next};"
         )
         return f"{broll_prep}{broll_overlay}", v_next
 
@@ -1995,13 +2009,12 @@ def build_broll_overlay_clause(
                 f"crop={pip_w}:{pip_h},{rounded_alpha}"
             )
         broll_prep = (
-            f"[{input_idx}:v]{prep_core},setpts=PTS-STARTPTS+{b_st_s:.3f}/TB,"
-            f"fade=t=in:st={b_st_s:.3f}:d={fade_d:.3f}:alpha=1,"
-            f"fade=t=out:st={b_end_s - fade_d:.3f}:d={fade_d:.3f}:alpha=1[{b_out_tag}];"
+            f"[{input_idx}:v]{prep_core},setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}"
+            f"[{b_out_tag}];"
         )
         broll_overlay = (
             f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y=150:"
-            f"enable='between(t,{b_st_s:.3f},{b_end_s:.3f})':eof_action=pass{v_next};"
+            f"enable='between(t,{b_st_s:.3f},{en_end_s:.3f})':eof_action=pass{v_next};"
         )
         return f"{broll_prep}{broll_overlay}", v_next
 
@@ -2013,13 +2026,11 @@ def build_broll_overlay_clause(
     )
     broll_prep = (
         f"[{input_idx}:v]format=rgba,{loop_part}"
-        f"scale={item.width}:-2,setpts=PTS-STARTPTS+{b_st_s:.3f}/TB,"
-        f"fade=t=in:st={b_st_s:.3f}:d={fade_d:.3f}:alpha=1,"
-        f"fade=t=out:st={b_end_s - fade_d:.3f}:d={fade_d:.3f}:alpha=1[{b_out_tag}];"
+        f"scale={item.width}:-2,setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
     )
     broll_overlay = (
         f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y={b_y}:"
-        f"enable='between(t,{b_st_s:.3f},{b_end_s:.3f})':eof_action=repeat{v_next};"
+        f"enable='between(t,{b_st_s:.3f},{en_end_s:.3f})':eof_action=repeat{v_next};"
     )
     return f"{broll_prep}{broll_overlay}", v_next
 

@@ -160,16 +160,31 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "مۆدێڵێک": "مۆدێلێک",
     "مۆدێڵەکان": "مۆدێلەکان",
     "مۆدێڵی": "مۆدێلی",
+    # D-418: Verified real 4K ZarPodcast Sorani orthography fixes (1:1 token parity).
+    "بچوک": "بچووک",
+    "بچوکە": "بچووکە",
+    "بچوکەوە": "بچووکەوە",
+    "بچوکی": "بچووکی",
+    "بچوکتر": "بچووکتر",
+    "بچوکترین": "بچووکترین",
+    "بچوکانە": "بچووکانە",
+    "مادە": "ماددە",
+    "مادەکە": "ماددەکە",
+    "مادەکان": "ماددەکان",
+    "لیمیتیانە": "لیمیتانە",
+    "دەرەوەکانە": "دەرەوەکاندا",
 }
 
-# D-381: General Sorani double-yaa orthography rule for nouns ending in consonant + vowel `ی`
-# followed by vowel-initial definite/plural suffixes (`ەکە*`, `ەکان*`). Excludes stems whose
-# character before `ی` is already a vowel/glide (`ا، ە، ۆ، ێ، و، ی`, e.g. `کێشەیەکە`,
-# `هاوڕێیەکە`, `ڤیدۆیەکە`, `ئایەکە`) and short stems (`< 3` chars before `ی`, e.g. `چیەکە`),
-# while leaving consonant stems (`کۆمپیوتەرەکەی`) untouched.
+# D-381 / D-418: General Sorani double-yaa rule for nouns ending in consonant + vowel `ی`
+# followed by vowel-initial definite/indefinite/plural suffixes (`ەک`, `ەکی`, `ەکە*`, `ەکان*`).
+# Excludes stems whose character before `ی` is already a vowel/glide (`ا، ە، ۆ، ێ، و، ی`, e.g.
+# `کێشەیەکە`, `هاوڕێیەکە`, `ڤیدۆیەکە`, `ئایەکە`) and short stems (`< 3` chars before `ی`, e.g.
+# `چیەکە`), while leaving consonant stems (`کۆمپیوتەرەکەی`) untouched.
 _SORANI_DOUBLE_YAA_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?P<stem>.{2,}[^اەۆێویئؤةه\s])ی(?P<suf>ەکە(?:ی|م|ت|مان|تان|یان)?|ەکان(?:ی|م|ت|مان|تان|یان)?)$"
+    r"^(?P<stem>.{2,}[^اەۆێویئؤةه\s])ی(?P<suf>ەکی?|ەکە(?:ی|م|ت|مان|تان|یان)?|ەکان(?:ی|م|ت|مان|تان|یان)?)$"
 )
+# D-418: Impossible repeated Sorani vowels (e.g. `بەنێێ` -> `بەنێ`); preserves valid `وو`/`یی`.
+_SORANI_DOUBLE_VOWEL_TYPO_RE: Final[re.Pattern[str]] = re.compile(r"([ێۆە])\1+")
 
 # D-381 / D-400: Spoken Sorani numeral collocates where ASR emits bare '1' / '2' for
 # spoken 'یەک' / 'دوو' before a Kurdish measure, scale, or count noun (never mutating
@@ -268,6 +283,8 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     # D-400: Real-audio-verified Sorani context homophone repair ('plain language', not 'legal').
     ("زمانی", "یاسای"): ("زمانی", "ئاسایی"),
     ("زمانی", "ئاسای"): ("زمانی", "ئاسایی"),
+    # D-418: Colloquial Sorani loanword verb inflection repair (`لیمیت دەکە` -> `لیمیت دەکا`).
+    ("لیمیت", "دەکە"): ("لیمیت", "دەکا"),
     # D-381 / D-400: Restore spoken Kurdish 'یەک' / 'دوو' before measure/scale/noun collocates.
     **{(d, noun): ("یەک", noun) for d in ("1", "١", "۱") for noun in _SORANI_ONE_COLLOCATES},
     **{(d, noun): ("دوو", noun) for d in ("2", "٢", "۲") for noun in _SORANI_TWO_COLLOCATES},
@@ -718,13 +735,14 @@ def _repair_single_sorani_core(core: str) -> str:
     """Apply unambiguous single-word Sorani ASR spelling and double-yaa orthography fixes."""
     if not core:
         return core
-    direct = KURDISH_ASR_ORTHOGRAPHY_FIXES.get(core)
+    cleaned = _SORANI_DOUBLE_VOWEL_TYPO_RE.sub(r"\1", core)
+    direct = KURDISH_ASR_ORTHOGRAPHY_FIXES.get(cleaned)
     if direct is not None:
         return direct
-    match = _SORANI_DOUBLE_YAA_RE.match(core)
+    match = _SORANI_DOUBLE_YAA_RE.match(cleaned)
     if match is not None:
         return f"{match.group('stem')}یی{match.group('suf')}"
-    return core
+    return cleaned
 
 
 def repair_kurdish_asr_orthography(

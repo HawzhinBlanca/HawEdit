@@ -132,11 +132,20 @@ def score_cover_frame(
     eyes_count = min(2, len(eyes))
 
     # Weightings:
-    # 2 eyes open: full multiplier (1.0)
+    # 2 eyes open: full multiplier (1.0) + eye-openness/gaze contrast bonus (1.0..1.25) so open
+    # forward-looking eyes beat downcast laptop-gaze frames with flatter eyelid luminance.
     # 1 eye open (profile or wink): moderate multiplier (0.6)
     # 0 eyes (mid-blink): severe penalty (0.1)
     if eyes_count >= 2:
-        eye_multiplier = 1.0
+        top_eyes = sorted(eyes, key=lambda b: int(b[2]) * int(b[3]), reverse=True)[:2]
+        eye_contrasts: list[float] = []
+        for ex, ey, ew, eh in top_eyes:
+            patch = eye_roi[ey : ey + eh, ex : ex + ew]
+            if patch.size > 0:
+                eye_contrasts.append(float(patch.astype(np.float32).std()))
+        avg_eye_std = sum(eye_contrasts) / len(eye_contrasts) if eye_contrasts else 0.0
+        gaze_bonus = 1.0 + min(0.25, max(0.0, (avg_eye_std - 18.0) / 100.0))
+        eye_multiplier = 1.0 * gaze_bonus
     elif eyes_count == 1:
         eye_multiplier = 0.6
     else:
