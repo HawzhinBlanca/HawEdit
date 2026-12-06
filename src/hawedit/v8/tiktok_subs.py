@@ -1631,7 +1631,7 @@ class _SkiaHarfBuzzShaper:
             else:
                 base_max_w = float(width - 180)
                 if position == "chest":
-                    max_w = max(160.0, min(base_max_w, right_edge_max - 24.0))
+                    max_w = max(160.0, min(base_max_w, right_edge_max - 36.0))
                 else:
                     max_w = max(160.0, base_max_w)
                 pad_x, pad_y = 42.0, 22.0
@@ -1641,22 +1641,32 @@ class _SkiaHarfBuzzShaper:
                 min_lbl = 26.0
                 div_gap_top, div_h, div_gap_bot = 14.0, 4.0, 16.0
 
+            inner_max_w = max(36.0, max_w - 2.0 * pad_x)
             hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
-            if hero_s.advance_px + 2.0 * pad_x > max_w and hero_s.advance_px > 0.0:
-                hero_sz = max(min_hero, hero_sz * ((max_w - 2.0 * pad_x) / hero_s.advance_px))
+            if hero_s.advance_px > inner_max_w and hero_s.advance_px > 0.0:
+                hero_sz = max(min_hero, hero_sz * (inner_max_w / hero_s.advance_px))
                 hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
+                if hero_s.advance_px > inner_max_w and hero_s.advance_px > 0.0:
+                    hero_sz = max(10.0, hero_sz * (inner_max_w / hero_s.advance_px))
+                    hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
             shaped_labels = [
                 self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
             ]
             widest_lbl = max(s.advance_px for s in shaped_labels)
-            if widest_lbl + 2.0 * pad_x > max_w and widest_lbl > 0.0:
-                label_sz = max(min_lbl, label_sz * ((max_w - 2.0 * pad_x) / widest_lbl))
+            if widest_lbl > inner_max_w and widest_lbl > 0.0:
+                label_sz = max(min_lbl, label_sz * (inner_max_w / widest_lbl))
                 shaped_labels = [
                     self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
                 ]
                 widest_lbl = max(s.advance_px for s in shaped_labels)
-            min_inner = min(220.0, max(36.0, max_w - 2.0 * pad_x))
-            widest = min(max_w - 2.0 * pad_x, max(hero_s.advance_px, widest_lbl, min_inner))
+                if widest_lbl > inner_max_w and widest_lbl > 0.0:
+                    label_sz = max(10.0, label_sz * (inner_max_w / widest_lbl))
+                    shaped_labels = [
+                        self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
+                    ]
+                    widest_lbl = max(s.advance_px for s in shaped_labels)
+            min_inner = min(220.0, inner_max_w)
+            widest = min(inner_max_w, max(hero_s.advance_px, widest_lbl, min_inner))
             hero_h = hero_s.ink_bottom - hero_s.ink_top
             is_two_side_vs = card.kind == "vs" and len(shaped_labels) == 2
             lbl_step = label_sz * (1.55 if is_two_side_vs else 1.32 if is_structured else 1.28)
@@ -1718,18 +1728,23 @@ class _SkiaHarfBuzzShaper:
         else:
             base_max_w = float(width - 160)
             max_w = (
-                max(160.0, min(base_max_w, right_edge_max - 24.0))
+                max(160.0, min(base_max_w, right_edge_max - 36.0))
                 if position == "chest"
                 else max(160.0, base_max_w)
             )
             pad_x, pad_y, size, min_sz = 34.0, 20.0, 48.0, 32.0
+        inner_max_w = max(36.0, max_w - 2.0 * pad_x)
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
-        if widest + 2.0 * pad_x > max_w and widest > 0.0:
-            size = max(min_sz, size * ((max_w - 2.0 * pad_x) / widest))
+        if widest > inner_max_w and widest > 0.0:
+            size = max(min_sz, size * (inner_max_w / widest))
             shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
             widest = max(s.advance_px for s in shaped)
-        widest = min(max_w - 2.0 * pad_x, widest)
+            if widest > inner_max_w and widest > 0.0:
+                size = max(10.0, size * (inner_max_w / widest))
+                shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
+                widest = max(s.advance_px for s in shaped)
+        widest = min(inner_max_w, widest)
         line_step = size * 1.30
         top_asc = min(s.ink_top for s in shaped)
         bot_desc = max(s.ink_bottom for s in shaped)
@@ -2377,6 +2392,8 @@ def _draw_visual_interrupt(
             Color=skia.ColorSetARGB(round(240 * alpha), *item.border_rgb),
         ),
     )
+    canvas.save()
+    canvas.clipRRect(rrect, doAntiAlias=True)
     t_sh = skia.Paint(
         AntiAlias=True,
         Color=skia.ColorSetARGB(round(170 * alpha), 0, 0, 0),
@@ -2423,6 +2440,7 @@ def _draw_visual_interrupt(
             continue
         canvas.drawTextBlob(shaped.blob, bx, by + 3.0, t_sh)
         canvas.drawTextBlob(shaped.blob, bx, by, t_fg)
+    canvas.restore()
     canvas.restore()
 
 

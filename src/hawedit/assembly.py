@@ -458,8 +458,15 @@ def assembled_splice_filter(
                 if span.video_tail_freeze_ms > 0
                 else 0.0
             )
-            v_in_s = min(out_s - 2.0 * frame_s, in_s + head_cut_s)
-            v_out_s = max(v_in_s + 2.0 * frame_s, out_s - tail_cut_s)
+            min_live_s = min(span_dur_s, 2.0 * frame_s)
+            avail_cut_s = max(0.0, span_dur_s - min_live_s)
+            total_cut_s = head_cut_s + tail_cut_s
+            if total_cut_s > avail_cut_s and total_cut_s > 0.0:
+                ratio = avail_cut_s / total_cut_s
+                head_cut_s *= ratio
+                tail_cut_s *= ratio
+            v_in_s = max(in_s, min(out_s - min_live_s, in_s + head_cut_s))
+            v_out_s = min(out_s, max(v_in_s + min_live_s, out_s - tail_cut_s))
             tpads: list[str] = []
             if span.video_head_freeze_ms > 0:
                 start_pad_s = max(frame_s, v_in_s - in_s)

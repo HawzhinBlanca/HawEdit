@@ -4816,6 +4816,7 @@ def _deterministic_clause_restore(
                 and any(
                     words[k].w.strip(_HOOK_EDGE) == "لە"
                     for k in range(right_k + 1, min(n, right_k + 4))
+                    if k in kept and k not in dropped
                 )
             )
             if is_false_start_prep:
@@ -4835,7 +4836,7 @@ def _deterministic_clause_restore(
                 continue
         # A stumble restart ('لە ئەو... لە ماڵەوە') is re-spoken right after the cut.
         first_tok = words[min(content)].w.strip(_HOOK_EDGE)
-        after = [i for i in range(dr.end_word_idx + 1, min(n, dr.end_word_idx + 4))]
+        after = [i for i in range(right_k, min(n, right_k + 3)) if i in kept and i not in dropped]
         if dr.kind == "stumble" and any(words[i].w.strip(_HOOK_EDGE) == first_tok for i in after):
             continue
         # (a) 1-word mid-clause drop, dangling connector/clitic/ezafe, or 1-3 word verb deletion.

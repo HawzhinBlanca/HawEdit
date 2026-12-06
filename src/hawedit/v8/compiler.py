@@ -2683,7 +2683,7 @@ def _scan_gray_mad_cuts_ms(
 
 
 def _detect_in_span_splice_flashes_ms(
-    proxy_mp4: Path,
+    proxy_mp4: Path | None,
     spans: Sequence[AssemblySpan],
     *,
     fps: float = 25.0,
@@ -2700,7 +2700,13 @@ def _detect_in_span_splice_flashes_ms(
     ``tpad`` holds onto the affected ``AssemblySpan``s with zero audio or word-timestamp drift
     (D-415 R6 / D-416).
     """
-    if len(spans) < 2 or not proxy_mp4.is_file() or proxy_mp4.stat().st_size == 0:
+    if len(spans) < 2:
+        return tuple(spans)
+    has_proxy = proxy_mp4 is not None and proxy_mp4.is_file() and proxy_mp4.stat().st_size > 0
+    has_real_src = (
+        source_mp4 is not None and source_mp4.is_file() and source_mp4.stat().st_size > 16
+    )
+    if not has_proxy and not has_real_src:
         return tuple(spans)
     eff_long_win = (
         long_span_flash_window_ms
@@ -2712,42 +2718,7 @@ def _detect_in_span_splice_flashes_ms(
     )
     binary = _resolve_ffmpeg(ffmpeg)
     fps_val = max(1.0, float(fps))
-    total_s = sum(sp.duration_ms for sp in spans) / 1000.0
-    proxy_cuts_ms = _scan_gray_mad_cuts_ms(
-        [
-            str(binary),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(proxy_mp4),
-            "-vf",
-            f"fps={fps_val:g},scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        fps=fps_val,
-        timeout_s=max(30.0, total_s * 2.0),
-    )
-    flash_pairs = [
-        (t_a, t_b) for t_a, t_b in pairwise(proxy_cuts_ms) if 0 < (t_b - t_a) <= max_scan_win
-    ]
-    if not flash_pairs:
-        return tuple(spans)
-
-    splice_est_ms: list[int] = []
-    acc_cfr_s = 0.0
-    for sp in spans[:-1]:
-        acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_val) / fps_val
-        splice_est_ms.append(int(round(acc_cfr_s * 1000.0)))
-
     src_fps_val = max(1.0, float(source_fps if source_fps is not None else fps_val))
-    has_real_src = (
-        source_mp4 is not None and source_mp4.is_file() and source_mp4.stat().st_size > 16
-    )
 
     def _source_window_cuts(win_in_ms: int, win_out_ms: int) -> tuple[int, ...]:
         if not has_real_src or source_mp4 is None or win_out_ms <= win_in_ms:
@@ -2781,49 +2752,96 @@ def _detect_in_span_splice_flashes_ms(
 
     head_freeze: dict[int, int] = {}
     tail_freeze: dict[int, int] = {}
-    checked_splices: set[int] = set()
-    for t_a, t_b in flash_pairs:
-        near_splices = [
-            k
-            for k, est_ms in enumerate(splice_est_ms)
-            if min(abs(est_ms - t_a), abs(est_ms - t_b)) <= max(500, max_scan_win + 120)
+
+    def _scan_source_splice(k: int) -> None:
+        left_sp = spans[k]
+        right_sp = spans[k + 1]
+        left_win = eff_long_win if left_sp.duration_ms >= long_span_min_ms else flash_window_ms
+        right_win = eff_long_win if right_sp.duration_ms >= long_span_min_ms else flash_window_ms
+        if left_sp.duration_ms >= min_span_ms:
+            t_in = max(left_sp.source_in_ms, left_sp.source_out_ms - (left_win + 80))
+            t_cuts = _source_window_cuts(t_in, left_sp.source_out_ms)
+            t_dur = left_sp.source_out_ms - t_in
+            valid_tails = [t_dur - rc for rc in t_cuts if 0 < (t_dur - rc) <= left_win]
+            if valid_tails:
+                tail_freeze[k] = max(tail_freeze.get(k, 0), max(valid_tails))
+        if right_sp.duration_ms >= min_span_ms:
+            h_out = min(right_sp.source_out_ms, right_sp.source_in_ms + (right_win + 80))
+            h_cuts = _source_window_cuts(right_sp.source_in_ms, h_out)
+            valid_heads = [rc for rc in h_cuts if 0 < rc <= right_win]
+            if valid_heads:
+                head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), max(valid_heads))
+
+    if not has_proxy or proxy_mp4 is None:
+        for k in range(len(spans) - 1):
+            _scan_source_splice(k)
+    else:
+        total_s = sum(sp.duration_ms for sp in spans) / 1000.0
+        proxy_cuts_ms = _scan_gray_mad_cuts_ms(
+            [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(proxy_mp4),
+                "-vf",
+                f"fps={fps_val:g},scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "gray",
+                "-",
+            ],
+            fps=fps_val,
+            timeout_s=max(30.0, total_s * 2.0),
+        )
+        flash_pairs = [
+            (t_a, t_b) for t_a, t_b in pairwise(proxy_cuts_ms) if 0 < (t_b - t_a) <= max_scan_win
         ]
-        for k in near_splices:
-            matched_src = False
-            left_sp = spans[k]
-            right_sp = spans[k + 1]
-            left_win = eff_long_win if left_sp.duration_ms >= long_span_min_ms else flash_window_ms
-            right_win = (
-                eff_long_win if right_sp.duration_ms >= long_span_min_ms else flash_window_ms
-            )
-            if k not in checked_splices and has_real_src:
-                checked_splices.add(k)
-                if left_sp.duration_ms >= min_span_ms:
-                    t_in = max(left_sp.source_in_ms, left_sp.source_out_ms - (left_win + 80))
-                    t_cuts = _source_window_cuts(t_in, left_sp.source_out_ms)
-                    t_dur = left_sp.source_out_ms - t_in
-                    valid_tails = [t_dur - rc for rc in t_cuts if 0 < (t_dur - rc) <= left_win]
-                    if valid_tails:
-                        tail_freeze[k] = max(tail_freeze.get(k, 0), max(valid_tails))
-                        matched_src = True
-                if right_sp.duration_ms >= min_span_ms:
-                    h_out = min(right_sp.source_out_ms, right_sp.source_in_ms + (right_win + 80))
-                    h_cuts = _source_window_cuts(right_sp.source_in_ms, h_out)
-                    valid_heads = [rc for rc in h_cuts if 0 < rc <= right_win]
-                    if valid_heads:
-                        head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), max(valid_heads))
-                        matched_src = True
-            if not matched_src:
-                est_ms = splice_est_ms[k]
-                delta = t_b - t_a
-                if (
-                    abs(t_b - est_ms) <= abs(t_a - est_ms)
-                    and left_sp.duration_ms >= min_span_ms
-                    and delta <= left_win
-                ):
-                    tail_freeze[k] = max(tail_freeze.get(k, 0), delta)
-                elif right_sp.duration_ms >= min_span_ms and delta <= right_win:
-                    head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), delta)
+        if not flash_pairs:
+            return tuple(spans)
+
+        splice_est_ms: list[int] = []
+        acc_cfr_s = 0.0
+        for sp in spans[:-1]:
+            acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_val) / fps_val
+            splice_est_ms.append(int(round(acc_cfr_s * 1000.0)))
+
+        checked_splices: set[int] = set()
+        for t_a, t_b in flash_pairs:
+            near_splices = [
+                k
+                for k, est_ms in enumerate(splice_est_ms)
+                if min(abs(est_ms - t_a), abs(est_ms - t_b)) <= max(500, max_scan_win + 120)
+            ]
+            for k in near_splices:
+                if has_real_src:
+                    if k in checked_splices:
+                        continue
+                    checked_splices.add(k)
+                    _scan_source_splice(k)
+                else:
+                    left_sp = spans[k]
+                    right_sp = spans[k + 1]
+                    left_win = (
+                        eff_long_win if left_sp.duration_ms >= long_span_min_ms else flash_window_ms
+                    )
+                    right_win = (
+                        eff_long_win
+                        if right_sp.duration_ms >= long_span_min_ms
+                        else flash_window_ms
+                    )
+                    est_ms = splice_est_ms[k]
+                    delta = t_b - t_a
+                    if (
+                        abs(t_b - est_ms) <= abs(t_a - est_ms)
+                        and left_sp.duration_ms >= min_span_ms
+                        and delta <= left_win
+                    ):
+                        tail_freeze[k] = max(tail_freeze.get(k, 0), delta)
+                    elif right_sp.duration_ms >= min_span_ms and delta <= right_win:
+                        head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), delta)
 
     if not head_freeze and not tail_freeze:
         return tuple(spans)
@@ -2923,7 +2941,9 @@ def _prepare_real_timeline(
                 [(sp.source_in_ms, sp.source_out_ms) for sp in spans_tuple],
                 fps=src_fps,
                 ffmpeg=binary,
-                assembled_proxy_mp4=proxy_mp4 if has_proxy else None,
+                assembled_proxy_mp4=(
+                    proxy_mp4 if has_proxy and abs(src_fps - 25.0) <= 0.1 else None
+                ),
             )
         )
         sem_director_proxy: Path | None = None
@@ -3166,6 +3186,18 @@ def _prepare_real_timeline(
                 if re_ - rs >= _MAJOR_JUMP_CUT_MIN_REMOVED_MS:
                     eff_jumps.append(remap_timestamp(rs, plan))
 
+    # Stabilize in-span splice flashes directly against source_mp4 BEFORE building the 1 fps
+    # director_proxy (a 1 fps proxy cannot resolve <= 650 ms flashes).
+    if assembly_spans is not None and len(assembly_spans) > 1:
+        assembly_spans = _detect_in_span_splice_flashes_ms(
+            None,
+            assembly_spans,
+            fps=src_fps,
+            source_mp4=source_mp4,
+            source_fps=src_fps,
+            ffmpeg=binary,
+        )
+
     # Build a compact spliced proxy whenever the timeline was modified by assembly or silence
     # trimming so Director, VLM grounding, visual profiling, and energy scoring all sample the
     # exact post-cut timeline (even for offline director runs).
@@ -3180,33 +3212,6 @@ def _prepare_real_timeline(
             out_mp4=work_dir / "director_spliced_proxy.mp4",
             ffmpeg=binary,
         )
-        if (
-            assembly_spans is not None
-            and len(assembly_spans) > 1
-            and director_proxy.is_file()
-            and director_proxy.stat().st_size > 0
-        ):
-            stabilized_nonsem = _detect_in_span_splice_flashes_ms(
-                director_proxy,
-                assembly_spans,
-                fps=25.0,
-                source_mp4=source_mp4,
-                source_fps=src_fps,
-                ffmpeg=binary,
-            )
-            if stabilized_nonsem != assembly_spans:
-                assembly_spans = stabilized_nonsem
-                re_dir_proxy = _build_spliced_director_proxy(
-                    source_mp4,
-                    clip_in_ms=clip_in_ms,
-                    clip_out_ms=clip_out_ms,
-                    silence_plan=silence_plan,
-                    assembly_spans=assembly_spans,
-                    out_mp4=work_dir / "director_spliced_proxy_stabilized.mp4",
-                    ffmpeg=binary,
-                )
-                if re_dir_proxy.is_file() and re_dir_proxy.stat().st_size > 0:
-                    os.replace(re_dir_proxy, director_proxy)
 
     eff_reactions: tuple[tuple[int, int, str], ...]
     if assembly_spans is not None:
@@ -5208,6 +5213,34 @@ def compile_v8_clip(
                 if isinstance(active_tracker, DefaultV8ActiveSpeakerTracker)
                 else None
             )
+            pre_split_windows: tuple[tuple[int, int], ...] = ()
+            can_render_pre_split = not (
+                prepared is not None
+                and prepared.silence_plan is not None
+                and prepared.silence_plan.total_removed_ms > 0
+                and prepared.assembly_spans is None
+            )
+            if (
+                active_cfg.enable_banter_split
+                and can_render_pre_split
+                and eff_detections
+                and eff_scores
+                and effective_locked_crops
+            ):
+                pre_profiles = analyze_shot_visual_profiles(
+                    eff_detections,
+                    eff_scores,
+                    effective_locked_crops,
+                    source_width=src_w_cam,
+                    source_height=src_h_cam,
+                    proxy_width=proxy_dims_cam[0] if proxy_dims_cam is not None else None,
+                    proxy_height=proxy_dims_cam[1] if proxy_dims_cam is not None else None,
+                )
+                pre_split_windows = tuple(
+                    (p.start_ms, p.end_ms)
+                    for p in pre_profiles
+                    if p.dual_active_banter and p.split_crops is not None
+                )
             camera_plan_res, planned_crops = _plan_semi_markov_camera_for_clip(
                 duration_ms=effective_duration_ms,
                 locked_crops=effective_locked_crops,
@@ -5219,6 +5252,7 @@ def compile_v8_clip(
                 source_height=src_h_cam,
                 proxy_width=proxy_dims_cam[0] if proxy_dims_cam is not None else None,
                 proxy_height=proxy_dims_cam[1] if proxy_dims_cam is not None else None,
+                split_windows_ms=pre_split_windows,
             )
             write_text_atomic(
                 stale_camera_plan,

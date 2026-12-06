@@ -1079,3 +1079,66 @@ def test_d416_sorani_currency_units_stay_atomic_in_chunks() -> None:
     assert any("1 یۆرۆ" in ct for ct in chunk_texts), chunk_texts
     assert any("60 سەنتەکەش" in ct for ct in chunk_texts), chunk_texts
     assert any("25 دینار" in ct for ct in chunk_texts), chunk_texts
+
+
+def test_ocr_upper_left_and_chest_cards_never_overflow_box_bounds() -> None:
+    """OCR Finding 6: long Kurdish text on compact upper_left/chest cards stays inside pill box."""
+    from hawedit.v8.styles import resolve_client_style_preset
+    from hawedit.v8.tiktok_subs import _SkiaHarfBuzzShaper
+
+    shaper = _SkiaHarfBuzzShaper(VAZIRMATN_FONT)
+    preset = resolve_client_style_preset(None)
+    long_stat = "خاڵی سەرەکی | سنووردارکردنی مۆدێلە گەورەکانی ژیریی دەستکرد لە جیهاندا"
+    long_plain = "سنووردارکردنی مۆدێلە گەورەکانی ژیریی دەستکرد لە جیهاندا"
+
+    for txt in (long_stat, long_plain):
+        lay_ul = shaper.layout_visual_interrupt(
+            3_000,
+            5_000,
+            txt,
+            "upper_left",
+            width=1080,
+            height=1920,
+            y_center_px=1380,
+            preset=preset,
+            platform_profile="reels",
+        )
+        inner_w = lay_ul.box_right - lay_ul.box_left
+        assert lay_ul.box_left >= 0.0
+        for shaped, bx, _by in lay_ul.lines:
+            assert shaped.advance_px <= inner_w + 1.0
+            assert bx >= lay_ul.box_left - 1.0
+            assert bx + shaped.advance_px <= lay_ul.box_right + 1.0
+        if lay_ul.stat_hero is not None:
+            h_s, hx, _hy = lay_ul.stat_hero
+            assert hx >= lay_ul.box_left - 1.0
+            assert hx + h_s.advance_px <= lay_ul.box_right + 1.0
+
+        # Rendered RGBA pixels (outside drop-shadow halo) stay strictly >= 0 on left edge.
+        rgba = render_tiktok_frame_rgba(
+            (),
+            t_ms=4_000,
+            font_path=VAZIRMATN_FONT,
+            visual_interrupts=[(3_000, 5_000, txt, "upper_left")],
+            platform_profile="reels",
+        )
+        arr = np.frombuffer(rgba, dtype=np.uint8).reshape((1920, 1080, 4))
+        bright_xs = np.where((arr[:, :, 3] > 200) & (arr[:, :, 0] > 200))[1]
+        assert bright_xs.size > 0
+        assert int(bright_xs.min()) >= int(lay_ul.box_left) - 2
+        assert int(bright_xs.max()) <= int(lay_ul.box_right) + 2
+
+    # Chest card shifted against right rail never shrinks narrower than min_left + max_w.
+    lay_ch = shaper.layout_visual_interrupt(
+        3_000,
+        5_000,
+        long_stat,
+        "chest",
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        preset=preset,
+        platform_profile="reels",
+    )
+    assert lay_ch.box_left >= 36.0 - 1e-3
+    assert lay_ch.box_right <= 0.84 * 1080 - 50.0 + 1e-3

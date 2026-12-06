@@ -2925,3 +2925,37 @@ def test_d415_r5_micro_span_coalesce_pcm_fragment_floor_and_sorani_craft() -> No
     out_payoff = [w.w for w in comp_payoff.remapped_words]
     assert "بدۆزێتەوە" in out_payoff
     assert out_payoff[-1] == "دەستکرد"
+
+
+def test_ocr_stumble_restart_ignores_dropped_lookahead_tokens() -> None:
+    """OCR Finding 7: stumble restart bypass in _deterministic_clause_restore only counts
+    surviving (kept and non-dropped) words, never a token dropped by an adjacent DropRange."""
+    from hawedit.v8.story_editor import (
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        _deterministic_clause_restore,
+    )
+
+    # Drop 0 ('[بوارەکە کۆن]') is tagged 'stumble' right after connector 'لە' and its repeated
+    # anchor token 'بوارەکە' at index 4 is ALSO dropped by Drop 1. Because index 4 is not
+    # surviving, Drop 0 must NOT bypass _splice_breaks_clause via stumble-restart!
+    words = _make_words(
+        ["ئەمە", "لە", "بوارەکە", "کۆن", "بوارەکە", "نوێ", "تەواو", "دەبێت."],
+        step_ms=350,
+        gap_ms=40,
+    )
+    rec = MultiCutStoryRecipe(
+        story_id="ocr-stumble-dropped",
+        hook_title_ckb="ئەمە لە بوارەکەدا تەواو دەبێت",
+        keep_spans=(WordSpan(0, 7, "payoff"),),
+        drop_ranges=(
+            DropRange(2, 3, "stumble", "false stumble drop"),
+            DropRange(4, 5, "tangent", "also drops repeated restart word"),
+        ),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    restored = _deterministic_clause_restore(words, rec)
+    assert 0 in restored

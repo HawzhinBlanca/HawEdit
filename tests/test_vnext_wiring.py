@@ -5318,3 +5318,254 @@ def test_d416_proof_b_long_span_flash_freeze_camera_1000ms_floor_and_quotative_c
     co_sel = synthesize_cold_open_span(co_words, recipe)
     assert co_sel is not None
     assert co_words[co_sel.end_word_idx].w.strip(".؟!") == "حەقە"
+
+
+def test_ocr_review_fixes_flash_fps_split_and_assembly_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression proofs for OCR findings 1-5:
+    1) Direct source-window flash scan (proxy_mp4=None) works for non-semantic assembly spans.
+    2) checked_splices with has_real_src=True never falls through to proxy delta on repeat pairs.
+    3) _prepare_real_timeline bypasses 25 fps proxy for detect_exact_assembled_cuts_ms on 30 fps.
+    4) compile_v8_clip forwards banter split_windows_ms into _plan_semi_markov_camera_for_clip.
+    5) assembled_splice_filter never emits negative trim=start on sub-2-frame freeze spans.
+    """
+    import re as re_mod
+
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan, assembled_splice_filter
+    from hawedit.sentences import Sentence
+    from hawedit.v8.asd import ActiveSpeakerScore, FaceDetectionFrame
+    from hawedit.v8.schema import CaptionBeat, DirectorScript
+
+    monkeypatch.setattr(compiler_mod, "_resolve_ffmpeg", lambda _p=None: Path("ffmpeg"))
+
+    # 1. Non-semantic direct source scan (proxy_mp4=None) freezes tail cut at source_fps.
+    fake_src = tmp_path / "src_30fps.mp4"
+    fake_src.write_bytes(b"0" * 64)
+    spans_2 = (
+        AssemblySpan(
+            0, 10_000, 15_000, 5_000, (Sentence((Word("باس", 10_100, 14_800, 0.99),), True),)
+        ),
+        AssemblySpan(
+            1, 20_000, 23_000, 3_000, (Sentence((Word("کۆتا.", 20_100, 22_800, 0.99),), True),)
+        ),
+    )
+    src_scan_calls: list[list[str]] = []
+
+    def _fake_src_scan(cmd: list[str], *, fps: float, timeout_s: float) -> tuple[int, ...]:
+        src_scan_calls.append(list(cmd))
+        # Tail window on span 0 is [14270, 15000] (dur=730 ms); cut at 330 ms -> 400 ms tail freeze.
+        if len(src_scan_calls) == 1:
+            assert fps == pytest.approx(30.0)
+            return (330,)
+        return ()
+
+    monkeypatch.setattr(compiler_mod, "_scan_gray_mad_cuts_ms", _fake_src_scan)
+    stab_direct = compiler_mod._detect_in_span_splice_flashes_ms(
+        None, spans_2, fps=30.0, source_mp4=fake_src, source_fps=30.0
+    )
+    assert stab_direct[0].video_tail_freeze_ms == 400
+    assert stab_direct[1].video_head_freeze_ms == 0
+
+    # 2. Multi-pair proxy scan with has_real_src=True scans splice k ONCE and never falls through
+    #    to proxy-delta fallback when source_mp4 confirms zero real cuts.
+    fake_proxy = tmp_path / "proxy_multi.mp4"
+    fake_proxy.write_bytes(b"proxy-bytes")
+    scan_idx = 0
+
+    def _fake_multi_scan(cmd: list[str], *, fps: float, timeout_s: float) -> tuple[int, ...]:
+        nonlocal scan_idx
+        scan_idx += 1
+        if scan_idx == 1:
+            # Two flash pairs both near splice 0 (5000 ms): (4680, 4960) and (4960, 5240).
+            return (4_680, 4_960, 5_240)
+        return ()
+
+    monkeypatch.setattr(compiler_mod, "_scan_gray_mad_cuts_ms", _fake_multi_scan)
+    stab_no_fallthrough = compiler_mod._detect_in_span_splice_flashes_ms(
+        fake_proxy, spans_2, fps=25.0, source_mp4=fake_src, source_fps=25.0
+    )
+    assert stab_no_fallthrough[0].video_tail_freeze_ms == 0
+    assert stab_no_fallthrough[1].video_head_freeze_ms == 0
+    assert scan_idx == 3  # 1 proxy scan + 1 tail source scan + 1 head source scan (never repeated)
+
+    # 3. Semantic _prepare_real_timeline skips 25 fps proxy for exact cut detection on 30 fps.
+    seen_proxy_args: list[tuple[float, Path | None]] = []
+
+    def _fake_extract_assembled(
+        _src: Path, _sp: Any, out_mp4: Path, out_wav: Path, **_kw: Any
+    ) -> tuple[Path, Path]:
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        out_mp4.write_bytes(b"proxy-25fps")
+        out_wav.write_bytes(b"")
+        return out_mp4, out_wav
+
+    monkeypatch.setattr(compiler_mod, "_probe_video_dims", lambda _p, **_k: (1920, 1080))
+    monkeypatch.setattr(compiler_mod, "probe_duration_ms", lambda _p, _f: 30_000)
+    monkeypatch.setattr(compiler_mod, "_extract_assembled_proxy_and_wav", _fake_extract_assembled)
+    monkeypatch.setattr(
+        compiler_mod, "_detect_in_span_splice_flashes_ms", lambda _p, sp, **_k: tuple(sp)
+    )
+    monkeypatch.setattr(compiler_mod, "detect_laughter_and_reaction_spans", lambda *_a, **_k: ())
+
+    def _spy_exact_cuts(
+        _src: Path, _spans: Any, *, fps: float, assembled_proxy_mp4: Path | None = None, **_kw: Any
+    ) -> tuple[int, ...]:
+        seen_proxy_args.append((fps, assembled_proxy_mp4))
+        return ()
+
+    monkeypatch.setattr(compiler_mod, "detect_exact_assembled_cuts_ms", _spy_exact_cuts)
+    for test_fps in (30.0, 25.0):
+        monkeypatch.setattr(compiler_mod, "frame_rate", lambda _p, _f, _v=test_fps: _v)
+        compiler_mod._prepare_real_timeline(
+            source_mp4=fake_src,
+            clip_in_ms=10_000,
+            clip_out_ms=23_000,
+            clip_words=(Word("باس", 0, 400, 0.99),),
+            work_dir=tmp_path / f"work_{int(test_fps)}",
+            config=V8CompileConfig(director_backend="offline"),
+            explicit_shot_cuts_ms=(),
+            explicit_jump_cuts_ms=(),
+            semantic_assembly_spans=spans_2,
+            semantic_words=(Word("باس", 0, 400, 0.99),),
+        )
+    assert seen_proxy_args[0] == (30.0, None)
+    assert seen_proxy_args[1][0] == pytest.approx(25.0)
+    assert seen_proxy_args[1][1] is not None
+
+    # 4. compile_v8_clip passes pre-computed banter split_windows_ms into Semi-Markov planner.
+    captured_splits: list[tuple[tuple[int, int], ...]] = []
+    orig_sm = compiler_mod._plan_semi_markov_camera_for_clip
+
+    def _spy_sm_splits(**kwargs: Any) -> Any:
+        captured_splits.append(tuple(kwargs.get("split_windows_ms") or ()))
+        return orig_sm(**kwargs)
+
+    class _BanterTracker(compiler_mod.DefaultV8ActiveSpeakerTracker):
+        def plan_locked_crops(self, *args: Any, **kwargs: Any) -> tuple[LockedCropWindow, ...]:
+            self.last_proxy_dims = (640, 360)
+            self.last_detections = tuple(
+                FaceDetectionFrame(
+                    at_ms=t,
+                    track_id=tid,
+                    cx=140.0 if tid == 1 else 500.0,
+                    cy=150.0,
+                    w=90.0,
+                    h=110.0,
+                    mouth_activity=0.25,
+                )
+                for t in range(0, 6_000, 200)
+                for tid in (1, 2)
+            )
+            self.last_scores = tuple(
+                ActiveSpeakerScore(
+                    at_ms=t,
+                    track_id=tid,
+                    score=0.92 if ((t // 600) % 2 == (tid - 1)) else 0.15,
+                    is_speaking=((t // 600) % 2 == (tid - 1)),
+                    backend="light_asd_onnx",
+                )
+                for t in range(0, 6_000, 200)
+                for tid in (1, 2)
+            )
+            return (LockedCropWindow(0, 6_000, 420, 450, 330, active_track_id=1),)
+
+    prep_banter = compiler_mod._PreparedTimeline(
+        source_width=1920,
+        source_height=1080,
+        source_fps=25.0,
+        effective_duration_ms=6_000,
+        effective_words=_sample_words(),
+        raw_shot_cuts_ms=(),
+        effective_shot_cuts_ms=(),
+        effective_jump_cuts_ms=(),
+        silence_plan=None,
+        assembly_spans=None,
+        clip_wav_path=tmp_path / "b.wav",
+        proxy_mp4_path=fake_proxy,
+        director_proxy_mp4=None,
+    )
+    monkeypatch.setattr(compiler_mod, "_prepare_real_timeline", lambda **_kw: prep_banter)
+    monkeypatch.setattr(compiler_mod, "_plan_semi_markov_camera_for_clip", _spy_sm_splits)
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: _StubRenderer().render_clip_media(**kw),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: type(
+            "_S",
+            (),
+            {
+                "protected_regions": (),
+                "reaction_spans": (),
+                "to_dict": lambda self: {
+                    "protected_regions": [],
+                    "reaction_spans": [],
+                    "backends_used": [],
+                },
+            },
+        )(),
+    )
+    compile_v8_clip(
+        source_mp4=fake_src,
+        clip_id="split-wire-01",
+        clip_in_ms=0,
+        clip_out_ms=6_000,
+        words=_sample_words(),
+        out_dir=tmp_path / "split_wire_out",
+        config=V8CompileConfig(
+            director_backend="offline",
+            camera_planner="semi-markov",
+            enable_banter_split=True,
+            enable_broll=False,
+            enable_audio_proofread=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            sub_engine="libass",
+        ),
+        director=_StubDirector(
+            DirectorScript(
+                clip_id="split-wire-01",
+                hook_title_ckb="مۆدێلی کوردی چۆن کاردەکات؟",
+                caption_beats=(
+                    CaptionBeat(word_indices=(0, 1)),
+                    CaptionBeat(word_indices=(2, 3)),
+                ),
+            )
+        ),
+        speaker_tracker=_BanterTracker(),
+        subtitle_renderer=_StubSubtitles(),
+    )
+    assert captured_splits == [((0, 6_000),)]
+
+    # 5. assembled_splice_filter clamps sub-2-frame freeze spans to valid [in_s, out_s] bounds
+    #    and scales tight dual freezes without negative trim=start or inverted trim ranges.
+    tiny_span = AssemblySpan(
+        0,
+        0,
+        60,
+        60,
+        (Sentence((Word("ئا", 0, 50, 0.99),), True),),
+        video_head_freeze_ms=20,
+    )
+    tight_dual = AssemblySpan(
+        1,
+        1_000,
+        1_400,
+        400,
+        (Sentence((Word("باشە", 1_020, 1_380, 0.99),), True),),
+        video_head_freeze_ms=200,
+        video_tail_freeze_ms=160,
+    )
+    flt = assembled_splice_filter((tiny_span, tight_dual), fps=25.0)
+    trims = re_mod.findall(r"(?<!a)trim=start=([-\d.]+):end=([-\d.]+)", flt)
+    assert len(trims) == 2
+    t0_s, t0_e = float(trims[0][0]), float(trims[0][1])
+    t1_s, t1_e = float(trims[1][0]), float(trims[1][1])
+    assert 0.0 <= t0_s < t0_e <= 0.060 + 1e-6
+    assert 1.000 < t1_s < t1_e < 1.400
+    assert (t1_e - t1_s) >= 0.080 - 1e-3
