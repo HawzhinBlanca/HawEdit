@@ -21,8 +21,11 @@ captions."
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
+import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 from typing import Any, Final
@@ -566,11 +569,17 @@ def test_a_missing_reference_says_how_to_generate_it(tmp_path: Path) -> None:
 
 
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
+LINUX_N801_GOLDEN_DIR = GOLDEN_DIR / "linux-n8.0.1"
 GOLDEN = GOLDEN_DIR / "kurdish-caption.png"
 GOLDEN_VIRAL_KARAOKE = GOLDEN_DIR / "kurdish-viral-karaoke.png"
 GOLDEN_HOOK_CARD = GOLDEN_DIR / "kurdish-hook-card.png"
 GOLDEN_CAPTION_FIXTURE = GOLDEN_DIR / "kurdish-caption-fixture.png"
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "kurdish-speech-3cuts.mp4"
+
+# Exact version banner of the SHA-256-pinned Linux CI archive fetched by scripts/fetch-ffmpeg.sh
+# (D-334 / D-420). Only this exact pinned build selects the Linux n8.0.1 golden set; any other
+# build continues to compare against the Windows 8.1.1 goldens so version drift cannot pass.
+PINNED_LINUX_FFMPEG_VERSION_PREFIX: Final[str] = "ffmpeg version n8.0.1-48-g0592be14ff-20260116"
 
 # Task T1.8: Pinned SHA256 digests for all committed reference goldens (anti-cheat).
 # Altering a golden file without an explicit, reviewed change fails this check.
@@ -584,6 +593,53 @@ GOLDEN_DIGESTS: Final[dict[str, str]] = {
         "ea7d413c53092467ae5c06903f2e10977548da60f37f006268b72a0c7084174e"
     ),
 }
+
+# D-420: Pinned SHA256 digests for the Linux CI pinned ffmpeg n8.0.1-48-g0592be14ff-20260116
+# goldens (D-334 RTL base direction rendered through this module's exact render_caption_png path).
+LINUX_N801_GOLDEN_DIGESTS: Final[dict[str, str]] = {
+    "kurdish-caption.png": ("61c057551ec05a7fe12b542ebabf7d2441d46a52201fdce89dce80a523a1ea13"),
+    "kurdish-viral-karaoke.png": (
+        "875280229616410d36298cb1a1796cd909d103fae9e1de55ec40f4bde9dcc37b"
+    ),
+    "kurdish-hook-card.png": ("aa6153706c9acd21c04a5c559200083b1afa49c4d26f4a95e8bee21c424520ba"),
+    "kurdish-caption-fixture.png": (
+        "9c3cc8f21efae96021ca3bfae47f5e3df6cf92938772e89d1ca1d2aae91a6603"
+    ),
+}
+
+
+@functools.lru_cache(maxsize=8)
+def _ffmpeg_version_banner(ffmpeg_str: str) -> str:
+    proc = subprocess.run(
+        [ffmpeg_str, "-version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    first_line = proc.stdout.splitlines()[0] if proc.stdout else ""
+    return first_line.strip()
+
+
+def _golden_for(
+    ffmpeg: Path,
+    name: str,
+    *,
+    platform_name: str | None = None,
+    version_banner: str | None = None,
+) -> Path:
+    """Return the exact RGB24 golden reference for this platform/ffmpeg build.
+
+    Windows keeps the existing 8.1.1 goldens untouched. Linux uses `linux-n8.0.1/` ONLY
+    for the exact SHA-256-pinned `scripts/fetch-ffmpeg.sh` build
+    (`n8.0.1-48-g0592be14ff-20260116`), keeping §4.3.6 exact pixel equality on both
+    platforms with zero tolerance relaxation (D-420).
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    if plat == "linux":
+        banner = _ffmpeg_version_banner(str(ffmpeg)) if version_banner is None else version_banner
+        if banner.startswith(PINNED_LINUX_FFMPEG_VERSION_PREFIX):
+            return LINUX_N801_GOLDEN_DIR / name
+    return GOLDEN_DIR / name
 
 
 FONTS_DIR = FONT.parent
@@ -605,8 +661,45 @@ def _golden_sentence() -> Sentence:
 def test_the_golden_reference_is_committed() -> None:
     """Always on. If the reference is deleted, the suite says so rather than quietly
     losing §4.3.6's only real safeguard."""
-    assert GOLDEN.exists(), f"golden reference missing at {GOLDEN}"
-    assert GOLDEN.stat().st_size > 1000
+    for name in GOLDEN_DIGESTS:
+        win_ref = GOLDEN_DIR / name
+        linux_ref = LINUX_N801_GOLDEN_DIR / name
+        assert win_ref.exists(), f"golden reference missing at {win_ref}"
+        assert win_ref.stat().st_size > 1000
+        assert linux_ref.exists(), f"Linux n8.0.1 golden reference missing at {linux_ref}"
+        assert linux_ref.stat().st_size > 1000
+
+
+def test_golden_selector_pins_exact_linux_n801_build() -> None:
+    """D-420: Linux routes to linux-n8.0.1/ ONLY for the exact pinned fetch-ffmpeg.sh binary."""
+    dummy = Path("/usr/bin/ffmpeg")
+    assert (
+        _golden_for(
+            dummy,
+            "kurdish-caption.png",
+            platform_name="linux",
+            version_banner=f"{PINNED_LINUX_FFMPEG_VERSION_PREFIX} Copyright (c) 2000-2025",
+        )
+        == LINUX_N801_GOLDEN_DIR / "kurdish-caption.png"
+    )
+    assert (
+        _golden_for(
+            dummy,
+            "kurdish-caption.png",
+            platform_name="linux",
+            version_banner="ffmpeg version 7.1.1-1ubuntu1",
+        )
+        == GOLDEN
+    )
+    assert (
+        _golden_for(
+            dummy,
+            "kurdish-caption.png",
+            platform_name="win32",
+            version_banner=PINNED_LINUX_FFMPEG_VERSION_PREFIX,
+        )
+        == GOLDEN
+    )
 
 
 def test_the_golden_sentence_matches_the_text_the_reference_was_rendered_from() -> None:
@@ -628,7 +721,7 @@ def test_the_render_matches_the_golden_reference(tmp_path: Path) -> None:
     ass_path = tmp_path / "captions.ass"
     ass_path.write_text(build_ass((_golden_sentence(),)), encoding="utf-8")
     rendered = render_caption_png(ffmpeg, ass_path, FONTS_DIR, tmp_path / "out.png")
-    compare_golden_render(GOLDEN, rendered, ffmpeg=ffmpeg)
+    compare_golden_render(_golden_for(ffmpeg, GOLDEN.name), rendered, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -707,7 +800,7 @@ def test_simple_shaping_fails_the_golden_test(tmp_path: Path) -> None:
         ffmpeg, ass_path, FONTS_DIR, tmp_path / "simple.png", shaping="simple"
     )
     with pytest.raises(AssertionError, match="differs"):
-        compare_golden_render(GOLDEN, broken, ffmpeg=ffmpeg)
+        compare_golden_render(_golden_for(ffmpeg, GOLDEN.name), broken, ffmpeg=ffmpeg)
 
 
 def test_golden_files_match_their_pinned_digests() -> None:
@@ -724,6 +817,20 @@ def test_golden_files_match_their_pinned_digests() -> None:
         f"committed goldens and pinned digests mismatch: "
         f"diff={set(committed.items()) ^ set(GOLDEN_DIGESTS.items())}"
     )
+    assert LINUX_N801_GOLDEN_DIR.exists()
+    committed_linux = {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(LINUX_N801_GOLDEN_DIR.glob("*.png"))
+    }
+    assert committed_linux == LINUX_N801_GOLDEN_DIGESTS, (
+        f"committed Linux n8.0.1 goldens and pinned digests mismatch: "
+        f"diff={set(committed_linux.items()) ^ set(LINUX_N801_GOLDEN_DIGESTS.items())}"
+    )
+    all_pngs = sorted(p.relative_to(GOLDEN_DIR).as_posix() for p in GOLDEN_DIR.rglob("*.png"))
+    expected_pngs = sorted(
+        [*GOLDEN_DIGESTS, *(f"linux-n8.0.1/{name}" for name in LINUX_N801_GOLDEN_DIGESTS)]
+    )
+    assert all_pngs == expected_pngs, f"unexpected unpinned PNG under {GOLDEN_DIR}: {all_pngs}"
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -744,7 +851,7 @@ def test_the_render_matches_viral_karaoke_golden(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     rendered = render_caption_png(ffmpeg, ass_path, FONTS_DIR, tmp_path / "rendered_karaoke.png")
-    compare_golden_render(GOLDEN_VIRAL_KARAOKE, rendered, ffmpeg=ffmpeg)
+    compare_golden_render(_golden_for(ffmpeg, GOLDEN_VIRAL_KARAOKE.name), rendered, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -768,7 +875,7 @@ def test_simple_shaping_fails_viral_karaoke_golden(tmp_path: Path) -> None:
         ffmpeg, ass_path, FONTS_DIR, tmp_path / "broken_karaoke.png", shaping="simple"
     )
     with pytest.raises(AssertionError, match="differs"):
-        compare_golden_render(GOLDEN_VIRAL_KARAOKE, broken, ffmpeg=ffmpeg)
+        compare_golden_render(_golden_for(ffmpeg, GOLDEN_VIRAL_KARAOKE.name), broken, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -790,7 +897,7 @@ def test_the_render_matches_hook_card_golden(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     rendered = render_caption_png(ffmpeg, ass_path, FONTS_DIR, tmp_path / "rendered_hook.png")
-    compare_golden_render(GOLDEN_HOOK_CARD, rendered, ffmpeg=ffmpeg)
+    compare_golden_render(_golden_for(ffmpeg, GOLDEN_HOOK_CARD.name), rendered, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -815,7 +922,7 @@ def test_simple_shaping_fails_hook_card_golden(tmp_path: Path) -> None:
         ffmpeg, ass_path, FONTS_DIR, tmp_path / "broken_hook.png", shaping="simple"
     )
     with pytest.raises(AssertionError, match="differs"):
-        compare_golden_render(GOLDEN_HOOK_CARD, broken, ffmpeg=ffmpeg)
+        compare_golden_render(_golden_for(ffmpeg, GOLDEN_HOOK_CARD.name), broken, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -844,7 +951,7 @@ def test_the_render_matches_caption_over_fixture_video_golden(tmp_path: Path) ->
         source_video=FIXTURE,
         timestamp_s=0.500,
     )
-    compare_golden_render(GOLDEN_CAPTION_FIXTURE, rendered, ffmpeg=ffmpeg)
+    compare_golden_render(_golden_for(ffmpeg, GOLDEN_CAPTION_FIXTURE.name), rendered, ffmpeg=ffmpeg)
 
 
 @pytest.mark.skipif(find_ffmpeg() is None, reason="no ffmpeg — set HAWEDIT_FFMPEG")
@@ -874,7 +981,9 @@ def test_simple_shaping_fails_caption_over_fixture_video_golden(tmp_path: Path) 
         shaping="simple",
     )
     with pytest.raises(AssertionError, match="differs"):
-        compare_golden_render(GOLDEN_CAPTION_FIXTURE, broken, ffmpeg=ffmpeg)
+        compare_golden_render(
+            _golden_for(ffmpeg, GOLDEN_CAPTION_FIXTURE.name), broken, ffmpeg=ffmpeg
+        )
 
 
 # --- §4.3.5 our own line breaks, on the decoded pixels -------------------------------------
