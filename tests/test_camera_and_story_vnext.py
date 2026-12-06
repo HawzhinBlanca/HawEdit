@@ -2130,3 +2130,18 @@ def test_d416_mid_sentence_referent_phrase_does_not_flag_leading_referent() -> N
     assert cue_open.leading_referent == "لەبەر ئەوە"
     graph_open = StoryContextGraph((_node("sent_0", opening_ref, 0, 5_000), n1), dialect="ckb")
     assert not verify_context_closure(("sent_0",), graph_open).is_closed
+
+
+def test_d417_sorani_cataphoric_relative_head_is_not_dangling_referent() -> None:
+    """Sorani cataphoric 'ئەو کەسەی کە ...' introduces its own subject; bare 'ئەو ...' fails."""
+    cataphoric = "ئەو کەسەی کە وا هەستەکا لە ئیشەکەی لا ئەبرێ بەهۆی ئەی ئایەوە لانابرێ."
+    cue_cat = detect_discourse_cues(cataphoric, dialect="ckb")
+    assert cue_cat.leading_referent is None
+    g_cat = StoryContextGraph((_node("sent_0", cataphoric, 0, 6_000),), dialect="ckb")
+    assert verify_context_closure(("sent_0",), g_cat).is_closed
+
+    bare_anaphor = "ئەو بەدڵی نەبوو بۆیە پڕۆژەکەی جێهێشت."
+    cue_bare = detect_discourse_cues(bare_anaphor, dialect="ckb")
+    assert cue_bare.leading_referent == "ئەو"
+    g_bare = StoryContextGraph((_node("sent_0", bare_anaphor, 0, 5_000),), dialect="ckb")
+    assert not verify_context_closure(("sent_0",), g_bare).is_closed

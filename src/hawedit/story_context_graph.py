@@ -650,8 +650,23 @@ def detect_discourse_cues(text: str, *, dialect: str = "ckb") -> DiscourseCueAna
         ref_scan_idx += 1
     leading_referent: str | None = None
     if ref_scan_idx < len(tokens) and tokens[ref_scan_idx] in _REFERENT_STARTERS:
-        leading_referent = tokens[ref_scan_idx]
-        matched.append(f"referent:{leading_referent}")
+        tok = tokens[ref_scan_idx]
+        # Sorani cataphoric relative NP ("ئەو کەسەی کە ...", "ئەو شتەی ..."): demonstrative
+        # `ئەو`/`ئەم` + definite-relative head noun ending in `-ەی`/`-انەی` introduces its own
+        # subject inside the clause rather than pointing to a dropped preceding turn.
+        next_tok = tokens[ref_scan_idx + 1] if ref_scan_idx + 1 < len(tokens) else ""
+        is_sorani_cataphoric_np = (
+            tok in {"ئەو", "ئەم"}
+            and len(next_tok) >= 4
+            and next_tok.endswith(("ەی", "انەی"))
+            and (
+                (ref_scan_idx + 2 < len(tokens) and tokens[ref_scan_idx + 2] == "کە")
+                or next_tok in {"کەسەی", "کەسانەی", "شتەی", "کاتەی", "ڕۆژەی", "جۆرەی"}
+            )
+        )
+        if not is_sorani_cataphoric_np:
+            leading_referent = tok
+            matched.append(f"referent:{leading_referent}")
     else:
         ref_phrase = _contains_phrase(tokens[ref_scan_idx : ref_scan_idx + 5], _REFERENT_PHRASES)
         if ref_phrase is not None:
