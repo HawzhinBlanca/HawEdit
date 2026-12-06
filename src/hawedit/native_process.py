@@ -634,7 +634,8 @@ class NativeJob:
                 continue
             handle = int(self._k.OpenProcess(0x00100000 | 0x1000, False, pid) or 0)
             if not handle:
-                last_error = ctypes.get_last_error()
+                reader = getattr(ctypes, "get_last_error", None)
+                last_error = int(reader()) if callable(reader) else -1
                 # A short-lived descendant exiting between members() and OpenProcess() yields
                 # ERROR_INVALID_PARAMETER (87); confirm it already left the job before ignoring.
                 if last_error == 87 and pid not in self.members():
