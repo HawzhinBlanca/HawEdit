@@ -191,3 +191,49 @@ def test_d418_smart_cover_prefers_peak_hook_banner_window_with_wide_fallback(
     extract_v8_cover_png(mp4, tmp_path / "cov2.png", at_seconds=None)
     assert calls == [(350, 1_850), (200, 3_500)]
     assert seeks[-1] == "2.400"
+
+
+def test_hyperframes_hook_banner_never_collides_with_captions_on_late_split() -> None:
+    """D-418: Non-split hook banner stays above captions even when split starts at 1.8s."""
+    from hawedit.v8.hyperframes_subs import _build_overlay_payload
+    from hawedit.v8.styles import get_client_style_preset
+    from hawedit.v8.tiktok_subs import ViralCaptionChunk, ViralCaptionWord
+
+    chunks = (
+        ViralCaptionChunk(
+            words=(
+                ViralCaptionWord(
+                    index=0, text="بۆچی", start_ms=40, end_ms=320, is_power_word=False
+                ),
+                ViralCaptionWord(
+                    index=1, text="1969", start_ms=540, end_ms=1640, is_power_word=True
+                ),
+            ),
+            start_ms=40,
+            end_ms=1640,
+        ),
+    )
+    payload = _build_overlay_payload(
+        chunks,
+        duration_ms=10_000,
+        hook_title_ckb="بۆچی پەنجا ساڵە نەچووینەتەوە سەر مانگ؟",
+        visual_interrupts=(),
+        style=get_client_style_preset("executive_cyan"),
+        speaker_bio=None,
+        end_card=None,
+        fps=25.0,
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        hook_y_top_px=1310.0,
+        split_screen_windows_ms=((1_800, 3_800),),
+        face_boxes_ms=((0, 1_800, 190, 840),),
+        protected_boxes_ms=(),
+        cold_open_end_ms=None,
+        platform_profile="shorts",
+    )
+    hook = payload["hook"]
+    assert hook is not None
+    # Face chin at 840 -> chest placement >= 882; 2-line banner bottom (y+188) < caption top (~1218)
+    assert hook["y_top_px"] >= 840 + 42
+    assert hook["y_top_px"] + 188 <= 1218

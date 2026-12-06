@@ -908,15 +908,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </fieldset>
           <label class="checkbox">
             <input id="optCondense" type="checkbox" checked />
-            چڕکردنەوە بۆ ٣٥–٤٨ چرکە — Condense to 35–48 s
+            <span>چڕکردنەوە بۆ ٣٥–٤٨ چرکە — <bdi dir="ltr">Condense to 35–48 s</bdi></span>
           </label>
           <label class="checkbox">
             <input id="optColdOpen" type="checkbox" checked />
-            پێشەکیی سەرنجڕاکێش — Cold-Open Hook
+            <span>پێشەکیی سەرنجڕاکێش — <bdi dir="ltr">Cold-Open Hook</bdi></span>
           </label>
           <label class="checkbox">
             <input id="optAllowWebStock" type="checkbox" />
-            بڕگەی بینراوی سەلامەتی بازرگانی — Commercial-Safe Web Stock B-Roll
+            <span>
+              بڕگەی بینراوی سەلامەتی بازرگانی —
+              <bdi dir="ltr">Commercial-Safe Web Stock B-Roll</bdi>
+            </span>
           </label>
           <details id="clientBrandKit">
             <summary>کیتی براندی کڕیار — Client Brand Kit</summary>
@@ -2315,7 +2318,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             nSplits +
             ' · وەشان: rev ' +
             (data.revision || 1);
-        } catch {}
+        } catch (err) {
+          if (epoch === state.previewEpoch && err && !/404/.test(String(err.message || ''))) {
+            console.warn('loadClipEditor failed:', err);
+          }
+        }
       }
       async function applyCoverUpdate(jobId, clip, atSeconds) {
         $('editorCoverStatus').textContent = 'نوێکردنەوەی کەڤەر…';
@@ -2333,10 +2340,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             },
           );
           if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
+            clip.cover_url = res.cover_url;
             $('clipCoverImg').src = res.cover_url;
             $('clipCoverImg').hidden = false;
             $('player').poster = res.cover_url;
             $('coverLightboxImg').src = res.cover_url;
+            const activeThumb = $('clipTabs').querySelector(
+              'button[aria-pressed="true"] img.clip-thumb',
+            );
+            if (activeThumb) activeThumb.src = res.cover_url;
           }
           $('editorCoverStatus').textContent = 'کەڤەر بە سەرکەوتوویی نوێ کرایەوە ✓';
         } catch (err) {
@@ -2379,12 +2391,38 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             $('player').load();
           }
           if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
+            clip.cover_url = res.cover_url;
             $('clipCoverImg').src = res.cover_url;
             $('player').poster = res.cover_url;
+            $('coverLightboxImg').src = res.cover_url;
+            const activeThumb = $('clipTabs').querySelector(
+              'button[aria-pressed="true"] img.clip-thumb',
+            );
+            if (activeThumb) activeThumb.src = res.cover_url;
+          }
+          if (Array.isArray(state.editorState.words) && repairs.length) {
+            const byIdx = new Map(repairs.map((r) => [r.word_index, r.repaired]));
+            for (const w of state.editorState.words) {
+              if (byIdx.has(w.index)) w.w = byIdx.get(w.index);
+            }
           }
           state.editorPendingRepairs = new Map();
           state.editorState.hook_title_ckb = res.hook_title_ckb;
           state.editorState.revision = res.revision;
+          renderEditorWords();
+          const nShots = Array.isArray(state.editorState.camera_shots)
+            ? state.editorState.camera_shots.length
+            : 0;
+          const nSplits = Array.isArray(state.editorState.split_screen_windows_ms)
+            ? state.editorState.split_screen_windows_ms.length
+            : 0;
+          $('editorFrameSummary').textContent =
+            'دیمەنەکان: ' +
+            nShots +
+            ' · شاشەی دووبەش: ' +
+            nSplits +
+            ' · وەشان: rev ' +
+            (res.revision || 1);
           $('editorReviseStatus').textContent =
             'وەشانی rev ' + res.revision + ' پشتڕاست کرایەوە (' + res.elapsed_s + 's) ✓';
         } catch (err) {
@@ -2409,20 +2447,24 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               body: JSON.stringify({ format: fmt }),
             },
           );
-          $('editorNleStatus').textContent =
-            fmt +
-            ' ئامادەیە (' +
-            res.segment_count +
-            ' بڕگە، ' +
-            res.subtitle_cue_count +
-            ' ژێرنووس) ✓';
+          const statusEl = $('editorNleStatus');
+          statusEl.replaceChildren(
+            document.createTextNode(
+              fmt +
+                ' ئامادەیە (' +
+                res.segment_count +
+                ' بڕگە، ' +
+                res.subtitle_cue_count +
+                ' ژێرنووس) ✓ ',
+            ),
+          );
           if (typeof res.download_url === 'string' && res.download_url.startsWith('/api/')) {
-            const a = document.createElement('a');
-            a.href = res.download_url;
-            a.download = '';
-            document.body.append(a);
-            a.click();
-            a.remove();
+            const link = document.createElement('a');
+            link.href = res.download_url;
+            link.download = '';
+            link.textContent = 'داگرتن';
+            statusEl.append(link);
+            link.click();
           }
         } catch (err) {
           $('editorNleStatus').textContent = 'هەڵە: ' + err.message;
@@ -2719,6 +2761,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           title.textContent = String(preset.display_name || name);
           const desc = document.createElement('span');
           desc.className = 'preset-desc';
+          desc.dir = 'auto';
           desc.textContent = String(preset.description || '');
           btn.append(swatches, title, desc);
           btn.addEventListener('click', () => {

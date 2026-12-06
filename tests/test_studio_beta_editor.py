@@ -212,6 +212,9 @@ def test_studio_beta_editor_endpoints_and_nle_downloads(
         assert "editorTabCaptions" in web.DASHBOARD_HTML
         assert "coverLightbox" in web.DASHBOARD_HTML
         assert "exportCapcutBtn" in web.DASHBOARD_HTML
+        assert '<bdi dir="ltr">Condense to 35–48 s</bdi>' in web.DASHBOARD_HTML
+        assert "desc.dir = 'auto';" in web.DASHBOARD_HTML
+        assert "renderEditorWords();" in web.DASHBOARD_HTML
     finally:
         server.shutdown()
         server.server_close()

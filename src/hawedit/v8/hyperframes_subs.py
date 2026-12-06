@@ -268,13 +268,16 @@ def _compute_face_safe_card_y(
     canvas_height: int,
     preferred_zone: str,
     default_y: int,
+    platform_y_shift_px: int = 0,
 ) -> int:
     """Choose a Y top coordinate strictly outside the speaker's face box and caption band."""
     if face_envelope is None:
         return default_y
     face_top, face_bottom = face_envelope
     scale_y = canvas_height / 1920.0
-    cap_y = max(y_center_px, int(round(1420 * scale_y)))
+    # Match resolveCaptionY() lower bound so cards never collide with shifted platform captions.
+    min_cap_y = int(round(1290 * scale_y)) + platform_y_shift_px
+    cap_y = min(max(y_center_px, min_cap_y), int(round(1420 * scale_y)) + platform_y_shift_px)
     cap_top = cap_y - int(round(150 * scale_y))
     cap_bottom = cap_y + int(round(135 * scale_y))
     top_safe_y = face_top - card_height_px - int(round(28 * scale_y))
@@ -335,25 +338,61 @@ def _build_overlay_payload(
         default=0.80,
     )
     platform_shift_norm = bot_norm - 0.80
+    platform_y_shift_px = int(round(platform_shift_norm * height))
+    scale_y = height / 1920.0
+
+    # Resolve HookTitle Y first so caption saliency avoidance uses the real banner box.
+    # On split-screen frames JS already moves the banner to y=68, so DATA.hook.y_top_px
+    # only governs non-split frames and must stay strictly clear of the caption band.
+    co_end = int(cold_open_end_ms) if cold_open_end_ms and cold_open_end_ms > 0 else 0
+    hook_end_ms = 0
+    hook_data: dict[str, Any] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        hook_text = hook_title_ckb.strip()
+        hook_end_ms = (
+            min(duration_ms, max(2_800, co_end + 1_100)) if co_end else min(duration_ms, 3_000)
+        )
+        hook_card_h = int(round((188 if len(hook_text) > 24 else 136) * scale_y))
+        cap_top_est = min(
+            max(y_center_px, int(round(1290 * scale_y)) + platform_y_shift_px),
+            int(round(1420 * scale_y)) + platform_y_shift_px,
+        ) - int(round(150 * scale_y))
+        max_non_overlap_y = max(76, cap_top_est - hook_card_h - int(round(24 * scale_y)))
+        non_split_end = min(
+            (s for s, e in split_screen_windows_ms if s > 0 and s < hook_end_ms and e > 0),
+            default=hook_end_ms,
+        )
+        hook_env = _face_envelope_in_window(face_boxes_ms, 0, max(1, non_split_end))
+        if hook_env is not None:
+            resolved_hook_y = _compute_face_safe_card_y(
+                face_envelope=hook_env,
+                card_height_px=hook_card_h,
+                y_center_px=y_center_px,
+                canvas_height=height,
+                preferred_zone="top",
+                default_y=int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y))),
+                platform_y_shift_px=platform_y_shift_px,
+            )
+        else:
+            resolved_hook_y = (
+                148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y)))
+            )
+        hook_data = {
+            "text": hook_text,
+            "start_ms": 0,
+            "end_ms": hook_end_ms,
+            "y_top_px": resolved_hook_y,
+            "icon_kind": _detect_content_icon(hook_text),
+        }
+
     chunk_safe_ys: tuple[int, ...] = ()
     if protected_boxes_ms and chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         hf_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            co_end_tmp = (
-                int(cold_open_end_ms)
-                if cold_open_end_ms is not None and 0 < cold_open_end_ms < duration_ms
-                else 0
-            )
-            h_end_tmp = (
-                min(duration_ms, max(2_800, co_end_tmp + 1_100))
-                if co_end_tmp
-                else min(duration_ms, 3_000)
-            )
-            if h_end_tmp > 0:
-                h_top_tmp = max(0, int(round(hook_y_top_px)))
-                hf_avoid.append((0, h_end_tmp, h_top_tmp, min(height, h_top_tmp + 180)))
+        if hook_data is not None and hook_end_ms > 0:
+            h_top_tmp = max(0, int(hook_data["y_top_px"]))
+            hf_avoid.append((0, hook_end_ms, h_top_tmp, min(height, h_top_tmp + 200)))
         # Pass split_screen_windows_ms=() here because HyperFrames JS handles split-screen
         # frame-accurately via resolveCaptionY(tMs, isSplit); passing split windows would leak
         # safe_y_px=height//2 onto non-split frames of partially overlapping chunks.
@@ -410,6 +449,7 @@ def _build_overlay_payload(
             canvas_height=height,
             preferred_zone=pos_norm,
             default_y=default_y,
+            platform_y_shift_px=platform_y_shift_px,
         )
         interrupt_items.append(
             {
@@ -421,37 +461,6 @@ def _build_overlay_payload(
                 **parsed,
             }
         )
-
-    co_end = int(cold_open_end_ms) if cold_open_end_ms and cold_open_end_ms > 0 else 0
-    hook_end_ms = 0
-    hook_data: dict[str, Any] | None = None
-    if hook_title_ckb and hook_title_ckb.strip():
-        hook_end_ms = (
-            min(duration_ms, max(2_800, co_end + 1_100)) if co_end else min(duration_ms, 3_000)
-        )
-        hook_env = _face_envelope_in_window(face_boxes_ms, 0, hook_end_ms)
-        if hook_y_top_px >= height * 0.5 and any(
-            s < hook_end_ms and e > 0 for s, e in split_screen_windows_ms
-        ):
-            resolved_hook_y = int(min(hook_y_top_px, max(76.0, bot_norm * height - 180.0)))
-        elif hook_env is not None:
-            resolved_hook_y = _compute_face_safe_card_y(
-                face_envelope=hook_env,
-                card_height_px=132,
-                y_center_px=y_center_px,
-                canvas_height=height,
-                preferred_zone="top",
-                default_y=int(min(max(76.0, hook_y_top_px), 1080.0)),
-            )
-        else:
-            resolved_hook_y = 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), 1080.0))
-        hook_data = {
-            "text": hook_title_ckb.strip(),
-            "start_ms": 0,
-            "end_ms": hook_end_ms,
-            "y_top_px": resolved_hook_y,
-            "icon_kind": _detect_content_icon(hook_title_ckb),
-        }
 
     bio_data: dict[str, Any] | None = None
     if speaker_bio and speaker_bio[0] and speaker_bio[0].strip():
@@ -477,6 +486,7 @@ def _build_overlay_payload(
             canvas_height=height,
             preferred_zone="top",
             default_y=120,
+            platform_y_shift_px=platform_y_shift_px,
         )
         end_card_data = {
             "title": end_card[0].strip(),
