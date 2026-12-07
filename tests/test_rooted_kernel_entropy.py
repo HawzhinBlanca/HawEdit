@@ -225,7 +225,7 @@ def test_rooted_entropy_actual_copied_python_consumer(tmp_path: Path) -> None:
         "stdlib=Path(sysconfig.get_path('stdlib'))\n"
         "for parent,dirs,entries in os.walk(stdlib,followlinks=False):\n"
         " dirs[:]=sorted(name for name in dirs if name not in "
-        "('site-packages','dist-packages','__pycache__'))\n"
+        "('site-packages','dist-packages','__pycache__','test','idlelib','tkinter','turtledemo','ensurepip'))\n"
         " for name in sorted(entries):\n"
         "  path=Path(parent)/name;declare(path,str(path).lstrip('/'))\n"
         "executable=Path(sys.executable).resolve(strict=True)\n"

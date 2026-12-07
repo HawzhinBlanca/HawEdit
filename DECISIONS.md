@@ -17993,3 +17993,22 @@ Blueprint ref: §4.3.6. Type: cross-OS golden reference completion, zero toleran
 1. Preserve all 4 existing Windows `8.1.1` golden PNGs (`tests/golden/kurdish-*.png`) and `GOLDEN_DIGESTS` untouched (0 bytes modified), and keep `src/hawedit/captions.py`'s `compare_golden_render()` at exact RGB24 byte equality with zero fuzzy tolerance.
 2. Add the 4 exact renders from Linux CI's SHA-256-pinned `n8.0.1-48-g0592be14ff-20260116` binary under `tests/golden/linux-n8.0.1/`, pin all 4 SHA-256 digests in `LINUX_N801_GOLDEN_DIGESTS`, and enforce in `test_golden_files_match_their_pinned_digests()` that no unpinned `.png` file exists anywhere under `tests/golden/`.
 3. Route `tests/test_captions.py` golden comparisons (both positive tests and all 4 `shaping=simple` negative controls) to `tests/golden/linux-n8.0.1/` via `_golden_for()` **only** when running on `linux` with the exact pinned `n8.0.1-48-g0592be14ff-20260116` version banner; Windows and any other ffmpeg build continue comparing strictly against `tests/golden/kurdish-*.png`.
+
+
+## D-421 — Full GitHub Actions `ubuntu-latest` CI Parity: `skia-python` EGL/GL Runtime, Portable Rooted Linux Worker/GPU Tests & Collections FFmpeg Fail-Stop (2026-12-07)
+
+Resolved all 44 remaining GitHub Actions `ubuntu-latest` failures reported in Run #309 (`9349846`, `7,676 passed / 44 failed / 0 skipped`, where all 149 `tests/test_captions.py` golden renders passed 100% under D-420):
+
+1. **Collections FFmpeg Invocation Fail-Stop (`src/hawedit/v8/collections.py`, `tests/test_v8_style_cloner_and_collections.py`):**
+   - Wrapped `subprocess.run(...)` in `stitch_collection_compilation()` to catch `(OSError, subprocess.TimeoutExpired)` and raise `CollectionError` instead of leaking raw `FileNotFoundError` when `ffmpeg` is absent from `PATH` (as on `ubuntu-latest`, which uses `HAWEDIT_FFMPEG=.ffmpeg/ffmpeg`).
+   - Updated `test_thematic_collections_clustering_sorani_series_and_cli` to resolve `find_ffmpeg() or Path("ffmpeg")` and also assert that an explicit nonexistent ffmpeg binary raises `CollectionError`.
+2. **System EGL/GL Runtime Libraries for `skia-python` on `ubuntu-latest` (`.github/workflows/gate.yml`):**
+   - `skia-python==144.0.post2`'s manylinux wheel dynamically links `libEGL.so.1` and `libGL.so.1` (25 failures in `test_v8_tiktok_subs.py`, `test_v9_styles_brand.py`, `test_v8_integration.py`, `test_v10_semantic_multicut_visual.py`, and `test_wave4_v8_engine_hardening.py`).
+   - Added `sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1` to both `python-312-compat` and `gate` jobs (no new Python dependencies).
+3. **Portable Linux Rooted Container & Non-WSL GPU Host Refusal Coverage (`tests/test_rooted_*.py`):**
+   - `tests/test_rooted_worker.py` & `tests/test_rooted_controller.py`: replaced the workstation-specific `/home/ai/.local/share/uv/python/cpython-3.12.0-linux-x86_64-gnu` path and `'3.12.0'` assertion with portable discovery of the live running Python runtime (`sys.executable`, `sysconfig.get_path('stdlib'|'platstdlib')` excluding test/GUI trees, `/proc/self/maps` shared libraries, and `sys.version.split()[0]`).
+   - `tests/test_rooted_controller.py`: added `_host_has_wsl_gpu()` matching `tests/test_rooted_wsl_gpu.py`'s zero-skip contract — full `/dev/dxg` GPU controller execution runs on WSL2 hosts while non-WSL Linux CI runners prove `LinuxSnapshot(..., wsl_gpu=True)` fails stop with `LinuxSnapshotError` and preserve both late-failure and wrong-ack refusal controls.
+   - `tests/test_rooted_kernel_entropy.py`: excluded `test`/`idlelib`/`tkinter`/`turtledemo`/`ensurepip` from copied stdlib in `test_rooted_entropy_actual_copied_python_consumer` so 2-vCPU CI completes well inside the 8s handoff window.
+   - `tests/test_rooted_linux_image.py` & `tests/test_rooted_wsl_gpu.py`: when host `libffi` leaves no open regular ELF descriptor in `/proc/self/fd` (modern `ubuntu-24.04` / static `libffi`), open a real readonly `O_CLOEXEC` ELF descriptor on `Path(sys.executable).resolve(strict=True)` so `_rebind_retained()`, `lseek` preservation, `CFUNCTYPE` callbacks, and `os.dup2` substitution refusal remain strictly exercised; passed `SnapshotFile(source, 'input.bin', ...)` in `test_snapshot_default_excludes_private_wsl_gpu` so `LinuxSnapshot` always mounts a non-empty rooted image.
+4. **WSL-ASR VEX Re-Pin:**
+   - Re-pinned `security/wsl-asr-vex.json` (`source_sha256=8cde33f2c653555b749114e260946e9944c318daaa4d749d63bb53ae941510f2`) and `tests/test_vex.py` (`REVIEWED_VEX_SOURCE`).

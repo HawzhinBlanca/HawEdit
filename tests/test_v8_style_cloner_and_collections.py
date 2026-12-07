@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 import pytest
 
+from hawedit.captions import find_ffmpeg
 from hawedit.v8.__main__ import main as v8_main
 from hawedit.v8.collections import (
     CollectionError,
@@ -175,14 +176,20 @@ def test_thematic_collections_clustering_sorani_series_and_cli(
     assert series["total_duration_ms"] == 70_000
     assert any("#" in h for h in series["hashtags"])
 
-    # Stitch fails cleanly when ffmpeg reports error or < 2 clips.
+    # Stitch fails cleanly when ffmpeg reports error, cannot run, or < 2 clips.
     manifest = build_thematic_collections([ep1, ep2])
     assert len(manifest.collections) == 1
     with pytest.raises(CollectionError):
         stitch_collection_compilation(
             manifest.collections[0],
             tmp_path / "out_bad.mp4",
-            ffmpeg=Path("ffmpeg"),
+            ffmpeg=find_ffmpeg() or Path("ffmpeg"),
+        )
+    with pytest.raises(CollectionError):
+        stitch_collection_compilation(
+            manifest.collections[0],
+            tmp_path / "out_missing_bin.mp4",
+            ffmpeg=Path("/nonexistent-hawedit-ffmpeg-binary"),
         )
     for bad_sim in (-0.1, 1.5, float("nan"), True):
         with pytest.raises(CollectionError, match="similarity_threshold"):

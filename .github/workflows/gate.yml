@@ -26,6 +26,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: install system EGL/GL runtime libraries for skia-python
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1
+
       - name: install the complete gate environment on Python 3.12
         run: |
           python -m venv .venv
@@ -123,6 +126,9 @@ jobs:
       # project import, so this stays outside the committed test-count floor.
       - name: the CODYSTEM guard must hold its boundary
         run: bash scripts/guard-test.sh
+
+      - name: install system EGL/GL runtime libraries for skia-python
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1
 
       - name: install
         run: |

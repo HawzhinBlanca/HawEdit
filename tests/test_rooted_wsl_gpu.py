@@ -82,7 +82,9 @@ def test_snapshot_default_excludes_private_wsl_gpu(tmp_path: Path) -> None:
     _rooted_run(
         tmp_path,
         "from hawedit.linux_snapshot import SnapshotMode\n"
-        "snapshot=LinuxSnapshot(root,tuple(runtime_files),mode=SnapshotMode.ROOTED_IMAGE)\n"
+        "snapshot=LinuxSnapshot(root,(*runtime_files,"
+        "SnapshotFile(source,'input.bin',sha,len(original))),"
+        "mode=SnapshotMode.ROOTED_IMAGE,max_bytes=8388608)\n"
         "assert not Path('/dev/dxg').exists()\n"
         "snapshot.verify();snapshot.close()",
     )

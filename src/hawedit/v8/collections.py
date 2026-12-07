@@ -417,15 +417,20 @@ def stitch_collection_compilation(
                 str(staged),
             ]
         )
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=max(120.0, n * 60.0),
-        )
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=max(120.0, n * 60.0),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CollectionError(
+                f"FFmpeg compilation stitch failed to invoke for {collection.collection_id}: {exc}"
+            ) from exc
         if proc.returncode != 0 or not staged.is_file() or staged.stat().st_size == 0:
             raise CollectionError(
                 f"FFmpeg compilation stitch failed for {collection.collection_id}: "

@@ -52,20 +52,47 @@ for name in os.listdir('/proc/self/fd'):
 files=tuple([*runtime,file])
 executable='bin/probe';arguments=();environment=();maximum=8388608
 if CASE=='python':
- base=Path('/home/ai/.local/share/uv/python/cpython-3.12.0-linux-x86_64-gnu')
- assert (base/'bin/python3.12').is_file(),'Pinned existing Python runtime unavailable; no fallback'
- selected=[base/'bin/python3.12',base/'lib/libpython3.12.so.1.0']
- selected.extend(path for path in (base/'lib/python3.12').rglob('*') if path.is_file())
- copied=list(files)
- for path in selected:
-  actual=path.resolve(strict=True);data=actual.read_bytes()
-  copied.append(SnapshotFile(actual,str(path).lstrip('/'),hashlib.sha256(data).hexdigest(),
+ import sysconfig
+ exe=Path(sys.executable).resolve(strict=True)
+ base=Path(sys.base_prefix).resolve(strict=True)
+ assert exe.is_file(),'Current Python runtime unavailable; no fallback'
+ copied=list(files);seen={item.relative_path for item in copied}
+ def _add(src_path,rel_name=None):
+  actual=src_path.resolve(strict=True)
+  rel=(str(src_path) if rel_name is None else rel_name).lstrip('/')
+  if rel in seen:return
+  data=actual.read_bytes();seen.add(rel)
+  copied.append(SnapshotFile(actual,rel,hashlib.sha256(data).hexdigest(),
    len(data),data.startswith(b'\x7fELF')))
+ _add(exe)
+ skip_dirs=('site-packages','dist-packages','__pycache__','test','idlelib','tkinter','turtledemo','ensurepip')
+ for key in ('stdlib','platstdlib'):
+  raw=sysconfig.get_path(key)
+  if not raw:continue
+  std_dir=Path(raw).resolve(strict=True)
+  for parent_dir,dirs,entries in os.walk(std_dir,followlinks=False):
+   dirs[:]=sorted(d for d in dirs if d not in skip_dirs)
+   for entry in sorted(entries):
+    fp=Path(parent_dir)/entry
+    if fp.is_file():_add(fp)
+ lib_dir=base/'lib'
+ if lib_dir.is_dir():
+  for cand in sorted(lib_dir.glob('libpython*.so*')):
+   if cand.is_file():_add(cand)
+ for row in Path('/proc/self/maps').read_text().splitlines():
+  parts=row.split(maxsplit=5)
+  if len(parts)==6 and parts[5].startswith('/'):
+   mp=Path(parts[5])
+   if mp.is_file():
+    _add(mp)
+    for alias in mp.parent.iterdir():
+     if alias.is_symlink() and alias.resolve()==mp.resolve():
+      _add(alias,str(alias).lstrip('/'))
  for name in ('libpthread.so.0','libdl.so.2','libutil.so.1','libm.so.6','librt.so.1','libc.so.6'):
-  path=Path('/usr/lib/x86_64-linux-gnu')/name;actual=path.resolve(strict=True);data=actual.read_bytes()
-  copied.append(SnapshotFile(actual,str(path).lstrip('/'),hashlib.sha256(data).hexdigest(),len(data),True))
- path=Path('/lib64/ld-linux-x86-64.so.2');actual=path.resolve(strict=True);data=actual.read_bytes()
- copied.append(SnapshotFile(actual,str(path).lstrip('/'),hashlib.sha256(data).hexdigest(),len(data),True))
+  path=Path('/usr/lib/x86_64-linux-gnu')/name
+  if path.exists():_add(path)
+ ld_so=Path('/lib64/ld-linux-x86-64.so.2')
+ if ld_so.exists():_add(ld_so)
  probe=root.parent/'probe.py'
  probe.write_text("import json,os,sys\n"
   "with open('/proc/self/status') as stream:\n"
@@ -77,8 +104,8 @@ if CASE=='python':
   "print(json.dumps({'version':sys.version.split()[0],'nnP':fields['NoNewPrivs'].strip(),'caps_zero':True}))\n",
   encoding='utf-8')
  data=probe.read_bytes();copied.append(SnapshotFile(probe,'probe.py',hashlib.sha256(data).hexdigest(),len(data)))
- files=tuple(copied);executable=str(base/'bin/python3.12').lstrip('/')
- arguments=('-I','-B','/probe.py');environment=(('LD_LIBRARY_PATH',str(base/'lib')),)
+ files=tuple(copied);executable=str(exe).lstrip('/')
+ arguments=('-I','-B','/probe.py');environment=(('LD_LIBRARY_PATH',str(lib_dir)+':/usr/lib/x86_64-linux-gnu'),)
  maximum=536870912
 command=RootedCommand(files,executable,arguments,environment)
 wp,wc=socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET)
@@ -149,7 +176,7 @@ else:
  assert registry.worker_exit==(0 if CASE=='python' else 42) and registry.exec_count==1
  if CASE=='python':
   observed=json.loads(wp.recv(65536))
-  assert observed=={'version':'3.12.0','nnP':'1','caps_zero':True},observed
+  assert observed=={'version':sys.version.split()[0],'nnP':'1','caps_zero':True},observed
  assert registry.observed_tids==(2,) and registry.reaped_tids==(2,)
  registry.close();os.close(task);os.close(listener[0])
 snapshot.verify();snapshot.close()

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import json
 import os
 import socket
+import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -77,6 +80,20 @@ if CPU_KILL:
 """
 
 
+def _host_has_wsl_gpu() -> bool:
+    """Return True when this Linux host (or Windows->WSL2 host) exposes WSL2 /dev/dxg + Landlock."""
+    if sys.platform != "linux":
+        return True
+    device = Path("/dev/dxg")
+    if not device.exists():
+        return False
+    info = device.stat(follow_symlinks=False)
+    if not (stat.S_ISCHR(info.st_mode) and info.st_rdev == os.makedev(10, 258)):
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    return int(libc.syscall(444, 0, 0, 1)) >= 6
+
+
 def _controller_run(tmp_path: Path, case: str) -> None:
     from hawedit.wsl_setup import wsl_path
 
@@ -97,6 +114,7 @@ def _controller_run(tmp_path: Path, case: str) -> None:
         repr("none" if case in ("elf", "gpu_elf", "gpu_mismatch", "task_reopen") else "python"),
     )
     gpu = case.startswith("gpu_")
+    gpu_unsupported = gpu and case != "gpu_mismatch" and not _host_has_wsl_gpu()
     if gpu:
         prefix = prefix.replace(
             "command=RootedCommand(files,executable,arguments,environment)",
@@ -180,25 +198,38 @@ try:
   wsl_gpu=GPU_ENABLED and TEST_CASE!='gpu_mismatch',
   control_fds=(completion.fileno(),) if GPU_ENABLED and TEST_CASE!='gpu_mismatch' else ())
 except Exception as exc:
- if TEST_CASE not in refusals:raise
- expected={'overflow':'output','timeout':'deadline','manifest':'manifest','owner_eof':'owner',
-  'gpu_mismatch':'manifest','task_reopen':'description'}[TEST_CASE]
- assert expected in str(exc.__cause__).lower(),repr(exc.__cause__)
- assert launch.result is None
- if TEST_CASE in ('manifest','gpu_mismatch','task_reopen'):
-  import hawedit.linux_snapshot as state
-  assert state._ATTEMPTED is False and not tuple(root.iterdir())
-  if TEST_CASE=='task_reopen':
-   import fcntl
-   assert os.fstat(launch._task).st_ino==os.fstat(launch._held[-1].anchor).st_ino
-   assert fcntl.fcntl(launch._task,1027,launch._held[-1].anchor)==0
+ if GPU_UNSUPPORTED:
+  assert exc.__cause__ is not None,repr(exc)
+  assert launch.result is None
+  assert not tuple(root.iterdir())
   import ctypes as _ct
   _lib=_ct.CDLL(None,use_errno=True)
   _lib.pidfd_send_signal.argtypes=[_ct.c_int,_ct.c_int,_ct.c_void_p,_ct.c_uint]
   _lib.pidfd_send_signal.restype=_ct.c_int
   assert _lib.pidfd_send_signal(original,signal.SIGKILL,None,0)==0;os.waitpid(2,0)
- assert select.select([original],[],[],0)[0]
+  assert select.select([original],[],[],0)[0]
+  if TEST_CASE=='gpu_late_failure':os._exit(73)
+ else:
+  if TEST_CASE not in refusals:raise
+  expected={'overflow':'output','timeout':'deadline','manifest':'manifest','owner_eof':'owner',
+   'gpu_mismatch':'manifest','task_reopen':'description'}[TEST_CASE]
+  assert expected in str(exc.__cause__).lower(),repr(exc.__cause__)
+  assert launch.result is None
+  if TEST_CASE in ('manifest','gpu_mismatch','task_reopen'):
+   import hawedit.linux_snapshot as state
+   assert state._ATTEMPTED is False and not tuple(root.iterdir())
+   if TEST_CASE=='task_reopen':
+    import fcntl
+    assert os.fstat(launch._task).st_ino==os.fstat(launch._held[-1].anchor).st_ino
+    assert fcntl.fcntl(launch._task,1027,launch._held[-1].anchor)==0
+   import ctypes as _ct
+   _lib=_ct.CDLL(None,use_errno=True)
+   _lib.pidfd_send_signal.argtypes=[_ct.c_int,_ct.c_int,_ct.c_void_p,_ct.c_uint]
+   _lib.pidfd_send_signal.restype=_ct.c_int
+   assert _lib.pidfd_send_signal(original,signal.SIGKILL,None,0)==0;os.waitpid(2,0)
+  assert select.select([original],[],[],0)[0]
 else:
+ assert not GPU_UNSUPPORTED,'Unsupported GPU controller boundary admitted'
  assert TEST_CASE not in refusals,'Refusal reported success'
  result=launch.result;assert result is not None
  assert result.exit_code==(-signal.SIGKILL if TEST_CASE=='resource_cpu' else
@@ -209,7 +240,7 @@ else:
  assert type(snapshot._controller_filters) is int
  assert snapshot._filters>snapshot._controller_filters>0
  if TEST_CASE=='python':
-  assert json.loads(result.output)=={'version':'3.12.0','nnP':'1','caps_zero':True}
+  assert json.loads(result.output)=={'version':sys.version.split()[0],'nnP':'1','caps_zero':True}
  if TEST_CASE in ('comm','gpu_comm'):
   assert json.loads(result.output)=={'comm':'HawEditOriginal','tid':3,
    'entropy_errno':13 if GPU_ENABLED else 1,'device':[10,258] if GPU_ENABLED else None}
@@ -223,7 +254,11 @@ completion.send(b'WRONG' if TEST_CASE=='gpu_wrong_ack' else
 time.sleep(9)
 """
     )
-    init = init.replace("TEST_CASE", repr(case)).replace("GPU_ENABLED", repr(gpu))
+    init = (
+        init.replace("TEST_CASE", repr(case))
+        .replace("GPU_ENABLED", repr(gpu))
+        .replace("GPU_UNSUPPORTED", repr(gpu_unsupported))
+    )
     action = """
 scope=Scope(left,timeout_seconds=30);view=View(scope,pl);left.send(b'G')
 view.observe_prepared(timeout_seconds=30);view.verify_prepared()
@@ -240,7 +275,7 @@ original_signal(scope._anchors[3],signal.SIGCONT);pl.send(b'R')
 assert select.select([scope._anchors[3]],[],[],5)[0]
 time.sleep(.1)
 """
-    if case in ("manifest", "gpu_mismatch", "task_reopen"):
+    if case in ("manifest", "gpu_mismatch", "task_reopen") or gpu_unsupported:
         action = (
             "scope=Scope(left,timeout_seconds=30);left.send(b'G')\n"
             "assert select.select([scope._anchors[3]],[],[],5)[0]\ntime.sleep(.1)"
