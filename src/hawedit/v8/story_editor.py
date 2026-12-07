@@ -1026,7 +1026,7 @@ def _parse_and_validate_recipes(
 
         est_dur = _estimate_kept_duration_ms(words, keeps, drops)
         if est_dur < max(18_000, int(min_duration_ms * 0.78)) or est_dur > int(
-            max_duration_ms * 1.15
+            max_duration_ms * 1.35
         ):
             continue
 
