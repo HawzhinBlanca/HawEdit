@@ -6844,13 +6844,6 @@ def compile_v8_clip(
                         *(int(dc[0] * 1000.0) for dc in report.double_cuts),
                         *(int(tc * 1000.0) for tc in report.trailing_cuts),
                     ]
-                    non_defect_moves = [
-                        m.to_dict()
-                        for m in cur_script.camera_moves
-                        if not any(
-                            m.start_ms - 1_000 <= dt <= m.end_ms + 1_000 for dt in defect_times_ms
-                        )
-                    ]
                     smooth_only = [
                         m.to_dict()
                         for m in cur_script.camera_moves
@@ -6859,16 +6852,11 @@ def compile_v8_clip(
                             m.start_ms - 1_000 <= dt <= m.end_ms + 1_000 for dt in defect_times_ms
                         )
                     ]
-                    candidates_moves: list[list[dict[str, Any]]] = []
-                    if non_defect_moves and len(non_defect_moves) < len(cur_script.camera_moves):
-                        candidates_moves.append(non_defect_moves)
-                    if (
-                        smooth_only
-                        and len(smooth_only) < len(cur_script.camera_moves)
-                        and smooth_only not in candidates_moves
-                    ):
-                        candidates_moves.append(smooth_only)
-                    candidates_moves.append([])
+                    candidates_moves = (
+                        [smooth_only, []]
+                        if smooth_only and len(smooth_only) < len(cur_script.camera_moves)
+                        else [[]]
+                    )
                     for next_moves in candidates_moves:
                         repaired_script = apply_critique_patch(
                             cur_script, {"camera_moves": next_moves}
