@@ -6452,6 +6452,7 @@ def compile_v8_clip(
                 script = replace(script, camera_moves=earned_moves)
 
         tracked_overlays: set[Path] = set()
+        already_remapped_beats: list[tuple[CaptionBeat, ...]] = []
 
         def _run(
             cur: DirectorScript,
@@ -6576,10 +6577,12 @@ def compile_v8_clip(
                 effective_script.word_repairs
                 and any(r.op != "replace" for r in effective_script.word_repairs)
                 and effective_script.caption_beats
+                and effective_script.caption_beats not in already_remapped_beats
             ):
                 remapped_beats = remap_caption_beats_after_repairs(
                     effective_script.caption_beats, repair_idx_map, len(repaired)
                 )
+                already_remapped_beats.append(remapped_beats)
                 effective_script = replace(effective_script, caption_beats=remapped_beats)
             if active_cfg.show_cards and effective_script.visual_interrupts:
                 grounded_vis = _validate_grounded_cards(
@@ -7117,15 +7120,40 @@ def compile_v8_clip(
 
         initial_revision_history: list[dict[str, Any]] = []
         if script.word_repairs:
-            initial_revision_history.append(
-                {
-                    "author": "v8_director",
-                    "reason": "; ".join(
-                        f"tok_{r.word_index}:{r.reason}" for r in script.word_repairs
-                    ),
-                    "repairs": [_sanitize_word_repair(r).to_dict() for r in script.word_repairs],
-                }
+            _, final_idx_map = apply_word_repairs_with_index_map(
+                effective_words, script.word_repairs
             )
+            post_repairs: list[dict[str, Any]] = []
+            seen_post_idx: set[int] = set()
+            for raw_r in script.word_repairs:
+                san_r = _sanitize_word_repair(raw_r)
+                mapped_idxs = (
+                    final_idx_map[san_r.word_index]
+                    if 0 <= san_r.word_index < len(final_idx_map)
+                    else ()
+                )
+                for ni in mapped_idxs:
+                    if ni in seen_post_idx or not (0 <= ni < len(repaired_words)):
+                        continue
+                    seen_post_idx.add(ni)
+                    post_repairs.append(
+                        {
+                            "word_index": ni,
+                            "original": san_r.original,
+                            "repaired": repaired_words[ni].w,
+                            "reason": san_r.reason,
+                        }
+                    )
+            if post_repairs:
+                initial_revision_history.append(
+                    {
+                        "author": "v8_director",
+                        "reason": "; ".join(
+                            f"tok_{item['word_index']}:{item['reason']}" for item in post_repairs
+                        ),
+                        "repairs": post_repairs,
+                    }
+                )
 
         clean_base_candidate = out_dir / f"{clip_id}.v8.clean.mp4"
         words_meta_payload: dict[str, Any] = {

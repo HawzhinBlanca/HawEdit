@@ -1226,7 +1226,7 @@ def plan_from_v8_artifacts(
                 )
             )
     else:
-        repairs_by_idx = {r.word_index: r for r in script.word_repairs}
+        repairs_by_idx = {r.word_index: r for r in script.word_repairs if r.op == "replace"}
         repair_map: dict[str, str] = {}
         repair_reasons: list[str] = []
         for idx, (word, speaker) in enumerate(parsed_words):

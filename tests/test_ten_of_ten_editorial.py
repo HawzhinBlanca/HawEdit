@@ -690,3 +690,82 @@ def test_spoken_year_merge_digit_split_merge_and_micro_fragment_bridge() -> None
     )
     compiled = compile_story_to_assembly_spans(story_words, recipe)
     assert all(sp.duration_ms >= 1_100 for sp in compiled.assembly_spans)
+
+
+def test_multi_token_repairs_with_editorial_otio_export(tmp_path: Path) -> None:
+    """merge + split + delete + replace WordRepairs export cleanly to signed Editorial IR & OTIO."""
+    from hawedit.v8.compiler import SubtitleArtifact, V8CompileConfig, compile_v8_clip
+    from hawedit.v8.schema import CameraMove, CaptionBeat, CritiqueVerdict, DirectorScript
+
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"ftypmp42" + b"\x00" * 64)
+    words = _make_words(
+        ["لەدوای", "2000", "و", "30", "ناتەوان", "مرۆڤ", "مرۆڤ", "دەژی", "کۆتای"],
+        step_ms=400,
+    )
+    script = DirectorScript(
+        clip_id="mt-otio",
+        hook_title_ckb="داهاتووی مرۆڤ لەدوای 2030",
+        word_repairs=(
+            WordRepair(1, "2000 و 30", "2030", "year merge", end_word_index=3, op="merge"),
+            WordRepair(4, "ناتەوان", "نا تەبعەن", "split glued", op="split"),
+            WordRepair(6, "مرۆڤ", "", "stutter delete", op="delete"),
+            WordRepair(8, "کۆتای", "کۆتایی", "orthography"),
+        ),
+        camera_moves=(CameraMove(0, 2_000, "locked", 1.0, 1.0, "steady"),),
+        caption_beats=(
+            CaptionBeat((0,)),
+            CaptionBeat((1, 2, 3), power_word_index=1),
+            CaptionBeat((4, 5, 6), power_word_index=4),
+            CaptionBeat((7, 8), power_word_index=8),
+        ),
+    )
+
+    class _Dir:
+        def direct_clip(self, **_kw: Any) -> DirectorScript:
+            return script
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=0.98)
+
+    class _Sub:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            ass = kw["out_dir"] / f"{kw['script'].clip_id}.v8.ass"
+            ass.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(engine="skia", ass_path=ass, overlay_path=None)
+
+    class _Rnd:
+        def render_clip_media(self, **kw: Any) -> Path:
+            out_p: Path = kw["output_mp4"]
+            out_p.write_bytes(b"mp4-rendered")
+            return out_p
+
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="mt-otio",
+        clip_in_ms=0,
+        clip_out_ms=5_000,
+        words=words,
+        out_dir=tmp_path / "out",
+        config=V8CompileConfig(
+            director_backend="offline",
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            export_otio=True,
+        ),
+        director=_Dir(),
+        subtitle_renderer=_Sub(),
+        clip_renderer=_Rnd(),
+    )
+    assert res.editorial_plan_path is not None and res.editorial_plan_path.is_file()
+    assert res.otio_path is not None and res.otio_path.is_file()
+    assert [w.w for w in res.repaired_words] == [
+        "لەدوای",
+        "2030",
+        "نا",
+        "تەبعەن",
+        "مرۆڤ",
+        "دەژی",
+        "کۆتایی",
+    ]
