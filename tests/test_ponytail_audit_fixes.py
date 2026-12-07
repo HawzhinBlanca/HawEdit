@@ -201,7 +201,17 @@ def test_get_executable_lines_normalizes_py311_py312_ast_constructs() -> None:
         '                f"prefix {alpha} "\n'
         '                f"static continuation line"\n'
         "            )\n"
-        "            return (msg, count)\n"
+        "            picked = (\n"
+        '                "chosen"\n'
+        "                if count > 1\n"
+        '                else "other"\n'
+        "            )\n"
+        "            kept = [\n"
+        "                ch\n"
+        "                for ch in alpha\n"
+        "                if ch.isalpha()\n"
+        "            ]\n"
+        "            return (msg, count if kept else len(picked))\n"
         '    return ("", 0)\n'
     )
     lines = src.splitlines()
@@ -222,12 +232,15 @@ def test_get_executable_lines_normalizes_py311_py312_ast_constructs() -> None:
     assert _ln("if (") not in normalized
     assert _ln("with (") not in normalized
     assert _ln('f"static continuation line"') not in normalized
+    assert _ln('"chosen"') not in normalized
+    assert _ln("                ch") not in normalized
 
     # Preserved executable lines (defaults, expressions, normal statements):
     assert _ln("def process(") in normalized
     assert _ln("count: int = default_count(),") in normalized
     assert _ln("return 3") in normalized
-    assert _ln("return (msg, count)") in normalized
+    assert _ln("if count > 1") in normalized
+    assert _ln("return (msg, count if kept else len(picked))") in normalized
     assert _ln('return ("", 0)') in normalized
 
 

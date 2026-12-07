@@ -18023,3 +18023,15 @@ Resolved the Python 3.11 collection error caught by GitHub Actions Run #310 (`67
    - Audited all 534 Python files via `py_compile` under CPython `3.11.15` (`0` syntax errors) and AST-scanned all `@dataclass` definitions across `src/` and `tests/` (`0` remaining mutable/unhashable defaults).
 2. **WSL-ASR VEX Re-Pin:**
    - Re-pinned `security/wsl-asr-vex.json` (`source_sha256=949f17cba35e249527ae8208f598184de504288617fcb4078fc35310decd22d5`) and `tests/test_vex.py` (`REVIEWED_VEX_SOURCE`).
+
+
+## D-423 — CI Coverage Evidence Ordering & CPython 3.11/3.12 Multiline `IfExp`/Comprehension Coverage Parity (2026-12-07)
+
+Resolved the two final `gate` (Python 3.11) workflow discrepancies exposed by GitHub Actions Run #311 (`74e3144`, where both `python-312-compat` and `gate` Step 10 `bash scripts/verify.sh` passed all `7,720 / 7,720` tests with `0` skips and printed `VERIFY OK — hawedit gate green`):
+
+1. **Preserve Gate Coverage Evidence Before Smoke `pytest` Steps (`.github/workflows/gate.yml`):**
+   - Previously `the gate must have left fresh test evidence` and the two `git diff --exit-code` floor checks ran **after** the standalone golden and Stage 0 smoke steps (`pytest tests/test_captions.py` and `pytest tests/test_ingest.py`), whose `tests/conftest.py` `pytest_sessionfinish` hook overwrote `.gate/coverage-report.json` with `567` single-file statements.
+   - Moved those three evidence/floor-verification steps immediately after `- name: gate` (`bash scripts/verify.sh`) while preserving every required step name in `EXPECTED_GATE_STEPS` and keeping all three smoke steps enforced.
+2. **Exact CPython 3.11 / 3.12 Runtime Coverage Parity (`src/hawedit/gate.py`, `tests/test_ponytail_audit_fixes.py`, `scripts/coverage.floor`):**
+   - Run #311 measured `8,006 / 8,665` on CPython `3.12` vs `8,014 / 8,665` (`+8`) on CPython `3.11` for identical executable lines (`8,665 == 8,665`) because CPython `3.11` emits a `line` event on `body.lineno` of a multiline `IfExp` (`body if test else orelse`) even when `test` is `False` (77 occurrences across `TARGET_COVERAGE_MODULES`), while CPython `3.12` PEP 709 emits a `line` event on a multiline filtered comprehension's element line even when `if` rejects every item (20 occurrences), and `if not (` / `assert (` follow the same multiline header split as `if (`.
+   - Extended `_version_dependent_lines()` to normalize those four runtime-divergent AST constructs (bringing static `total_executable` to `8,568 == 8,568` across CPython `3.11.15` and `3.12.10`), extended `test_get_executable_lines_normalizes_py311_py312_ast_constructs`, re-ran the full unmodified `bash scripts/verify.sh` gate on Linux to record the exact newly normalized `scripts/coverage.floor`, and re-pinned `security/wsl-asr-vex.json` (`source_sha256=3d00b42d20ec2f2ff94de07d456268e2af2de4cd33f1e5d5156090b3d65e7772`) and `tests/test_vex.py`.

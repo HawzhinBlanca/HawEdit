@@ -189,9 +189,27 @@ def _version_dependent_lines(source: str, filename: str) -> set[int]:
                         (node.returns.end_lineno or node.returns.lineno) + 1,
                     )
                 )
-        elif isinstance(node, ast.If | ast.While):
-            if node.test.lineno > node.lineno:
+        elif isinstance(node, ast.If | ast.While | ast.Assert):
+            test = node.test
+            first_test_line = (
+                test.operand.lineno
+                if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                else test.lineno
+            )
+            if first_test_line > node.lineno:
                 excluded.add(node.lineno)
+        elif isinstance(node, ast.IfExp):
+            # CPython 3.11 emits a line event on `body.lineno` before evaluating `test`,
+            # crediting `body.lineno` even when `test` is False; CPython 3.12 skips it.
+            if node.test.lineno > node.body.lineno:
+                excluded.add(node.body.lineno)
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
+            # CPython 3.12 (PEP 709) credits a multiline filtered comprehension's element line
+            # even when `if` filters out every item; CPython 3.11 does not.
+            if any(gen.ifs for gen in node.generators):
+                elt_line = node.key.lineno if isinstance(node, ast.DictComp) else node.elt.lineno
+                if elt_line > node.lineno:
+                    excluded.add(elt_line)
         elif isinstance(node, ast.With | ast.AsyncWith):
             if node.items and node.items[0].context_expr.lineno > node.lineno:
                 excluded.add(node.lineno)
