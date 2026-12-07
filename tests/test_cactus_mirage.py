@@ -168,6 +168,10 @@ def test_mirage_object_obstacles_and_local_broll_visual_matching(tmp_path: Path)
             "objects": [
                 {"name": "smartphone", "bbox": [200, 200, 500, 700], "confidence": 0.91},
                 {"name": "chart", "bbox": [550, 100, 950, 450], "confidence": 0.88},
+                {"name": "dish", "bbox": [100, 600, 450, 850], "confidence": 0.86},
+                {"name": "table", "bbox": [100, 500, 900, 950], "confidence": 0.94},
+                {"name": "chair", "bbox": [600, 480, 900, 980], "confidence": 0.92},
+                {"name": "plant", "bbox": [10, 20, 120, 260], "confidence": 0.90},
                 {"name": "wall", "bbox": [0, 0, 1000, 1000], "confidence": 0.99},
             ],
             "events": ["holding smartphone near chart"],
@@ -185,12 +189,20 @@ def test_mirage_object_obstacles_and_local_broll_visual_matching(tmp_path: Path)
     assert tags_2 == tags_1
     assert len(runner.calls) == calls_after_first  # served from cached provenance
 
-    # 2. Keyframe scan emits ProtectedContentRegion obstacles (excluding background wall).
+    # 2. Keyframe scan emits foreground obstacles only (never studio furniture).
     scan = analyze_video_keyframes_with_mirage(
         vid, duration_ms=2_000, sample_step_ms=1_000, runner=runner
     )
     assert scan.frames_scanned >= 1
-    assert any(r.kind == ProtectedRegionKind.DEMONSTRATION for r in scan.protected_regions)
+    assert any(
+        r.kind == ProtectedRegionKind.DEMONSTRATION and "smartphone" in r.region_id
+        for r in scan.protected_regions
+    )
     assert any(r.kind == ProtectedRegionKind.GRAPHIC_OR_CHART for r in scan.protected_regions)
-    assert not any("wall" in r.description.lower() for r in scan.protected_regions)
+    assert any(
+        r.kind == ProtectedRegionKind.TABLE_OBJECT and "dish" in r.region_id
+        for r in scan.protected_regions
+    )
+    for ignored in ("wall", "table", "chair", "plant"):
+        assert not any(ignored in r.description.lower() for r in scan.protected_regions)
     assert scan.sv6d_lines and "subject |" in scan.sv6d_lines[0]

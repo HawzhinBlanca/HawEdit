@@ -5362,6 +5362,10 @@ def compile_v8_clip(
 
         # V10.2/V10.3/D-424 Visual-Aware Scene Profiling, §7 VideoChat3/TimeLens2 & Cactus Mirage.
         shot_profiles: tuple[ShotVisualProfile, ...] = ()
+        if use_real_media and active_cfg.vlm_backend == "auto":
+            # Re-check current VRAM headroom right before launching local VLM so "auto" does
+            # not rely on a stale pre-ASD snapshot (explicit "cuda-4b" still fail-stops strictly).
+            resolved_vlm = resolve_vlm_backend("auto", device="auto", strict=False)
         visual_groundings = (
             run_local_video_awareness(
                 effective_proxy_mp4,
@@ -5895,22 +5899,27 @@ def compile_v8_clip(
         )
         if resolved_broll and (shot_profiles or split_windows):
             banter_ranges = tuple((s, e) for s, e, _, _ in split_windows)
-            resolved_broll = tuple(
-                bi
-                for bi in resolved_broll
-                if bi.position != "top_pip"
-                or (
-                    not any(
+            adjusted_broll: list[BRollItem] = []
+            for bi in resolved_broll:
+                overlaps_banter = any(
+                    bs < (bi.start_ms + bi.duration_ms) and be > bi.start_ms
+                    for bs, be in banter_ranges
+                )
+                if bi.position == "top_pip":
+                    if overlaps_banter:
+                        continue
+                    on_closeup = any(
                         p.shot_scale == "closeup"
                         and p.start_ms <= (bi.start_ms + bi.duration_ms // 2) < p.end_ms
                         for p in shot_profiles
                     )
-                    and not any(
-                        bs < (bi.start_ms + bi.duration_ms) and be > bi.start_ms
-                        for bs, be in banter_ranges
-                    )
-                )
-            )
+                    if on_closeup:
+                        # Promote top_pip to fullscreen cutaway on tight closeups so B-roll
+                        # never covers the speaker's forehead and is never discarded (D-424).
+                        adjusted_broll.append(replace(bi, position="fullscreen"))
+                        continue
+                adjusted_broll.append(bi)
+            resolved_broll = tuple(adjusted_broll)
         if resolved_broll:
             broll_cut_boundaries = sorted(
                 {
@@ -6296,9 +6305,19 @@ def compile_v8_clip(
             if normalized_beats != script.caption_beats:
                 script = replace(script, caption_beats=normalized_beats)
 
-        # Build forbidden zoom windows (50/50 split-screen + extreme >= 0.34 closeups / no-face)
-        # and medium-closeup [0.22, 0.34) <= 1.09x clamp windows so subtle pushes never chop faces.
-        forbidden_zoom_list: list[tuple[int, int]] = [(s, e) for s, e, _, _ in split_windows]
+        # Build forbidden zoom windows (50/50 split-screen + B-roll cutaways +-500 ms +
+        # extreme >= 0.34 closeups / no-face) and medium-closeup [0.22, 0.34) <= 1.09x clamp
+        # windows so subtle pushes never chop faces or collide with B-roll cuts (D-424).
+        forbidden_zoom_list: list[tuple[int, int]] = [
+            *((s, e) for s, e, _, _ in split_windows),
+            *(
+                (
+                    max(0, bi.start_ms - 500),
+                    min(effective_duration_ms, bi.start_ms + bi.duration_ms + 500),
+                )
+                for bi in resolved_broll
+            ),
+        ]
         medium_closeup_zoom_list: list[tuple[int, int]] = []
         src_h_f = (
             float(prepared.source_height)
@@ -6825,6 +6844,13 @@ def compile_v8_clip(
                         *(int(dc[0] * 1000.0) for dc in report.double_cuts),
                         *(int(tc * 1000.0) for tc in report.trailing_cuts),
                     ]
+                    non_defect_moves = [
+                        m.to_dict()
+                        for m in cur_script.camera_moves
+                        if not any(
+                            m.start_ms - 1_000 <= dt <= m.end_ms + 1_000 for dt in defect_times_ms
+                        )
+                    ]
                     smooth_only = [
                         m.to_dict()
                         for m in cur_script.camera_moves
@@ -6833,11 +6859,16 @@ def compile_v8_clip(
                             m.start_ms - 1_000 <= dt <= m.end_ms + 1_000 for dt in defect_times_ms
                         )
                     ]
-                    candidates_moves = (
-                        [smooth_only, []]
-                        if smooth_only and len(smooth_only) < len(cur_script.camera_moves)
-                        else [[]]
-                    )
+                    candidates_moves: list[list[dict[str, Any]]] = []
+                    if non_defect_moves and len(non_defect_moves) < len(cur_script.camera_moves):
+                        candidates_moves.append(non_defect_moves)
+                    if (
+                        smooth_only
+                        and len(smooth_only) < len(cur_script.camera_moves)
+                        and smooth_only not in candidates_moves
+                    ):
+                        candidates_moves.append(smooth_only)
+                    candidates_moves.append([])
                     for next_moves in candidates_moves:
                         repaired_script = apply_critique_patch(
                             cur_script, {"camera_moves": next_moves}

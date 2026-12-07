@@ -120,10 +120,59 @@ _IGNORED_BG_LABELS: Final[frozenset[str]] = frozenset(
     }
 )
 _GRAPHIC_LABELS: Final[frozenset[str]] = frozenset(
-    {"screen", "monitor", "tv", "television", "slide", "chart", "graph", "sign", "poster", "board"}
+    {
+        "screen",
+        "monitor",
+        "tv",
+        "television",
+        "slide",
+        "chart",
+        "graph",
+        "sign",
+        "poster",
+        "board",
+        "whiteboard",
+        "diagram",
+    }
 )
 _DEMO_LABELS: Final[frozenset[str]] = frozenset(
-    {"phone", "smartphone", "laptop", "tablet", "book", "document", "product", "bottle", "tool"}
+    {
+        "phone",
+        "smartphone",
+        "laptop",
+        "tablet",
+        "book",
+        "document",
+        "product",
+        "bottle",
+        "tool",
+        "camera",
+        "syringe",
+        "medicine",
+        "microscope",
+        "telescope",
+        "instrument",
+    }
+)
+_FOREGROUND_TABLE_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "dish",
+        "plate",
+        "bowl",
+        "pot",
+        "pan",
+        "food",
+        "meal",
+        "cake",
+        "pizza",
+        "knife",
+        "cutting",
+        "ingredient",
+        "bread",
+        "salad",
+        "soup",
+        "steak",
+    }
 )
 
 _BROLL_QA_FORM: Final[dict[str, Any]] = {
@@ -886,7 +935,9 @@ def _classify_obstacle_kind(label: str) -> ProtectedRegionKind | None:
         return ProtectedRegionKind.GRAPHIC_OR_CHART
     if toks & _DEMO_LABELS:
         return ProtectedRegionKind.DEMONSTRATION
-    return ProtectedRegionKind.TABLE_OBJECT
+    if toks & _FOREGROUND_TABLE_LABELS:
+        return ProtectedRegionKind.TABLE_OBJECT
+    return None
 
 
 def analyze_video_keyframes_with_mirage(
@@ -981,9 +1032,9 @@ def analyze_video_keyframes_with_mirage(
                 if kind is None:
                     continue
                 area = (obj.box[2] - obj.box[0]) * (obj.box[3] - obj.box[1])
-                if not (0.01 <= area <= 0.65):
+                if not (0.01 <= area <= 0.28):
                     continue
-                slug = _WORD_TOKEN_RE.sub("_", obj.label.lower())[:16]
+                slug = re.sub(r"[^a-z0-9]+", "_", obj.label.lower()).strip("_")[:16] or "obj"
                 obstacles.append(
                     ProtectedContentRegion(
                         region_id=f"mirage_{idx_s}_{oi}_{slug}",

@@ -819,8 +819,9 @@ for i in range(n_frames):
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         h, w = rgb.shape[:2]
         # Align dimensions to multiples of 32 for Qwen3-VL / VideoChat3 patch grids.
-        tw = max(128, min(448, (w // 32) * 32))
-        th = max(128, min(448, (int(round(h * tw / max(1, w))) // 32) * 32))
+        # Cap at 384 px so 8-frame VideoChat3-4B stays safely inside 16 GiB VRAM on Windows WDDM.
+        tw = max(128, min(384, (w // 32) * 32))
+        th = max(128, min(384, (int(round(h * tw / max(1, w))) // 32) * 32))
         rgb = cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_AREA)
         frames.append(Image.fromarray(rgb))
 cap.release()
@@ -998,7 +999,7 @@ def run_local_video_awareness(
     query: str = "speaker gesturing expressively with hands or pointing",
     reaction_query: str = "person laughing, smiling broadly, or reacting with surprise",
     strict: bool = False,
-    timeout_s: float = 180.0,
+    timeout_s: float = 360.0,
     backend: VlmBackend = "cuda-4b",
     mirage_weights: Path | None = None,
     mirage_runner: object | None = None,
@@ -1194,7 +1195,7 @@ def protect_visual_gestures_in_cuts(
     protected: list[CutCoverAction] = []
     for act in actions:
         if act.kind == "broll_fullscreen" and any(
-            min(act.end_ms, ge) - max(act.start_ms, gs) >= 500
+            (ge - gs) <= 8_000 and min(act.end_ms, ge) - max(act.start_ms, gs) >= 500
             for gs, ge, _ in groundings.all_protected_intervals_ms
         ):
             protected.append(
