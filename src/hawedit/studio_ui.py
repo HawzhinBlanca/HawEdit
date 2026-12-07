@@ -912,6 +912,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <option value="energetic">Energetic Pulse</option>
               </select>
             </div>
+            <div class="field">
+              <label for="optRenderTier">کوالێتیی ڕێندەر — Render Tier</label>
+              <select id="optRenderTier">
+                <option value="master" selected>1080p Master (Deliverable)</option>
+                <option value="draft">480p Fast Draft Preview (~45s)</option>
+              </select>
+            </div>
           </div>
           <fieldset class="lang-fieldset">
             <legend>وەشانی زمانەکان</legend>
@@ -1228,9 +1235,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <input id="editorWordFixInput" type="text" dir="auto" maxlength="80" />
                   <button id="editorWordFixApply" type="button">جێگیرکردن</button>
                 </div>
+                <label class="checkbox">
+                  <input id="editorShowCardsToggle" type="checkbox" />
+                  <span>پیشاندانی کارتە زانیارییەکان — <bdi dir="ltr">Show Motion Cards</bdi></span>
+                </label>
+                <div id="editorCardList" class="stack"></div>
                 <div class="toolbar">
                   <button id="editorReviseBtn" type="button" class="primary">
-                    نوێکردنەوەی ژێرنووس (~٣ چرکە)
+                    نوێکردنەوەی ژێرنووس و کارت (~٣ چرکە)
                   </button>
                   <span
                     id="editorReviseStatus"
@@ -1252,6 +1264,16 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </div>
               <div id="editorPaneFrame" role="tabpanel" class="stack" hidden>
                 <p id="editorFrameSummary" class="muted" dir="auto"></p>
+                <div id="editorBrollList" class="stack"></div>
+                <div class="toolbar">
+                  <button id="exportMaster1080Btn" type="button" class="primary">
+                    هەناردەی ماستەر (1080p)
+                  </button>
+                  <button id="exportMaster4kBtn" type="button">
+                    هەناردەی ماستەری 4K (2160×3840)
+                  </button>
+                </div>
+                <p id="editorMasterStatus" role="status" aria-live="polite" class="muted"></p>
                 <div class="toolbar">
                   <button id="exportCapcutBtn" type="button">CapCut (.zip)</button>
                   <button id="exportPremiereBtn" type="button">Premiere / Resolve (.xml)</button>
@@ -1684,6 +1706,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           if (vlmBackend) v8Result.vlm_backend = vlmBackend;
           const camPlanner = $('optCameraPlanner').value;
           if (camPlanner && camPlanner !== 'locked') v8Result.camera_planner = camPlanner;
+          const renderTier = $('optRenderTier').value;
+          if (renderTier && renderTier !== 'master') v8Result.render_tier = renderTier;
           return v8Result;
         }
         const result = {
@@ -1713,6 +1737,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             'enable_mirage_qa',
             'vlm_backend',
             'camera_planner',
+            'render_tier',
             'sub_engine',
             'music_mood',
             'condense',
@@ -1757,6 +1782,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             (value.camera_planner === undefined ||
               value.camera_planner === null ||
               ['locked', 'semi-markov'].includes(value.camera_planner)) &&
+            (value.render_tier === undefined ||
+              value.render_tier === null ||
+              ['draft', 'master'].includes(value.render_tier)) &&
             ['skia', 'libass', 'hyperframes'].includes(value.sub_engine) &&
             (value.music_mood === undefined ||
               ['none', 'curious', 'cinematic', 'energetic'].includes(value.music_mood)) &&
@@ -1805,6 +1833,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('optMirageQa').checked = value.enable_mirage_qa === true;
           $('optVlmBackend').value = value.vlm_backend || '';
           $('optCameraPlanner').value = value.camera_planner || 'locked';
+          $('optRenderTier').value = value.render_tier || 'master';
           $('optSubEngine').value = value.sub_engine || 'skia';
           $('optMusicMood').value = value.music_mood || 'none';
           $('optCondense').checked = value.condense !== false;
@@ -2333,14 +2362,88 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           grid.append(btn);
         }
       }
+      function renderEditorCardsAndBroll() {
+        const ed = state.editorState;
+        const cardList = $('editorCardList');
+        const brollList = $('editorBrollList');
+        cardList.replaceChildren();
+        brollList.replaceChildren();
+        if (!ed) return;
+        $('editorShowCardsToggle').checked = Boolean(ed.show_cards);
+        const vis = Array.isArray(ed.visual_interrupts) ? ed.visual_interrupts : [];
+        for (const vi of vis) {
+          const lbl = document.createElement('label');
+          lbl.className = 'checkbox';
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.checked = !state.editorDisabledCards.has(vi.index);
+          chk.addEventListener('change', () => {
+            if (chk.checked) state.editorDisabledCards.delete(vi.index);
+            else state.editorDisabledCards.add(vi.index);
+          });
+          const sp = document.createElement('span');
+          sp.textContent =
+            'کارت #' +
+            (vi.index + 1) +
+            ' (' +
+            (vi.start_ms / 1000).toFixed(1) +
+            's): ' +
+            String(vi.text_ckb || '').slice(0, 60);
+          lbl.append(chk, sp);
+          cardList.append(lbl);
+        }
+        const brolls = Array.isArray(ed.b_roll) ? ed.b_roll : [];
+        const avail = Array.isArray(ed.available_broll_assets) ? ed.available_broll_assets : [];
+        for (const br of brolls) {
+          const row = document.createElement('div');
+          row.className = 'toolbar';
+          const label = document.createElement('span');
+          label.className = 'muted';
+          label.textContent =
+            'B-Roll #' +
+            (br.slot + 1) +
+            ' (' +
+            (br.start_ms / 1000).toFixed(1) +
+            's · ' +
+            (br.position || 'pip') +
+            ')';
+          const sel = document.createElement('select');
+          const curOpt = document.createElement('option');
+          curOpt.value = '__keep__';
+          curOpt.textContent = 'پاراستن: ' + (br.filename || 'current');
+          sel.append(curOpt);
+          const dropOpt = document.createElement('option');
+          dropOpt.value = '__drop__';
+          dropOpt.textContent = 'سڕینەوەی ئەم B-Roll ـە (Drop)';
+          sel.append(dropOpt);
+          for (const fname of avail) {
+            if (fname === br.filename) continue;
+            const o = document.createElement('option');
+            o.value = fname;
+            o.textContent = 'گۆڕین بۆ: ' + fname;
+            sel.append(o);
+          }
+          sel.addEventListener('change', () => {
+            if (sel.value === '__keep__') state.editorPendingBrollSwaps.delete(String(br.slot));
+            else if (sel.value === '__drop__')
+              state.editorPendingBrollSwaps.set(String(br.slot), null);
+            else state.editorPendingBrollSwaps.set(String(br.slot), sel.value);
+          });
+          row.append(label, sel);
+          brollList.append(row);
+        }
+      }
       async function loadClipEditor(jobId, clip, epoch) {
         state.editorState = null;
         state.editorPendingRepairs = new Map();
+        state.editorDisabledCards = new Set();
+        state.editorPendingBrollSwaps = new Map();
         state.editorSelectedWord = null;
         $('clipEditorPanel').hidden = true;
         $('editorReviseStatus').textContent = '';
         $('editorCoverStatus').textContent = '';
         $('editorNleStatus').textContent = '';
+        $('editorMasterStatus').textContent = '';
         try {
           const data = await api(
             '/api/jobs/' +
@@ -2351,6 +2454,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           );
           if (epoch !== state.previewEpoch) return;
           state.editorState = data;
+          if (Array.isArray(data.disabled_card_indices)) {
+            for (const ci of data.disabled_card_indices) state.editorDisabledCards.add(Number(ci));
+          }
           $('clipEditorPanel').hidden = false;
           switchEditorTab('captions');
           $('editorHookInput').value = data.hook_title_ckb || clip.hook_title_ckb || '';
@@ -2359,6 +2465,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             ? 'کرتە لە هەر وشەیەک بکە بۆ چاککردنی ١:١، پاشان دوگمەی نوێکردنەوە دابگرە.'
             : 'ئەم بڕگەیە .v8.clean.mp4 ی نییە (بە --pro یان --keep-clean-base دروستی بکە).';
           renderEditorWords();
+          renderEditorCardsAndBroll();
           const cRow = $('editorCoverCands');
           cRow.replaceChildren();
           const cands = Array.isArray(data.cover_candidates) ? data.cover_candidates : [];
@@ -2379,7 +2486,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             nShots +
             ' · شاشەی دووبەش: ' +
             nSplits +
-            ' · وەشان: rev ' +
+            ' · کوالێتی: ' +
+            (data.width || 1080) +
+            '×' +
+            (data.height || 1920) +
+            ' (' +
+            (data.render_tier || 'master') +
+            ') · وەشان: rev ' +
             (data.revision || 1);
         } catch (err) {
           if (epoch === state.previewEpoch && err && !/404/.test(String(err.message || ''))) {
@@ -2425,9 +2538,30 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         const repairs = Array.from(state.editorPendingRepairs.values());
         const newHook = $('editorHookInput').value.trim();
         const origHook = (state.editorState.hook_title_ckb || '').trim();
+        const showCardsNow = Boolean($('editorShowCardsToggle').checked);
+        const origShowCards = Boolean(state.editorState.show_cards);
+        const disCardsNow = Array.from(state.editorDisabledCards).sort((a, b) => a - b);
+        const origDisCards = Array.isArray(state.editorState.disabled_card_indices)
+          ? [...state.editorState.disabled_card_indices].sort((a, b) => a - b)
+          : [];
+        const cardsChanged =
+          showCardsNow !== origShowCards ||
+          JSON.stringify(disCardsNow) !== JSON.stringify(origDisCards);
         const body = { repairs };
         if (newHook && newHook !== origHook) body.hook_title_ckb = newHook;
-        if (!repairs.length && !body.hook_title_ckb) {
+        if (cardsChanged) {
+          body.show_cards = showCardsNow;
+          body.disabled_card_indices = disCardsNow;
+        }
+        if (state.editorPendingBrollSwaps && state.editorPendingBrollSwaps.size > 0) {
+          body.broll_swaps = Object.fromEntries(state.editorPendingBrollSwaps.entries());
+        }
+        if (
+          !repairs.length &&
+          !body.hook_title_ckb &&
+          !cardsChanged &&
+          !body.broll_swaps
+        ) {
           $('editorReviseStatus').textContent = 'هیچ گۆڕانکارییەک دیاری نەکراوە.';
           return;
         }
@@ -2588,6 +2722,70 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       });
       $('clipCoverImg').addEventListener('click', () => $('editorCoverLightboxBtn').click());
       $('coverLightboxClose').addEventListener('click', () => $('coverLightbox').close());
+      async function triggerMasterExport(resolution) {
+        if (!state.job || !state.clip || !state.editorState) return;
+        const jobId = state.job.job_id;
+        const clip = state.clip;
+        $('editorMasterStatus').textContent =
+          'ڕێندەرکردنی ماستەر (' + resolution + ') بێ دووبارەکردنەوەی LLM…';
+        const body = {
+          resolution,
+          show_cards: Boolean($('editorShowCardsToggle').checked),
+          disabled_card_indices: Array.from(state.editorDisabledCards).sort((a, b) => a - b),
+        };
+        const hookVal = $('editorHookInput').value.trim();
+        if (hookVal && hookVal !== state.editorState.hook_title_ckb) {
+          body.hook_title_ckb = hookVal;
+        }
+        if (state.editorPendingRepairs && state.editorPendingRepairs.size > 0) {
+          const words = state.editorState.words || [];
+          const repairs = [];
+          for (const [idx, rep] of state.editorPendingRepairs.entries()) {
+            const orig = words[idx] ? String(words[idx].w || '') : '';
+            if (orig && rep && orig !== rep) {
+              repairs.push({
+                word_index: idx,
+                original: orig,
+                repaired: rep,
+                reason: 'studio_edit',
+              });
+            }
+          }
+          if (repairs.length > 0) body.repairs = repairs;
+        }
+        if (state.editorPendingBrollSwaps && state.editorPendingBrollSwaps.size > 0) {
+          body.broll_swaps = Object.fromEntries(state.editorPendingBrollSwaps.entries());
+        }
+        try {
+          const res = await api(
+            '/api/jobs/' +
+              encodeURIComponent(jobId) +
+              '/clips/' +
+              encodeURIComponent(clip.clip_id) +
+              '/export-master',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            },
+          );
+          if (typeof res.preview_url === 'string' && res.preview_url.startsWith('/api/')) {
+            $('player').src = res.preview_url;
+            $('player').load();
+          }
+          if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
+            clip.cover_url = res.cover_url;
+            $('clipCoverImg').src = res.cover_url;
+          }
+          $('editorMasterStatus').textContent =
+            'ماستەر ئامادەیە (' + res.width + '×' + res.height + ' · rev ' + res.revision + ') ✓';
+          await loadClipEditor(jobId, clip, state.previewEpoch);
+        } catch (err) {
+          $('editorMasterStatus').textContent = 'هەڵە: ' + err.message;
+        }
+      }
+      $('exportMaster1080Btn').addEventListener('click', () => triggerMasterExport('1080p'));
+      $('exportMaster4kBtn').addEventListener('click', () => triggerMasterExport('4k'));
       $('exportCapcutBtn').addEventListener('click', () => triggerNleExport('capcut'));
       $('exportPremiereBtn').addEventListener('click', () => triggerNleExport('premiere'));
       $('exportFcpxmlBtn').addEventListener('click', () => triggerNleExport('fcpxml'));

@@ -98,6 +98,7 @@ __all__ = [
     "refine_story_pruning",
     "snap_cut_to_rms_valley",
     "synthesize_cold_open_span",
+    "trim_recipe_to_max_duration",
     "verify_story_meaning_preservation",
 ]
 
@@ -837,8 +838,9 @@ def _format_indexed_episode_transcript(
     words: Sequence[Word],
     *,
     audio_wav: Path | None = None,
+    pulse_annotations: Sequence[tuple[int, int, str]] = (),
 ) -> str:
-    """Format episode words with indices, pause markers, and Stage 0 WAV acoustic energy peaks."""
+    """Format episode words with indices, pauses, Stage 0 WAV peaks, and visual/audio pulse tags."""
     chunks: list[tuple[int, int, list[str], int]] = []
     buf: list[str] = []
     line_start_ms = words[0].start_ms if words else 0
@@ -879,12 +881,147 @@ def _format_indexed_episode_transcript(
                 high_energy_lines = {i for i, e in enumerate(energies) if e >= thresh}
 
     lines: list[str] = []
-    for c_idx, (s_ms, _e_ms, toks, gap_after) in enumerate(chunks):
+    last_scene_tag: str = ""
+    for c_idx, (s_ms, e_ms, toks, gap_after) in enumerate(chunks):
         mm, ss = divmod(s_ms // 1000, 60)
-        tag = " [ENERGY:HIGH]" if c_idx in high_energy_lines else ""
+        tags: list[str] = []
+        if c_idx in high_energy_lines:
+            tags.append("[ENERGY:HIGH]")
+        if pulse_annotations:
+            chunk_pulse_labels: list[str] = []
+            scene_label = ""
+            for p_s, p_e, p_lbl in pulse_annotations:
+                if p_e <= s_ms or p_s >= max(e_ms, s_ms + 1):
+                    continue
+                clean_lbl = " ".join(p_lbl.split()).strip()
+                if not clean_lbl:
+                    continue
+                if clean_lbl.startswith("SCENE:"):
+                    if not scene_label:
+                        scene_label = clean_lbl
+                elif clean_lbl not in chunk_pulse_labels:
+                    chunk_pulse_labels.append(clean_lbl)
+            for lbl in chunk_pulse_labels[:2]:
+                tags.append(f"[{lbl}]")
+            if scene_label and scene_label != last_scene_tag:
+                tags.append(f"[{scene_label}]")
+                last_scene_tag = scene_label
+        tag_str = (" " + " ".join(tags)) if tags else ""
         pause = f" [PAUSE:{gap_after / 1000.0:.1f}s]" if gap_after >= 900 else ""
-        lines.append(f"({mm:02d}:{ss:02d}){tag} " + " ".join(toks) + pause)
+        lines.append(f"({mm:02d}:{ss:02d}){tag_str} " + " ".join(toks) + pause)
     return "\n".join(lines)
+
+
+def trim_recipe_to_max_duration(
+    words: Sequence[Word],
+    recipe: MultiCutStoryRecipe,
+    max_duration_ms: int,
+    *,
+    min_duration_ms: int = 22_000,
+    reserve_ms: int = 0,
+) -> MultiCutStoryRecipe:
+    """Trim an oversized story recipe backwards to a clean Kurdish clause boundary (D-425).
+
+    Preserves the opening hook and narrative spine while clipping trailing beats/clauses so
+    the assembled reel (including any cold-open reserve) stays within ``max_duration_ms``
+    without cutting mid-clause or breaking an ezafe modifier.
+    """
+    if not words or not recipe.keep_spans or max_duration_ms <= 0:
+        return recipe
+    budget_ms = max(min_duration_ms, max_duration_ms - max(0, reserve_ms))
+    cur_dur = _estimate_kept_duration_ms(words, recipe.keep_spans, recipe.drop_ranges)
+    if cur_dur <= budget_ms:
+        return recipe
+
+    n_words = len(words)
+    dropped: set[int] = set()
+    for dr in recipe.drop_ranges:
+        dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+
+    surviving: list[tuple[int, int]] = []
+    for sp_idx, sp in enumerate(recipe.keep_spans):
+        for wi in range(sp.start_word_idx, min(sp.end_word_idx + 1, n_words)):
+            if wi not in dropped:
+                surviving.append((sp_idx, wi))
+    if len(surviving) < 6:
+        return recipe
+
+    floor_ms = max(16_000, min(budget_ms, int(min_duration_ms * 0.78)))
+
+    def _build_prefix(
+        sp_idx: int, end_wi: int
+    ) -> tuple[tuple[WordSpan, ...], tuple[DropRange, ...]]:
+        prefix_spans = (
+            *recipe.keep_spans[:sp_idx],
+            WordSpan(
+                recipe.keep_spans[sp_idx].start_word_idx,
+                end_wi,
+                recipe.keep_spans[sp_idx].role,
+            ),
+        )
+        kept_set: set[int] = set()
+        for sp in prefix_spans:
+            kept_set.update(range(sp.start_word_idx, sp.end_word_idx + 1))
+        prefix_drops = tuple(
+            dr
+            for dr in recipe.drop_ranges
+            if all(wi in kept_set for wi in range(dr.start_word_idx, dr.end_word_idx + 1))
+        )
+        return prefix_spans, prefix_drops
+
+    def _finalize(
+        spans_out: tuple[WordSpan, ...], drops_out: tuple[DropRange, ...]
+    ) -> MultiCutStoryRecipe:
+        kept_set: set[int] = set()
+        for sp in spans_out:
+            kept_set.update(range(sp.start_word_idx, sp.end_word_idx + 1))
+        dropped_out: set[int] = set()
+        for dr in drops_out:
+            dropped_out.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+        cues_out = tuple(
+            vc
+            for vc in recipe.visual_cues
+            if vc.anchor_word_idx in kept_set and vc.anchor_word_idx not in dropped_out
+        )
+        co_out = recipe.cold_open_span
+        if co_out is not None and not all(
+            wi in kept_set for wi in range(co_out.start_word_idx, co_out.end_word_idx + 1)
+        ):
+            co_out = None
+        return replace(
+            recipe,
+            keep_spans=spans_out,
+            drop_ranges=drops_out,
+            visual_cues=cues_out,
+            cold_open_span=co_out,
+        )
+
+    best_pause_cand: tuple[tuple[WordSpan, ...], tuple[DropRange, ...]] | None = None
+    for pos in range(len(surviving) - 2, 3, -1):
+        sp_idx, wi = surviving[pos]
+        sp = recipe.keep_spans[sp_idx]
+        spans_c, drops_c = _build_prefix(sp_idx, wi)
+        est_c = _estimate_kept_duration_ms(words, spans_c, drops_c)
+        if est_c > budget_ms:
+            continue
+        if est_c < floor_ms:
+            break
+        tok = words[wi].w.strip(_HOOK_EDGE)
+        if tok in _TRAILING_CATAPHORIC_VERBS:
+            continue
+        if _ends_on_unclosed_conditional(words, sp.start_word_idx, wi) is not None:
+            continue
+        if _is_clean_clause_end(words, wi, sp.start_word_idx):
+            return _finalize(spans_c, drops_c)
+        if best_pause_cand is None and tok not in _DANGLING_ENDING_TAILS:
+            next_wi = surviving[pos + 1][1]
+            gap_ms = max(0, words[next_wi].start_ms - words[wi].end_ms)
+            if gap_ms >= 280 or words[wi].w.rstrip().endswith((".", "!", "؟", "?", "؛", "،")):
+                best_pause_cand = (spans_c, drops_c)
+
+    if best_pause_cand is not None:
+        return _finalize(best_pause_cand[0], best_pause_cand[1])
+    return recipe
 
 
 def _estimate_kept_duration_ms(
@@ -1026,9 +1163,37 @@ def _parse_and_validate_recipes(
 
         est_dur = _estimate_kept_duration_ms(words, keeps, drops)
         if est_dur < max(18_000, int(min_duration_ms * 0.78)) or est_dur > int(
-            max_duration_ms * 1.35
+            max_duration_ms * 1.45
         ):
             continue
+        if est_dur > max_duration_ms:
+            trimmed_probe = trim_recipe_to_max_duration(
+                words,
+                MultiCutStoryRecipe(
+                    story_id=story_id,
+                    hook_title_ckb=hook_title,
+                    viral_score=max(0.0, min(1.0, viral_score)),
+                    rationale_ckb=rationale,
+                    keep_spans=tuple(keeps),
+                    drop_ranges=tuple(drops),
+                    visual_cues=(),
+                ),
+                max_duration_ms,
+                min_duration_ms=min_duration_ms,
+            )
+            keeps = list(trimmed_probe.keep_spans)
+            drops = list(trimmed_probe.drop_ranges)
+            used_words = {
+                wi for sp in keeps for wi in range(sp.start_word_idx, sp.end_word_idx + 1)
+            }
+            dropped_set = {
+                wi for dr in drops for wi in range(dr.start_word_idx, dr.end_word_idx + 1)
+            }
+            est_dur = _estimate_kept_duration_ms(words, keeps, drops)
+            if est_dur < max(18_000, int(min_duration_ms * 0.78)) or est_dur > int(
+                max_duration_ms * 1.35
+            ):
+                continue
 
         cues: list[VisualCue] = []
         raw_cues = item.get("visual_cues")
@@ -1191,6 +1356,7 @@ def plan_episode_multicut_stories(
     min_duration_ms: int = 26_000,
     max_duration_ms: int = 55_000,
     audio_wav: Path | None = None,
+    pulse_annotations: Sequence[tuple[int, int, str]] = (),
     model_id: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
@@ -1234,7 +1400,11 @@ def plan_episode_multicut_stories(
         window_end: int,
     ) -> tuple[MultiCutStoryRecipe, ...]:
         ep_dur_s = (win_words[-1].end_ms - win_words[0].start_ms) / 1000.0
-        indexed_text = _format_indexed_episode_transcript(win_words, audio_wav=audio_wav)
+        indexed_text = _format_indexed_episode_transcript(
+            win_words,
+            audio_wav=audio_wav,
+            pulse_annotations=pulse_annotations,
+        )
         user_prompt = (
             f"Source section duration: {ep_dur_s:.1f} s "
             f"({len(win_words)} total words, indices 0..{len(win_words) - 1}).\n"

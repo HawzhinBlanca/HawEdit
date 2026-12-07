@@ -21,9 +21,13 @@ zero model weights, strict fail-stop):
 from __future__ import annotations
 
 import math
+import subprocess
+import tempfile
 import time
+import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
@@ -48,6 +52,7 @@ __all__ = [
     "StemGainBreakpoint",
     "TruePeakPolicy",
     "WpeDereverbResult",
+    "assemble_seamless_dialogue_wav",
     "blend_audio_splice",
     "extract_local_room_tone",
     "measure_true_peak_dbfs",
@@ -1650,3 +1655,295 @@ def plan_stem_beat_breakpoints(
         max_gain_db=max_gain_db,
         speech_intelligibility_margin_db=speech_intelligibility_margin_db,
     )
+
+
+def _decode_media_audio_slice(
+    source_media: Path,
+    start_ms: float,
+    duration_ms: float,
+    *,
+    sample_rate: int,
+    channels: int,
+    ffmpeg_bin: Path,
+) -> NDArray[np.float64]:
+    """Decode one exact PCM slice from ``source_media`` as float64 in ``[-1.0, 1.0]``."""
+    import numpy as np
+
+    target_samples = max(1, int(round(duration_ms * sample_rate / 1000.0)))
+    cmd = [
+        str(ffmpeg_bin),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{max(0.0, start_ms) / 1000.0:.6f}",
+        "-i",
+        str(source_media),
+        "-t",
+        f"{max(0.001, duration_ms / 1000.0):.6f}",
+        "-vn",
+        "-ac",
+        str(channels),
+        "-ar",
+        str(sample_rate),
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=max(30.0, (duration_ms / 1000.0) * 4.0),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise AudioCraftError(
+            f"FFmpeg audio slice decode failed for {source_media}: {exc}"
+        ) from exc
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", "replace")[-400:]
+        raise AudioCraftError(f"FFmpeg audio slice decode failed ({proc.returncode}): {err}")
+
+    frame_bytes = 2 * channels
+    n_bytes = (len(proc.stdout) // frame_bytes) * frame_bytes
+    if n_bytes == 0:
+        raise AudioCraftError(
+            f"FFmpeg decoded 0 audio samples for {source_media} at {start_ms:.1f} ms"
+        )
+    pcm_i16 = np.frombuffer(proc.stdout[:n_bytes], dtype="<i2").reshape(-1, channels)
+    pcm: NDArray[np.float64] = np.asarray(pcm_i16, dtype=np.float64) / np.float64(32768.0)
+    if pcm.shape[0] > target_samples:
+        return np.array(pcm[:target_samples], dtype=np.float64, copy=True)
+    if pcm.shape[0] < target_samples:
+        pad_n = target_samples - pcm.shape[0]
+        # Pad tiny EOF tail shortfalls by mirroring the final edge sample (zero hard step).
+        tail_val = pcm[-1:, :]
+        taper = np.linspace(1.0, 0.0, pad_n, dtype=np.float64)[:, np.newaxis]
+        pad = np.repeat(tail_val, pad_n, axis=0) * taper
+        return np.concatenate((pcm, pad), axis=0).astype(np.float64, copy=False)
+    return np.array(pcm, dtype=np.float64, copy=True)
+
+
+def _detect_quiet_room_tone_intervals(
+    pcm: NDArray[np.float64],
+    sample_rate: int,
+    *,
+    block_ms: float = 100.0,
+    max_rms_dbfs: float = -28.0,
+) -> list[tuple[float, float]]:
+    """Find contiguous non-zero quiet windows in ``pcm`` suitable for room-tone extraction."""
+    import numpy as np
+
+    block_n = max(1, int(round(block_ms * sample_rate / 1000.0)))
+    total_n = int(pcm.shape[0])
+    if total_n < block_n:
+        return []
+    quiet: list[tuple[float, float]] = []
+    pos = 0
+    while pos + block_n <= total_n:
+        seg = pcm[pos : pos + block_n]
+        rms = float(np.sqrt(np.mean(seg * seg)))
+        if rms > 1e-6:
+            rms_db = 20.0 * math.log10(rms)
+            if rms_db <= max_rms_dbfs:
+                s_ms = pos * 1000.0 / sample_rate
+                e_ms = (pos + block_n) * 1000.0 / sample_rate
+                if quiet and abs(quiet[-1][1] - s_ms) <= 1.0:
+                    quiet[-1] = (quiet[-1][0], e_ms)
+                else:
+                    quiet.append((s_ms, e_ms))
+        pos += block_n
+    return quiet
+
+
+def assemble_seamless_dialogue_wav(
+    source_media: Path,
+    spans: Sequence[Any],
+    dest_wav: Path,
+    *,
+    sample_rate: int = 48_000,
+    channels: int = 2,
+    handle_ms: float = 24.0,
+    room_tone_mix: float = 0.35,
+    ffmpeg: Path | None = None,
+) -> Path:
+    """Assemble multi-span dialogue via equal-power room-tone crossfades with 0.000 ms drift.
+
+    Uses symmetric ``±(handle_ms / 2)`` audio handles around each interior edit boundary and
+    delegates seam blending to :func:`extract_local_room_tone` + :func:`blend_audio_splice`,
+    guaranteeing exact sample-accurate duration ``sum(span_samples)`` with zero fade-to-zero
+    silence suck-out and BS.1770-5 ``-1.0 dBTP`` true-peak safety (D-425).
+    """
+    import numpy as np
+
+    from hawedit.atomic_fs import replace_atomic
+    from hawedit.captions import find_ffmpeg
+
+    if not spans:
+        raise AudioCraftError("assemble_seamless_dialogue_wav requires at least one span")
+    if sample_rate <= 0:
+        raise AudioCraftError(f"sample_rate must be positive, got {sample_rate}")
+    if channels not in (1, 2):
+        raise AudioCraftError(f"channels must be 1 or 2, got {channels}")
+    if not math.isfinite(handle_ms) or handle_ms < 4.0:
+        raise AudioCraftError(f"handle_ms must be finite and >= 4.0, got {handle_ms!r}")
+    if not math.isfinite(room_tone_mix) or not (0.0 <= room_tone_mix <= 1.0):
+        raise AudioCraftError(f"room_tone_mix must be finite in [0.0, 1.0], got {room_tone_mix!r}")
+    if not source_media.is_file():
+        raise AudioCraftError(f"Source media file not found: {source_media}")
+
+    ffmpeg_bin = ffmpeg if ffmpeg is not None else find_ffmpeg()
+    if ffmpeg_bin is None:
+        raise AudioCraftError("FFmpeg binary is required for assemble_seamless_dialogue_wav")
+
+    half_h_samples = max(2, int(round((handle_ms / 2.0) * sample_rate / 1000.0)))
+    half_h_ms = half_h_samples * 1000.0 / sample_rate
+    n_spans = len(spans)
+
+    decoded_slices: list[tuple[NDArray[np.float64], int, int, int]] = []
+    total_expected_samples = 0
+    for idx, span in enumerate(spans):
+        in_ms = int(span.source_in_ms)
+        out_ms = int(span.source_out_ms)
+        if in_ms < 0:
+            raise AudioCraftError(f"Span[{idx}] has negative source_in_ms: {in_ms}")
+        if out_ms <= in_ms:
+            raise AudioCraftError(f"Span[{idx}] has non-positive duration: [{in_ms}, {out_ms}] ms")
+        span_n = max(1, int(round((out_ms - in_ms) * sample_rate / 1000.0)))
+        total_expected_samples += span_n
+
+        req_pre_ms = min(half_h_ms, float(in_ms)) if idx > 0 else 0.0
+        pre_n = int(round(req_pre_ms * sample_rate / 1000.0))
+        req_pre_ms = pre_n * 1000.0 / sample_rate
+
+        post_n = half_h_samples if idx < n_spans - 1 else 0
+
+        slice_start_ms = max(0.0, float(in_ms) - req_pre_ms)
+        slice_dur_ms = (pre_n + span_n + post_n) * 1000.0 / sample_rate
+        pcm = _decode_media_audio_slice(
+            source_media,
+            slice_start_ms,
+            slice_dur_ms,
+            sample_rate=sample_rate,
+            channels=channels,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        # Ensure exact buffer length = pre_n + span_n + post_n.
+        want_n = pre_n + span_n + post_n
+        if pcm.shape[0] > want_n:
+            pcm = pcm[:want_n]
+        elif pcm.shape[0] < want_n:
+            pad = np.zeros((want_n - pcm.shape[0], channels), dtype=np.float64)
+            pcm = np.concatenate((pcm, pad), axis=0)
+        decoded_slices.append((pcm, pre_n, span_n, post_n))
+
+    # Extract genuine local room tone from quiet valleys across the decoded spans.
+    room_tone: RoomToneSample | None = None
+    if room_tone_mix > 0.0 and n_spans > 1:
+        pool_pcm = np.concatenate(
+            [buf[pre_n : pre_n + span_n] for buf, pre_n, span_n, _ in decoded_slices], axis=0
+        )
+        quiet_spans = _detect_quiet_room_tone_intervals(pool_pcm, sample_rate)
+        if quiet_spans:
+            try:
+                room_tone = extract_local_room_tone(
+                    pool_pcm,
+                    sample_rate,
+                    quiet_spans,
+                    duration_ms=max(200.0, handle_ms * 2.0),
+                    max_rms_dbfs=-24.0,
+                    min_interval_ms=20.0,
+                    require_nonzero_floor=True,
+                )
+            except AudioCraftError:
+                room_tone = None
+
+    first_buf, first_pre, first_span_n, _ = decoded_slices[0]
+    pieces: list[NDArray[np.float64]] = []
+    tail_buf: NDArray[np.float64] = first_buf[first_pre:].copy()
+    tail_cut_idx = first_span_n
+    local_ctx = max(half_h_samples * 4, int(round(0.05 * sample_rate)))
+
+    for idx in range(1, n_spans):
+        right_buf, right_pre, right_span_n, _ = decoded_slices[idx]
+        # Flush the already-finished prefix so each seam splice operates in O(1) memory/time.
+        keep_start = max(0, tail_cut_idx - local_ctx)
+        if keep_start > 0:
+            pieces.append(tail_buf[:keep_start])
+            tail_buf = tail_buf[keep_start:].copy()
+            tail_cut_idx -= keep_start
+
+        avail_left_post = max(0, int(tail_buf.shape[0]) - tail_cut_idx)
+        avail_left_pre = tail_cut_idx
+        avail_right_pre = right_pre
+        avail_right_post = right_span_n
+        local_half = min(
+            half_h_samples,
+            avail_left_post,
+            avail_left_pre,
+            avail_right_pre,
+            avail_right_post,
+        )
+        if local_half >= 2:
+            local_handle_ms = (2 * local_half) * 1000.0 / sample_rate
+            left_cut_ms = tail_cut_idx * 1000.0 / sample_rate
+            right_cut_ms = right_pre * 1000.0 / sample_rate
+            blended = blend_audio_splice(
+                tail_buf,
+                right_buf,
+                sample_rate,
+                handle_ms=local_handle_ms,
+                left_cut_ms=left_cut_ms,
+                right_cut_ms=right_cut_ms,
+                room_tone=room_tone,
+                room_tone_mix=room_tone_mix if room_tone is not None else 0.0,
+                true_peak_ceiling_dbfs=DEFAULT_TRUE_PEAK_CEILING_DBFS,
+                on_true_peak_exceed="gain_guard",
+            )
+            tail_buf = np.asarray(blended.pcm, dtype=np.float64)
+            if tail_buf.ndim == 1:
+                tail_buf = tail_buf[:, np.newaxis]
+            tail_cut_idx += right_span_n
+        else:
+            # Rare edge case (e.g. span starts at 0 ms with zero pre-handle): keep exact length
+            # with a tiny 4 ms cosine ramp so there is no step discontinuity or drift.
+            ramp_n = min(max(2, int(round(0.004 * sample_rate))), tail_cut_idx, right_span_n)
+            left_part = tail_buf[:tail_cut_idx].copy()
+            right_part = right_buf[right_pre:].copy()
+            theta = (np.arange(ramp_n, dtype=np.float64) + 0.5) / float(ramp_n) * (0.5 * math.pi)
+            left_part[-ramp_n:] *= np.cos(theta)[:, np.newaxis]
+            right_part[:ramp_n] *= np.sin(theta)[:, np.newaxis]
+            tail_buf = np.concatenate((left_part, right_part), axis=0)
+            tail_cut_idx += right_span_n
+
+    pieces.append(tail_buf)
+    assembled = np.concatenate(pieces, axis=0) if len(pieces) > 1 else pieces[0]
+    final_pcm = assembled[:total_expected_samples]
+    if final_pcm.shape[0] < total_expected_samples:
+        pad = np.zeros((total_expected_samples - final_pcm.shape[0], channels), dtype=np.float64)
+        final_pcm = np.concatenate((final_pcm, pad), axis=0)
+
+    # Single final BS.1770-5 true-peak guard pass (O(N), uniform gain across entire clip).
+    peak_dbfs = measure_true_peak_dbfs(final_pcm, sample_rate)
+    if math.isfinite(peak_dbfs) and peak_dbfs > DEFAULT_TRUE_PEAK_CEILING_DBFS:
+        atten = 10.0 ** ((DEFAULT_TRUE_PEAK_CEILING_DBFS - peak_dbfs) / 20.0)
+        final_pcm = final_pcm * atten
+
+    pcm_i16 = np.clip(np.rint(final_pcm * 32767.0), -32768.0, 32767.0).astype("<i2")
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=dest_wav.parent, prefix=f".{dest_wav.stem}.", suffix=".wav", delete=False
+    ) as tmp_f:
+        tmp_path = Path(tmp_f.name)
+    try:
+        with wave.open(str(tmp_path), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_i16.tobytes())
+        replace_atomic(tmp_path, dest_wav)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return dest_wav

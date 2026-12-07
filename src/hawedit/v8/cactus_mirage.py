@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import hashlib
 import hmac
 import importlib
 import json
@@ -44,7 +45,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from hawedit.atomic_fs import is_reparse_point, sha256_file, write_text_atomic
+from hawedit.atomic_fs import cached_file_sha256, is_reparse_point, sha256_file, write_text_atomic
 from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
 
 __all__ = [
@@ -58,11 +59,13 @@ __all__ = [
     "MirageFrameAnalysis",
     "MirageObjectBox",
     "MirageRunnerProtocol",
+    "MirageStripEntry",
     "MirageVideoScanResult",
     "analyze_video_keyframes_with_mirage",
     "audit_broll_frame_with_mirage",
     "preflight_cactus_mirage",
     "resolve_mirage_paths",
+    "scan_episode_strip_with_mirage",
     "tag_local_broll_asset_with_mirage",
     "verify_mirage_weights",
 ]
@@ -557,6 +560,7 @@ def _get_mirage_runner(
     runner: MirageRunnerProtocol | None = None,
     cactus_python: Path | None = None,
 ) -> MirageRunnerProtocol:
+    _enforce_zero_telemetry_env(lib_path=lib_path)
     if runner is not None:
         return runner
     resolved_w, resolved_l, _ = preflight_cactus_mirage(
@@ -1059,3 +1063,184 @@ def analyze_video_keyframes_with_mirage(
         tags=tuple(all_tags),
         frames_scanned=frames_scanned,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class MirageStripEntry:
+    """One coarse episode-level visual pulse sample returned by Cactus Mirage (D-425)."""
+
+    t_ms: int
+    objects: tuple[str, ...]
+    events: tuple[str, ...]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "t_ms": self.t_ms,
+            "objects": list(self.objects),
+            "events": list(self.events),
+            "summary": self.summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MirageStripEntry:
+        raw_objs = data.get("objects")
+        raw_evs = data.get("events")
+        return cls(
+            t_ms=int(data["t_ms"]),
+            objects=(
+                tuple(str(x) for x in raw_objs if str(x).strip())
+                if isinstance(raw_objs, list)
+                else ()
+            ),
+            events=(
+                tuple(str(x) for x in raw_evs if str(x).strip())
+                if isinstance(raw_evs, list)
+                else ()
+            ),
+            summary=str(data.get("summary", "")).strip(),
+        )
+
+
+def scan_episode_strip_with_mirage(
+    video_mp4: Path,
+    duration_ms: int,
+    *,
+    step_ms: int = 15_000,
+    max_width: int = 480,
+    max_samples: int = 160,
+    cache_dir: Path | None = None,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+) -> tuple[MirageStripEntry, ...]:
+    """Scan a coarse 480p visual strip across an entire episode on CPU with atomic disk cache.
+
+    Downscales keyframes to ``<= max_width`` (``INTER_AREA``) before IPC and queries only
+    ``sections=["objects", "events"]`` (skipping ``bbox`` and ``extract()``) under
+    ``_RUNTIME_LOCK`` with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425).
+    """
+    if not video_mp4.is_file() or duration_ms <= 0:
+        raise CactusMirageError(f"Invalid video input for Mirage episode strip: {video_mp4}")
+    if step_ms <= 0 or max_samples <= 0:
+        raise CactusMirageError("step_ms and max_samples must be positive")
+    if max_width < 64:
+        raise CactusMirageError(f"max_width must be >= 64, got {max_width}")
+
+    cache_file: Path | None = None
+    source_sha: str | None = None
+    if cache_dir is not None:
+        if os.path.lexists(cache_dir):
+            dir_st = os.lstat(cache_dir)
+            if stat.S_ISLNK(dir_st.st_mode) or is_reparse_point(dir_st):
+                raise CactusMirageError(
+                    f"Refusing symlink/reparse Mirage strip cache_dir: {cache_dir}"
+                )
+        source_sha = cached_file_sha256(video_mp4)
+        key_raw = (
+            f"v1|{source_sha}|{MIRAGE_MODEL_REVISION}|"
+            f"{duration_ms}|{step_ms}|{max_width}|{max_samples}"
+        ).encode()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"mirage-strip-{hashlib.sha256(key_raw).hexdigest()[:24]}.json"
+        if os.path.lexists(cache_file):
+            cf_st = os.lstat(cache_file)
+            if stat.S_ISLNK(cf_st.st_mode) or is_reparse_point(cf_st):
+                raise CactusMirageError(
+                    f"Refusing symlink/reparse Mirage strip cache file: {cache_file}"
+                )
+            if stat.S_ISREG(cf_st.st_mode) and cf_st.st_size <= 2_000_000:
+                try:
+                    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(saved, Mapping)
+                        and saved.get("version") == 1
+                        and saved.get("source_sha256") == source_sha
+                        and saved.get("model_revision") == MIRAGE_MODEL_REVISION
+                        and saved.get("duration_ms") == duration_ms
+                        and isinstance(saved.get("entries"), list)
+                    ):
+                        return tuple(
+                            MirageStripEntry.from_dict(row)
+                            for row in saved["entries"]
+                            if isinstance(row, Mapping) and "t_ms" in row
+                        )
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+
+    model = _get_mirage_runner(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        runner=runner,
+    )
+    eff_step = max(step_ms, int(math.ceil(duration_ms / float(max_samples))))
+    sample_times = list(range(eff_step // 2, duration_ms, eff_step))[:max_samples]
+    if not sample_times:
+        sample_times = [duration_ms // 2]
+
+    cap = cv2.VideoCapture(str(video_mp4))
+    entries: list[MirageStripEntry] = []
+    frames_scanned = 0
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
+        for t_ms in sample_times:
+            frame_no = (
+                min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
+                if fps > 0.0
+                else min(
+                    total_frames - 1,
+                    int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
+                )
+            )
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+            if fw > max_width and fh > 0:
+                new_h = max(2, int(round(fh * (max_width / float(fw)))))
+                bgr = cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA)
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+            ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+            with _RUNTIME_LOCK:
+                try:
+                    raw = model.describe(rgb, sections=["objects", "events"])
+                except Exception as exc:
+                    raise CactusMirageError(
+                        f"Mirage episode strip scan failed at {t_ms} ms: {exc}"
+                    ) from exc
+            frames_scanned += 1
+            analysis = _parse_mirage_describe(raw if isinstance(raw, Mapping) else {}, cw, ch)
+            obj_labels = tuple(dict.fromkeys(o.label for o in analysis.objects if o.label))[:6]
+            entries.append(
+                MirageStripEntry(
+                    t_ms=int(t_ms),
+                    objects=obj_labels,
+                    events=analysis.events[:4],
+                    summary=analysis.summary[:120],
+                )
+            )
+    finally:
+        cap.release()
+
+    if frames_scanned == 0:
+        raise CactusMirageError(f"Mirage scanned 0 frames from {video_mp4}")
+
+    result = tuple(entries)
+    if cache_file is not None:
+        payload = {
+            "version": 1,
+            "source_sha256": source_sha or cached_file_sha256(video_mp4),
+            "model_revision": MIRAGE_MODEL_REVISION,
+            "duration_ms": duration_ms,
+            "step_ms": step_ms,
+            "max_width": max_width,
+            "entries": [e.to_dict() for e in result],
+        }
+        write_text_atomic(cache_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return result

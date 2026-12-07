@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import IO, Any, Final, Protocol, cast
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from hawedit.atomic_fs import sha256_file, write_text_atomic
+from hawedit.atomic_fs import is_reparse_point, sha256_file, write_text_atomic
 from hawedit.cli import use_utf8_streams
 from hawedit.studio_artifacts import (
     ArtifactError,
@@ -59,6 +59,7 @@ _V8_CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "un
 _V8_CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
 _V8_PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
 _V8_VLM_BACKENDS: Final[frozenset[str]] = frozenset({"auto", "cuda-4b", "cactus-mirage", "off"})
+_V8_RENDER_TIERS: Final[frozenset[str]] = frozenset({"draft", "master"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _SOURCE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{32}\Z")
 _CLIENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}\Z")
@@ -103,6 +104,7 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "platform_profile",
         "export_otio",
         "confidential",
+        "render_tier",
     }
 )
 _V8_ARTIFACT_KINDS: Final[dict[str, tuple[str, str]]] = {
@@ -455,6 +457,11 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
     export_otio = merged.get("export_otio", False)
     if type(export_otio) is not bool:
         raise ValueError("export_otio must be a boolean")
+    render_tier = merged.get("render_tier", "master")
+    if not isinstance(render_tier, str) or render_tier not in _V8_RENDER_TIERS:
+        raise ValueError(
+            f"Unsupported render_tier {render_tier!r}; choose one of {sorted(_V8_RENDER_TIERS)}"
+        )
     confidential = merged.get("confidential", False)
     if type(confidential) is not bool:
         raise ValueError("confidential must be a boolean")
@@ -513,6 +520,8 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         normalized["show_hook_banner"] = show_hook_banner_opt
     if silence_threshold_opt is not None:
         normalized["silence_threshold_ms"] = silence_threshold_opt
+    if render_tier != "master":
+        normalized["render_tier"] = render_tier
     corrections = merged.get("transcript_corrections", [])
     if not isinstance(corrections, list) or len(corrections) > 32:
         raise ValueError("Expected at most 32 transcript corrections")
@@ -687,6 +696,9 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "progress_bar": bool(opts.get("progress_bar", False)),
         "show_hook_banner": bool(opts.get("show_hook_banner", False)),
         "show_cards": bool(opts.get("show_cards", False)),
+        # Studio keeps subtitle-free clean bases by default for instant editor remux (D-425).
+        "keep_clean_base": bool(opts.get("keep_clean_base", True)),
+        "render_tier": str(opts.get("render_tier", "master")),
         # Studio Web defaults local 4B CUDA VLMs off unless vlm_backend/enable_local_vlm opted in.
         "enable_local_vlm": bool(opts.get("enable_local_vlm", False)),
         "vlm_backend": opts.get("vlm_backend"),
@@ -2450,7 +2462,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             len(post_parts) == 7
             and post_parts[1:3] == ["api", "jobs"]
             and post_parts[4] == "clips"
-            and post_parts[6] in {"revise", "cover", "export-nle"}
+            and post_parts[6] in {"revise", "cover", "export-nle", "export-master"}
         ):
             if not self._local_write():
                 return
@@ -2459,6 +2471,8 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 self._handle_v8_clip_revise(post_parts[3], post_parts[5])
             elif action == "cover":
                 self._handle_v8_clip_cover(post_parts[3], post_parts[5])
+            elif action == "export-master":
+                self._handle_v8_clip_export_master(post_parts[3], post_parts[5])
             else:
                 self._handle_v8_clip_export_nle(post_parts[3], post_parts[5])
             return
@@ -2603,6 +2617,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
         words_list: list[dict[str, Any]] = []
         duration_ms = 0
+        clip_width = 1080
+        clip_height = 1920
+        render_tier = "master"
+        show_cards_flag = False
+        disabled_card_indices: list[int] = []
+        b_roll_list: list[dict[str, Any]] = []
+        available_broll_assets: list[str] = []
         locked_crops: list[dict[str, Any]] = []
         split_windows: list[list[int]] = []
         if words_path.is_file():
@@ -2624,6 +2645,69 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                     raw_d = wdoc.get("duration_ms")
                     if isinstance(raw_d, int) and not isinstance(raw_d, bool) and raw_d > 0:
                         duration_ms = raw_d
+                    raw_w = wdoc.get("width")
+                    if isinstance(raw_w, int) and not isinstance(raw_w, bool):
+                        clip_width = int(raw_w)
+                    raw_h = wdoc.get("height")
+                    if isinstance(raw_h, int) and not isinstance(raw_h, bool):
+                        clip_height = int(raw_h)
+                    if wdoc.get("render_tier") in _V8_RENDER_TIERS:
+                        render_tier = str(wdoc["render_tier"])
+                    show_cards_flag = bool(wdoc.get("show_cards", False))
+                    if isinstance(wdoc.get("disabled_card_indices"), list):
+                        disabled_card_indices = [
+                            int(i)
+                            for i in wdoc["disabled_card_indices"]
+                            if isinstance(i, int) and not isinstance(i, bool) and i >= 0
+                        ]
+                    if isinstance(wdoc.get("b_roll"), list):
+                        b_roll_list = [b for b in wdoc["b_roll"] if isinstance(b, dict)]
+                    scan_dirs: list[Path] = []
+                    for d_key in ("broll_dir", "broll_cache_dir"):
+                        raw_dir = wdoc.get(d_key)
+                        if isinstance(raw_dir, str) and raw_dir.strip():
+                            p_dir = Path(raw_dir)
+                            if p_dir.is_dir():
+                                scan_dirs.append(p_dir)
+                    seen_names: set[str] = set()
+                    media_exts = {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm"}
+                    for sdir in scan_dirs:
+                        try:
+                            sd_st = os.lstat(sdir)
+                            if (
+                                stat.S_ISLNK(sd_st.st_mode)
+                                or is_reparse_point(sd_st)
+                                or not stat.S_ISDIR(sd_st.st_mode)
+                            ):
+                                continue
+                            for entry in sorted(sdir.iterdir(), key=lambda p: p.name):
+                                e_st = os.lstat(entry)
+                                if (
+                                    stat.S_ISLNK(e_st.st_mode)
+                                    or is_reparse_point(e_st)
+                                    or not stat.S_ISREG(e_st.st_mode)
+                                ):
+                                    continue
+                                prov_p = entry.with_name(f"{entry.name}.provenance.json")
+                                if not os.path.lexists(prov_p):
+                                    continue
+                                p_st = os.lstat(prov_p)
+                                if (
+                                    stat.S_ISLNK(p_st.st_mode)
+                                    or is_reparse_point(p_st)
+                                    or not stat.S_ISREG(p_st.st_mode)
+                                ):
+                                    continue
+                                if (
+                                    entry.suffix.lower() in media_exts
+                                    and entry.name not in seen_names
+                                ):
+                                    seen_names.add(entry.name)
+                                    available_broll_assets.append(entry.name)
+                                    if len(available_broll_assets) >= 40:
+                                        break
+                        except OSError:
+                            continue
                     if isinstance(wdoc.get("locked_crops"), list):
                         locked_crops = [c for c in wdoc["locked_crops"] if isinstance(c, dict)]
                     if isinstance(wdoc.get("split_screen_windows_ms"), list):
@@ -2636,11 +2720,26 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 pass
 
         hook_title_ckb = clip_id
+        visual_interrupts_list: list[dict[str, Any]] = []
         if director_path.is_file():
             try:
                 ddoc = json.loads(director_path.read_text(encoding="utf-8"))
-                if isinstance(ddoc, dict) and isinstance(ddoc.get("hook_title_ckb"), str):
-                    hook_title_ckb = ddoc["hook_title_ckb"]
+                if isinstance(ddoc, dict):
+                    if isinstance(ddoc.get("hook_title_ckb"), str):
+                        hook_title_ckb = ddoc["hook_title_ckb"]
+                    if isinstance(ddoc.get("visual_interrupts"), list):
+                        for v_idx, vi in enumerate(ddoc["visual_interrupts"]):
+                            if isinstance(vi, Mapping):
+                                visual_interrupts_list.append(
+                                    {
+                                        "index": v_idx,
+                                        "start_ms": int(vi.get("start_ms", 0)),
+                                        "end_ms": int(vi.get("end_ms", 0)),
+                                        "text_ckb": str(vi.get("text_ckb", "")),
+                                        "position": str(vi.get("position", "top")),
+                                        "enabled": v_idx not in disabled_card_indices,
+                                    }
+                                )
             except (OSError, ValueError):
                 pass
 
@@ -2703,6 +2802,14 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 "hook_title_ckb": hook_title_ckb,
                 "can_remux_subs": clean_path.is_file() and clean_path.stat().st_size > 0,
                 "duration_ms": duration_ms,
+                "width": clip_width,
+                "height": clip_height,
+                "render_tier": render_tier,
+                "show_cards": show_cards_flag,
+                "disabled_card_indices": disabled_card_indices,
+                "visual_interrupts": visual_interrupts_list,
+                "b_roll": b_roll_list,
+                "available_broll_assets": available_broll_assets,
                 "words": words_list,
                 "locked_crops": locked_crops,
                 "split_screen_windows_ms": split_windows,
@@ -2723,7 +2830,15 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self._json_reply(400, {"error": str(exc)})
             return
 
-        allowed = {"repairs", "hook_title_ckb", "cover_at_seconds", "enable_grill"}
+        allowed = {
+            "repairs",
+            "hook_title_ckb",
+            "cover_at_seconds",
+            "enable_grill",
+            "show_cards",
+            "disabled_card_indices",
+            "broll_swaps",
+        }
         unknown = set(payload) - allowed
         if unknown:
             self._json_reply(
@@ -2731,7 +2846,12 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
-        from hawedit.v8.compiler import ReelQualityError, V8CompileError, remux_v8_clip_subtitles
+        from hawedit.v8.compiler import (
+            ReelQualityError,
+            V8CompileError,
+            export_v8_clip_master,
+            remux_v8_clip_subtitles,
+        )
         from hawedit.v8.schema import WordRepair
 
         repairs: list[WordRepair] = []
@@ -2793,26 +2913,135 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self._json_reply(400, {"error": "enable_grill must be a boolean"})
             return
 
-        if not repairs and hook_override is None and cover_at is None:
+        show_cards_opt: bool | None = None
+        if "show_cards" in payload and payload["show_cards"] is not None:
+            if type(payload["show_cards"]) is not bool:
+                self._json_reply(400, {"error": "show_cards must be a boolean"})
+                return
+            show_cards_opt = payload["show_cards"]
+
+        disabled_cards_opt: list[int] | None = None
+        if "disabled_card_indices" in payload and payload["disabled_card_indices"] is not None:
+            raw_dis = payload["disabled_card_indices"]
+            if (
+                not isinstance(raw_dis, list)
+                or len(raw_dis) > 32
+                or any(type(v) is not int or v < 0 or v >= 32 for v in raw_dis)
+            ):
+                self._json_reply(
+                    400, {"error": "disabled_card_indices must be a list of non-negative ints"}
+                )
+                return
+            disabled_cards_opt = list(raw_dis)
+
+        broll_swaps_opt: dict[int, str | None] | None = None
+        if "broll_swaps" in payload and payload["broll_swaps"] is not None:
+            raw_sw = payload["broll_swaps"]
+            if not isinstance(raw_sw, Mapping) or len(raw_sw) > 16:
+                self._json_reply(400, {"error": "broll_swaps must be a bounded object"})
+                return
+            parsed_swaps: dict[int, str | None] = {}
+            for k_raw, v_raw in raw_sw.items():
+                if not isinstance(k_raw, str) or not k_raw.isdecimal():
+                    self._json_reply(400, {"error": "broll_swaps keys must be slot index strings"})
+                    return
+                slot_i = int(k_raw)
+                if slot_i < 0 or slot_i >= 16:
+                    self._json_reply(400, {"error": "broll_swaps slot index out of range"})
+                    return
+                if v_raw is None:
+                    parsed_swaps[slot_i] = None
+                elif isinstance(v_raw, str) and len(v_raw.strip()) <= 160:
+                    clean_v = v_raw.strip()
+                    if any(ord(c) < 32 for c in v_raw) or (
+                        clean_v and ("/" in clean_v or "\\" in clean_v or ".." in clean_v)
+                    ):
+                        self._json_reply(400, {"error": "Invalid B-roll asset filename"})
+                        return
+                    parsed_swaps[slot_i] = clean_v or None
+                else:
+                    self._json_reply(400, {"error": "broll_swaps values must be filename or null"})
+                    return
+            broll_swaps_opt = parsed_swaps
+
+        if (
+            not repairs
+            and hook_override is None
+            and cover_at is None
+            and show_cards_opt is None
+            and disabled_cards_opt is None
+            and broll_swaps_opt is None
+        ):
             self._json_reply(
                 400,
-                {"error": "Provide at least one word repair, hook_title_ckb, or cover_at_seconds"},
+                {
+                    "error": (
+                        "Provide at least one word repair, hook_title_ckb, cover_at_seconds, "
+                        "card toggle, or broll_swaps"
+                    )
+                },
             )
             return
 
+        from hawedit.render import RenderError
+
         try:
-            res = remux_v8_clip_subtitles(
-                mp4_path,
-                repairs,
-                hook_title_ckb=hook_override,
-                cover_at_seconds=cover_at,
-                enable_grill=enable_grill,
-            )
-        except (V8CompileError, ReelQualityError) as exc:
+            if broll_swaps_opt is not None:
+                cur_w, cur_h = 1080, 1920
+                w_p = mp4_path.parent / f"{clip_id}.words.json"
+                if w_p.is_file():
+                    try:
+                        w_doc = json.loads(w_p.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        w_doc = None
+                    if isinstance(w_doc, Mapping):
+                        if (
+                            isinstance(w_doc.get("width"), int)
+                            and not isinstance(w_doc.get("width"), bool)
+                            and w_doc["width"] >= 2
+                        ):
+                            cur_w = int(w_doc["width"])
+                        if (
+                            isinstance(w_doc.get("height"), int)
+                            and not isinstance(w_doc.get("height"), bool)
+                            and w_doc["height"] >= 2
+                        ):
+                            cur_h = int(w_doc["height"])
+                m_res = export_v8_clip_master(
+                    mp4_path,
+                    width=cur_w,
+                    height=cur_h,
+                    broll_swaps=broll_swaps_opt,
+                    show_cards=show_cards_opt,
+                    disabled_card_indices=disabled_cards_opt,
+                    hook_title_ckb=hook_override,
+                    cover_at_seconds=cover_at,
+                    repairs=repairs,
+                    enable_grill=enable_grill,
+                )
+                mp4_out_path = m_res.mp4_path
+                grill_ok = bool(m_res.grill_passed) if m_res.grill_passed is not None else True
+                repairs_count = len(repairs)
+                elapsed_val = round(m_res.wall_seconds, 2)
+            else:
+                res = remux_v8_clip_subtitles(
+                    mp4_path,
+                    repairs,
+                    hook_title_ckb=hook_override,
+                    cover_at_seconds=cover_at,
+                    show_cards=show_cards_opt,
+                    disabled_card_indices=disabled_cards_opt,
+                    enable_grill=enable_grill,
+                )
+                mp4_out_path = res.mp4_path
+                grill_ok = bool(res.grill_passed)
+                repairs_count = len(res.repairs_applied)
+                elapsed_val = round(res.wall_seconds, 2)
+        except (V8CompileError, ReelQualityError, RenderError) as exc:
             self._json_reply(422, {"error": str(exc), "code": "remux_failed"})
             return
 
-        mp4_sha = sha256_file(res.mp4_path)
+        mp4_sha = sha256_file(mp4_out_path)
         v8_meta = report_doc.setdefault("v8_episode", {})
         clip_meta_map = v8_meta.setdefault("clip_meta", {})
         c_meta = clip_meta_map.setdefault(clip_id, {})
@@ -2820,7 +3049,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         new_rev = prev_rev + 1
         c_meta["revision"] = new_rev
         c_meta["sha256"] = mp4_sha
-        c_meta["grill_passed"] = bool(res.grill_passed)
+        c_meta["grill_passed"] = grill_ok
         if hook_override is not None:
             c_meta["hook_title_ckb"] = hook_override
         self._update_v8_report_doc(job_dir, job_id, report_doc)
@@ -2834,9 +3063,199 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                 "clip_id": clip_id,
                 "revision": new_rev,
                 "sha256": mp4_sha,
-                "grill_passed": bool(res.grill_passed),
-                "repairs_applied": len(res.repairs_applied),
+                "grill_passed": grill_ok,
+                "repairs_applied": repairs_count,
                 "hook_title_ckb": c_meta.get("hook_title_ckb", clip_id),
+                "preview_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/preview?rev={new_rev}"
+                ),
+                "cover_url": (
+                    f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/cover.png?rev={new_rev}"
+                ),
+                "elapsed_s": elapsed_val,
+            },
+        )
+
+    def _handle_v8_clip_export_master(self, raw_job_id: str, raw_clip_id: str) -> None:
+        resolved = self._resolve_v8_clip_target(raw_job_id, raw_clip_id)
+        if resolved is None:
+            return
+        job_id, clip_id, job_dir, mp4_path, report_doc = resolved
+        try:
+            payload = self._read_json()
+        except UploadError as exc:
+            self._json_reply(400, {"error": str(exc)})
+            return
+
+        allowed = {
+            "resolution",
+            "show_cards",
+            "disabled_card_indices",
+            "broll_swaps",
+            "hook_title_ckb",
+            "repairs",
+            "enable_grill",
+        }
+        unknown = set(payload) - allowed
+        if unknown:
+            self._json_reply(
+                400, {"error": f"Unsupported export-master fields: {', '.join(sorted(unknown))}"}
+            )
+            return
+
+        resolution = str(payload.get("resolution") or "1080p").strip().lower()
+        if resolution == "4k":
+            width, height = 2160, 3840
+        elif resolution == "1080p":
+            width, height = 1080, 1920
+        else:
+            self._json_reply(400, {"error": "resolution must be '1080p' or '4k'"})
+            return
+
+        enable_grill = payload.get("enable_grill", True)
+        if type(enable_grill) is not bool:
+            self._json_reply(400, {"error": "enable_grill must be a boolean"})
+            return
+
+        show_cards_opt: bool | None = None
+        if "show_cards" in payload and payload["show_cards"] is not None:
+            if type(payload["show_cards"]) is not bool:
+                self._json_reply(400, {"error": "show_cards must be a boolean"})
+                return
+            show_cards_opt = payload["show_cards"]
+
+        disabled_cards_opt: list[int] | None = None
+        if "disabled_card_indices" in payload and payload["disabled_card_indices"] is not None:
+            raw_dis = payload["disabled_card_indices"]
+            if (
+                not isinstance(raw_dis, list)
+                or len(raw_dis) > 32
+                or any(type(v) is not int or v < 0 or v >= 32 for v in raw_dis)
+            ):
+                self._json_reply(400, {"error": "disabled_card_indices must be non-negative ints"})
+                return
+            disabled_cards_opt = list(raw_dis)
+
+        broll_swaps_opt: dict[int, str | None] | None = None
+        if "broll_swaps" in payload and payload["broll_swaps"] is not None:
+            raw_sw = payload["broll_swaps"]
+            if not isinstance(raw_sw, Mapping) or len(raw_sw) > 16:
+                self._json_reply(400, {"error": "broll_swaps must be a bounded object"})
+                return
+            parsed_swaps: dict[int, str | None] = {}
+            for k_raw, v_raw in raw_sw.items():
+                if not isinstance(k_raw, str) or not k_raw.isdecimal():
+                    self._json_reply(400, {"error": "broll_swaps keys must be slot index strings"})
+                    return
+                slot_i = int(k_raw)
+                if slot_i < 0 or slot_i >= 16:
+                    self._json_reply(400, {"error": "broll_swaps slot index out of range"})
+                    return
+                if v_raw is None:
+                    parsed_swaps[slot_i] = None
+                elif isinstance(v_raw, str) and len(v_raw.strip()) <= 160:
+                    clean_v = v_raw.strip()
+                    if any(ord(c) < 32 for c in v_raw) or (
+                        clean_v and ("/" in clean_v or "\\" in clean_v or ".." in clean_v)
+                    ):
+                        self._json_reply(400, {"error": "Invalid B-roll asset filename"})
+                        return
+                    parsed_swaps[slot_i] = clean_v or None
+                else:
+                    self._json_reply(400, {"error": "broll_swaps values must be filename or null"})
+                    return
+            broll_swaps_opt = parsed_swaps
+
+        hook_override_m: str | None = None
+        if "hook_title_ckb" in payload and payload["hook_title_ckb"] is not None:
+            raw_hk = payload["hook_title_ckb"]
+            if not isinstance(raw_hk, str) or not raw_hk.strip() or len(raw_hk.strip()) > 160:
+                self._json_reply(
+                    400, {"error": "hook_title_ckb must be a non-empty <=160-char str"}
+                )
+                return
+            hook_override_m = raw_hk.strip()
+
+        from hawedit.render import RenderError
+        from hawedit.v8.compiler import ReelQualityError, V8CompileError, export_v8_clip_master
+        from hawedit.v8.schema import WordRepair
+
+        repairs_m: list[WordRepair] = []
+        if "repairs" in payload and payload["repairs"] is not None:
+            raw_reps = payload["repairs"]
+            if not isinstance(raw_reps, list) or len(raw_reps) > 64:
+                self._json_reply(400, {"error": "repairs must be a list of <= 64 word edits"})
+                return
+            for item in raw_reps:
+                if not isinstance(item, Mapping):
+                    self._json_reply(400, {"error": "Each repair must be an object"})
+                    return
+                idx_r = item.get("word_index")
+                orig_r = item.get("original")
+                rep_r = item.get("repaired")
+                if (
+                    type(idx_r) is not int
+                    or idx_r < 0
+                    or not isinstance(orig_r, str)
+                    or not isinstance(rep_r, str)
+                    or not orig_r.strip()
+                    or not rep_r.strip()
+                ):
+                    self._json_reply(400, {"error": "Invalid word repair payload"})
+                    return
+                repairs_m.append(
+                    WordRepair(
+                        word_index=idx_r,
+                        original=orig_r.strip(),
+                        repaired=rep_r.strip(),
+                        reason=str(item.get("reason") or "studio_edit")[:80],
+                    )
+                )
+
+        try:
+            res = export_v8_clip_master(
+                mp4_path,
+                width=width,
+                height=height,
+                broll_swaps=broll_swaps_opt,
+                show_cards=show_cards_opt,
+                disabled_card_indices=disabled_cards_opt,
+                hook_title_ckb=hook_override_m,
+                repairs=repairs_m,
+                enable_grill=enable_grill,
+            )
+        except (V8CompileError, ReelQualityError, RenderError) as exc:
+            self._json_reply(422, {"error": str(exc), "code": "export_master_failed"})
+            return
+
+        mp4_sha = sha256_file(res.mp4_path)
+        v8_meta = report_doc.setdefault("v8_episode", {})
+        clip_meta_map = v8_meta.setdefault("clip_meta", {})
+        c_meta = clip_meta_map.setdefault(clip_id, {})
+        prev_rev = int(c_meta.get("revision", 1)) if isinstance(c_meta.get("revision"), int) else 1
+        new_rev = prev_rev + 1
+        c_meta["revision"] = new_rev
+        c_meta["sha256"] = mp4_sha
+        c_meta["grill_passed"] = bool(res.grill_passed) if res.grill_passed is not None else True
+        c_meta["render_tier"] = res.render_tier
+        c_meta["width"] = res.width
+        c_meta["height"] = res.height
+        self._update_v8_report_doc(job_dir, job_id, report_doc)
+
+        encoded_job_id = quote(job_id, safe="")
+        encoded_cid = quote(clip_id, safe="")
+        self._json_reply(
+            200,
+            {
+                "job_id": job_id,
+                "clip_id": clip_id,
+                "revision": new_rev,
+                "width": res.width,
+                "height": res.height,
+                "render_tier": res.render_tier,
+                "sha256": mp4_sha,
+                "grill_passed": bool(res.grill_passed) if res.grill_passed is not None else True,
+                "broll_count": res.broll_count,
                 "preview_url": (
                     f"/api/jobs/{encoded_job_id}/clips/{encoded_cid}/preview?rev={new_rev}"
                 ),

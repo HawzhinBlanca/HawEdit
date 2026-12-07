@@ -202,7 +202,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
     from hawedit.v8._card_wire import parse_card_wire
 
     card = parse_card_wire(text_ckb)
-    if card.kind in ("checklist", "vs"):
+    if card.kind in ("checklist", "vs", "timeline"):
         return {
             "hero": card.title,
             "label": "",
@@ -1004,9 +1004,10 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         color: #ffffff;
         text-shadow: 0 3px 12px rgba(0, 0, 0, 0.7);
       }}
-      /* 2b. Animated Kinetic Checklist & VS Comparison Cards */
+      /* 2b. Animated Kinetic Checklist, VS Comparison & Timeline Cards */
       #stat-card.mode-checklist,
-      #stat-card.mode-vs {{
+      #stat-card.mode-vs,
+      #stat-card.mode-timeline {{
         min-width: 680px;
         max-width: 920px;
         padding: 22px 34px 26px;
@@ -1014,7 +1015,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         text-align: right;
       }}
       #stat-card.mode-checklist #stat-hero-row,
-      #stat-card.mode-vs #stat-hero-row {{
+      #stat-card.mode-vs #stat-hero-row,
+      #stat-card.mode-timeline #stat-hero-row {{
         display: none;
       }}
       #stat-checklist {{
@@ -1026,7 +1028,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         display: flex;
       }}
       #stat-list-kicker,
-      #stat-vs-kicker {{
+      #stat-vs-kicker,
+      #stat-tl-kicker {{
         font-size: 28px;
         font-weight: 800;
         color: var(--accent);
@@ -1104,6 +1107,64 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         justify-content: center;
         box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.55);
         direction: ltr;
+      }}
+      #stat-timeline {{
+        display: none;
+        flex-direction: column;
+        gap: 16px;
+      }}
+      #stat-card.mode-timeline #stat-timeline {{
+        display: flex;
+      }}
+      #stat-tl-rail-wrap {{
+        position: relative;
+        width: 100%;
+        padding: 12px 14px 4px;
+        direction: ltr;
+      }}
+      #stat-tl-track {{
+        position: relative;
+        width: 100%;
+        height: 8px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.16);
+        overflow: hidden;
+      }}
+      #stat-tl-fill {{
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--accent), var(--progress));
+        box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.65);
+      }}
+      #stat-tl-nodes {{
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 12px;
+        margin-top: -15px;
+      }}
+      .tl-node {{
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+        flex: 1;
+        text-align: center;
+      }}
+      .tl-dot {{
+        width: 22px;
+        height: 22px;
+        border-radius: 999px;
+        background: var(--accent);
+        border: 3px solid #0b0e16;
+        box-shadow: 0 0 16px rgba(var(--accent-rgb), 0.75);
+      }}
+      .tl-lbl {{
+        font-size: 30px;
+        font-weight: 800;
+        color: #ffffff;
+        line-height: 1.2;
       }}
       #stat-bar-track {{
         width: 100%;
@@ -1404,6 +1465,13 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
               <div id="stat-vs-b" class="vs-side vs-right"></div>
             </div>
           </div>
+          <div id="stat-timeline">
+            <div id="stat-tl-kicker"></div>
+            <div id="stat-tl-rail-wrap">
+              <div id="stat-tl-track"><div id="stat-tl-fill"></div></div>
+              <div id="stat-tl-nodes"></div>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -1471,6 +1539,11 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       const statVsA = document.getElementById("stat-vs-a");
       const statVsPill = document.getElementById("stat-vs-pill");
       const statVsB = document.getElementById("stat-vs-b");
+      const statTlKicker = document.getElementById("stat-tl-kicker");
+      const statTlFill = document.getElementById("stat-tl-fill");
+      const statTlNodes = document.getElementById("stat-tl-nodes");
+      let lastTimelineKey = "";
+      let timelineNodeEls = [];
 
       const ICON_SVGS = {{
         question:
@@ -1699,10 +1772,11 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const isInsight = activeIv.card_kind === "insight";
           const isChecklist = activeIv.card_kind === "checklist";
           const isVs = activeIv.card_kind === "vs";
+          const isTimeline = activeIv.card_kind === "timeline";
           const fallbackTop =
             activeIv.position === "top"
               ? 190
-              : isInsight || isChecklist || isVs
+              : isInsight || isChecklist || isVs || isTimeline
                 ? 950
                 : 920;
           const singleTop =
@@ -1767,6 +1841,39 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statVsB.style.opacity = easeOutCubic(pB).toFixed(4);
             statVsB.style.transform = "translateX(" + dxB + "px)";
             statVsPill.style.transform = "scale(" + (0.7 + 0.3 * easeOutBack(pA)).toFixed(4) + ")";
+          }} else if (isTimeline) {{
+            statCard.className = "mode-timeline";
+            statBarTrack.style.display = "none";
+            statDivider.style.display = "none";
+            statLabel.style.display = "none";
+            statTlKicker.textContent = activeIv.hero || "ڕێڕەوی کات";
+            const tlItems = activeIv.items || [];
+            const tlKey = activeIv.start_ms + ":" + tlItems.join("|");
+            if (tlKey !== lastTimelineKey) {{
+              lastTimelineKey = tlKey;
+              statTlNodes.innerHTML = "";
+              timelineNodeEls = [];
+              for (let m = 0; m < tlItems.length; m++) {{
+                const node = document.createElement("div");
+                node.className = "tl-node";
+                const dot = document.createElement("div");
+                dot.className = "tl-dot";
+                const lbl = document.createElement("div");
+                lbl.className = "tl-lbl";
+                lbl.textContent = tlItems[m];
+                node.appendChild(dot);
+                node.appendChild(lbl);
+                statTlNodes.appendChild(node);
+                timelineNodeEls.push(node);
+              }}
+            }}
+            statTlFill.style.width = (countP * 100.0).toFixed(2) + "%";
+            for (let m = 0; m < timelineNodeEls.length; m++) {{
+              const nP = clamp01((tMs - activeIv.start_ms - m * 140) / 220);
+              const nScale = 0.78 + 0.22 * easeOutBack(nP);
+              timelineNodeEls[m].style.opacity = easeOutCubic(nP).toFixed(4);
+              timelineNodeEls[m].style.transform = "scale(" + nScale.toFixed(4) + ")";
+            }}
           }} else if (isInsight) {{
             statCard.className = "mode-insight";
             statBarTrack.style.display = "none";

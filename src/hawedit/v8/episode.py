@@ -16,13 +16,18 @@ import os
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.audio_craft import AudioCraftError
-from hawedit.audio_signals import SentenceAudioMetrics, analyze_sentence_audio
+from hawedit.audio_signals import (
+    SentenceAudioMetrics,
+    analyze_sentence_audio,
+    detect_laughter_and_reaction_spans,
+)
 from hawedit.captions import find_ffmpeg
 from hawedit.editorial import EditorialVerificationError, OtioAdapterError
 from hawedit.ingest import extract_audio, ingest, probe_duration_ms
@@ -37,6 +42,7 @@ from hawedit.v8.compiler import (
     DirectorBackend,
     PlatformProfile,
     ReelQualityError,
+    RenderTier,
     SubtitleEngine,
     V8CompileConfig,
     V8CompileError,
@@ -66,6 +72,7 @@ from hawedit.v8.story_editor import (
     rank_local_source_spans,
     refine_story_pruning,
     synthesize_cold_open_span,
+    trim_recipe_to_max_duration,
     verify_story_meaning_preservation,
 )
 from hawedit.v8.visual_aware import (
@@ -240,6 +247,9 @@ class V8EpisodeConfig:
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
     music_stem_path: Path | None = None
+    music_stem_dir: Path | None = None
+    seamless_audio_splice: bool = True
+    render_tier: RenderTier = "master"
     overgenerate_candidates: bool = True
     enable_local_vlm: bool = True
     vlm_backend: VlmBackend | None = None
@@ -281,6 +291,8 @@ class V8EpisodeConfig:
             raise V8EpisodeError(f"max_broll_items must be >= 0, got {self.max_broll_items!r}")
         if self.platform_profile not in _PLATFORM_PROFILES:
             raise V8EpisodeError(f"Unsupported platform_profile: {self.platform_profile!r}")
+        if self.render_tier not in ("draft", "master"):
+            raise V8EpisodeError(f"Unsupported render_tier: {self.render_tier!r}")
         if isinstance(self.max_clips, bool) or self.max_clips < 1:
             raise V8EpisodeError(f"max_clips must be >= 1, got {self.max_clips!r}")
         if self.min_duration_ms <= 0 or self.max_duration_ms < self.min_duration_ms:
@@ -315,6 +327,8 @@ class V8EpisodeConfig:
             )
         if self.music_stem_path is not None and not self.music_stem_path.is_file():
             raise V8EpisodeError(f"Custom music stem WAV not found: {self.music_stem_path}")
+        if self.music_stem_dir is not None and not self.music_stem_dir.is_dir():
+            raise V8EpisodeError(f"Custom music stem directory not found: {self.music_stem_dir}")
         audio_capable = self.director == "gemini" or (
             self.director == "local-omni" and self.local_modality == "omni"
         )
@@ -1219,6 +1233,9 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "enable_banter_split": cfg.enable_banter_split,
         "music_mood": cfg.music_mood,
         "music_stem_path": cfg.music_stem_path,
+        "music_stem_dir": cfg.music_stem_dir,
+        "seamless_audio_splice": cfg.seamless_audio_splice,
+        "render_tier": cfg.render_tier,
         "enable_local_vlm": cfg.enable_local_vlm,
         "vlm_backend": cfg.vlm_backend,
         "enable_mirage_qa": cfg.enable_mirage_qa,
@@ -1378,6 +1395,52 @@ def _discover_arcs_gemini_path_a(
     return tuple(selected)
 
 
+def _build_episode_pulse_annotations(
+    *,
+    source: Path,
+    words: Sequence[Word],
+    sentences: Sequence[Sentence],
+    audio_wav: Path | None,
+    src_dur_ms: int | None,
+    work_dir: Path,
+    enable_mirage_strip: bool,
+) -> tuple[tuple[int, int, str], ...]:
+    """Fuse CPU acoustic peaks/laughter + optional cached Mirage 480p strip (D-425)."""
+    events: list[tuple[int, int, str]] = []
+    if audio_wav is not None and audio_wav.is_file():
+        if sentences:
+            sent_metrics = analyze_sentence_audio(audio_wav, sentences)
+            for sent, metric in zip(sentences, sent_metrics, strict=True):
+                if metric.excitement_score >= 0.65 or metric.peak_burst_count >= 2:
+                    events.append((int(sent.start_ms), int(sent.end_ms), "PEAK"))
+        if words:
+            laugh_spans = detect_laughter_and_reaction_spans(audio_wav, words)
+            for rspan in laugh_spans:
+                if rspan.end_ms > rspan.start_ms:
+                    events.append((int(rspan.start_ms), int(rspan.end_ms), "LAUGH"))
+    if enable_mirage_strip and src_dur_ms is not None and src_dur_ms > 0 and source.is_file():
+        from hawedit.v8.cactus_mirage import CactusMirageError, scan_episode_strip_with_mirage
+
+        try:
+            strip = scan_episode_strip_with_mirage(
+                source,
+                src_dur_ms,
+                step_ms=15_000,
+                max_width=480,
+                cache_dir=work_dir / "mirage-strip",
+            )
+        except CactusMirageError as exc:
+            raise V8EpisodeError(f"Mirage episode pulse strip failed: {exc}") from exc
+        for entry in strip:
+            desc = entry.summary or ", ".join(entry.objects[:3])
+            if desc:
+                events.append(
+                    (max(0, entry.t_ms - 7_500), entry.t_ms + 7_500, f"SCENE: {desc[:60]}")
+                )
+    events.sort(key=lambda row: (row[0], row[1], row[2]))
+    return tuple(events)
+
+
 def compile_v8_episode(
     source: Path,
     out_dir: Path,
@@ -1427,6 +1490,10 @@ def compile_v8_episode(
 
     if cfg.music_stem_path is not None:
         assert_asset_provenance(cfg.music_stem_path)
+    if cfg.music_stem_path is None and cfg.music_stem_dir is not None:
+        from hawedit.sound_design import resolve_mood_music_stem
+
+        resolve_mood_music_stem(cfg.music_stem_dir, cfg.music_mood)
     if clip_compiler is None and cfg.enable_asd:
         resolved_onnx = _resolve_default_asd_onnx(cfg.asd_onnx_path)
         if resolved_onnx is not None:
@@ -1594,17 +1661,28 @@ def compile_v8_episode(
                     calibration_multipliers=cal_mults,
                 )
             else:
-                recipes = plan_episode_multicut_stories(
-                    words,
-                    backend=story_backend,
-                    max_stories=plan_count,
-                    min_duration_ms=cfg.min_duration_ms,
-                    max_duration_ms=cfg.max_duration_ms,
+                pulse_annotations = _build_episode_pulse_annotations(
+                    source=source,
+                    words=words,
+                    sentences=discovery_sentences,
                     audio_wav=resolved_wav_path,
-                    checkpoint_dir=work_dir / "story-nominations",
-                    model_id=cfg.director_model,
-                    base_url=cfg.omni_url,
+                    src_dur_ms=src_dur_ms,
+                    work_dir=work_dir,
+                    enable_mirage_strip=(clip_compiler is None and cfg.enable_mirage_qa),
                 )
+                plan_kwargs: dict[str, Any] = {
+                    "backend": story_backend,
+                    "max_stories": plan_count,
+                    "min_duration_ms": cfg.min_duration_ms,
+                    "max_duration_ms": cfg.max_duration_ms,
+                    "audio_wav": resolved_wav_path,
+                    "checkpoint_dir": work_dir / "story-nominations",
+                    "model_id": cfg.director_model,
+                    "base_url": cfg.omni_url,
+                }
+                if pulse_annotations:
+                    plan_kwargs["pulse_annotations"] = pulse_annotations
+                recipes = plan_episode_multicut_stories(words, **plan_kwargs)
         except StoryEditorError as exc:
             raise V8EpisodeError(f"V11 semantic multi-cut planning failed: {exc}") from exc
 
@@ -1615,6 +1693,47 @@ def compile_v8_episode(
         sem_items: list[V8EpisodeClipItem] = []
         quarantined_items: list[dict[str, Any]] = []
         total_arcs = len(recipes)
+
+        # For Gemini backend with multiple candidate recipes, parallelize per-recipe pruning +
+        # meaning verification upfront while keeping deterministic candidate order (D-425).
+        pre_verified: dict[int, tuple[MultiCutStoryRecipe, Any]] = {}
+        pre_errors: dict[int, Exception] = {}
+        if story_backend == "gemini" and len(recipes) > 1 and clip_compiler is None:
+
+            def _prune_and_verify_one(
+                cand_pair: tuple[int, MultiCutStoryRecipe],
+            ) -> tuple[int, MultiCutStoryRecipe | None, Any, Exception | None]:
+                idx_c, rec_c = cand_pair
+                try:
+                    ref_c = refine_story_pruning(
+                        words,
+                        rec_c,
+                        backend=story_backend,
+                        model_id=cfg.director_model,
+                        base_url=cfg.omni_url,
+                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                    )
+                    ver_c, vres_c = verify_story_meaning_preservation(
+                        words,
+                        ref_c,
+                        backend=story_backend,
+                        model_id=cfg.fast_model,
+                        base_url=cfg.omni_url,
+                    )
+                    return idx_c, ver_c, vres_c, None
+                except StoryEditorError as exc:
+                    return idx_c, None, None, exc
+
+            n_pre = min(len(recipes), max(cfg.max_clips, 3))
+            with ThreadPoolExecutor(max_workers=min(3, n_pre)) as prep_pool:
+                for idx_c, ver_c, vres_c, err_c in prep_pool.map(
+                    _prune_and_verify_one, list(enumerate(recipes[:n_pre], start=1))
+                ):
+                    if err_c is not None:
+                        pre_errors[idx_c] = err_c
+                    elif ver_c is not None:
+                        pre_verified[idx_c] = (ver_c, vres_c)
+
         for cand_idx, raw_recipe in enumerate(recipes, start=1):
             if len(sem_items) >= cfg.max_clips:
                 break
@@ -1625,20 +1744,45 @@ def compile_v8_episode(
                 on_progress(f"v8_clip_{rank}_of_{cfg.max_clips}", "started", start_pct)
             clip_id = f"{media_id}-r{rank:02d}-mc"
             try:
-                refined_recipe = refine_story_pruning(
-                    words,
-                    raw_recipe,
-                    backend=story_backend,
-                    model_id=cfg.director_model,
-                    base_url=cfg.omni_url,
-                    min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                if cand_idx in pre_errors:
+                    raise pre_errors[cand_idx]
+                if cand_idx in pre_verified:
+                    verified_recipe, verify_res = pre_verified[cand_idx]
+                else:
+                    refined_recipe = refine_story_pruning(
+                        words,
+                        raw_recipe,
+                        backend=story_backend,
+                        model_id=cfg.director_model,
+                        base_url=cfg.omni_url,
+                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                    )
+                    verified_recipe, verify_res = verify_story_meaning_preservation(
+                        words,
+                        refined_recipe,
+                        backend=story_backend,
+                        model_id=(
+                            cfg.fast_model if story_backend == "gemini" else cfg.director_model
+                        ),
+                        base_url=cfg.omni_url,
+                    )
+                # Trim oversized stories BEFORE synthesizing cold-open so the teaser never points
+                # at cut-off tail words; if an existing cold-open was cleared by trimming, re-pick.
+                pre_co_reserve_ms = (
+                    max(
+                        0,
+                        words[verified_recipe.cold_open_span.end_word_idx].end_ms
+                        - words[verified_recipe.cold_open_span.start_word_idx].start_ms,
+                    )
+                    if verified_recipe.cold_open_span is not None
+                    else (3_500 if cfg.cold_open else 0)
                 )
-                verified_recipe, verify_res = verify_story_meaning_preservation(
+                verified_recipe = trim_recipe_to_max_duration(
                     words,
-                    refined_recipe,
-                    backend=story_backend,
-                    model_id=cfg.fast_model if story_backend == "gemini" else cfg.director_model,
-                    base_url=cfg.omni_url,
+                    verified_recipe,
+                    cfg.max_duration_ms,
+                    min_duration_ms=cfg.min_duration_ms,
+                    reserve_ms=pre_co_reserve_ms,
                 )
                 if cfg.cold_open and verified_recipe.cold_open_span is None:
                     synth_co = synthesize_cold_open_span(words, verified_recipe)
@@ -1646,6 +1790,15 @@ def compile_v8_episode(
                         verified_recipe = dataclasses.replace(
                             verified_recipe, cold_open_span=synth_co
                         )
+                co_reserve_ms = (
+                    max(
+                        0,
+                        words[verified_recipe.cold_open_span.end_word_idx].end_ms
+                        - words[verified_recipe.cold_open_span.start_word_idx].start_ms,
+                    )
+                    if verified_recipe.cold_open_span is not None
+                    else 0
+                )
                 compiled = compile_story_to_assembly_spans(
                     words,
                     verified_recipe,
@@ -1657,6 +1810,30 @@ def compile_v8_episode(
                     target_pause_ms=max(cfg.silence_target_gap_ms, 140),
                     cut_picker_mode=cfg.cut_picker_mode,
                 )
+                if compiled.total_duration_ms > cfg.max_duration_ms + 2_500:
+                    overshoot_ms = compiled.total_duration_ms - cfg.max_duration_ms
+                    tighter_recipe = trim_recipe_to_max_duration(
+                        words,
+                        verified_recipe,
+                        cfg.max_duration_ms,
+                        min_duration_ms=cfg.min_duration_ms,
+                        reserve_ms=co_reserve_ms + overshoot_ms,
+                    )
+                    if tighter_recipe != verified_recipe:
+                        verified_recipe = tighter_recipe
+                        compiled = compile_story_to_assembly_spans(
+                            words,
+                            verified_recipe,
+                            audio_wav=resolved_wav_path,
+                            source_duration_ms=src_dur_ms,
+                            max_internal_pause_ms=(
+                                max(cfg.silence_threshold_ms, 650)
+                                if cfg.silence_threshold_ms > 0
+                                else 0
+                            ),
+                            target_pause_ms=max(cfg.silence_target_gap_ms, 140),
+                            cut_picker_mode=cfg.cut_picker_mode,
+                        )
                 min_compacted_ms = int(cfg.min_duration_ms * 0.78)
                 has_fuller_reserve = any(
                     sum(

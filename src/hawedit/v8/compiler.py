@@ -18,6 +18,7 @@ import wave
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path, PurePosixPath
@@ -139,9 +140,11 @@ __all__ = [
     "DefaultV8ClipRenderer",
     "DefaultV8SubtitleRenderer",
     "DirectorBackend",
+    "ExportMasterResult",
     "LockedCropWindow",
     "PlatformProfile",
     "RemuxSubsResult",
+    "RenderTier",
     "SubtitleArtifact",
     "SubtitleEngine",
     "V8ActiveSpeakerTrackerProtocol",
@@ -157,6 +160,7 @@ __all__ = [
     "apply_word_repairs_with_index_map",
     "compile_v8_clip",
     "composite_subtitle_overlay_onto_clean_base",
+    "export_v8_clip_master",
     "export_v8_editorial_artifacts",
     "grill_rendered_v8_video",
     "load_transcript_words",
@@ -174,10 +178,12 @@ __all__ = [
 DirectorBackend = Literal["gemini", "local-omni", "offline"]
 SubtitleEngine = Literal["skia", "libass", "hyperframes"]
 CameraPlannerMode = Literal["locked", "semi-markov"]
+RenderTier = Literal["draft", "master"]
 _T = TypeVar("_T")
 
 _DIRECTOR_BACKENDS: Final[frozenset[str]] = frozenset({"gemini", "local-omni", "offline"})
 _SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperframes"})
+_RENDER_TIERS: Final[frozenset[str]] = frozenset({"draft", "master"})
 _LOCAL_MODALITIES: Final[frozenset[str]] = frozenset({"omni", "vision", "text"})
 _CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
 _CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
@@ -363,6 +369,10 @@ class V8CompileConfig:
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
     music_stem_path: Path | None = None
+    music_stem_dir: Path | None = None
+    seamless_audio_splice: bool = True
+    enable_coherence_pass: bool = True
+    render_tier: RenderTier = "master"
     max_broll_items: int = 4
     min_broll_vision_score: float = 0.80
     enable_local_vlm: bool = True
@@ -407,6 +417,14 @@ class V8CompileConfig:
             raise V8CompileError(f"Unsupported vlm_backend: {self.vlm_backend!r}")
         if self.platform_profile not in _PLATFORM_PROFILES:
             raise V8CompileError(f"Unsupported platform_profile: {self.platform_profile!r}")
+        if self.render_tier not in _RENDER_TIERS:
+            raise V8CompileError(f"Unsupported render_tier: {self.render_tier!r}")
+        if self.render_tier == "draft":
+            if self.width == 1080 and self.height == 1920:
+                object.__setattr__(self, "width", 480)
+                object.__setattr__(self, "height", 854)
+            object.__setattr__(self, "enable_critique", False)
+            object.__setattr__(self, "deliverable", False)
         if not math.isfinite(self.fps) or self.fps <= 0.0:
             raise V8CompileError(f"fps must be positive finite, got {self.fps!r}")
         if self.width < 2 or self.height < 2:
@@ -427,6 +445,8 @@ class V8CompileConfig:
             raise V8CompileError("silence thresholds must be non-negative")
         if self.music_stem_path is not None and not self.music_stem_path.is_file():
             raise V8CompileError(f"Custom music stem WAV not found: {self.music_stem_path}")
+        if self.music_stem_dir is not None and not self.music_stem_dir.is_dir():
+            raise V8CompileError(f"Custom music stem directory not found: {self.music_stem_dir}")
         if self.max_broll_items < 0:
             raise V8CompileError(f"max_broll_items must be >= 0, got {self.max_broll_items}")
         if not (0.0 <= self.min_broll_vision_score <= 1.0):
@@ -2034,14 +2054,12 @@ class DefaultV8ClipRenderer:
             else None
         )
 
-        cut_sfx_points = {int(t) for t in camera_jump_cuts_ms if t > 0}
-        if self._assembly_spans and len(self._assembly_spans) > 1:
-            acc_ms = 0
-            for sp in self._assembly_spans[:-1]:
-                acc_ms += sp.duration_ms
-                if sp.role != "cold_open" and acc_ms > 0:
-                    cut_sfx_points.add(acc_ms)
-        sfx_events_ms = tuple(sorted(cut_sfx_points))
+        # Keep raw multi-cut dialogue seams studio-clean (never fire whoosh noise over speech
+        # splices); reserve subtle air-whooshes for camera jump-cuts and B-roll reveals (D-425).
+        sfx_events_ms = tuple(sorted({int(t) for t in camera_jump_cuts_ms if t > 0}))
+        broll_sfx_events_ms = tuple(
+            sorted({int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0})
+        )
         pop_events_ms = tuple(
             sorted(
                 {
@@ -2050,7 +2068,6 @@ class DefaultV8ClipRenderer:
                         if config.show_cards
                         else ()
                     ),
-                    *(int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0),
                 }
             )
         )
@@ -2066,25 +2083,102 @@ class DefaultV8ClipRenderer:
                     break
         speech_intervals = tuple((int(w.start_ms), int(w.end_ms)) for w in words)
 
+        from hawedit.sound_design import resolve_mood_music_stem
+
+        resolved_music_stem = config.music_stem_path or resolve_mood_music_stem(
+            config.music_stem_dir, config.music_mood
+        )
+
+        seamless_wav_path: Path | None = None
         if (
-            config.keep_clean_base
-            and subtitles.engine != "libass"
-            and subtitles.overlay_path is not None
-            and config.crf_override is None
+            config.seamless_audio_splice
+            and self._assembly_spans is not None
+            and len(self._assembly_spans) > 1
         ):
-            clean_base_path = output_mp4.with_name(f"{script.clip_id}.v8.clean.mp4")
-            if clean_base_path.is_file():
-                clean_base_path.unlink()
+            from hawedit.audio_craft import AudioCraftError, assemble_seamless_dialogue_wav
+
+            seamless_candidate = output_mp4.with_name(f".{script.clip_id}.seamless.wav")
+            try:
+                seamless_wav_path = assemble_seamless_dialogue_wav(
+                    source_mp4,
+                    self._assembly_spans,
+                    seamless_candidate,
+                    ffmpeg=binary,
+                )
+            except AudioCraftError as exc:
+                raise V8CompileError(f"Seamless dialogue audio assembly failed: {exc}") from exc
+
+        try:
+            if (
+                config.keep_clean_base
+                and subtitles.engine != "libass"
+                and subtitles.overlay_path is not None
+                and config.crf_override is None
+            ):
+                clean_base_path = output_mp4.with_name(f"{script.clip_id}.v8.clean.mp4")
+                if clean_base_path.is_file():
+                    clean_base_path.unlink()
+                render_clip(
+                    clip_obj,
+                    source_mp4,
+                    subtitles.ass_path,
+                    fonts_dir,
+                    clean_base_path,
+                    self._source_width,
+                    self._source_height,
+                    encoder=encoder,
+                    crf=14,
+                    focus_points=tuple(focus_points),
+                    ffmpeg=binary,
+                    reframe=reframe_mode,
+                    punch_ins=self._native_punch_ins,
+                    fps=config.fps,
+                    deliverable=config.deliverable,
+                    speech_chain=True,
+                    two_pass_loudness=config.deliverable,
+                    silence_plan=self._silence_plan if self._assembly_spans is None else None,
+                    for_review=True,
+                    assembly_spans=self._assembly_spans,
+                    assembly_crossfade_ms=self._assembly_crossfade_ms,
+                    seamless_audio_wav=seamless_wav_path,
+                    b_roll=self._b_roll,
+                    split_screen_windows=self._split_screen_windows,
+                    brand_kit=brand_kit,
+                    per_shot_boxes=tuple(per_shot_boxes),
+                    cinema_motion=camera_filter or None,
+                    cinema_sfx_events_ms=sfx_events_ms,
+                    cinema_broll_events_ms=broll_sfx_events_ms,
+                    cinema_pop_events_ms=pop_events_ms,
+                    cinema_riser_events_ms=riser_events_ms,
+                    cinema_music_mood=config.music_mood,
+                    cinema_music_stem_path=resolved_music_stem,
+                    cinema_speech_intervals_ms=speech_intervals,
+                    subtitle_overlay_path=None,
+                    burn_subtitles=False,
+                    target_width=config.width,
+                    target_height=config.height,
+                )
+                return composite_subtitle_overlay_onto_clean_base(
+                    clean_base_path,
+                    subtitles.overlay_path,
+                    output_mp4,
+                    encoder=config.encoder,
+                    crf=20,
+                    fps=config.fps,
+                    deliverable=config.deliverable,
+                    ffmpeg=binary,
+                )
+
             render_clip(
                 clip_obj,
                 source_mp4,
                 subtitles.ass_path,
                 fonts_dir,
-                clean_base_path,
+                output_mp4,
                 self._source_width,
                 self._source_height,
                 encoder=encoder,
-                crf=14,
+                crf=config.crf_override if config.crf_override is not None else 20,
                 focus_points=tuple(focus_points),
                 ffmpeg=binary,
                 reframe=reframe_mode,
@@ -2097,67 +2191,234 @@ class DefaultV8ClipRenderer:
                 for_review=True,
                 assembly_spans=self._assembly_spans,
                 assembly_crossfade_ms=self._assembly_crossfade_ms,
+                seamless_audio_wav=seamless_wav_path,
                 b_roll=self._b_roll,
                 split_screen_windows=self._split_screen_windows,
                 brand_kit=brand_kit,
                 per_shot_boxes=tuple(per_shot_boxes),
                 cinema_motion=camera_filter or None,
                 cinema_sfx_events_ms=sfx_events_ms,
+                cinema_broll_events_ms=broll_sfx_events_ms,
                 cinema_pop_events_ms=pop_events_ms,
                 cinema_riser_events_ms=riser_events_ms,
                 cinema_music_mood=config.music_mood,
-                cinema_music_stem_path=config.music_stem_path,
+                cinema_music_stem_path=resolved_music_stem,
+                cinema_speech_intervals_ms=speech_intervals,
+                subtitle_overlay_path=(
+                    subtitles.overlay_path if subtitles.engine != "libass" else None
+                ),
+                target_width=config.width,
+                target_height=config.height,
+            )
+            return output_mp4
+        finally:
+            if seamless_wav_path is not None:
+                seamless_wav_path.unlink(missing_ok=True)
+
+    def render_clean_base_media(
+        self,
+        *,
+        source_mp4: Path,
+        clip_in_ms: int,
+        clip_out_ms: int,
+        script: DirectorScript,
+        words: Sequence[Word],
+        camera_filter: str,
+        camera_jump_cuts_ms: tuple[int, ...],
+        locked_crops: tuple[LockedCropWindow, ...],
+        clean_base_mp4: Path,
+        config: V8CompileConfig,
+        sub_engine: SubtitleEngine = "skia",
+    ) -> Path:
+        """Render subtitle-free clean base MP4 so subtitle overlay rendering can overlap (D-425)."""
+        binary = _resolve_ffmpeg(config.ffmpeg)
+        fonts_dir = _resolve_fonts_dir(config.fonts_dir)
+        encoder = resolve_encoder(config.encoder, binary)
+
+        raw_text = " ".join(w.w for w in words)
+        media_sha256 = cached_file_sha256(source_mp4)
+        clip_obj = Clip(
+            clip_id=script.clip_id,
+            media_id=_safe_clip_media_id(source_mp4.stem),
+            media_sha256=media_sha256,
+            in_ms=clip_in_ms,
+            out_ms=clip_out_ms,
+            discovery_path=DiscoveryPath.VERBAL,
+            boundary=Boundary(
+                anchor_in_ms=clip_in_ms,
+                anchor_out_ms=clip_out_ms,
+                final_in_ms=clip_in_ms,
+                final_out_ms=clip_out_ms,
+                in_extended_by=None,
+                out_extended_by=None,
+                sentence_complete=True,
+                confidence=1.0,
+            ),
+            transcript=ClipTranscript(
+                raw_ckb=raw_text,
+                norm_ckb=normalize_sorani(raw_text),
+                en_aux=None,
+                words=tuple(words),
+                asr=AsrProvenance(canonical="omniASR_LLM_7B_v2"),
+            ),
+            editorial=Editorial(
+                hook_score=0.85,
+                self_contained=True,
+                meaning_fidelity=1.0,
+                misleading_edit_risk=0.0,
+                cultural_landing=0.85,
+                narrative_role="v8_director",
+                judge="gemini-4-carbon",
+            ),
+            output=Output(
+                title_ckb=script.hook_title_ckb or script.clip_id,
+                description_ckb=script.hook_title_ckb or script.clip_id,
+                crop_target="active_speaker_locked",
+                caption_style=f"tiktok_{sub_engine}",
+                durations=(clip_out_ms - clip_in_ms,),
+            ),
+            qc=Qc(auto_pass=True),
+            provenance=Provenance.current(),
+        )
+        shot_crops = tuple(
+            LockedShotCrop(
+                start_ms=crop.start_ms,
+                end_ms=crop.end_ms,
+                focus_x_px=crop.focus_x_px,
+                face_center_y_px=crop.face_center_y_px,
+                face_height_px=crop.face_height_px,
+                active_track_id=crop.active_track_id,
+            )
+            for crop in locked_crops
+        )
+        focus_points, per_shot_boxes = locked_crops_to_render_inputs(
+            shot_crops, clip_in_ms=clip_in_ms
+        )
+        if config.enable_asd and (
+            not focus_points or not any(crop.face_height_px > 0 for crop in locked_crops)
+        ):
+            raise V8CompileError(
+                "Active speaker face tracking requested (enable_asd=True) but zero tracked "
+                "face crops were supplied (strict fail-stop: refusing STATIC_CENTRE fallback)"
+            )
+        reframe_mode = Reframe.FACE_TRACKED if focus_points else Reframe.STATIC_CENTRE
+        resolved_style = get_client_style_preset(
+            config.style_preset, accent_hex_override=config.brand_accent_hex
+        )
+        brand_kit = (
+            BrandKit(
+                progress_bar=ProgressBarConfig(
+                    enabled=True,
+                    color=resolved_style.progress_bar_hex or _DEFAULT_PROGRESS_BAR_COLOR,
+                    height_px=6,
+                    position="top",
+                )
+            )
+            if (config.progress_bar and sub_engine != "hyperframes")
+            else None
+        )
+        sfx_events_ms = tuple(sorted({int(t) for t in camera_jump_cuts_ms if t > 0}))
+        broll_sfx_events_ms = tuple(
+            sorted({int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0})
+        )
+        pop_events_ms = tuple(
+            sorted(
+                {
+                    *(
+                        (int(vi.start_ms) for vi in script.visual_interrupts if vi.start_ms > 0)
+                        if config.show_cards
+                        else ()
+                    ),
+                }
+            )
+        )
+        riser_events_ms: tuple[int, ...] = ()
+        if self._assembly_spans:
+            co_acc = 0
+            for sp in self._assembly_spans:
+                if sp.role == "cold_open":
+                    co_acc += sp.duration_ms
+                else:
+                    if co_acc > 0:
+                        riser_events_ms = (co_acc,)
+                    break
+        speech_intervals = tuple((int(w.start_ms), int(w.end_ms)) for w in words)
+
+        from hawedit.sound_design import resolve_mood_music_stem
+
+        resolved_music_stem = config.music_stem_path or resolve_mood_music_stem(
+            config.music_stem_dir, config.music_mood
+        )
+        seamless_wav_path: Path | None = None
+        if (
+            config.seamless_audio_splice
+            and self._assembly_spans is not None
+            and len(self._assembly_spans) > 1
+        ):
+            from hawedit.audio_craft import AudioCraftError, assemble_seamless_dialogue_wav
+
+            seamless_candidate = clean_base_mp4.with_name(f".{script.clip_id}.seamless.wav")
+            try:
+                seamless_wav_path = assemble_seamless_dialogue_wav(
+                    source_mp4,
+                    self._assembly_spans,
+                    seamless_candidate,
+                    ffmpeg=binary,
+                )
+            except AudioCraftError as exc:
+                raise V8CompileError(f"Seamless dialogue audio assembly failed: {exc}") from exc
+
+        dummy_ass = clean_base_mp4.with_name(f".{script.clip_id}.base.ass")
+        if not dummy_ass.is_file():
+            dummy_ass.write_text("[Script Info]\n", encoding="utf-8")
+        try:
+            if clean_base_mp4.is_file():
+                clean_base_mp4.unlink()
+            render_clip(
+                clip_obj,
+                source_mp4,
+                dummy_ass,
+                fonts_dir,
+                clean_base_mp4,
+                self._source_width,
+                self._source_height,
+                encoder=encoder,
+                crf=14 if config.deliverable else 22,
+                focus_points=tuple(focus_points),
+                ffmpeg=binary,
+                reframe=reframe_mode,
+                punch_ins=self._native_punch_ins,
+                fps=config.fps,
+                deliverable=config.deliverable,
+                speech_chain=True,
+                two_pass_loudness=config.deliverable,
+                silence_plan=self._silence_plan if self._assembly_spans is None else None,
+                for_review=True,
+                assembly_spans=self._assembly_spans,
+                assembly_crossfade_ms=self._assembly_crossfade_ms,
+                seamless_audio_wav=seamless_wav_path,
+                b_roll=self._b_roll,
+                split_screen_windows=self._split_screen_windows,
+                brand_kit=brand_kit,
+                per_shot_boxes=tuple(per_shot_boxes),
+                cinema_motion=camera_filter or None,
+                cinema_sfx_events_ms=sfx_events_ms,
+                cinema_broll_events_ms=broll_sfx_events_ms,
+                cinema_pop_events_ms=pop_events_ms,
+                cinema_riser_events_ms=riser_events_ms,
+                cinema_music_mood=config.music_mood,
+                cinema_music_stem_path=resolved_music_stem,
                 cinema_speech_intervals_ms=speech_intervals,
                 subtitle_overlay_path=None,
                 burn_subtitles=False,
+                target_width=config.width,
+                target_height=config.height,
             )
-            return composite_subtitle_overlay_onto_clean_base(
-                clean_base_path,
-                subtitles.overlay_path,
-                output_mp4,
-                encoder=config.encoder,
-                crf=20,
-                fps=config.fps,
-                deliverable=config.deliverable,
-                ffmpeg=binary,
-            )
-
-        render_clip(
-            clip_obj,
-            source_mp4,
-            subtitles.ass_path,
-            fonts_dir,
-            output_mp4,
-            self._source_width,
-            self._source_height,
-            encoder=encoder,
-            crf=config.crf_override if config.crf_override is not None else 20,
-            focus_points=tuple(focus_points),
-            ffmpeg=binary,
-            reframe=reframe_mode,
-            punch_ins=self._native_punch_ins,
-            fps=config.fps,
-            deliverable=config.deliverable,
-            speech_chain=True,
-            two_pass_loudness=config.deliverable,
-            silence_plan=self._silence_plan if self._assembly_spans is None else None,
-            for_review=True,
-            assembly_spans=self._assembly_spans,
-            assembly_crossfade_ms=self._assembly_crossfade_ms,
-            b_roll=self._b_roll,
-            split_screen_windows=self._split_screen_windows,
-            brand_kit=brand_kit,
-            per_shot_boxes=tuple(per_shot_boxes),
-            cinema_motion=camera_filter or None,
-            cinema_sfx_events_ms=sfx_events_ms,
-            cinema_pop_events_ms=pop_events_ms,
-            cinema_riser_events_ms=riser_events_ms,
-            cinema_music_mood=config.music_mood,
-            cinema_music_stem_path=config.music_stem_path,
-            cinema_speech_intervals_ms=speech_intervals,
-            subtitle_overlay_path=subtitles.overlay_path if subtitles.engine != "libass" else None,
-        )
-        return output_mp4
+            return clean_base_mp4
+        finally:
+            dummy_ass.unlink(missing_ok=True)
+            if seamless_wav_path is not None:
+                seamless_wav_path.unlink(missing_ok=True)
 
 
 def _build_spliced_director_proxy(
@@ -3668,27 +3929,60 @@ def grill_rendered_v8_video(
     fps = frame_rate(mp4_path, binary)
     duration_s = duration_ms / 1000.0
 
-    # 1. Visual forensic scan: pipe downscaled grayscale frames for vectorized MAD cut detection.
-    v_proc = subprocess.run(
-        [
-            str(binary),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(mp4_path),
-            "-vf",
-            f"scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "gray",
-            "-",
-        ],
-        capture_output=True,
-        check=False,
-        timeout=max(60.0, duration_s * 3.0),
-    )
+    # 1 + 2. Visual MAD scan and Audio forensic scan run concurrently (D-425).
+    v_cmd = [
+        str(binary),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(mp4_path),
+        "-vf",
+        f"scale={_GRILL_SCAN_W}:{_GRILL_SCAN_H}",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "gray",
+        "-",
+    ]
+    a_cmd = [
+        str(binary),
+        "-hide_banner",
+        "-i",
+        str(mp4_path),
+        "-vn",
+        "-filter_complex",
+        f"[0:a]asplit=2[a_pcm][a_stat];"
+        f"[a_stat]silencedetect=noise=-35dB:d={max_silence_s:.3f},"
+        "aformat=sample_fmts=s16,astats=reset=0,"
+        "loudnorm=I=-14:TP=-1:LRA=11:print_format=json[a_null]",
+        "-map",
+        "[a_pcm]",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-f",
+        "s16le",
+        "-",
+        "-map",
+        "[a_null]",
+        "-f",
+        "null",
+        "-",
+    ]
+    v_timeout = max(60.0, duration_s * 3.0)
+    a_timeout = max(60.0, duration_s * 2.0)
+    with ThreadPoolExecutor(max_workers=2) as grill_pool:
+        v_fut = grill_pool.submit(
+            subprocess.run, v_cmd, capture_output=True, check=False, timeout=v_timeout
+        )
+        a_fut = grill_pool.submit(
+            subprocess.run, a_cmd, capture_output=True, check=False, timeout=a_timeout
+        )
+        v_proc = v_fut.result()
+        a_proc = a_fut.result()
+
     if v_proc.returncode != 0:
         err = v_proc.stderr.decode("utf-8", errors="replace").strip()[:400]
         raise V8CompileError(f"Video grill frame scan failed on {mp4_path}: {err}")
@@ -3714,39 +4008,6 @@ def grill_rendered_v8_video(
         t for t in cut_times_s if (duration_s - t) <= _GRILL_TRAILING_WINDOW_S + 1e-6
     )
 
-    # 2. Audio forensic scan: silencedetect + astats + loudnorm LRA + raw 48 kHz mono PCM
-    #    (for edit-seam clicks & BS.1770-5 decoded true peak) in a single FFmpeg pass.
-    a_proc = subprocess.run(
-        [
-            str(binary),
-            "-hide_banner",
-            "-i",
-            str(mp4_path),
-            "-vn",
-            "-filter_complex",
-            f"[0:a]asplit=2[a_pcm][a_stat];"
-            f"[a_stat]silencedetect=noise=-35dB:d={max_silence_s:.3f},"
-            "aformat=sample_fmts=s16,astats=reset=0,"
-            "loudnorm=I=-14:TP=-1:LRA=11:print_format=json[a_null]",
-            "-map",
-            "[a_pcm]",
-            "-ac",
-            "1",
-            "-ar",
-            "48000",
-            "-f",
-            "s16le",
-            "-",
-            "-map",
-            "[a_null]",
-            "-f",
-            "null",
-            "-",
-        ],
-        capture_output=True,
-        check=False,
-        timeout=max(60.0, duration_s * 2.0),
-    )
     a_stderr = (
         a_proc.stderr.decode("utf-8", errors="replace")
         if isinstance(a_proc.stderr, bytes | bytearray)
@@ -5068,6 +5329,10 @@ def compile_v8_clip(
     use_real_media = clip_renderer is None
     if use_real_media and cfg.music_stem_path is not None:
         assert_asset_provenance(cfg.music_stem_path)
+    if use_real_media and cfg.music_stem_path is None and cfg.music_stem_dir is not None:
+        from hawedit.sound_design import resolve_mood_music_stem
+
+        resolve_mood_music_stem(cfg.music_stem_dir, cfg.music_mood)
     if use_real_media and speaker_tracker is None and cfg.enable_asd:
         resolved_onnx = _resolve_default_asd_onnx(cfg.asd_onnx_path)
         if resolved_onnx is not None:
@@ -5222,14 +5487,18 @@ def compile_v8_clip(
             )
             return str(resolved) if resolved is not None else None
 
+        # Canonical 1080x1920 overlay coordinates for Skia/HyperFrames so draft 480x854 runs
+        # compute identical safe-zone / card / hook placement as 1080p & 4K masters (D-425).
+        sub_canvas_w = 1080 if active_cfg.sub_engine != "libass" else active_cfg.width
+        sub_canvas_h = 1920 if active_cfg.sub_engine != "libass" else active_cfg.height
         active_sub: V8SubtitleRendererProtocol = (
             subtitle_renderer
             if subtitle_renderer is not None
             else DefaultV8SubtitleRenderer(
                 fonts_dir=active_cfg.fonts_dir,
                 fps=active_cfg.fps,
-                width=active_cfg.width,
-                height=active_cfg.height,
+                width=sub_canvas_w,
+                height=sub_canvas_h,
                 ffmpeg=active_cfg.ffmpeg,
                 style_preset=resolved_style,
                 speaker_bio=speaker_bio,
@@ -5568,8 +5837,8 @@ def compile_v8_clip(
                     cw_s, ch_s = vertical_crop_size(
                         prepared.source_width,
                         prepared.source_height,
-                        active_cfg.width,
-                        active_cfg.height,
+                        sub_canvas_w,
+                        sub_canvas_h,
                     )
                     for crop in effective_locked_crops:
                         if crop.end_ms <= crop.start_ms:
@@ -5725,178 +5994,326 @@ def compile_v8_clip(
                 visual_groundings,
             )
 
-        # V15 Contextual LLM Sorani Editorial Polish: synthesizes punchy complete Kurdish
-        # HookTitle, ezafe-safe insight callouts, conservative 1:1 ASR repairs, and B-roll cues.
-        editorial_polish_res: Any = None
-        if (
-            use_real_media
-            and director is None
-            and active_cfg.director_backend in {"local-omni", "gemini"}
-            and effective_words
-        ):
-            from hawedit.v8.editorial_polish import EditorialPolishError, polish_clip_editorial_ckb
+        # V15 Contextual LLM Sorani Editorial Polish + B-roll resolution (decoupled from
+        # direct_clip; runs concurrently with Gemini direct_clip for ~2x speedup, D-425).
+        mirage_broll_stats: dict[str, int] = {"approved": 0, "rejected": 0}
+        proofread_wav_pre: Path | None = (
+            _get_effective_wav(wav_name="proofread_effective_16k.wav")
+            if (
+                use_real_media
+                and director is None
+                and active_cfg.director_backend in {"local-omni", "gemini"}
+                and effective_words
+                and active_cfg.enable_audio_proofread
+                and prepared is not None
+            )
+            else None
+        )
+        polish_visual_ctx_pre = format_visual_groundings_for_director(
+            visual_groundings, shot_profiles
+        )
+        local_mod_pre = _effective_local_modality()
 
-            polish_backend: Literal["local-omni", "gemini"] = (
-                "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
-            )
-            proofread_wav: Path | None = (
-                _get_effective_wav(wav_name="proofread_effective_16k.wav")
-                if (active_cfg.enable_audio_proofread and prepared is not None)
-                else None
-            )
-            polish_visual_ctx = format_visual_groundings_for_director(
-                visual_groundings, shot_profiles
-            )
-            try:
-                editorial_polish_res = polish_clip_editorial_ckb(
-                    effective_words,
-                    duration_ms=effective_duration_ms,
-                    backend=polish_backend,
-                    cut_times_ms=tuple(int(t) for t, _ in semantic_cut_times_ms),
-                    current_hook_ckb=semantic_hook_title_ckb or "",
-                    model_id=(
-                        active_cfg.fast_model
-                        if polish_backend == "gemini"
-                        else active_cfg.director_model
-                    ),
-                    base_url=active_cfg.omni_url,
-                    include_cards=active_cfg.show_cards,
-                    include_visual_cues=active_cfg.enable_broll,
-                    audio_wav=proofread_wav,
-                    local_modality=_effective_local_modality(),
-                    visual_context=polish_visual_ctx,
+        def _run_polish_and_broll() -> tuple[
+            Any, tuple[BRollItem, ...], tuple[VisualInterrupt, ...]
+        ]:
+            local_polish_res: Any = None
+            if (
+                use_real_media
+                and director is None
+                and active_cfg.director_backend in {"local-omni", "gemini"}
+                and effective_words
+            ):
+                from hawedit.v8.editorial_polish import (
+                    EditorialPolishError,
+                    polish_clip_editorial_ckb,
                 )
-            except EditorialPolishError as exc:
-                raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
 
-        effective_visual_cues = list(semantic_visual_cues)
-        effective_word_idx_to_ms = dict(semantic_word_idx_to_ms) if semantic_word_idx_to_ms else {}
-        if editorial_polish_res is not None and editorial_polish_res.visual_cues:
-            # Offset polished cue indices cleanly alongside source-indexed semantic cues.
-            idx_offset = (max(effective_word_idx_to_ms) + 1) if effective_word_idx_to_ms else 0
-            for vc in editorial_polish_res.visual_cues:
-                if 0 <= vc.anchor_word_idx < len(effective_words):
-                    target_ms = effective_words[vc.anchor_word_idx].start_ms
-                    if any(
-                        abs(target_ms - effective_word_idx_to_ms.get(ex.anchor_word_idx, -99_999))
-                        < 6_500
-                        for ex in effective_visual_cues
-                    ):
-                        continue
-                    mapped_idx = idx_offset + vc.anchor_word_idx
-                    effective_word_idx_to_ms[mapped_idx] = target_ms
-                    effective_visual_cues.append(replace(vc, anchor_word_idx=mapped_idx))
+                polish_backend: Literal["local-omni", "gemini"] = (
+                    "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
+                )
+                try:
+                    local_polish_res = polish_clip_editorial_ckb(
+                        effective_words,
+                        duration_ms=effective_duration_ms,
+                        backend=polish_backend,
+                        cut_times_ms=tuple(int(t) for t, _ in semantic_cut_times_ms),
+                        current_hook_ckb=semantic_hook_title_ckb or "",
+                        model_id=(
+                            active_cfg.fast_model
+                            if polish_backend == "gemini"
+                            else active_cfg.director_model
+                        ),
+                        base_url=active_cfg.omni_url,
+                        include_cards=active_cfg.show_cards,
+                        include_visual_cues=active_cfg.enable_broll,
+                        audio_wav=proofread_wav_pre,
+                        local_modality=local_mod_pre,
+                        visual_context=polish_visual_ctx_pre,
+                    )
+                except EditorialPolishError as exc:
+                    raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
 
+            eff_visual_cues = list(semantic_visual_cues)
+            eff_word_idx_to_ms = dict(semantic_word_idx_to_ms) if semantic_word_idx_to_ms else {}
+            if local_polish_res is not None and local_polish_res.visual_cues:
+                idx_offset = (max(eff_word_idx_to_ms) + 1) if eff_word_idx_to_ms else 0
+                for vc in local_polish_res.visual_cues:
+                    if 0 <= vc.anchor_word_idx < len(effective_words):
+                        target_ms = effective_words[vc.anchor_word_idx].start_ms
+                        if any(
+                            abs(target_ms - eff_word_idx_to_ms.get(ex.anchor_word_idx, -99_999))
+                            < 6_500
+                            for ex in eff_visual_cues
+                        ):
+                            continue
+                        mapped_idx = idx_offset + vc.anchor_word_idx
+                        eff_word_idx_to_ms[mapped_idx] = target_ms
+                        eff_visual_cues.append(replace(vc, anchor_word_idx=mapped_idx))
+
+            local_broll: tuple[BRollItem, ...] = ()
+            local_cue_stats: tuple[VisualInterrupt, ...] = ()
+            if (
+                use_real_media
+                and active_cfg.enable_broll
+                and eff_visual_cues
+                and eff_word_idx_to_ms
+            ):
+                cover_actions = protect_visual_gestures_in_cuts(
+                    choreograph_cut_covers(
+                        semantic_cut_times_ms,
+                        shot_profiles,
+                        eff_visual_cues,
+                        eff_word_idx_to_ms,
+                        duration_ms=effective_duration_ms,
+                        existing_shot_cuts_ms=effective_shot_cuts,
+                    ),
+                    visual_groundings,
+                )
+                aligned_map = dict(eff_word_idx_to_ms)
+                protected_cues = list(eff_visual_cues)
+                for act in cover_actions:
+                    if act.cue_index is not None and act.cue_index < len(protected_cues):
+                        orig_cue = protected_cues[act.cue_index]
+                        jcut_start = max(2_400, act.start_ms - 180)
+                        aligned_map[orig_cue.anchor_word_idx] = jcut_start
+                        if act.kind == "broll_pip" and orig_cue.layout == "broll_fullscreen":
+                            protected_cues[act.cue_index] = replace(orig_cue, layout="broll_pip")
+                from hawedit.v8.broll import extract_studio_visual_mood
+
+                mood_source = (
+                    prepared.proxy_mp4_path
+                    if (prepared is not None and prepared.proxy_mp4_path.is_file())
+                    else source_mp4
+                )
+                studio_mood = (
+                    extract_studio_visual_mood(mood_source) if mood_source.is_file() else ""
+                )
+                local_broll, local_cue_stats = resolve_visual_cues_to_broll(
+                    protected_cues,
+                    aligned_map,
+                    duration_ms=effective_duration_ms,
+                    cache_dir=active_cfg.broll_cache_dir or DEFAULT_BROLL_CACHE_DIR,
+                    broll_dir=active_cfg.broll_dir,
+                    enable_web_stock=active_cfg.allow_web_stock,
+                    enable_ai_images=(active_cfg.director_backend == "gemini"),
+                    verify_with_gemini=(active_cfg.director_backend == "gemini"),
+                    verify_with_local_vision=(
+                        active_cfg.director_backend == "local-omni" and local_mod_pre != "text"
+                    ),
+                    verify_with_mirage=active_cfg.enable_mirage_qa,
+                    mirage_stats=mirage_broll_stats,
+                    local_vision_url=active_cfg.omni_url,
+                    local_vision_model=active_cfg.director_model,
+                    min_local_vision_score=active_cfg.min_broll_vision_score,
+                    max_broll_items=active_cfg.max_broll_items,
+                    studio_mood=studio_mood,
+                    ffmpeg=active_cfg.ffmpeg,
+                )
+            return local_polish_res, local_broll, local_cue_stats
+
+        parallel_gemini_branch = (
+            use_real_media and director is None and active_cfg.director_backend == "gemini"
+        )
+        polish_branch_pool: ThreadPoolExecutor | None = None
+        polish_branch_future: Any = None
+        editorial_polish_res: Any = None
         resolved_broll: tuple[BRollItem, ...] = ()
         cue_stat_interrupts: tuple[VisualInterrupt, ...] = ()
-        mirage_broll_stats: dict[str, int] = {"approved": 0, "rejected": 0}
-        if (
-            use_real_media
-            and active_cfg.enable_broll
-            and effective_visual_cues
-            and effective_word_idx_to_ms
-        ):
-            cover_actions = protect_visual_gestures_in_cuts(
-                choreograph_cut_covers(
-                    semantic_cut_times_ms,
-                    shot_profiles,
-                    effective_visual_cues,
-                    effective_word_idx_to_ms,
-                    duration_ms=effective_duration_ms,
-                    existing_shot_cuts_ms=effective_shot_cuts,
-                ),
-                visual_groundings,
-            )
-            # Align B-roll cues chosen as cut-covers & downgrade cues overlapping TimeLens2 peaks.
-            aligned_map = dict(effective_word_idx_to_ms)
-            protected_cues = list(effective_visual_cues)
-            for act in cover_actions:
-                if act.cue_index is not None and act.cue_index < len(protected_cues):
-                    orig_cue = protected_cues[act.cue_index]
-                    # Visual J-cut anticipation: bring B-roll in 180 ms ahead of the jump cut
-                    # over continuous speech when safe (>= 2,400 ms from clip start).
-                    jcut_start = max(2_400, act.start_ms - 180)
-                    aligned_map[orig_cue.anchor_word_idx] = jcut_start
-                    if act.kind == "broll_pip" and orig_cue.layout == "broll_fullscreen":
-                        protected_cues[act.cue_index] = replace(orig_cue, layout="broll_pip")
-            resolved_broll, cue_stat_interrupts = resolve_visual_cues_to_broll(
-                protected_cues,
-                aligned_map,
-                duration_ms=effective_duration_ms,
-                cache_dir=active_cfg.broll_cache_dir or DEFAULT_BROLL_CACHE_DIR,
-                broll_dir=active_cfg.broll_dir,
-                enable_web_stock=active_cfg.allow_web_stock,
-                enable_ai_images=(active_cfg.director_backend == "gemini"),
-                verify_with_gemini=(active_cfg.director_backend == "gemini"),
-                verify_with_local_vision=(
-                    active_cfg.director_backend == "local-omni"
-                    and _effective_local_modality() != "text"
-                ),
-                verify_with_mirage=active_cfg.enable_mirage_qa,
-                mirage_stats=mirage_broll_stats,
-                local_vision_url=active_cfg.omni_url,
-                local_vision_model=active_cfg.director_model,
-                min_local_vision_score=active_cfg.min_broll_vision_score,
-                max_broll_items=active_cfg.max_broll_items,
-                ffmpeg=active_cfg.ffmpeg,
-            )
-        seam_cuts_set: set[int] = {int(t) for t, _ in semantic_cut_times_ms if t > 0}
-        if prepared is not None and prepared.assembly_spans and len(prepared.assembly_spans) > 1:
-            acc_ms = 0
-            for sp in prepared.assembly_spans[:-1]:
-                acc_ms += sp.duration_ms
-                if acc_ms > 0:
-                    seam_cuts_set.add(acc_ms)
-        elif prepared is not None and prepared.silence_plan is not None:
-            seam_cuts_set.update(t for t in prepared.silence_plan.cut_points_ms if t > 0)
-        seam_cuts_ms = tuple(sorted(seam_cuts_set))
-        # CFR-exact visual cuts on [v_concat]fps=effective_fps (never un-quantized seam_cuts_ms,
-        # which can drift 80-170 ms behind 25 fps CFR across multi-span trims).
-        cfr_visual_cuts_set: set[int] = {
-            int(c) for c in effective_shot_cuts if 0 < int(c) < effective_duration_ms
-        }
-        if (
-            not cfr_visual_cuts_set
-            and prepared is not None
-            and prepared.assembly_spans
-            and len(prepared.assembly_spans) > 1
-        ):
-            acc_cfr_s = 0.0
-            fps_q = max(1.0, float(effective_fps))
-            for sp in prepared.assembly_spans[:-1]:
-                acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_q) / fps_q
-                cfr_ms = int(round(acc_cfr_s * 1000.0))
-                if 0 < cfr_ms < effective_duration_ms:
-                    cfr_visual_cuts_set.add(cfr_ms)
-        cfr_visual_cuts_ms = tuple(sorted(cfr_visual_cuts_set))
+        try:
+            if parallel_gemini_branch:
+                polish_branch_pool = ThreadPoolExecutor(max_workers=1)
+                polish_branch_future = polish_branch_pool.submit(_run_polish_and_broll)
+            else:
+                editorial_polish_res, resolved_broll, cue_stat_interrupts = _run_polish_and_broll()
+            seam_cuts_set: set[int] = {int(t) for t, _ in semantic_cut_times_ms if t > 0}
+            if (
+                prepared is not None
+                and prepared.assembly_spans
+                and len(prepared.assembly_spans) > 1
+            ):
+                acc_ms = 0
+                for sp in prepared.assembly_spans[:-1]:
+                    acc_ms += sp.duration_ms
+                    if acc_ms > 0:
+                        seam_cuts_set.add(acc_ms)
+            elif prepared is not None and prepared.silence_plan is not None:
+                seam_cuts_set.update(t for t in prepared.silence_plan.cut_points_ms if t > 0)
+            seam_cuts_ms = tuple(sorted(seam_cuts_set))
+            # CFR-exact visual cuts on [v_concat]fps=effective_fps (never un-quantized seam_cuts_ms,
+            # which can drift 80-170 ms behind 25 fps CFR across multi-span trims).
+            cfr_visual_cuts_set: set[int] = {
+                int(c) for c in effective_shot_cuts if 0 < int(c) < effective_duration_ms
+            }
+            if (
+                not cfr_visual_cuts_set
+                and prepared is not None
+                and prepared.assembly_spans
+                and len(prepared.assembly_spans) > 1
+            ):
+                acc_cfr_s = 0.0
+                fps_q = max(1.0, float(effective_fps))
+                for sp in prepared.assembly_spans[:-1]:
+                    acc_cfr_s += round((sp.duration_ms / 1000.0) * fps_q) / fps_q
+                    cfr_ms = int(round(acc_cfr_s * 1000.0))
+                    if 0 < cfr_ms < effective_duration_ms:
+                        cfr_visual_cuts_set.add(cfr_ms)
+            cfr_visual_cuts_ms = tuple(sorted(cfr_visual_cuts_set))
 
-        # render_clip only composites split_screen_windows when not framed_before_silence
-        # (non-assembly silence_plan frames before trim) and not an already-vertical 9:16 source.
-        is_portrait_src = (
-            prepared is not None
-            and prepared.source_height > prepared.source_width
-            and (prepared.source_width / float(prepared.source_height)) <= 0.65
-        )
-        can_render_split = not is_portrait_src and not (
-            prepared is not None
-            and prepared.silence_plan is not None
-            and prepared.silence_plan.total_removed_ms > 0
-            and prepared.assembly_spans is None
-        )
-        raw_split_windows: tuple[
-            tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]], ...
-        ] = (
-            tuple(
-                (p.start_ms, p.end_ms, p.split_crops[0], p.split_crops[1])
-                for p in shot_profiles
-                if p.dual_active_banter and p.split_crops is not None
+            # render_clip only composites split_screen_windows when not framed_before_silence
+            # (non-assembly silence_plan frames before trim) and source is not already vertical.
+            is_portrait_src = (
+                prepared is not None
+                and prepared.source_height > prepared.source_width
+                and (prepared.source_width / float(prepared.source_height)) <= 0.65
             )
-            if active_cfg.enable_banter_split and shot_profiles and can_render_split
-            else ()
-        )
-        split_windows = _snap_split_windows_to_seams(
-            raw_split_windows, cfr_visual_cuts_ms, effective_duration_ms
-        )
+            can_render_split = not is_portrait_src and not (
+                prepared is not None
+                and prepared.silence_plan is not None
+                and prepared.silence_plan.total_removed_ms > 0
+                and prepared.assembly_spans is None
+            )
+            raw_split_windows: tuple[
+                tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]], ...
+            ] = (
+                tuple(
+                    (p.start_ms, p.end_ms, p.split_crops[0], p.split_crops[1])
+                    for p in shot_profiles
+                    if p.dual_active_banter and p.split_crops is not None
+                )
+                if active_cfg.enable_banter_split and shot_profiles and can_render_split
+                else ()
+            )
+            split_windows = _snap_split_windows_to_seams(
+                raw_split_windows, cfr_visual_cuts_ms, effective_duration_ms
+            )
+            if isinstance(active_sub, DefaultV8SubtitleRenderer) and prepared is not None:
+                split_timings = [(s, e) for s, e, _, _ in split_windows]
+                active_sub.protect_outro_faces(
+                    effective_locked_crops,
+                    prepared.source_width,
+                    prepared.source_height,
+                    effective_duration_ms,
+                    split_timings,
+                )
+                active_sub.set_face_boxes(
+                    effective_locked_crops, prepared.source_width, prepared.source_height
+                )
+                if saliency_timeline is not None and saliency_timeline.protected_regions:
+                    from hawedit.visual_saliency import project_regions_to_vertical_boxes
+
+                    active_sub.set_protected_boxes(
+                        project_regions_to_vertical_boxes(
+                            saliency_timeline.protected_regions,
+                            canvas_height=sub_canvas_h,
+                            default_duration_ms=effective_duration_ms,
+                        )
+                    )
+                active_sub.set_split_screen_windows(split_timings)
+                if split_timings:
+                    active_sub.set_hard_breaks_ms(
+                        _merge_split_hard_breaks(
+                            active_sub._hard_breaks_ms, split_timings, effective_duration_ms
+                        )
+                    )
+                if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
+                    raw_hook_y = 1310.0
+                elif (
+                    effective_locked_crops
+                    and effective_locked_crops[0].face_height_px > 0
+                    and (effective_locked_crops[0].face_height_px / float(prepared.source_height))
+                    >= 0.22
+                ):
+                    raw_hook_y = 1030.0
+                else:
+                    raw_hook_y = 140.0
+                active_sub.set_hook_y_top_px(
+                    _platform_clamp_hook_y_top_px(
+                        raw_hook_y, active_cfg.platform_profile, sub_canvas_h
+                    )
+                )
+
+            dir_source = (
+                prepared.director_proxy_mp4
+                if (prepared is not None and prepared.director_proxy_mp4 is not None)
+                else source_mp4
+            )
+            dir_in_ms = (
+                0
+                if (
+                    prepared is not None
+                    and (
+                        prepared.director_proxy_mp4 is not None
+                        or prepared.assembly_spans is not None
+                        or prepared.silence_plan is not None
+                    )
+                )
+                else clip_in_ms
+            )
+            dir_out_ms = dir_in_ms + effective_duration_ms
+
+            director_visual_context = format_visual_groundings_for_director(
+                visual_groundings, shot_profiles
+            )
+            dir_kwargs: dict[str, Any] = {
+                "source_mp4": dir_source,
+                "clip_in_ms": dir_in_ms,
+                "clip_out_ms": dir_out_ms,
+                "clip_id": clip_id,
+                "words": effective_words,
+                "shot_cuts_ms": effective_shot_cuts,
+                "jump_cuts_ms": effective_jump_cuts,
+            }
+            try:
+                sig = inspect.signature(active_dir.direct_clip)
+                has_varkw = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+                if director_visual_context and ("visual_context" in sig.parameters or has_varkw):
+                    dir_kwargs["visual_context"] = director_visual_context
+                if "show_cards" in sig.parameters or has_varkw:
+                    dir_kwargs["show_cards"] = active_cfg.show_cards
+            except (TypeError, ValueError):
+                pass
+
+            try:
+                script = active_dir.direct_clip(**dir_kwargs)
+            except DirectorUnavailable as exc:
+                if polish_branch_future is not None:
+                    polish_branch_future.cancel()
+                raise V8CompileError(
+                    f"V8 director failed ({active_cfg.director_backend}): {exc}"
+                ) from exc
+            if polish_branch_future is not None:
+                editorial_polish_res, resolved_broll, cue_stat_interrupts = (
+                    polish_branch_future.result()
+                )
+        finally:
+            if polish_branch_future is not None and not polish_branch_future.done():
+                polish_branch_future.cancel()
+            if polish_branch_pool is not None:
+                polish_branch_pool.shutdown(wait=True)
+
         if resolved_broll and (shot_profiles or split_windows):
             banter_ranges = tuple((s, e) for s, e, _, _ in split_windows)
             adjusted_broll: list[BRollItem] = []
@@ -5914,8 +6331,6 @@ def compile_v8_clip(
                         for p in shot_profiles
                     )
                     if on_closeup:
-                        # Promote top_pip to fullscreen cutaway on tight closeups so B-roll
-                        # never covers the speaker's forehead and is never discarded (D-424).
                         adjusted_broll.append(replace(bi, position="fullscreen"))
                         continue
                 adjusted_broll.append(bi)
@@ -5942,101 +6357,6 @@ def compile_v8_clip(
                 assembly_crossfade_ms=32 if semantic_assembly_spans else 0,
                 split_screen_windows=split_windows,
             )
-        if isinstance(active_sub, DefaultV8SubtitleRenderer) and prepared is not None:
-            split_timings = [(s, e) for s, e, _, _ in split_windows]
-            active_sub.protect_outro_faces(
-                effective_locked_crops,
-                prepared.source_width,
-                prepared.source_height,
-                effective_duration_ms,
-                split_timings,
-            )
-            active_sub.set_face_boxes(
-                effective_locked_crops, prepared.source_width, prepared.source_height
-            )
-            if saliency_timeline is not None and saliency_timeline.protected_regions:
-                from hawedit.visual_saliency import project_regions_to_vertical_boxes
-
-                active_sub.set_protected_boxes(
-                    project_regions_to_vertical_boxes(
-                        saliency_timeline.protected_regions,
-                        canvas_height=active_cfg.height,
-                        default_duration_ms=effective_duration_ms,
-                    )
-                )
-            active_sub.set_split_screen_windows(split_timings)
-            if split_timings:
-                active_sub.set_hard_breaks_ms(
-                    _merge_split_hard_breaks(
-                        active_sub._hard_breaks_ms, split_timings, effective_duration_ms
-                    )
-                )
-            if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
-                raw_hook_y = 1310.0
-            elif (
-                effective_locked_crops
-                and effective_locked_crops[0].face_height_px > 0
-                and (effective_locked_crops[0].face_height_px / float(prepared.source_height))
-                >= 0.22
-            ):
-                raw_hook_y = 1030.0
-            else:
-                raw_hook_y = 140.0
-            active_sub.set_hook_y_top_px(
-                _platform_clamp_hook_y_top_px(
-                    raw_hook_y, active_cfg.platform_profile, active_cfg.height
-                )
-            )
-
-        dir_source = (
-            prepared.director_proxy_mp4
-            if (prepared is not None and prepared.director_proxy_mp4 is not None)
-            else source_mp4
-        )
-        dir_in_ms = (
-            0
-            if (
-                prepared is not None
-                and (
-                    prepared.director_proxy_mp4 is not None
-                    or prepared.assembly_spans is not None
-                    or prepared.silence_plan is not None
-                )
-            )
-            else clip_in_ms
-        )
-        dir_out_ms = dir_in_ms + effective_duration_ms
-
-        director_visual_context = format_visual_groundings_for_director(
-            visual_groundings, shot_profiles
-        )
-        dir_kwargs: dict[str, Any] = {
-            "source_mp4": dir_source,
-            "clip_in_ms": dir_in_ms,
-            "clip_out_ms": dir_out_ms,
-            "clip_id": clip_id,
-            "words": effective_words,
-            "shot_cuts_ms": effective_shot_cuts,
-            "jump_cuts_ms": effective_jump_cuts,
-        }
-        try:
-            sig = inspect.signature(active_dir.direct_clip)
-            has_varkw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            if director_visual_context and ("visual_context" in sig.parameters or has_varkw):
-                dir_kwargs["visual_context"] = director_visual_context
-            if "show_cards" in sig.parameters or has_varkw:
-                dir_kwargs["show_cards"] = active_cfg.show_cards
-        except (TypeError, ValueError):
-            pass
-
-        try:
-            script = active_dir.direct_clip(**dir_kwargs)
-        except DirectorUnavailable as exc:
-            raise V8CompileError(
-                f"V8 director failed ({active_cfg.director_backend}): {exc}"
-            ) from exc
 
         # Prefer V15 LLM Editorial Polish hook title, falling back to Story Architect's hook.
         chosen_hook_ckb = (
@@ -6256,12 +6576,17 @@ def compile_v8_clip(
             if combined_repairs != script.word_repairs:
                 script = replace(script, word_repairs=combined_repairs)
 
-        # Augment multimodal Director repairs with deterministic Sorani spoken-year merges
-        # ("2000 و 30" -> "2030") and orthography fixes on untouched word indices.
+        # Augment multimodal Director repairs with deterministic Sorani spoken-year/number/compound
+        # merges ("2000 و 30" -> "2030", "2 سەو پەنجا" -> "250", "سەپتای تڵ" -> "سەبتایتڵ") and
+        # orthography fixes on untouched word indices.
         if use_real_media and director is None and effective_words:
-            from hawedit.v8.editorial_polish import repair_kurdish_spoken_years
+            from hawedit.v8.editorial_polish import (
+                repair_kurdish_spoken_numbers_and_compounds,
+                repair_kurdish_spoken_years,
+            )
 
             year_repairs_all = repair_kurdish_spoken_years(effective_words)
+            compound_repairs_all = repair_kurdish_spoken_numbers_and_compounds(effective_words)
             repaired_sents, _ = repair_kurdish_asr_orthography(
                 [Sentence(words=effective_words, complete=True)]
             )
@@ -6280,8 +6605,18 @@ def compile_v8_clip(
             ]
             for yr in year_repairs:
                 existing_idxs.update(range(yr.word_index, yr.span_end_index + 1))
+            compound_repairs = [
+                cr
+                for cr in compound_repairs_all
+                if all(
+                    idx not in existing_idxs for idx in range(cr.word_index, cr.span_end_index + 1)
+                )
+            ]
+            for cr in compound_repairs:
+                existing_idxs.update(range(cr.word_index, cr.span_end_index + 1))
             extra_repairs = [
                 *year_repairs,
+                *compound_repairs,
                 *(
                     WordRepair(
                         word_index=idx,
@@ -6385,8 +6720,8 @@ def compile_v8_clip(
             cw_a, ch_a = vertical_crop_size(
                 prepared.source_width,
                 prepared.source_height,
-                active_cfg.width,
-                active_cfg.height,
+                sub_canvas_w,
+                sub_canvas_h,
             )
             eye_ys: list[float] = []
             for lc in effective_locked_crops:
@@ -6453,6 +6788,8 @@ def compile_v8_clip(
 
         tracked_overlays: set[Path] = set()
         already_remapped_beats: list[tuple[CaptionBeat, ...]] = []
+        coherence_cache_by_pass1: dict[tuple[WordRepair, ...], tuple[WordRepair, ...]] = {}
+        last_coherence_repairs: list[tuple[WordRepair, ...]] = [()]
 
         def _run(
             cur: DirectorScript,
@@ -6546,8 +6883,8 @@ def compile_v8_clip(
                     locked_crops=effective_locked_crops,
                     source_height=prepared.source_height,
                     source_width=prepared.source_width,
-                    canvas_width=active_cfg.width,
-                    canvas_height=active_cfg.height,
+                    canvas_width=sub_canvas_w,
+                    canvas_height=sub_canvas_h,
                     split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
@@ -6573,9 +6910,57 @@ def compile_v8_clip(
             repaired, repair_idx_map = apply_word_repairs_with_index_map(
                 effective_words, effective_script.word_repairs
             )
+            coherence_applied = False
+            pass1_key = effective_script.word_repairs
             if (
-                effective_script.word_repairs
-                and any(r.op != "replace" for r in effective_script.word_repairs)
+                use_real_media
+                and director is None
+                and active_cfg.director_backend == "gemini"
+                and not active_cfg.confidential
+                and active_cfg.enable_coherence_pass
+                and len(repaired) >= 8
+                and pass1_key not in coherence_cache_by_pass1
+            ):
+                from hawedit.v8.editorial_polish import (
+                    EditorialPolishError,
+                    audit_sorani_coherence_ckb,
+                )
+
+                try:
+                    coherence_repairs = audit_sorani_coherence_ckb(
+                        repaired,
+                        backend="gemini",
+                        model_id=active_cfg.fast_model,
+                    )
+                except EditorialPolishError as exc:
+                    raise V8CompileError(
+                        f"Sorani post-repair coherence audit failed: {exc}"
+                    ) from exc
+                coherence_cache_by_pass1[pass1_key] = coherence_repairs
+            cached_coh = coherence_cache_by_pass1.get(pass1_key, ())
+            last_coherence_repairs[0] = ()
+            if cached_coh:
+                valid_coh = tuple(
+                    r for r in cached_coh if 0 <= r.word_index <= r.span_end_index < len(repaired)
+                )
+                if valid_coh:
+                    repaired, coh_idx_map = apply_word_repairs_with_index_map(repaired, valid_coh)
+                    repair_idx_map = {
+                        orig_i: tuple(
+                            dict.fromkeys(dst for mid in mids for dst in coh_idx_map.get(mid, ()))
+                        )
+                        for orig_i, mids in repair_idx_map.items()
+                    }
+                    last_coherence_repairs[0] = valid_coh
+                    coherence_applied = True
+            if (
+                (
+                    (
+                        effective_script.word_repairs
+                        and any(r.op != "replace" for r in effective_script.word_repairs)
+                    )
+                    or coherence_applied
+                )
                 and effective_script.caption_beats
                 and effective_script.caption_beats not in already_remapped_beats
             ):
@@ -6651,8 +7036,8 @@ def compile_v8_clip(
                         locked_crops=effective_locked_crops,
                         source_height=prepared.source_height,
                         source_width=prepared.source_width,
-                        canvas_width=active_cfg.width,
-                        canvas_height=active_cfg.height,
+                        canvas_width=sub_canvas_w,
+                        canvas_height=sub_canvas_h,
                         split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
                         hook_window_ms=hook_win_fb,
                         end_card_start_ms=ec_start_fb,
@@ -6758,32 +7143,86 @@ def compile_v8_clip(
                     supersample=use_real_media,
                     emit_release_jumps=not auto_cinema_guards,
                 )
-            sub_art = (
-                reuse_subs
-                if reuse_subs is not None
-                else active_sub.render_subtitles(
-                    words=repaired,
-                    script=effective_script,
-                    clip_duration_ms=effective_duration_ms,
-                    out_dir=out_dir,
-                    engine=active_cfg.sub_engine,
+            can_overlap_clean_base = (
+                use_real_media
+                and reuse_subs is None
+                and isinstance(active_rnd, DefaultV8ClipRenderer)
+                and active_cfg.keep_clean_base
+                and active_cfg.sub_engine != "libass"
+                and active_cfg.crf_override is None
+                and type(active_rnd).render_clip_media is DefaultV8ClipRenderer.render_clip_media
+            )
+            if can_overlap_clean_base and isinstance(active_rnd, DefaultV8ClipRenderer):
+                clean_base_path = output_mp4.with_name(f"{effective_script.clip_id}.v8.clean.mp4")
+                with ThreadPoolExecutor(max_workers=2) as render_pool:
+                    sub_fut = render_pool.submit(
+                        active_sub.render_subtitles,
+                        words=repaired,
+                        script=effective_script,
+                        clip_duration_ms=effective_duration_ms,
+                        out_dir=out_dir,
+                        engine=active_cfg.sub_engine,
+                    )
+                    base_fut = render_pool.submit(
+                        active_rnd.render_clean_base_media,
+                        source_mp4=source_mp4,
+                        clip_in_ms=clip_in_ms,
+                        clip_out_ms=clip_out_ms,
+                        script=effective_script,
+                        words=repaired,
+                        camera_filter=cam_flt,
+                        camera_jump_cuts_ms=cam_jumps,
+                        locked_crops=render_locked_crops,
+                        clean_base_mp4=clean_base_path,
+                        config=active_cfg,
+                        sub_engine=active_cfg.sub_engine,
+                    )
+                    sub_art = sub_fut.result()
+                    if sub_art.overlay_path is not None:
+                        tracked_overlays.add(sub_art.overlay_path)
+                    base_mp4 = base_fut.result()
+                if sub_art.overlay_path is None:
+                    raise V8CompileError(
+                        f"Overlapped clean-base render requires subtitle overlay for "
+                        f"{active_cfg.sub_engine!r}"
+                    )
+                rendered = composite_subtitle_overlay_onto_clean_base(
+                    base_mp4,
+                    sub_art.overlay_path,
+                    output_mp4,
+                    encoder=active_cfg.encoder,
+                    crf=20 if active_cfg.deliverable else 23,
+                    fps=active_cfg.fps,
+                    deliverable=active_cfg.deliverable,
+                    ffmpeg=active_cfg.ffmpeg,
                 )
-            )
-            if use_real_media and sub_art.overlay_path is not None:
-                tracked_overlays.add(sub_art.overlay_path)
-            rendered = active_rnd.render_clip_media(
-                source_mp4=source_mp4,
-                clip_in_ms=clip_in_ms,
-                clip_out_ms=clip_out_ms,
-                script=effective_script,
-                words=repaired,
-                camera_filter=cam_flt,
-                camera_jump_cuts_ms=cam_jumps,
-                subtitles=sub_art,
-                locked_crops=render_locked_crops,
-                output_mp4=output_mp4,
-                config=active_cfg,
-            )
+            else:
+                sub_art = (
+                    reuse_subs
+                    if reuse_subs is not None
+                    else active_sub.render_subtitles(
+                        words=repaired,
+                        script=effective_script,
+                        clip_duration_ms=effective_duration_ms,
+                        out_dir=out_dir,
+                        engine=active_cfg.sub_engine,
+                    )
+                )
+                if use_real_media and sub_art.overlay_path is not None:
+                    tracked_overlays.add(sub_art.overlay_path)
+                rendered = active_rnd.render_clip_media(
+                    source_mp4=source_mp4,
+                    clip_in_ms=clip_in_ms,
+                    clip_out_ms=clip_out_ms,
+                    script=effective_script,
+                    words=repaired,
+                    camera_filter=cam_flt,
+                    camera_jump_cuts_ms=cam_jumps,
+                    subtitles=sub_art,
+                    locked_crops=render_locked_crops,
+                    output_mp4=output_mp4,
+                    config=active_cfg,
+                )
             write_text_atomic(script_path, effective_script.to_json(indent=2) + "\n")
             return effective_script, repaired, cam_flt, cam_jumps, sub_art, rendered
 
@@ -7119,52 +7558,162 @@ def compile_v8_clip(
             return None
 
         initial_revision_history: list[dict[str, Any]] = []
-        if script.word_repairs:
-            _, final_idx_map = apply_word_repairs_with_index_map(
+        applied_pass2 = last_coherence_repairs[0]
+        if script.word_repairs or applied_pass2:
+            mid_words, final_idx_map = apply_word_repairs_with_index_map(
                 effective_words, script.word_repairs
             )
-            post_repairs: list[dict[str, Any]] = []
-            seen_post_idx: set[int] = set()
-            for raw_r in script.word_repairs:
-                san_r = _sanitize_word_repair(raw_r)
-                mapped_idxs = (
-                    final_idx_map[san_r.word_index]
-                    if 0 <= san_r.word_index < len(final_idx_map)
-                    else ()
-                )
-                for ni in mapped_idxs:
-                    if ni in seen_post_idx or not (0 <= ni < len(repaired_words)):
-                        continue
-                    seen_post_idx.add(ni)
-                    post_repairs.append(
+            coh_idx_map_final: dict[int, tuple[int, ...]] | None = None
+            if applied_pass2:
+                _, coh_idx_map_final = apply_word_repairs_with_index_map(mid_words, applied_pass2)
+                final_idx_map = {
+                    orig_i: tuple(
+                        dict.fromkeys(dst for mid in mids for dst in coh_idx_map_final.get(mid, ()))
+                    )
+                    for orig_i, mids in final_idx_map.items()
+                }
+            if script.word_repairs:
+                post_repairs: list[dict[str, Any]] = []
+                seen_post_idx: set[int] = set()
+                for raw_r in script.word_repairs:
+                    san_r = _sanitize_word_repair(raw_r)
+                    mapped_idxs = (
+                        final_idx_map[san_r.word_index]
+                        if 0 <= san_r.word_index < len(final_idx_map)
+                        else ()
+                    )
+                    for ni in mapped_idxs:
+                        if ni in seen_post_idx or not (0 <= ni < len(repaired_words)):
+                            continue
+                        seen_post_idx.add(ni)
+                        post_repairs.append(
+                            {
+                                "word_index": ni,
+                                "original": san_r.original,
+                                "repaired": repaired_words[ni].w,
+                                "reason": san_r.reason,
+                            }
+                        )
+                if post_repairs:
+                    initial_revision_history.append(
                         {
-                            "word_index": ni,
-                            "original": san_r.original,
-                            "repaired": repaired_words[ni].w,
-                            "reason": san_r.reason,
+                            "author": "v8_director",
+                            "reason": "; ".join(
+                                f"tok_{item['word_index']}:{item['reason']}"
+                                for item in post_repairs
+                            ),
+                            "repairs": post_repairs,
                         }
                     )
-            if post_repairs:
-                initial_revision_history.append(
-                    {
-                        "author": "v8_director",
-                        "reason": "; ".join(
-                            f"tok_{item['word_index']}:{item['reason']}" for item in post_repairs
-                        ),
-                        "repairs": post_repairs,
-                    }
-                )
+            if applied_pass2 and coh_idx_map_final is not None:
+                coh_entries: list[dict[str, Any]] = []
+                seen_coh_idx: set[int] = set()
+                for cr in applied_pass2:
+                    for ni in coh_idx_map_final.get(cr.word_index, ()):
+                        if ni in seen_coh_idx or not (0 <= ni < len(repaired_words)):
+                            continue
+                        seen_coh_idx.add(ni)
+                        coh_entries.append(
+                            {
+                                "word_index": ni,
+                                "original": cr.original,
+                                "repaired": repaired_words[ni].w,
+                                "reason": cr.reason,
+                            }
+                        )
+                if coh_entries:
+                    initial_revision_history.append(
+                        {
+                            "author": "v8_coherence_audit",
+                            "reason": "; ".join(
+                                f"tok_{item['word_index']}:{item['reason']}" for item in coh_entries
+                            ),
+                            "repairs": coh_entries,
+                        }
+                    )
 
         clean_base_candidate = out_dir / f"{clip_id}.v8.clean.mp4"
         words_meta_payload: dict[str, Any] = {
             "schema_version": 1,
             "clip_id": clip_id,
             "source_name": source_mp4.name,
+            "source_mp4": str(source_mp4),
+            "render_tier": active_cfg.render_tier,
             "confidential": bool(active_cfg.confidential),
             "clip_in_ms": int(clip_in_ms),
             "clip_out_ms": int(clip_out_ms),
             "retained_intervals_ms": [[int(s), int(e)] for s, e in retained_intervals_ms],
+            "silence_plan_meta": (
+                {
+                    "threshold_ms": int(prepared.silence_plan.threshold_ms),
+                    "target_gap_ms": int(prepared.silence_plan.target_gap_ms),
+                    "retained_intervals_ms": [
+                        [int(s), int(e)] for s, e in prepared.silence_plan.retained_intervals_ms
+                    ],
+                    "removed_intervals_ms": [
+                        [int(s), int(e)] for s, e in prepared.silence_plan.removed_intervals_ms
+                    ],
+                    "total_removed_ms": int(prepared.silence_plan.total_removed_ms),
+                }
+                if (
+                    prepared is not None
+                    and prepared.silence_plan is not None
+                    and prepared.silence_plan.total_removed_ms > 0
+                    and prepared.assembly_spans is None
+                )
+                else None
+            ),
             "seam_cuts_ms": list(seam_cuts_ms),
+            "camera_filter": camera_filter,
+            "camera_jump_cuts_ms": [int(t) for t in camera_jumps],
+            "camera_anchor_y": round(float(eff_anchor_y), 4),
+            "camera_shot_cuts_ms": [int(c) for c in cfr_visual_cuts_ms],
+            "camera_forbidden_windows_ms": [[int(s), int(e)] for s, e in forbidden_zoom_windows],
+            "cinema_grade": bool(active_cfg.cinema_grade),
+            "split_screen_windows_full": [
+                [int(s), int(e), [int(v) for v in lc], [int(v) for v in rc]]
+                for s, e, lc, rc in split_windows
+            ],
+            "music_mood": active_cfg.music_mood,
+            "music_stem_path": str(active_cfg.music_stem_path)
+            if active_cfg.music_stem_path is not None
+            else None,
+            "music_stem_dir": str(active_cfg.music_stem_dir)
+            if active_cfg.music_stem_dir is not None
+            else None,
+            "broll_dir": str(active_cfg.broll_dir) if active_cfg.broll_dir is not None else None,
+            "broll_cache_dir": str(active_cfg.broll_cache_dir or DEFAULT_BROLL_CACHE_DIR),
+            "disabled_card_indices": [],
+            "assembly_spans": [
+                {
+                    "source_in_ms": int(sp.source_in_ms),
+                    "source_out_ms": int(sp.source_out_ms),
+                    "role": sp.role,
+                    "video_head_freeze_ms": int(sp.video_head_freeze_ms),
+                    "video_tail_freeze_ms": int(sp.video_tail_freeze_ms),
+                }
+                for sp in (
+                    prepared.assembly_spans
+                    if prepared is not None and prepared.assembly_spans
+                    else ()
+                )
+            ],
+            "b_roll": [
+                {
+                    "slot": b_idx,
+                    "path": str(bi.path),
+                    "filename": bi.path.name,
+                    "start_ms": int(bi.start_ms),
+                    "duration_ms": int(bi.duration_ms),
+                    "position": bi.position,
+                    "width": int(bi.width),
+                    "ken_burns": bool(bi.ken_burns),
+                    "ken_burns_style": bi.ken_burns_style,
+                    "hard_cut_in": bool(bi.hard_cut_in),
+                    "hard_cut_out": bool(bi.hard_cut_out),
+                }
+                for b_idx, bi in enumerate(resolved_broll)
+            ],
             "max_silence_s": round(
                 max(
                     1.50 if semantic_assembly_spans else 0.48,
@@ -7372,8 +7921,9 @@ def composite_subtitle_overlay_onto_clean_base(
         "-i",
         str(overlay_mov),
         "-filter_complex",
-        "[1:v]format=rgba[v_ov];"
-        "[0:v][v_ov]overlay=0:0:eof_action=pass:shortest=0,format=yuv420p[v_out]",
+        "[1:v][0:v]scale2ref=flags=lanczos[v_ov_s][v_base];"
+        "[v_ov_s]format=rgba[v_ov];"
+        "[v_base][v_ov]overlay=0:0:eof_action=pass:shortest=0,format=yuv420p[v_out]",
         "-map",
         "[v_out]",
         "-map",
@@ -7591,6 +8141,8 @@ def remux_v8_clip_subtitles(
     *,
     hook_title_ckb: str | None = None,
     cover_at_seconds: float | None = None,
+    show_cards: bool | None = None,
+    disabled_card_indices: Sequence[int] | None = None,
     measure_vmaf: bool = False,
     encoder: str = "h264_nvenc",
     keep_overlay: bool = False,
@@ -7599,7 +8151,7 @@ def remux_v8_clip_subtitles(
     fonts_dir: Path | None = None,
     subtitle_renderer: V8SubtitleRendererProtocol | None = None,
 ) -> RemuxSubsResult:
-    """Apply 1:1 Kurdish word fixes and/or hook title edits onto ``.v8.clean.mp4`` (D-401/D-417)."""
+    """Apply 1:1 Kurdish word fixes, hook title edits, and card toggles onto clean base MP4."""
     from hawedit.delivery import build_srt
     from hawedit.v8.delivery_pack import extract_v8_cover_png, write_social_handoff
 
@@ -7607,10 +8159,16 @@ def remux_v8_clip_subtitles(
     clean_hook_override = hook_title_ckb.strip() if hook_title_ckb is not None else None
     if hook_title_ckb is not None and not clean_hook_override:
         raise V8CompileError("hook_title_ckb override must not be empty")
-    if not repairs and clean_hook_override is None and cover_at_seconds is None:
+    if (
+        not repairs
+        and clean_hook_override is None
+        and cover_at_seconds is None
+        and show_cards is None
+        and disabled_card_indices is None
+    ):
         raise V8CompileError(
-            "remux_v8_clip_subtitles requires at least one WordRepair, hook_title_ckb, or "
-            "cover_at_seconds"
+            "remux_v8_clip_subtitles requires at least one WordRepair, hook_title_ckb, "
+            "cover_at_seconds, show_cards, or disabled_card_indices"
         )
 
     clip_id, out_dir, mp4_path, clean_base_path, words_json_path, script_path = (
@@ -7922,21 +8480,51 @@ def remux_v8_clip_subtitles(
             parsed_pboxes.append((int(entry[0]), int(entry[1]), int(entry[2]), int(entry[3])))
         protected_boxes_ms = tuple(parsed_pboxes)
 
+    eff_show_cards = bool(meta.get("show_cards", False)) if show_cards is None else bool(show_cards)
+    raw_prev_disabled = meta.get("disabled_card_indices")
+    prev_disabled: list[int] = (
+        [
+            int(i)
+            for i in raw_prev_disabled
+            if isinstance(i, int) and not isinstance(i, bool) and i >= 0
+        ]
+        if isinstance(raw_prev_disabled, list)
+        else []
+    )
+    eff_disabled_cards: tuple[int, ...] = (
+        tuple(sorted({int(i) for i in disabled_card_indices if int(i) >= 0}))
+        if disabled_card_indices is not None
+        else tuple(sorted(set(prev_disabled)))
+    )
+    disabled_card_set = frozenset(eff_disabled_cards)
+    render_script = (
+        replace(
+            updated_script,
+            visual_interrupts=tuple(
+                vi
+                for i, vi in enumerate(updated_script.visual_interrupts)
+                if i not in disabled_card_set
+            ),
+        )
+        if disabled_card_set
+        else updated_script
+    )
+
     if subtitle_renderer is not None:
         active_sub: V8SubtitleRendererProtocol = subtitle_renderer
     else:
         default_sub = DefaultV8SubtitleRenderer(
             fonts_dir=fonts_dir,
             fps=fps,
-            width=width,
-            height=height,
+            width=1080,
+            height=1920,
             ffmpeg=ffmpeg,
             style_preset=style_preset,
             speaker_bio=speaker_bio,
             end_card=end_card,
             progress_bar=bool(meta.get("progress_bar", False)),
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
-            show_cards=bool(meta.get("show_cards", False)),
+            show_cards=eff_show_cards,
             platform_profile=platform_profile,
         )
         default_sub.protect_outro_faces(
@@ -7963,7 +8551,7 @@ def remux_v8_clip_subtitles(
         staged_mp4 = sub_stage_dir / "s.mp4"
         sub_art = active_sub.render_subtitles(
             words=new_words,
-            script=updated_script,
+            script=render_script,
             clip_duration_ms=duration_ms,
             out_dir=sub_stage_dir,
             engine=sub_engine,
@@ -8220,6 +8808,8 @@ def remux_v8_clip_subtitles(
     # Persist updated script & word manifest.
     write_text_atomic(script_path, updated_script.to_json(indent=2) + "\n")
     meta["hook_title_ckb"] = updated_script.hook_title_ckb
+    meta["show_cards"] = eff_show_cards
+    meta["disabled_card_indices"] = list(eff_disabled_cards)
     meta["platform_profile"] = platform_profile
     meta["cold_open_end_ms"] = cold_open_end_ms
     meta["hard_breaks_ms"] = list(hard_breaks_ms)
@@ -8290,4 +8880,715 @@ def remux_v8_clip_subtitles(
         vmaf_score=measured_vmaf,
         editorial_plan_path=refreshed_plan_path,
         otio_path=refreshed_otio_path,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ExportMasterResult:
+    """Result of a zero-LLM master/B-roll re-render from frozen clip artifacts (D-425)."""
+
+    clip_id: str
+    mp4_path: Path
+    clean_base_path: Path
+    cover_png_path: Path
+    words_json_path: Path
+    width: int
+    height: int
+    render_tier: RenderTier
+    wall_seconds: float
+    grill_passed: bool | None = None
+    broll_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clip_id": self.clip_id,
+            "mp4_path": str(self.mp4_path),
+            "clean_base_path": str(self.clean_base_path),
+            "cover_png_path": str(self.cover_png_path),
+            "words_json_path": str(self.words_json_path),
+            "width": self.width,
+            "height": self.height,
+            "render_tier": self.render_tier,
+            "wall_seconds": round(self.wall_seconds, 3),
+            "grill_passed": self.grill_passed,
+            "broll_count": self.broll_count,
+        }
+
+
+def _resolve_verified_local_broll_asset(
+    filename: str,
+    allowed_dirs: Sequence[Path],
+) -> Path:
+    """Resolve a user-selected B-roll asset strictly inside verified local/cached dirs (D-425)."""
+    if any(ord(ch) < 32 for ch in filename):
+        raise V8CompileError(
+            f"Invalid B-roll asset filename (control characters refused): {filename!r}"
+        )
+    clean_name = filename.strip()
+    if (
+        not clean_name
+        or "/" in clean_name
+        or "\\" in clean_name
+        or ".." in clean_name
+        or Path(clean_name).name != clean_name
+    ):
+        raise V8CompileError(
+            f"Invalid B-roll asset filename (path traversal refused): {filename!r}"
+        )
+    import stat as _stat
+
+    from hawedit.atomic_fs import is_reparse_point
+
+    for base_dir in allowed_dirs:
+        try:
+            bd_st = os.lstat(base_dir)
+        except OSError:
+            continue
+        if (
+            _stat.S_ISLNK(bd_st.st_mode)
+            or is_reparse_point(bd_st)
+            or not _stat.S_ISDIR(bd_st.st_mode)
+        ):
+            continue
+        root_resolved = base_dir.resolve()
+        cand_raw = root_resolved / clean_name
+        if not os.path.lexists(cand_raw):
+            continue
+        c_st = os.lstat(cand_raw)
+        if _stat.S_ISLNK(c_st.st_mode) or is_reparse_point(c_st) or not _stat.S_ISREG(c_st.st_mode):
+            raise V8CompileError(
+                f"Invalid B-roll asset {clean_name!r} (symlink or non-regular file refused)"
+            )
+        cand = cand_raw.resolve()
+        if cand.parent != root_resolved:
+            continue
+        assert_asset_provenance(cand)
+        return cand
+    raise V8CompileError(
+        f"Requested B-roll asset {clean_name!r} not found in verified local/cached directories"
+    )
+
+
+def export_v8_clip_master(
+    clip_target: Path,
+    *,
+    width: int = 2160,
+    height: int = 3840,
+    broll_swaps: Mapping[int, str | None] | None = None,
+    show_cards: bool | None = None,
+    disabled_card_indices: Sequence[int] | None = None,
+    hook_title_ckb: str | None = None,
+    cover_at_seconds: float | None = None,
+    repairs: Sequence[WordRepair] = (),
+    source_mp4: Path | None = None,
+    encoder: str = "h264_nvenc",
+    enable_grill: bool = True,
+    ffmpeg: Path | None = None,
+    fonts_dir: Path | None = None,
+    clip_renderer: V8ClipRendererProtocol | None = None,
+    subtitle_renderer: V8SubtitleRendererProtocol | None = None,
+) -> ExportMasterResult:
+    """Re-render a 1080p/4K master or apply B-roll swaps from frozen clip state with ZERO LLM/ASD.
+
+    Reads ``.words.json`` and ``.director.json``, applies any validated local/cached B-roll
+    swaps, card toggles, or word repairs (zero web egress; strictly confidential-safe), recompiles
+    camera motion at ``width x height``, re-renders clean base + subtitle overlay + deliverables,
+    optionally grills, and atomically promotes all artifacts (D-425).
+    """
+    from hawedit.delivery import build_srt
+    from hawedit.v8.delivery_pack import extract_v8_cover_png, write_social_handoff
+
+    t0 = time.monotonic()
+    if width < 2 or height < 2 or width % 2 != 0 or height % 2 != 0:
+        raise V8CompileError(
+            f"Master export dimensions must be even integers >= 2, got {width}x{height}"
+        )
+
+    clip_id, out_dir, mp4_path, clean_base_path, words_json_path, script_path = (
+        _resolve_remux_paths(clip_target)
+    )
+    if not words_json_path.is_file():
+        raise V8CompileError(f"Word manifest missing: {words_json_path}")
+    if not script_path.is_file():
+        raise V8CompileError(f"Director script missing: {script_path}")
+
+    try:
+        meta = json.loads(words_json_path.read_text(encoding="utf-8"))
+        script = DirectorScript.from_json(script_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, DirectorScriptError) as exc:
+        raise V8CompileError(f"Failed loading clip metadata for master export: {exc}") from exc
+    if not isinstance(meta, dict):
+        raise V8CompileError(f"Word manifest {words_json_path} must be a JSON object")
+
+    raw_src = str(source_mp4) if source_mp4 is not None else str(meta.get("source_mp4") or "")
+    resolved_src = Path(raw_src) if raw_src.strip() else None
+    if resolved_src is None or not resolved_src.is_file():
+        raise V8CompileError(
+            f"Source video missing for master export ({resolved_src}); cannot re-render master"
+        )
+
+    raw_words = meta.get("words")
+    if not isinstance(raw_words, list) or not raw_words:
+        raise V8CompileError(f"Word manifest {words_json_path} contains no words")
+    words = tuple(
+        Word(
+            w=str(item["w"]),
+            start_ms=int(item["start_ms"]),
+            end_ms=int(item["end_ms"]),
+            conf=float(item.get("conf", 1.0)),
+        )
+        for item in raw_words
+        if isinstance(item, Mapping)
+    )
+    revision_history_entries: list[dict[str, Any]] = (
+        [dict(item) for item in meta["revision_history"] if isinstance(item, Mapping)]
+        if isinstance(meta.get("revision_history"), list)
+        else []
+    )
+    if repairs:
+        words, master_idx_map = apply_word_repairs_with_index_map(words, repairs)
+        if script.caption_beats and any(r.op != "replace" for r in repairs):
+            script = replace(
+                script,
+                caption_beats=remap_caption_beats_after_repairs(
+                    script.caption_beats, master_idx_map, len(words)
+                ),
+            )
+        revision_history_entries.append(
+            {
+                "author": "studio_master_export",
+                "reason": "; ".join(f"tok_{r.word_index}:{r.reason}" for r in repairs),
+                "repairs": [
+                    {
+                        "word_index": r.word_index,
+                        "original": r.original,
+                        "repaired": r.repaired,
+                        "reason": r.reason,
+                    }
+                    for r in repairs
+                ],
+            }
+        )
+    if hook_title_ckb is not None and hook_title_ckb.strip():
+        script = replace(script, hook_title_ckb=hook_title_ckb.strip())
+
+    clip_in_ms = (
+        _parse_pos_int_meta(meta, "clip_in_ms", 0, words_json_path) if meta.get("clip_in_ms") else 0
+    )
+    clip_out_ms = _parse_pos_int_meta(
+        meta, "clip_out_ms", max(w.end_ms for w in words), words_json_path
+    )
+    duration_ms = _parse_pos_int_meta(
+        meta, "duration_ms", max(1, clip_out_ms - clip_in_ms), words_json_path
+    )
+    fps = _parse_finite_float_meta(meta, "fps", 25.0, words_json_path, strictly_positive=True)
+    source_width = _parse_pos_int_meta(meta, "source_width", 1920, words_json_path)
+    source_height = _parse_pos_int_meta(meta, "source_height", 1080, words_json_path)
+    sub_engine_raw = str(meta.get("sub_engine") or "skia")
+    sub_engine: SubtitleEngine = (
+        sub_engine_raw  # type: ignore[assignment]
+        if sub_engine_raw in _SUBTITLE_ENGINES
+        else "skia"
+    )
+    platform_raw = str(meta.get("platform_profile") or "reels")
+    platform_profile: PlatformProfile = (
+        platform_raw  # type: ignore[assignment]
+        if platform_raw in _PLATFORM_PROFILES
+        else "reels"
+    )
+    eff_show_cards = bool(meta.get("show_cards", False)) if show_cards is None else bool(show_cards)
+    raw_prev_dis = meta.get("disabled_card_indices")
+    prev_dis = (
+        [int(i) for i in raw_prev_dis if isinstance(i, int) and not isinstance(i, bool) and i >= 0]
+        if isinstance(raw_prev_dis, list)
+        else []
+    )
+    eff_disabled_cards = (
+        tuple(sorted({int(i) for i in disabled_card_indices if int(i) >= 0}))
+        if disabled_card_indices is not None
+        else tuple(sorted(set(prev_dis)))
+    )
+    render_script = (
+        replace(
+            script,
+            visual_interrupts=tuple(
+                vi
+                for i, vi in enumerate(script.visual_interrupts)
+                if i not in set(eff_disabled_cards)
+            ),
+        )
+        if eff_disabled_cards
+        else script
+    )
+
+    locked_crops = tuple(
+        LockedCropWindow(
+            start_ms=int(c["start_ms"]),
+            end_ms=int(c["end_ms"]),
+            focus_x_px=int(c["focus_x_px"]),
+            face_center_y_px=int(c["face_center_y_px"]),
+            face_height_px=int(c["face_height_px"]),
+            active_track_id=c.get("active_track_id"),
+        )
+        for c in (meta.get("locked_crops") or ())
+        if isinstance(c, Mapping)
+    )
+    raw_spans = meta.get("assembly_spans") or ()
+    assembly_spans_list: list[AssemblySpan] = []
+    for sp_idx, sp in enumerate(raw_spans):
+        if not isinstance(sp, Mapping):
+            continue
+        sp_in = int(sp["source_in_ms"])
+        sp_out = int(sp["source_out_ms"])
+        if sp_out <= sp_in:
+            continue
+        span_placeholder = Sentence(
+            words=(Word(w=".", start_ms=sp_in, end_ms=sp_out, conf=1.0),),
+            complete=True,
+        )
+        assembly_spans_list.append(
+            AssemblySpan(
+                span_index=sp_idx,
+                source_in_ms=sp_in,
+                source_out_ms=sp_out,
+                duration_ms=sp_out - sp_in,
+                sentences=(span_placeholder,),
+                role=str(sp.get("role") or "body"),
+                video_head_freeze_ms=int(sp.get("video_head_freeze_ms", 0)),
+                video_tail_freeze_ms=int(sp.get("video_tail_freeze_ms", 0)),
+            )
+        )
+    assembly_spans: tuple[AssemblySpan, ...] | None = (
+        tuple(assembly_spans_list) if assembly_spans_list else None
+    )
+
+    allowed_broll_dirs: list[Path] = []
+    for key_dir in ("broll_dir", "broll_cache_dir"):
+        raw_d = meta.get(key_dir)
+        if isinstance(raw_d, str) and raw_d.strip():
+            allowed_broll_dirs.append(Path(raw_d))
+    if not allowed_broll_dirs:
+        allowed_broll_dirs.append(DEFAULT_BROLL_CACHE_DIR)
+
+    raw_broll_list = meta.get("b_roll") or ()
+    updated_broll_items: list[BRollItem] = []
+    updated_broll_meta: list[dict[str, Any]] = []
+    swaps = dict(broll_swaps) if broll_swaps is not None else {}
+    for idx_b, entry in enumerate(raw_broll_list):
+        if not isinstance(entry, Mapping):
+            continue
+        if idx_b in swaps:
+            target_asset = swaps[idx_b]
+            if target_asset is None or not str(target_asset).strip():
+                continue
+            resolved_b_path = _resolve_verified_local_broll_asset(
+                str(target_asset), allowed_broll_dirs
+            )
+        else:
+            resolved_b_path = Path(str(entry.get("path", "")))
+            if not resolved_b_path.is_file():
+                continue
+            assert_asset_provenance(resolved_b_path)
+        item = BRollItem(
+            path=resolved_b_path,
+            start_ms=int(entry.get("start_ms", 0)),
+            duration_ms=int(entry.get("duration_ms", 2500)),
+            position=str(entry.get("position") or "top_pip"),
+            width=int(entry.get("width", 860)),
+            ken_burns=bool(entry.get("ken_burns", True)),
+            hard_cut_in=bool(entry.get("hard_cut_in", False)),
+            hard_cut_out=bool(entry.get("hard_cut_out", False)),
+            ken_burns_style=str(entry.get("ken_burns_style") or "zoom_in"),
+        )
+        updated_broll_items.append(item)
+        updated_broll_meta.append(
+            {
+                "slot": len(updated_broll_meta),
+                "path": str(item.path),
+                "filename": item.path.name,
+                "start_ms": item.start_ms,
+                "duration_ms": item.duration_ms,
+                "position": item.position,
+                "width": item.width,
+                "ken_burns": item.ken_burns,
+                "ken_burns_style": item.ken_burns_style,
+                "hard_cut_in": item.hard_cut_in,
+                "hard_cut_out": item.hard_cut_out,
+            }
+        )
+
+    eff_tier: RenderTier = "draft" if (width <= 640 and height <= 1136) else "master"
+    style_preset_name = str(meta.get("style_preset") or "viral_gold")
+    accent_hex = meta.get("brand_accent_hex")
+    resolved_style = get_client_style_preset(
+        style_preset_name,
+        accent_hex_override=str(accent_hex) if isinstance(accent_hex, str) else None,
+    )
+    music_mood_raw = str(meta.get("music_mood") or "none")
+    music_mood: Literal["none", "curious", "cinematic", "energetic"] = (
+        music_mood_raw  # type: ignore[assignment]
+        if music_mood_raw in ("none", "curious", "cinematic", "energetic")
+        else "none"
+    )
+    raw_stem = meta.get("music_stem_path")
+    raw_stem_dir = meta.get("music_stem_dir")
+    render_cfg = V8CompileConfig(
+        director_backend="offline",
+        sub_engine=sub_engine,
+        fps=fps,
+        width=width,
+        height=height,
+        encoder=encoder,
+        deliverable=(eff_tier == "master"),
+        enable_critique=False,
+        enable_asd=bool(locked_crops),
+        enable_grill=enable_grill,
+        keep_clean_base=True,
+        progress_bar=bool(meta.get("progress_bar", False)),
+        show_hook_banner=bool(meta.get("show_hook_banner", False)),
+        show_cards=eff_show_cards,
+        style_preset=style_preset_name,
+        brand_accent_hex=str(accent_hex) if isinstance(accent_hex, str) else None,
+        music_mood=music_mood,
+        music_stem_path=(
+            Path(raw_stem) if isinstance(raw_stem, str) and Path(raw_stem).is_file() else None
+        ),
+        music_stem_dir=(
+            Path(raw_stem_dir)
+            if isinstance(raw_stem_dir, str) and Path(raw_stem_dir).is_dir()
+            else None
+        ),
+        platform_profile=platform_profile,
+        confidential=bool(meta.get("confidential", False)),
+        ffmpeg=ffmpeg,
+        fonts_dir=fonts_dir,
+        render_tier=eff_tier,
+    )
+
+    # Restore silence tightening plan (for non-assembly clips) and banter split-screen windows.
+    restored_silence_plan: SilencePlan | None = None
+    raw_sil_meta = meta.get("silence_plan_meta")
+    if assembly_spans is None and isinstance(raw_sil_meta, Mapping):
+        raw_ret = raw_sil_meta.get("retained_intervals_ms") or ()
+        raw_rem = raw_sil_meta.get("removed_intervals_ms") or ()
+        ret_iv = tuple(
+            (int(p[0]), int(p[1])) for p in raw_ret if isinstance(p, list) and len(p) == 2
+        )
+        rem_iv = tuple(
+            (int(p[0]), int(p[1])) for p in raw_rem if isinstance(p, list) and len(p) == 2
+        )
+        tot_rem = int(raw_sil_meta.get("total_removed_ms", 0))
+        if ret_iv and tot_rem > 0:
+            restored_silence_plan = SilencePlan(
+                clip_in_ms=clip_in_ms,
+                clip_out_ms=clip_out_ms,
+                threshold_ms=int(raw_sil_meta.get("threshold_ms", 450)),
+                target_gap_ms=int(raw_sil_meta.get("target_gap_ms", 140)),
+                retained_intervals_ms=ret_iv,
+                removed_intervals_ms=rem_iv,
+                total_removed_ms=tot_rem,
+            )
+
+    restored_split_windows: list[
+        tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]]
+    ] = []
+    for sw in meta.get("split_screen_windows_full") or ():
+        if (
+            isinstance(sw, list)
+            and len(sw) == 4
+            and isinstance(sw[2], list)
+            and len(sw[2]) == 4
+            and isinstance(sw[3], list)
+            and len(sw[3]) == 4
+        ):
+            restored_split_windows.append(
+                (
+                    int(sw[0]),
+                    int(sw[1]),
+                    (int(sw[2][0]), int(sw[2][1]), int(sw[2][2]), int(sw[2][3])),
+                    (int(sw[3][0]), int(sw[3][1]), int(sw[3][2]), int(sw[3][3])),
+                )
+            )
+    split_timings_master: list[tuple[int, int]] = (
+        [(s, e) for s, e, _, _ in restored_split_windows]
+        if restored_split_windows
+        else [
+            (int(p[0]), int(p[1]))
+            for p in (meta.get("split_screen_windows_ms") or ())
+            if isinstance(p, list) and len(p) == 2
+        ]
+    )
+    protected_boxes_master: list[tuple[int, int, int, int]] = [
+        (int(p[0]), int(p[1]), int(p[2]), int(p[3]))
+        for p in (meta.get("protected_boxes_ms") or ())
+        if isinstance(p, list) and len(p) == 4
+    ]
+
+    if subtitle_renderer is not None:
+        active_sub: V8SubtitleRendererProtocol = subtitle_renderer
+    else:
+        raw_sp_name = meta.get("speaker_name_ckb")
+        raw_sp_role = meta.get("speaker_role_ckb")
+        speaker_bio = (
+            (str(raw_sp_name), str(raw_sp_role) if raw_sp_role else None)
+            if isinstance(raw_sp_name, str) and raw_sp_name
+            else None
+        )
+        raw_ec_t = meta.get("end_card_title_ckb")
+        end_card = (
+            (
+                str(raw_ec_t),
+                str(meta.get("end_card_subtitle_ckb"))
+                if meta.get("end_card_subtitle_ckb")
+                else None,
+                str(meta.get("end_card_handle")) if meta.get("end_card_handle") else None,
+            )
+            if isinstance(raw_ec_t, str) and raw_ec_t
+            else None
+        )
+        default_sub = DefaultV8SubtitleRenderer(
+            fonts_dir=fonts_dir,
+            fps=fps,
+            width=1080 if sub_engine != "libass" else width,
+            height=1920 if sub_engine != "libass" else height,
+            ffmpeg=ffmpeg,
+            style_preset=resolved_style,
+            speaker_bio=speaker_bio,
+            end_card=end_card,
+            progress_bar=bool(meta.get("progress_bar", False)),
+            show_hook_banner=bool(meta.get("show_hook_banner", False)),
+            show_cards=eff_show_cards,
+            platform_profile=platform_profile,
+        )
+        default_sub.protect_outro_faces(
+            locked_crops, source_width, source_height, duration_ms, split_timings_master
+        )
+        default_sub.set_face_boxes(locked_crops, source_width, source_height)
+        if protected_boxes_master:
+            default_sub.set_protected_boxes(protected_boxes_master)
+        if split_timings_master:
+            default_sub.set_split_screen_windows(split_timings_master)
+        default_sub.set_hook_y_top_px(
+            _parse_finite_float_meta(meta, "hook_y_top_px", 140.0, words_json_path)
+        )
+        raw_hb = meta.get("hard_breaks_ms")
+        if isinstance(raw_hb, list):
+            default_sub.set_hard_breaks_ms(
+                tuple(int(x) for x in raw_hb if isinstance(x, int) and x > 0)
+            )
+        raw_co = meta.get("cold_open_end_ms")
+        if isinstance(raw_co, int) and not isinstance(raw_co, bool) and raw_co > 0:
+            default_sub.set_cold_open_end_ms(raw_co)
+        active_sub = default_sub
+
+    if clip_renderer is not None:
+        active_rnd: V8ClipRendererProtocol = clip_renderer
+    else:
+        active_rnd = DefaultV8ClipRenderer(
+            source_width=source_width,
+            source_height=source_height,
+            silence_plan=restored_silence_plan,
+            assembly_spans=assembly_spans,
+        )
+    if isinstance(active_rnd, DefaultV8ClipRenderer):
+        active_rnd.set_visual_extras(
+            b_roll=tuple(updated_broll_items),
+            assembly_crossfade_ms=32 if assembly_spans else 0,
+            split_screen_windows=tuple(restored_split_windows),
+        )
+
+    # Always recompile camera_filter & native_punch_ins at the target (width, height, fps) so
+    # exporting a 480x854 draft to 1080p/4K never replays stale draft zoompan dimensions (D-425).
+    cam_anchor_y = _parse_finite_float_meta(meta, "camera_anchor_y", 0.33, words_json_path)
+    cam_shot_cuts_m = tuple(
+        int(c)
+        for c in (meta.get("camera_shot_cuts_ms") or ())
+        if isinstance(c, int) and not isinstance(c, bool)
+    )
+    cam_forb_m: list[tuple[int, int]] = [
+        (int(p[0]), int(p[1]))
+        for p in (meta.get("camera_forbidden_windows_ms") or ())
+        if isinstance(p, list) and len(p) == 2
+    ]
+    for bi in updated_broll_items:
+        cam_forb_m.append(
+            (max(0, bi.start_ms - 500), min(duration_ms, bi.start_ms + bi.duration_ms + 500))
+        )
+    cinema_grade_m = bool(meta.get("cinema_grade", True))
+    can_native_punch_m = (
+        isinstance(active_rnd, DefaultV8ClipRenderer) and restored_silence_plan is None
+    )
+    if can_native_punch_m and isinstance(active_rnd, DefaultV8ClipRenderer):
+        punch_m = tuple(
+            m for m in render_script.camera_moves if m.kind in ("punch_cut", "wide_release")
+        )
+        zoompan_m = tuple(
+            m for m in render_script.camera_moves if m.kind not in ("punch_cut", "wide_release")
+        )
+        active_rnd.set_native_punch_ins(extract_native_punch_ins(punch_m, duration_ms))
+        cam_flt, push_jumps_m = compile_restrained_camera_filter(
+            duration_ms,
+            zoompan_m,
+            fps=fps,
+            width=width,
+            height=height,
+            anchor_y=cam_anchor_y,
+            cinema_grade=cinema_grade_m,
+            shot_cuts_ms=cam_shot_cuts_m,
+            jump_cuts_ms=(),
+            forbidden_windows_ms=tuple(cam_forb_m),
+            require_cut_aligned_exit=True,
+            supersample=True,
+            emit_release_jumps=False,
+        )
+        cam_jumps = tuple(
+            sorted(
+                {
+                    *(
+                        m.start_ms
+                        for m in punch_m
+                        if m.start_ms > 0 and m.scale_end > CAMERA_MIN_SCALE + 1e-4
+                    ),
+                    *push_jumps_m,
+                }
+            )
+        )
+    else:
+        if isinstance(active_rnd, DefaultV8ClipRenderer):
+            active_rnd.set_native_punch_ins(())
+        cam_flt, cam_jumps = compile_restrained_camera_filter(
+            duration_ms,
+            render_script.camera_moves,
+            fps=fps,
+            width=width,
+            height=height,
+            anchor_y=cam_anchor_y,
+            cinema_grade=cinema_grade_m,
+            shot_cuts_ms=cam_shot_cuts_m,
+            jump_cuts_ms=(),
+            forbidden_windows_ms=tuple(cam_forb_m),
+            require_cut_aligned_exit=True,
+            supersample=True,
+            emit_release_jumps=False,
+        )
+    cover_path = out_dir / f"{clip_id}.v8.cover.png"
+    srt_path = out_dir / f"{clip_id}.v8.srt"
+    social_zip_path = out_dir / f"{clip_id}.v8.social.zip"
+    grill_passed: bool | None = None
+
+    with tempfile.TemporaryDirectory(prefix=".mst_", dir=out_dir) as stage_str:
+        stage_dir = Path(stage_str)
+        staged_mp4 = stage_dir / f"{clip_id}.v8.mp4"
+        sub_art = active_sub.render_subtitles(
+            words=words,
+            script=render_script,
+            clip_duration_ms=duration_ms,
+            out_dir=stage_dir,
+            engine=sub_engine,
+        )
+        rendered_stage = active_rnd.render_clip_media(
+            source_mp4=resolved_src,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            script=render_script,
+            words=words,
+            camera_filter=cam_flt,
+            camera_jump_cuts_ms=cam_jumps,
+            subtitles=sub_art,
+            locked_crops=locked_crops,
+            output_mp4=staged_mp4,
+            config=render_cfg,
+        )
+        if enable_grill and clip_renderer is None:
+            raw_seams = meta.get("seam_cuts_ms") or ()
+            seams = tuple(
+                int(t) for t in raw_seams if isinstance(t, int) and not isinstance(t, bool)
+            )
+            grill_rep = grill_rendered_v8_video(
+                rendered_stage,
+                expected_duration_ms=duration_ms,
+                max_silence_s=_parse_finite_float_meta(meta, "max_silence_s", 1.5, words_json_path),
+                ffmpeg=ffmpeg,
+                cut_times_ms=seams,
+                locked_crops=locked_crops,
+                source_height=source_height,
+                subtitle_chunks=sub_art.chunks,
+            )
+            grill_passed = grill_rep.passed
+            if not grill_rep.passed:
+                raise ReelQualityError(
+                    f"Master export forensic grill failed for {clip_id}: "
+                    + "; ".join(grill_rep.defects)
+                )
+        staged_clean = stage_dir / f"{clip_id}.v8.clean.mp4"
+        if staged_clean.is_file():
+            replace_atomic(staged_clean, clean_base_path)
+        replace_atomic(rendered_stage, mp4_path)
+        if clip_renderer is None:
+            staged_cover = stage_dir / "cover.png"
+            extract_v8_cover_png(mp4_path, staged_cover, at_seconds=cover_at_seconds, ffmpeg=ffmpeg)
+            replace_atomic(staged_cover, cover_path)
+        if srt_path.is_file() or sub_art.chunks:
+            srt_chunks = sub_art.chunks
+            if srt_chunks:
+                srt_sents = tuple(
+                    Sentence(
+                        words=tuple(
+                            Word(
+                                w.text,
+                                w.start_ms,
+                                chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                                words[w.index].conf if 0 <= w.index < len(words) else 1.0,
+                            )
+                            for i, w in enumerate(chunk.words)
+                        ),
+                        complete=True,
+                    )
+                    for chunk in srt_chunks
+                )
+            else:
+                srt_sents = (Sentence(words=words, complete=True),)
+            staged_srt = stage_dir / "master.srt"
+            write_text_atomic(
+                staged_srt, build_srt(srt_sents, clip_in_ms=0, clip_duration_ms=duration_ms)
+            )
+            replace_atomic(staged_srt, srt_path)
+        if social_zip_path.is_file() and cover_path.is_file() and srt_path.is_file():
+            post_txt = f"{script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
+            write_social_handoff(mp4_path, srt_path, cover_path, post_txt)
+
+    write_text_atomic(script_path, script.to_json(indent=2) + "\n")
+    meta["width"] = width
+    meta["height"] = height
+    meta["render_tier"] = eff_tier
+    meta["camera_filter"] = cam_flt
+    meta["camera_jump_cuts_ms"] = [int(t) for t in cam_jumps]
+    meta["show_cards"] = eff_show_cards
+    meta["disabled_card_indices"] = list(eff_disabled_cards)
+    meta["b_roll"] = updated_broll_meta
+    meta["hook_title_ckb"] = script.hook_title_ckb
+    meta["revision_history"] = revision_history_entries
+    meta["words"] = [
+        {
+            "idx": idx,
+            "w": w.w,
+            "start_ms": w.start_ms,
+            "end_ms": w.end_ms,
+            "conf": round(float(w.conf), 4),
+        }
+        for idx, w in enumerate(words)
+    ]
+    write_text_atomic(words_json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    return ExportMasterResult(
+        clip_id=clip_id,
+        mp4_path=mp4_path,
+        clean_base_path=clean_base_path,
+        cover_png_path=cover_path,
+        words_json_path=words_json_path,
+        width=width,
+        height=height,
+        render_tier=eff_tier,
+        wall_seconds=time.monotonic() - t0,
+        grill_passed=grill_passed,
+        broll_count=len(updated_broll_items),
     )

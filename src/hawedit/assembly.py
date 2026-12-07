@@ -393,13 +393,13 @@ def assembled_splice_filter(
     input_offset_ms: int = 0,
     input_offsets_ms: Sequence[int] | None = None,
     fps: float = 25.0,
+    video_only: bool = False,
 ) -> str:
     """Generate the FFmpeg filtergraph splicing participating spans in order (Task T4.9, D-394).
 
     Trims video and audio for each span, resets PTS, and concatenates them into
-    single continuous [v_concat] and [a_concat] streams. When ``crossfade_ms > 0``, applies
-    symmetric equal-power quarter-sine ``afade`` ramps at every interior splice boundary so
-    semantic multi-cut joins stay 0.000 ms frame-locked with zero clicks or harsh room-tone drops.
+    single continuous [v_concat] and [a_concat] streams (or ``[v_concat]`` alone when
+    ``video_only=True``, paired with a pre-spliced equal-power room-tone WAV, D-425).
     """
     if not spans:
         raise ValueError("Cannot create splice filter for empty spans")
@@ -427,24 +427,6 @@ def assembled_splice_filter(
         in_s = (span.source_in_ms - offset_ms) / 1000.0
         out_s = (span.source_out_ms - offset_ms) / 1000.0
         span_dur_ms = span.source_out_ms - span.source_in_ms
-        if crossfade_ms > 0:
-            eff_fade_ms = min(crossfade_ms, max(4, span_dur_ms // 4))
-            fade_s = eff_fade_ms / 1000.0
-            fades: list[str] = []
-            if i > 0:
-                fades.append(f"afade=t=in:st=0:d={fade_s:.3f}:curve=qsin")
-            if i < n - 1:
-                out_st = max(0.0, (span_dur_ms - eff_fade_ms) / 1000.0)
-                fades.append(f"afade=t=out:st={out_st:.3f}:d={fade_s:.3f}:curve=qsin")
-        else:
-            fades = list(
-                audio_cut_fade_filters(
-                    span_dur_ms,
-                    fade_in=(i > 0),
-                    fade_out=(i < n - 1),
-                )
-            )
-        a_chain = ",".join(["asetpts=PTS-STARTPTS", *fades])
         if span.video_head_freeze_ms > 0 or span.video_tail_freeze_ms > 0:
             span_dur_s = span_dur_ms / 1000.0
             frame_s = 1.0 / max(1.0, float(fps))
@@ -482,9 +464,33 @@ def assembled_splice_filter(
             v_trims.append(
                 f"[{src_idx}:v]trim=start={in_s:.3f}:end={out_s:.3f},setpts=PTS-STARTPTS[v{i}]"
             )
-        a_trims.append(f"[{src_idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},{a_chain}[a{i}]")
-        concat_inputs.append(f"[v{i}][a{i}]")
+        if video_only:
+            concat_inputs.append(f"[v{i}]")
+        else:
+            if crossfade_ms > 0:
+                eff_fade_ms = min(crossfade_ms, max(4, span_dur_ms // 4))
+                fade_s = eff_fade_ms / 1000.0
+                fades: list[str] = []
+                if i > 0:
+                    fades.append(f"afade=t=in:st=0:d={fade_s:.3f}:curve=qsin")
+                if i < n - 1:
+                    out_st = max(0.0, (span_dur_ms - eff_fade_ms) / 1000.0)
+                    fades.append(f"afade=t=out:st={out_st:.3f}:d={fade_s:.3f}:curve=qsin")
+            else:
+                fades = list(
+                    audio_cut_fade_filters(
+                        span_dur_ms,
+                        fade_in=(i > 0),
+                        fade_out=(i < n - 1),
+                    )
+                )
+            a_chain = ",".join(["asetpts=PTS-STARTPTS", *fades])
+            a_trims.append(f"[{src_idx}:a]atrim=start={in_s:.3f}:end={out_s:.3f},{a_chain}[a{i}]")
+            concat_inputs.append(f"[v{i}][a{i}]")
 
+    if video_only:
+        concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0[v_concat]"
+        return ";".join([*v_trims, concat_clause])
     concat_clause = f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[v_concat][a_concat]"
     return ";".join(v_trims + a_trims + [concat_clause])
 

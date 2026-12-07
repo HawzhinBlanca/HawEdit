@@ -1130,13 +1130,13 @@ class _HookTitleLayout:
 
 @dataclass(frozen=True, slots=True)
 class _ParsedInterruptCard:
-    kind: str  # "checklist" | "vs" | "stat" | "plain"
+    kind: str  # "checklist" | "vs" | "timeline" | "stat" | "plain"
     hero: str | None
     body_lines: tuple[str, ...]
 
 
 def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
-    """Parse ``LIST:``, ``VS:``, ``HERO | LABEL``, or plain interrupt text cleanly."""
+    """Parse ``LIST:``, ``VS:``, ``TIMELINE:``, ``HERO | LABEL``, or plain interrupt text."""
     from hawedit.v8._card_wire import parse_card_wire
 
     card = parse_card_wire(text_ckb)
@@ -1148,6 +1148,8 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         )
     if card.kind == "vs":
         return _ParsedInterruptCard(kind="vs", hero=card.title, body_lines=card.items)
+    if card.kind == "timeline":
+        return _ParsedInterruptCard(kind="timeline", hero=card.title, body_lines=card.items[:4])
     if card.kind == "stat":
         if len(card.items) > 1 or ";;" in text_ckb:
             return _ParsedInterruptCard(
@@ -1279,6 +1281,15 @@ class _VisualInterruptLayout:
     stat_hero: tuple[_ShapedWord, float, float] | None = None
     divider_rect: tuple[float, float, float, float] | None = None
     secondary_divider_rect: tuple[float, float, float, float] | None = None
+    card_kind: str = "plain"
+    stat_hero_frames: tuple[tuple[_ShapedWord, float, float], ...] = ()
+    stat_bar_rect: tuple[float, float, float, float] | None = None
+    stat_bar_pct: float = 0.0
+    vs_boxes: tuple[tuple[float, float, float, float], ...] = ()
+    vs_pill_rect: tuple[float, float, float, float] | None = None
+    vs_pill_label: tuple[_ShapedWord, float, float] | None = None
+    timeline_track_rect: tuple[float, float, float, float] | None = None
+    timeline_nodes: tuple[tuple[float, float, _ShapedWord, float, float], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1606,9 +1617,9 @@ class _SkiaHarfBuzzShaper:
                 target_y = min(target_y, max_bot - box_h_val * 0.5)
             return max(72.0, min(float(height) - box_h_val - 72.0, target_y - box_h_val * 0.5))
 
-        # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), or VS ('VS:...')
+        # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), VS, or Timeline
         if card.hero is not None and card.body_lines:
-            is_structured = card.kind in ("checklist", "vs")
+            is_structured = card.kind in ("checklist", "vs", "timeline")
             if position == "upper_left":
                 max_w = max(80.0, 0.255 * float(width))
                 pad_x = min(18.0, max_w * 0.12)
@@ -1649,6 +1660,161 @@ class _SkiaHarfBuzzShaper:
                 if hero_s.advance_px > inner_max_w and hero_s.advance_px > 0.0:
                     hero_sz = max(10.0, hero_sz * (inner_max_w / hero_s.advance_px))
                     hero_s = self.shape_token(card.hero, hero_sz, base_rtl=_has_rtl(card.hero))
+
+            # Animated horizontal Timeline Bar ('TIMELINE:TITLE | s1 ;; s2 ;; s3')
+            if card.kind == "timeline" and len(card.body_lines) >= 2 and inner_max_w >= 260.0:
+                n_nodes = len(card.body_lines)
+                tl_lbl_sz = min(label_sz, 30.0)
+                col_w = inner_max_w / float(n_nodes)
+                max_node_w = max(44.0, col_w - 16.0)
+                tl_shaped = [
+                    self.shape_token(t, tl_lbl_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
+                ]
+                widest_node = max(s.advance_px for s in tl_shaped)
+                if widest_node > max_node_w and widest_node > 0.0:
+                    tl_lbl_sz = max(14.0, tl_lbl_sz * (max_node_w / widest_node))
+                    tl_shaped = [
+                        self.shape_token(t, tl_lbl_sz, base_rtl=_has_rtl(t))
+                        for t in card.body_lines
+                    ]
+                    widest_node = max(s.advance_px for s in tl_shaped)
+                needed_tl_w = n_nodes * (widest_node + 16.0)
+                widest = min(
+                    inner_max_w,
+                    max(hero_s.advance_px, needed_tl_w, min(inner_max_w, 560.0)),
+                )
+                hero_h = hero_s.ink_bottom - hero_s.ink_top
+                rail_h = 8.0
+                node_r = 10.0
+                lbl_top = min(s.ink_top for s in tl_shaped)
+                lbl_bot = max(s.ink_bottom for s in tl_shaped)
+                lbl_h = lbl_bot - lbl_top
+                box_h = pad_y + hero_h + 22.0 + node_r * 2.0 + 14.0 + lbl_h + pad_y
+                box_left, box_right, box_cx = _horizontal_bounds(widest, pad_x)
+                box_top = _vertical_top(box_h, True)
+                box_bottom = box_top + box_h
+                hero_base = box_top + pad_y - hero_s.ink_top
+                track_l = box_left + pad_x + 20.0
+                track_r = box_right - pad_x - 20.0
+                track_cy = box_top + pad_y + hero_h + 22.0 + node_r
+                track_rect = (track_l, track_cy - rail_h * 0.5, track_r, track_cy + rail_h * 0.5)
+                lbl_base = track_cy + node_r + 14.0 - lbl_top
+                nodes_out: list[tuple[float, float, _ShapedWord, float, float]] = []
+                span_w = max(1.0, track_r - track_l)
+                for idx, s_tok in enumerate(tl_shaped):
+                    frac = idx / float(max(1, n_nodes - 1))
+                    nx = track_l + frac * span_w
+                    tx = max(
+                        box_left + pad_x,
+                        min(box_right - pad_x - s_tok.advance_px, nx - s_tok.advance_px * 0.5),
+                    )
+                    nodes_out.append((nx, track_cy, s_tok, tx, lbl_base))
+                dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
+                return _VisualInterruptLayout(
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    position=position,
+                    border_rgb=border_rgb,
+                    lines=(),
+                    box_left=box_left,
+                    box_top=box_top,
+                    box_right=box_right,
+                    box_bottom=box_bottom,
+                    center_x=box_cx,
+                    center_y=(box_top + box_bottom) * 0.5,
+                    dirty_band=dirty,
+                    stat_hero=(hero_s, box_cx - hero_s.advance_px * 0.5, hero_base),
+                    card_kind="timeline",
+                    timeline_track_rect=track_rect,
+                    timeline_nodes=tuple(nodes_out),
+                )
+
+            # True 2-column VS Split Card with center VS pill when card width permits
+            if card.kind == "vs" and len(card.body_lines) == 2 and inner_max_w >= 340.0:
+                pill_d = 52.0
+                col_gap = 14.0
+                col_w = (inner_max_w - pill_d - 2.0 * col_gap) * 0.5
+                col_pad_x = 14.0
+                col_inner_w = max(48.0, col_w - 2.0 * col_pad_x)
+                vs_lbl_sz = min(label_sz, 32.0)
+                vs_shaped = [
+                    self.shape_token(t, vs_lbl_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
+                ]
+                max_side_w = max(s.advance_px for s in vs_shaped)
+                if max_side_w > col_inner_w and max_side_w > 0.0:
+                    vs_lbl_sz = max(14.0, vs_lbl_sz * (col_inner_w / max_side_w))
+                    vs_shaped = [
+                        self.shape_token(t, vs_lbl_sz, base_rtl=_has_rtl(t))
+                        for t in card.body_lines
+                    ]
+                    max_side_w = max(s.advance_px for s in vs_shaped)
+                needed_vs_w = 2.0 * (max_side_w + 2.0 * col_pad_x) + pill_d + 2.0 * col_gap
+                widest = min(
+                    inner_max_w,
+                    max(hero_s.advance_px, needed_vs_w, min(inner_max_w, 640.0)),
+                )
+                eff_col_w = (widest - pill_d - 2.0 * col_gap) * 0.5
+                hero_h = hero_s.ink_bottom - hero_s.ink_top
+                side_top = min(s.ink_top for s in vs_shaped)
+                side_bot = max(s.ink_bottom for s in vs_shaped)
+                side_h = max(pill_d + 10.0, (side_bot - side_top) + 26.0)
+                box_h = pad_y + hero_h + div_gap_top + div_h + 12.0 + side_h + pad_y
+                box_left, box_right, box_cx = _horizontal_bounds(widest, pad_x)
+                box_top = _vertical_top(box_h, True)
+                box_bottom = box_top + box_h
+                hero_base = box_top + pad_y - hero_s.ink_top
+                vs_div_y = box_top + pad_y + hero_h + div_gap_top
+                vs_div_w = min(widest * 0.55, 220.0)
+                vs_div_rect = (
+                    box_cx - vs_div_w * 0.5,
+                    vs_div_y,
+                    box_cx + vs_div_w * 0.5,
+                    vs_div_y + div_h,
+                )
+                row_top = vs_div_y + div_h + 12.0
+                row_bot = row_top + side_h
+                row_cy = (row_top + row_bot) * 0.5
+                vs_sec_div = (box_cx - 1.0, row_top + 4.0, box_cx + 1.0, row_bot - 4.0)
+                left_box = (box_left + pad_x, row_top, box_left + pad_x + eff_col_w, row_bot)
+                right_box = (box_right - pad_x - eff_col_w, row_top, box_right - pad_x, row_bot)
+                pill_rect = (
+                    box_cx - pill_d * 0.5,
+                    row_cy - pill_d * 0.5,
+                    box_cx + pill_d * 0.5,
+                    row_cy + pill_d * 0.5,
+                )
+                vs_txt = self.shape_token("VS", 22.0, base_rtl=False)
+                vs_txt_base = row_cy - (vs_txt.ink_top + vs_txt.ink_bottom) * 0.5
+                lbl_base = row_cy - (side_top + side_bot) * 0.5
+                left_cx = (left_box[0] + left_box[2]) * 0.5
+                right_cx = (right_box[0] + right_box[2]) * 0.5
+                placed_vs = (
+                    (vs_shaped[0], left_cx - vs_shaped[0].advance_px * 0.5, lbl_base),
+                    (vs_shaped[1], right_cx - vs_shaped[1].advance_px * 0.5, lbl_base),
+                )
+                dirty = (max(0, math.floor(box_top - 64)), min(height, math.ceil(box_bottom + 64)))
+                return _VisualInterruptLayout(
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    position=position,
+                    border_rgb=border_rgb,
+                    lines=placed_vs,
+                    box_left=box_left,
+                    box_top=box_top,
+                    box_right=box_right,
+                    box_bottom=box_bottom,
+                    center_x=box_cx,
+                    center_y=(box_top + box_bottom) * 0.5,
+                    dirty_band=dirty,
+                    stat_hero=(hero_s, box_cx - hero_s.advance_px * 0.5, hero_base),
+                    divider_rect=vs_div_rect,
+                    secondary_divider_rect=vs_sec_div,
+                    card_kind="vs",
+                    vs_boxes=(left_box, right_box),
+                    vs_pill_rect=pill_rect,
+                    vs_pill_label=(vs_txt, box_cx - vs_txt.advance_px * 0.5, vs_txt_base),
+                )
+
             shaped_labels = [
                 self.shape_token(t, label_sz, base_rtl=_has_rtl(t)) for t in card.body_lines
             ]
@@ -1673,7 +1839,20 @@ class _SkiaHarfBuzzShaper:
             lbl_top = min(s.ink_top for s in shaped_labels)
             lbl_bot = max(s.ink_bottom for s in shaped_labels)
             lbl_h = (len(shaped_labels) - 1) * lbl_step + (lbl_bot - lbl_top)
-            box_h = pad_y + hero_h + div_gap_top + div_h + div_gap_bot + lbl_h + pad_y
+            # Detect numeric stat hero for stepped counter + optional percentage progress bar.
+            num_match = (
+                re.search(r"(\d+(?:\.\d+)?)", card.hero)
+                if card.kind == "stat" and card.hero
+                else None
+            )
+            stat_bar_pct = 0.0
+            if num_match is not None and ("%" in card.hero or "٪" in card.hero):
+                try:
+                    stat_bar_pct = max(6.0, min(100.0, float(num_match.group(1))))
+                except ValueError:
+                    stat_bar_pct = 0.0
+            bar_extra_h = 10.0 if stat_bar_pct > 0.0 else 0.0
+            box_h = pad_y + hero_h + div_gap_top + div_h + bar_extra_h + div_gap_bot + lbl_h + pad_y
             box_left, box_right, box_cx = _horizontal_bounds(widest, pad_x)
             box_top = _vertical_top(box_h, True)
             box_bottom = box_top + box_h
@@ -1681,7 +1860,37 @@ class _SkiaHarfBuzzShaper:
             div_y = box_top + pad_y + hero_h + div_gap_top
             div_w = min(widest * 0.65, 220.0)
             div_rect = (box_cx - div_w * 0.5, div_y, box_cx + div_w * 0.5, div_y + div_h)
-            first_lbl_base = div_y + div_h + div_gap_bot - lbl_top
+            stat_bar_rect: tuple[float, float, float, float] | None = None
+            if stat_bar_pct > 0.0:
+                bar_w = min(widest * 0.86, inner_max_w)
+                stat_bar_rect = (
+                    box_cx - bar_w * 0.5,
+                    div_y,
+                    box_cx + bar_w * 0.5,
+                    div_y + div_h + bar_extra_h,
+                )
+            stat_hero_frames: list[tuple[_ShapedWord, float, float]] = []
+            if num_match is not None:
+                raw_num = num_match.group(1)
+                target_f = float(raw_num)
+                if math.isfinite(target_f) and abs(target_f) <= 1e15:
+                    decimals = len(raw_num.split(".")[1]) if "." in raw_num else 0
+                    pre_str = card.hero[: num_match.start(1)]
+                    post_str = card.hero[num_match.end(1) :]
+                    for step_i in range(6):
+                        frac = step_i / 5.0
+                        val = target_f * frac
+                        val_s = f"{val:.{decimals}f}" if decimals > 0 else str(round(val))
+                        step_txt = f"{pre_str}{val_s}{post_str}"
+                        step_sh = (
+                            hero_s
+                            if step_i == 5
+                            else self.shape_token(step_txt, hero_sz, base_rtl=_has_rtl(step_txt))
+                        )
+                        stat_hero_frames.append(
+                            (step_sh, box_cx - step_sh.advance_px * 0.5, hero_base)
+                        )
+            first_lbl_base = div_y + div_h + bar_extra_h + div_gap_bot - lbl_top
             placed_lbl = tuple(
                 (s, box_cx - s.advance_px * 0.5, first_lbl_base + idx * lbl_step)
                 for idx, s in enumerate(shaped_labels)
@@ -1709,8 +1918,12 @@ class _SkiaHarfBuzzShaper:
                 center_y=(box_top + box_bottom) * 0.5,
                 dirty_band=dirty,
                 stat_hero=(hero_s, box_cx - hero_s.advance_px * 0.5, hero_base),
-                divider_rect=div_rect,
+                divider_rect=None if stat_bar_rect is not None else div_rect,
                 secondary_divider_rect=sec_div,
+                card_kind=card.kind,
+                stat_hero_frames=tuple(stat_hero_frames),
+                stat_bar_rect=stat_bar_rect,
+                stat_bar_pct=stat_bar_pct,
             )
 
         lines_text = list(card.body_lines)
@@ -2399,8 +2612,18 @@ def _draw_visual_interrupt(
         Color=skia.ColorSetARGB(round(170 * alpha), 0, 0, 0),
         MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 4.0),
     )
-    if item.stat_hero is not None:
-        hero_s, hx, hy = item.stat_hero
+    raw_p = min(1.0, max(0.0, dt / 560.0))
+    count_p = 1.0 - (1.0 - raw_p) ** 3
+    if item.stat_hero_frames:
+        f_idx = min(
+            len(item.stat_hero_frames) - 1,
+            max(0, int(round(count_p * (len(item.stat_hero_frames) - 1)))),
+        )
+        hero_tuple: tuple[_ShapedWord, float, float] | None = item.stat_hero_frames[f_idx]
+    else:
+        hero_tuple = item.stat_hero
+    if hero_tuple is not None:
+        hero_s, hx, hy = hero_tuple
         if hero_s.blob is not None:
             hero_glow = skia.Paint(
                 AntiAlias=True,
@@ -2414,6 +2637,22 @@ def _draw_visual_interrupt(
             canvas.drawTextBlob(hero_s.blob, hx, hy + 4.0, t_sh)
             canvas.drawTextBlob(hero_s.blob, hx, hy, hero_glow)
             canvas.drawTextBlob(hero_s.blob, hx, hy, hero_fg)
+    if item.stat_bar_rect is not None and item.stat_bar_pct > 0.0:
+        bl, bt, br, bb = item.stat_bar_rect
+        bar_r = (bb - bt) * 0.5
+        canvas.drawRRect(
+            skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(bl, bt, br, bb), bar_r, bar_r),
+            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(round(55 * alpha), 255, 255, 255)),
+        )
+        fill_w = max(bar_r * 2.0, (br - bl) * (item.stat_bar_pct / 100.0) * count_p)
+        canvas.drawRRect(
+            skia.RRect.MakeRectXY(
+                skia.Rect.MakeLTRB(bl, bt, min(br, bl + fill_w), bb), bar_r, bar_r
+            ),
+            skia.Paint(
+                AntiAlias=True, Color=skia.ColorSetARGB(round(235 * alpha), *item.border_rgb)
+            ),
+        )
     if item.divider_rect is not None:
         dl, dt_, dr, db = item.divider_rect
         canvas.drawRRect(
@@ -2423,6 +2662,83 @@ def _draw_visual_interrupt(
                 Color=skia.ColorSetARGB(round(215 * alpha), *item.border_rgb),
             ),
         )
+    if item.vs_boxes:
+        for b_i, (vl, vt, vr, vb) in enumerate(item.vs_boxes):
+            box_rr = skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(vl, vt, vr, vb), 14.0, 14.0)
+            canvas.drawRRect(
+                box_rr,
+                skia.Paint(
+                    AntiAlias=True, Color=skia.ColorSetARGB(round(26 * alpha), 255, 255, 255)
+                ),
+            )
+            stroke_rgb = item.border_rgb if b_i == 0 else _hex_to_rgb(preset.power_pill_hex)
+            canvas.drawRRect(
+                box_rr,
+                skia.Paint(
+                    AntiAlias=True,
+                    Style=skia.Paint.kStroke_Style,
+                    StrokeWidth=2.0,
+                    Color=skia.ColorSetARGB(round(165 * alpha), *stroke_rgb),
+                ),
+            )
+    if item.vs_pill_rect is not None:
+        pl, pt, pr, pb = item.vs_pill_rect
+        p_r = (pr - pl) * 0.5
+        canvas.drawRRect(
+            skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(pl, pt, pr, pb), p_r, p_r),
+            skia.Paint(
+                AntiAlias=True, Color=skia.ColorSetARGB(round(240 * alpha), *item.border_rgb)
+            ),
+        )
+        if item.vs_pill_label is not None and item.vs_pill_label[0].blob is not None:
+            vs_s, vx, vy = item.vs_pill_label
+            ink_rgb = _hex_to_rgb(preset.active_text_hex)
+            canvas.drawTextBlob(
+                vs_s.blob,
+                vx,
+                vy,
+                skia.Paint(
+                    AntiAlias=True,
+                    Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), *ink_rgb),
+                ),
+            )
+    if item.timeline_track_rect is not None:
+        tl, tt, tr, tb = item.timeline_track_rect
+        tr_r = (tb - tt) * 0.5
+        canvas.drawRRect(
+            skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(tl, tt, tr, tb), tr_r, tr_r),
+            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(round(60 * alpha), 255, 255, 255)),
+        )
+        fill_r = tl + (tr - tl) * count_p
+        if fill_r > tl + 1.0:
+            canvas.drawRRect(
+                skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(tl, tt, fill_r, tb), tr_r, tr_r),
+                skia.Paint(
+                    AntiAlias=True, Color=skia.ColorSetARGB(round(240 * alpha), *item.border_rgb)
+                ),
+            )
+        tl_fg = skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(max(0, min(255, round(alpha * 255))), 255, 255, 255),
+        )
+        for nx, ny, n_sh, tx, ty in item.timeline_nodes:
+            lit = nx <= fill_r + 6.0
+            dot_alpha = round((250 if lit else 110) * alpha)
+            canvas.drawCircle(
+                nx,
+                ny,
+                10.0,
+                skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(dot_alpha, *item.border_rgb)),
+            )
+            canvas.drawCircle(
+                nx,
+                ny,
+                4.5,
+                skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(round(230 * alpha), 12, 16, 26)),
+            )
+            if n_sh.blob is not None:
+                canvas.drawTextBlob(n_sh.blob, tx, ty + 3.0, t_sh)
+                canvas.drawTextBlob(n_sh.blob, tx, ty, tl_fg)
     if item.secondary_divider_rect is not None:
         sl, st_, sr_, sb = item.secondary_divider_rect
         canvas.drawRRect(
@@ -2678,8 +2994,11 @@ def _frame_state_key(
         it = interrupts[i_idx]
         dt = t_ms - it.start_ms
         rem = it.end_ms - t_ms
+        has_kinetic = bool(it.stat_hero_frames or it.stat_bar_rect or it.timeline_track_rect)
         if dt < VISUAL_INTERRUPT_SPRING_MS or rem < VISUAL_INTERRUPT_FADE_OUT_MS:
             int_keys.append((i_idx, "anim", round(dt)))
+        elif has_kinetic and dt < 600.0:
+            int_keys.append((i_idx, "kinetic", int(dt // 40.0)))
         else:
             int_keys.append((i_idx, "hold"))
     int_key: object = tuple(int_keys) if int_keys else None

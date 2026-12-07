@@ -1924,6 +1924,8 @@ def build_broll_overlay_clause(
     v_current: str,
     *,
     fps: float = 25.0,
+    target_width: int = VERTICAL_WIDTH,
+    target_height: int = VERTICAL_HEIGHT,
 ) -> tuple[str, str]:
     """Build FFmpeg filtergraph clause for image/video B-roll (upper, top_pip, fullscreen)."""
     b_dur_s = item.duration_ms / 1000.0
@@ -1948,16 +1950,18 @@ def build_broll_overlay_clause(
     v_next = f"[v_brolled_{slot_idx}]"
     is_video = item.path.suffix.lower() in _BROLL_VIDEO_SUFFIXES
     total_frames = max(2, int(round(b_dur_s * fps)))
+    scale_x = float(target_width) / float(VERTICAL_WIDTH)
+    scale_y = float(target_height) / float(VERTICAL_HEIGHT)
 
     if item.position == "fullscreen":
         if is_video:
             prep_core = (
                 f"trim=duration={b_dur_s:.3f},setpts=PTS-STARTPTS,"
-                f"scale={VERTICAL_WIDTH}:{VERTICAL_HEIGHT}:force_original_aspect_ratio=increase,"
-                f"crop={VERTICAL_WIDTH}:{VERTICAL_HEIGHT},fps={fps:g},format=rgba"
+                f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase,"
+                f"crop={target_width}:{target_height},fps={fps:g},format=rgba"
             )
         elif item.ken_burns:
-            kb_w, kb_h = VERTICAL_WIDTH * 2, VERTICAL_HEIGHT * 2
+            kb_w, kb_h = target_width * 2, target_height * 2
             if item.ken_burns_style == "zoom_out":
                 zp_expr = (
                     f"zoompan=z='1.10-0.10*on/{total_frames}':"
@@ -1979,18 +1983,20 @@ def build_broll_overlay_clause(
             prep_core = (
                 f"scale={kb_w}:{kb_h}:force_original_aspect_ratio=increase,"
                 f"crop={kb_w}:{kb_h},"
-                f"{zp_expr}:d={total_frames}:s={VERTICAL_WIDTH}x{VERTICAL_HEIGHT}:"
+                f"{zp_expr}:d={total_frames}:s={target_width}x{target_height}:"
                 f"fps={fps:g},format=rgba"
             )
         else:
             prep_core = (
                 f"loop=loop=-1:size=2,"
-                f"scale={VERTICAL_WIDTH}:{VERTICAL_HEIGHT}:force_original_aspect_ratio=increase,"
-                f"crop={VERTICAL_WIDTH}:{VERTICAL_HEIGHT},format=rgba"
+                f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase,"
+                f"crop={target_width}:{target_height},format=rgba"
             )
+        scrim_y = int(round(1240 * scale_y))
+        scrim_h = int(round(380 * scale_y))
         broll_prep = (
             f"[{input_idx}:v]{prep_core},"
-            f"drawbox=x=0:y=1240:w={VERTICAL_WIDTH}:h=380:color=black@0.38:t=fill,"
+            f"drawbox=x=0:y={scrim_y}:w={target_width}:h={scrim_h}:color=black@0.38:t=fill,"
             f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
         )
         broll_overlay = (
@@ -2000,10 +2006,16 @@ def build_broll_overlay_clause(
         return f"{broll_prep}{broll_overlay}", v_next
 
     if item.position == "top_pip":
-        pip_w = max(320, min(920, item.width - (item.width % 2)))
-        pip_h = max(240, min(520, int(round(pip_w * 9.0 / 16.0)) // 2 * 2))
-        pip_r = 28
-        # Smooth 28 px anti-aliased rounded-corner alpha mask with crisp 3 px brand-gold rim.
+        scaled_item_w = int(round(item.width * scale_x))
+        max_pip_w = max(160, int(round(920 * scale_x)))
+        min_pip_w = max(120, int(round(320 * scale_x)))
+        pip_w = max(min_pip_w, min(max_pip_w, scaled_item_w - (scaled_item_w % 2)))
+        max_pip_h = max(120, int(round(520 * scale_y)))
+        min_pip_h = max(90, int(round(240 * scale_y)))
+        pip_h = max(min_pip_h, min(max_pip_h, int(round(pip_w * 9.0 / 16.0)) // 2 * 2))
+        pip_r = max(10, int(round(28 * scale_x)))
+        pip_y = max(48, int(round(150 * scale_y)))
+        # Smooth anti-aliased rounded-corner alpha mask with crisp 3 px brand-gold rim.
         rounded_alpha = (
             f"pad=iw+6:ih+6:3:3:color=0xFFD700@0.92,format=rgba,"
             f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
@@ -2051,12 +2063,17 @@ def build_broll_overlay_clause(
             f"[{b_out_tag}];"
         )
         broll_overlay = (
-            f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y=150:"
+            f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y={pip_y}:"
             f"enable='between(t,{b_st_s:.3f},{en_end_s:.3f})':eof_action=pass{v_next};"
         )
         return f"{broll_prep}{broll_overlay}", v_next
 
-    b_y = "120" if item.position == "top" else ("(H-h)/2" if item.position == "center" else "280")
+    scaled_w = max(64, int(round(item.width * scale_x)) // 2 * 2)
+    b_y = (
+        str(int(round(120 * scale_y)))
+        if item.position == "top"
+        else ("(H-h)/2" if item.position == "center" else str(int(round(280 * scale_y))))
+    )
     loop_part = (
         f"trim=duration={b_dur_s:.3f},setpts=PTS-STARTPTS,fps={fps:g},"
         if is_video
@@ -2064,7 +2081,7 @@ def build_broll_overlay_clause(
     )
     broll_prep = (
         f"[{input_idx}:v]format=rgba,{loop_part}"
-        f"scale={item.width}:-2,setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
+        f"scale={scaled_w}:-2,setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
     )
     broll_overlay = (
         f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y={b_y}:"
@@ -2273,6 +2290,7 @@ def render_clip(
     target_face_height_share: float = TARGET_FACE_HEIGHT_SHARE,
     cinema_motion: str | None = None,
     cinema_sfx_events_ms: Sequence[int] | None = None,
+    cinema_broll_events_ms: Sequence[int] = (),
     cinema_pop_events_ms: Sequence[int] = (),
     cinema_music_mood: str = "none",
     cinema_music_stem_path: Path | None = None,
@@ -2280,10 +2298,13 @@ def render_clip(
     subtitle_overlay_path: Path | None = None,
     burn_subtitles: bool = True,
     assembly_crossfade_ms: int = 0,
+    seamless_audio_wav: Path | None = None,
     split_screen_windows: Sequence[
         tuple[int, int, tuple[int, int, int, int], tuple[int, int, int, int]]
     ] = (),
     cinema_riser_events_ms: Sequence[int] = (),
+    target_width: int = VERTICAL_WIDTH,
+    target_height: int = VERTICAL_HEIGHT,
 ) -> RenderResult:
     """Cut, reframe, burn in Kurdish captions and encode one clip.
 
@@ -2401,13 +2422,6 @@ def render_clip(
             f"to x264 here would make any throughput figure a measurement of the wrong encoder."
         )
 
-    if not ass_path.exists():
-        raise RenderError(f"no subtitle file at {ass_path} — §4.3 captions are not optional")
-    try:
-        ass_text = ass_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise RenderError(f"cannot read subtitle file {ass_path}: {exc}") from exc
-
     duration_ms = clip.out_ms - clip.in_ms
     has_assembly = assembly_spans is not None and len(assembly_spans) > 0
     effective_duration_ms = (
@@ -2419,15 +2433,22 @@ def render_clip(
             else duration_ms
         )
     )
-    # Subtitles are burned into a stream ffmpeg has already cut, so t=0 is the start of the
-    # clip. A file carrying source-absolute stamps draws nothing and ships a caption-free MP4;
-    # checked here on whatever file arrives, not only where `build_ass` writes one.
-    assert_captions_within_clip(ass_text, effective_duration_ms)
-    _assert_fonts_dir_provenance(fonts_dir)
-    try:
-        assert_ass_fonts_cover_kurdish(ass_text, fonts_dir)
-    except FontCoverageError as exc:
-        raise RenderError(str(exc)) from exc
+    if burn_subtitles and subtitle_overlay_path is None:
+        if not ass_path.exists():
+            raise RenderError(f"no subtitle file at {ass_path} — §4.3 captions are not optional")
+        try:
+            ass_text = ass_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise RenderError(f"cannot read subtitle file {ass_path}: {exc}") from exc
+        # Subtitles are burned into a stream ffmpeg has already cut, so t=0 is the start of the
+        # clip. A file carrying source-absolute stamps draws nothing and ships a caption-free MP4;
+        # checked here on whatever file arrives, not only where `build_ass` writes one.
+        assert_captions_within_clip(ass_text, effective_duration_ms)
+        _assert_fonts_dir_provenance(fonts_dir)
+        try:
+            assert_ass_fonts_cover_kurdish(ass_text, fonts_dir)
+        except FontCoverageError as exc:
+            raise RenderError(str(exc)) from exc
     # Measured on the real fixture: asking for 0..8000 ms of a 4162 ms source makes ffmpeg
     # exit 0 and write 4180 ms. Nothing in the numbers is wrong — the clip is internally
     # consistent — so the only place to catch it is against the media itself, before encoding.
@@ -2447,11 +2468,18 @@ def render_clip(
             f"end {clip.out_ms - source_ms} ms before its own final_out — mid-sentence, which "
             f"§8.3 asserts against on every shipped clip."
         )
+    if target_width < 2 or target_height < 2 or target_width % 2 != 0 or target_height % 2 != 0:
+        raise ValueError(
+            f"target_width and target_height must be even integers >= 2, got "
+            f"{target_width}x{target_height}"
+        )
     output.parent.mkdir(parents=True, exist_ok=True)
     if effective_reframe is Reframe.BLURRED_FILL:
         video_filter = blurred_fill_filter(
             source_width,
             source_height,
+            target_width=target_width,
+            target_height=target_height,
             lanczos=deliverable,
             unsharp=deliverable,
         )
@@ -2462,6 +2490,8 @@ def render_clip(
             source_height,
             split_crops[0],
             split_crops[1],
+            target_width=target_width,
+            target_height=target_height,
             lanczos=deliverable,
             unsharp=deliverable,
         )
@@ -2476,6 +2506,8 @@ def render_clip(
             punch_ins=punch_ins,
             per_shot_boxes=per_shot_boxes,
             clip_in_ms=clip.in_ms,
+            target_width=target_width,
+            target_height=target_height,
             lanczos=deliverable,
             unsharp=deliverable,
             target_face_height_share=target_face_height_share,
@@ -2514,19 +2546,32 @@ def render_clip(
         use_two_pass = deliverable or two_pass_loudness
         fade_cfg = (15, 60) if use_speech_chain and effective_duration_ms >= 500 else None
         if use_two_pass:
-            loudness_p1 = measure_audio_loudness(
-                source=source,
-                in_ms=clip.in_ms,
-                duration_ms=duration_ms,
-                binary=binary,
-                speech_chain=use_speech_chain,
-                retained_intervals_ms=(
-                    silence_plan.retained_intervals_ms
-                    if (silence_plan is not None and silence_plan.total_removed_ms > 0)
-                    else ()
-                ),
-                assembly_spans=assembly_spans if has_assembly else None,
-            )
+            if seamless_audio_wav is not None:
+                if not seamless_audio_wav.is_file():
+                    raise RenderError(f"seamless audio WAV not found: {seamless_audio_wav}")
+                loudness_p1 = measure_audio_loudness(
+                    source=seamless_audio_wav,
+                    in_ms=0,
+                    duration_ms=effective_duration_ms,
+                    binary=binary,
+                    speech_chain=use_speech_chain,
+                    retained_intervals_ms=(),
+                    assembly_spans=None,
+                )
+            else:
+                loudness_p1 = measure_audio_loudness(
+                    source=source,
+                    in_ms=clip.in_ms,
+                    duration_ms=duration_ms,
+                    binary=binary,
+                    speech_chain=use_speech_chain,
+                    retained_intervals_ms=(
+                        silence_plan.retained_intervals_ms
+                        if (silence_plan is not None and silence_plan.total_removed_ms > 0)
+                        else ()
+                    ),
+                    assembly_spans=assembly_spans if has_assembly else None,
+                )
             af_chain = audio_filter(
                 measured=loudness_p1,
                 linear=True,
@@ -2553,6 +2598,7 @@ def render_clip(
         has_sfx = (
             (
                 cinema_sfx_events_ms is not None
+                or bool(cinema_broll_events_ms)
                 or bool(cinema_riser_events_ms)
                 or cinema_music_mood != "none"
                 or cinema_music_stem_path is not None
@@ -2605,6 +2651,7 @@ def render_clip(
                 sfx_wav_path,
                 effective_duration_ms,
                 transition_ms=cinema_sfx_events_ms or (),
+                broll_events_ms=cinema_broll_events_ms,
                 pop_ms=cinema_pop_events_ms,
                 riser_ms=cinema_riser_events_ms,
                 sample_rate=DELIVERY_AUDIO_RATE,
@@ -2614,6 +2661,18 @@ def render_clip(
             )
             extra_inputs.extend(["-i", str(sfx_wav_path)])
             sfx_input_idx = current_input_idx
+            current_input_idx += 1
+
+        seamless_audio_input_idx: int | None = None
+        if seamless_audio_wav is not None:
+            if has_silence and not has_assembly:
+                raise ValueError(
+                    "seamless_audio_wav cannot be combined with silence_plan without assembly_spans"
+                )
+            if not seamless_audio_wav.is_file():
+                raise RenderError(f"seamless audio WAV not found: {seamless_audio_wav}")
+            extra_inputs.extend(["-i", str(seamless_audio_wav)])
+            seamless_audio_input_idx = current_input_idx
             current_input_idx += 1
 
         sub_overlay_input_idx: int | None = None
@@ -2636,6 +2695,7 @@ def render_clip(
             or has_b_roll
             or has_sub_overlay
             or has_split_windows
+            or seamless_audio_input_idx is not None
         ):
             framed_before_silence = False
             if has_assembly and assembly_spans is not None:
@@ -2658,6 +2718,7 @@ def render_clip(
                         crossfade_ms=effective_crossfade_ms,
                         input_offsets_ms=span_offsets,
                         fps=clip_fps,
+                        video_only=seamless_audio_input_idx is not None,
                     )
                 else:
                     assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
@@ -2666,12 +2727,18 @@ def render_clip(
                         crossfade_ms=effective_crossfade_ms,
                         input_offset_ms=assembly_offset_ms,
                         fps=clip_fps,
+                        video_only=seamless_audio_input_idx is not None,
                     )
-                # Resample concatenated audio to DELIVERY_AUDIO_RATE before loudnorm so
-                # FFmpeg's loudnorm does not truncate non-48kHz spliced streams.
+                # Resample concatenated (or pre-spliced seamless) audio to DELIVERY_AUDIO_RATE
+                # before loudnorm so FFmpeg's loudnorm does not truncate spliced streams.
+                audio_src_pad = (
+                    f"[{seamless_audio_input_idx}:a]"
+                    if seamless_audio_input_idx is not None
+                    else "[a_concat]"
+                )
                 trim_prefix = (
                     f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
-                    f"[a_concat]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                    f"{audio_src_pad}aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
                 )
                 v_in = "[v_cfr]"
                 a_in = "[a_cfr]"
@@ -2700,7 +2767,11 @@ def render_clip(
             else:
                 trim_prefix = ""
                 v_in = "[0:v]"
-                a_in = "[0:a]"
+                a_in = (
+                    f"[{seamless_audio_input_idx}:a]"
+                    if seamless_audio_input_idx is not None
+                    else "[0:a]"
+                )
 
             # Optional per-window 50/50 banter split-screen overlay (V10.2 D-394, V18 D-397):
             # apply any zoompan cinema_motion ONLY to the single-speaker base stream BEFORE
@@ -2752,7 +2823,7 @@ def render_clip(
                     applied_cinema_before_split = True
                 else:
                     split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
-                pane_h = VERTICAL_HEIGHT // 2
+                pane_h = target_height // 2
                 scale_flags = ":flags=lanczos" if deliverable else ""
                 for w_idx, (sw_s, sw_e, top_c, bot_c) in enumerate(split_screen_windows):
                     tx, ty, tw, th = top_c
@@ -2764,11 +2835,11 @@ def render_clip(
                     split_clauses.append(
                         f"[v_sp_src_{w_idx}]split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
                         f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
-                        f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
+                        f"scale={target_width}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
                         f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
-                        f"scale={VERTICAL_WIDTH}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
+                        f"scale={target_width}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
                         f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
-                        f"drawbox=x=0:y={pane_h - 2}:w={VERTICAL_WIDTH}:h=4:"
+                        f"drawbox=x=0:y={pane_h - 2}:w={target_width}:h=4:"
                         f"color=0xFFD700@0.95:t=fill[sp_comp_{w_idx}];"
                         f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
                         f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})'"
@@ -2802,20 +2873,36 @@ def render_clip(
                 broll_steps = ""
                 for idx, (b_in_idx, b_item) in enumerate(b_roll_inputs):
                     clause, v_current = build_broll_overlay_clause(
-                        b_in_idx, b_item, idx, v_current, fps=clip_fps
+                        b_in_idx,
+                        b_item,
+                        idx,
+                        v_current,
+                        fps=clip_fps,
+                        target_width=target_width,
+                        target_height=target_height,
                     )
                     broll_steps += clause
+                sub_ov_scale = (
+                    f"scale={target_width}:{target_height}:flags=lanczos,"
+                    if (target_width != VERTICAL_WIDTH or target_height != VERTICAL_HEIGHT)
+                    else ""
+                )
                 if has_sub_overlay and sub_overlay_input_idx is not None:
                     v_sub_chain = (
-                        f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
+                        f"[{sub_overlay_input_idx}:v]{sub_ov_scale}format=rgba[v_sub_ov];"
                         f"{v_current}[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
                     )
                 else:
                     v_sub_chain = f"{v_current}{sub_f}[v_sub]"
                 full_video = f"{v_base}{broll_steps}{v_sub_chain}"
             else:
+                sub_ov_scale = (
+                    f"scale={target_width}:{target_height}:flags=lanczos,"
+                    if (target_width != VERTICAL_WIDTH or target_height != VERTICAL_HEIGHT)
+                    else ""
+                )
                 if has_sub_overlay and sub_overlay_input_idx is not None:
-                    ov_prep = f"[{sub_overlay_input_idx}:v]format=rgba[v_sub_ov];"
+                    ov_prep = f"[{sub_overlay_input_idx}:v]{sub_ov_scale}format=rgba[v_sub_ov];"
                     ov_op = "[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
                     ov_end = f"[v_pre_sub]{ov_op}"
                     if framed_before_silence:
@@ -2879,11 +2966,11 @@ def render_clip(
             if has_pb and brand_kit is not None:
                 pb_dur_s = max(0.05, effective_duration_ms / 1000.0)
                 pb_h = brand_kit.progress_bar.height_px
-                pb_y = VERTICAL_HEIGHT - pb_h if brand_kit.progress_bar.position == "bottom" else 0
+                pb_y = target_height - pb_h if brand_kit.progress_bar.position == "bottom" else 0
                 pb_c = brand_kit.progress_bar.color
                 _validate_ffmpeg_color(pb_c)
                 v_pb = (
-                    f"color=c={pb_c}:s={VERTICAL_WIDTH}x{pb_h}:r={clip_fps:g}"
+                    f"color=c={pb_c}:s={target_width}x{pb_h}:r={clip_fps:g}"
                     f":d={pb_dur_s + 1.0:.3f}[pb_bar];"
                     f"{v_current}[pb_bar]overlay=x='-W+W*min(t/{pb_dur_s:.3f},1.0)'"
                     f":y={pb_y}:eof_action=repeat[v_out]"
@@ -3062,8 +3149,8 @@ def render_clip(
     return RenderResult(
         clip_id=clip.clip_id,
         path=str(output),
-        width=VERTICAL_WIDTH,
-        height=VERTICAL_HEIGHT,
+        width=target_width,
+        height=target_height,
         requested_duration_ms=effective_duration_ms,
         measured_duration_ms=measured_ms,
         # The explicit mode was validated against the crop evidence before any encode work,

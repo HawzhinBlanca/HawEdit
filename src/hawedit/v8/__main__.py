@@ -228,6 +228,18 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         help="Optional 16-bit PCM WAV music bed looped & phrase-ducked under speech (D-401).",
     )
     p.add_argument(
+        "--music-stem-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of provenance-verified CC0 <mood>.wav music stems (D-425).",
+    )
+    p.add_argument(
+        "--render-tier",
+        choices=("draft", "master"),
+        default="master",
+        help="Render tier: 'draft' (fast 480x854 preview) or 'master' (1080p deliverable, D-425).",
+    )
+    p.add_argument(
         "--keep-clean-base",
         action="store_true",
         default=None,
@@ -1234,6 +1246,11 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
         if (args.pro and not _has_explicit_flag(argv, "--camera-planner"))
         else args.camera_planner
     )
+    cut_picker_mode: Any = (
+        "guarded"
+        if (args.pro and not _has_explicit_flag(argv, "--cut-picker-mode"))
+        else args.cut_picker_mode
+    )
     allow_web_stock = (
         False
         if (args.no_web_stock or args.confidential)
@@ -1307,6 +1324,8 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 enable_banter_split=not args.no_banter_split,
                 music_mood=music_mood,
                 music_stem_path=args.music_stem,
+                music_stem_dir=args.music_stem_dir,
+                render_tier=args.render_tier,
                 overgenerate_candidates=not args.no_overgenerate,
                 enable_local_vlm=not args.no_local_vlm,
                 vlm_backend=vlm_backend,
@@ -1321,7 +1340,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 graphic_det_sha256=args.graphic_det_sha256,
                 pose_onnx=args.pose_onnx,
                 pose_onnx_sha256=args.pose_onnx_sha256,
-                cut_picker_mode=args.cut_picker_mode,
+                cut_picker_mode=cut_picker_mode,
                 camera_planner=camera_planner,
                 export_otio=bool(args.export_otio),
                 platform_profile=args.platform_profile,
@@ -1525,6 +1544,8 @@ def main(
                     end_card_handle=args.end_card_handle,
                     music_mood=music_mood,
                     music_stem_path=args.music_stem,
+                    music_stem_dir=args.music_stem_dir,
+                    render_tier=args.render_tier,
                     measure_vmaf=bool(args.measure_vmaf),
                     keep_clean_base=(
                         args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
@@ -1539,7 +1560,11 @@ def main(
                     graphic_det_sha256=args.graphic_det_sha256,
                     pose_onnx=args.pose_onnx,
                     pose_onnx_sha256=args.pose_onnx_sha256,
-                    cut_picker_mode=args.cut_picker_mode,
+                    cut_picker_mode=(
+                        "guarded"
+                        if (args.pro and not _has_explicit_flag(argv_list, "--cut-picker-mode"))
+                        else args.cut_picker_mode
+                    ),
                     camera_planner=(
                         "semi-markov"
                         if (args.pro and not _has_explicit_flag(argv_list, "--camera-planner"))

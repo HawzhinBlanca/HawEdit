@@ -54,13 +54,16 @@ from hawedit.v8.schema import VisualInterrupt, WordRepair, WordRepairOp
 from hawedit.v8.story_editor import VisualCue
 
 __all__ = [
+    "COHERENCE_AUDIT_SCHEMA",
     "EDITORIAL_POLISH_CLEAN_SCHEMA",
     "EDITORIAL_POLISH_SCHEMA",
     "EditorialPolishError",
     "EditorialPolishResult",
+    "audit_sorani_coherence_ckb",
     "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
     "polish_clip_editorial_ckb",
+    "repair_kurdish_spoken_numbers_and_compounds",
     "repair_kurdish_spoken_years",
 ]
 
@@ -207,6 +210,9 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "(put EXACTLY 2 short 2-3 word Sorani sides in `bullets_ckb`).\n"
     "     * 'checklist' whenever the speaker lists 2-3 concrete capabilities, actions, or steps "
     "(put 2-3 crisp 2-4 word Sorani items in `bullets_ckb`).\n"
+    "     * 'timeline' whenever the speaker traces 2-4 chronological years, eras, or sequential "
+    "milestones (put 2-4 crisp milestones like `'1969'`, `'2028'`, `'2050'` or short phase labels "
+    "in `bullets_ckb`).\n"
     "     * 'stat' ONLY when highlighting ONE real spoken number/percentage/rank (must contain "
     "digits in `stat_hero`).\n"
     "     * 'insight' for a single bold complete 3-5 word Sorani takeaway (`bullets_ckb`: []).\n"
@@ -285,6 +291,7 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
         "هەنگاوەکان",
         "جیاوازی",
         "خاڵە گرنگەکان",
+        "ڕێڕەوی کات",
     }
 )
 
@@ -307,6 +314,7 @@ def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[s
     defaults = {
         "checklist": "تواناکان",
         "vs": "بەراورد",
+        "timeline": "ڕێڕەوی کات",
         "stat": "ئاماری گرنگ",
     }
     clean = _clean_single_line(kicker, strip_edge='"«» ', strip_wire_delims=True)
@@ -370,6 +378,7 @@ def _call_polish_llm(
     max_tokens: int = 1600,
     audio_wav: Path | None = None,
     local_modality: str | None = None,
+    gemini_thinking_budget: int = DEFAULT_GEMINI_THINKING_BUDGET,
 ) -> dict[str, Any]:
     audio_b64: str | None = None
     if audio_wav is not None:
@@ -402,7 +411,7 @@ def _call_polish_llm(
             "responseMimeType": "application/json",
             "responseSchema": schema,
         }
-        thinking_cfg = _gemini_thinking_config(mid, DEFAULT_GEMINI_THINKING_BUDGET)
+        thinking_cfg = _gemini_thinking_config(mid, gemini_thinking_budget)
         if thinking_cfg is not None:
             gen_cfg["thinkingConfig"] = thinking_cfg
         # Do not clamp Gemini maxOutputTokens: thinking models spend that budget on internal
@@ -525,7 +534,24 @@ _EMPHATIC_DOUBLES: Final[frozenset[str]] = frozenset(
     {"زۆر", "وردە", "کەم", "جار", "بەڵێ", "بەڵی", "نەخێر", "نا", "هێواش", "خێرا", "جیا"}
 )
 _SPLIT_SUFFIX_FRAGMENTS: Final[frozenset[str]] = frozenset(
-    {"شنی", "شن", "یشن", "تین", "ینگ", "ەرە", "ەتی", "کەی", "ێشن", "مێنت", "لۆژی", "گرافی"}
+    {
+        "شنی",
+        "شن",
+        "یشن",
+        "تین",
+        "ینگ",
+        "ەرە",
+        "ەتی",
+        "کەی",
+        "ێشن",
+        "مێنت",
+        "لۆژی",
+        "گرافی",
+        "تڵ",
+        "مۆڵ",
+        "لاوەیە",
+        "تم",
+    }
 )
 _GLUED_VERBAL_SUBSTRS: Final[tuple[str, ...]] = (
     "یەکەین",
@@ -651,6 +677,286 @@ def repair_kurdish_spoken_years(words: Sequence[Word]) -> tuple[WordRepair, ...]
     return tuple(repairs)
 
 
+_SPOKEN_UNITS_CKB: Final[dict[str, int]] = {
+    "یەک": 1,
+    "دوو": 2,
+    "سێ": 3,
+    "چوار": 4,
+    "پێنج": 5,
+    "شەش": 6,
+    "حەوت": 7,
+    "هەشت": 8,
+    "نۆ": 9,
+}
+_SPOKEN_TEENS_CKB: Final[dict[str, int]] = {
+    "یازدە": 11,
+    "دوازدە": 12,
+    "سێزدە": 13,
+    "چواردە": 14,
+    "پازدە": 15,
+    "شازدە": 16,
+    "حەڤدە": 17,
+    "هەژدە": 18,
+    "نۆزدە": 19,
+}
+_SPOKEN_HUNDRED_MARKERS: Final[frozenset[str]] = frozenset({"سەد", "سەو", "سەدو", "سەدوو"})
+_SPOKEN_NUM_WORDS_ALL: Final[frozenset[str]] = (
+    frozenset(_SPOKEN_YEAR_OFFSET_CKB)
+    | frozenset(_SPOKEN_UNITS_CKB)
+    | frozenset(_SPOKEN_TEENS_CKB)
+    | _SPOKEN_HUNDRED_MARKERS
+    | frozenset({"هەزار"})
+)
+_CLEAN_NUMERIC_MERGE_RE: Final[re.Pattern[str]] = re.compile(r"^\d{1,6}(?:\.\d+)?%?$")
+_SPLIT_LOANWORD_BIGRAMS_CKB: Final[dict[tuple[str, str], str]] = {
+    ("سەپتای", "تڵ"): "سەبتایتڵ",
+    ("سەبتای", "تڵ"): "سەبتایتڵ",
+    ("پاراستا", "مۆڵ"): "پەراسێتەمۆڵ",
+    ("پەراسیتا", "مۆڵ"): "پەراسێتەمۆڵ",
+    ("ئاپلیکەی", "شن"): "ئەپلیکەیشن",
+    ("ئەپلیکەی", "شن"): "ئەپلیکەیشن",
+    ("ئەلگۆری", "تم"): "ئەلگۆریتم",
+    ("باخ", "لاوەیە"): "پاقلاوەیە",
+    ("باخ", "لاوە"): "پاقلاوە",
+    ("تەکنەلۆ", "ژیا"): "تەکنەلۆژیا",
+    ("تەکنەلۆ", "جی"): "تەکنەلۆژی",
+}
+
+
+def _parse_sorani_small_int(raw: str) -> int | None:
+    norm = raw.translate(_ARABIC_TO_ASCII_DIGITS)
+    if norm.isdecimal():
+        val = int(norm)
+        return val if 1 <= val <= 99 else None
+    if raw in _SPOKEN_YEAR_OFFSET_CKB:
+        return _SPOKEN_YEAR_OFFSET_CKB[raw]
+    if raw in _SPOKEN_TEENS_CKB:
+        return _SPOKEN_TEENS_CKB[raw]
+    if raw in _SPOKEN_UNITS_CKB:
+        return _SPOKEN_UNITS_CKB[raw]
+    return None
+
+
+_SPOKEN_TENS_20_90_CKB: Final[dict[str, int]] = {
+    "بیست": 20,
+    "سی": 30,
+    "چل": 40,
+    "پەنجا": 50,
+    "شەست": 60,
+    "حەفتا": 70,
+    "هەشتا": 80,
+    "نەوەد": 90,
+}
+
+
+def repair_kurdish_spoken_numbers_and_compounds(words: Sequence[Word]) -> tuple[WordRepair, ...]:
+    """Deterministically merge spoken Sorani compound numbers & split loanwords (D-425).
+
+    Emits ``<= 3``-token ``WordRepair(op="merge")`` operations preserving monotonic CTC spans:
+    - ``2 سەو پەنجا`` -> ``250``, ``سەد و پەنجا`` -> ``150``, ``چل و پێنج`` -> ``45``
+    - ``سەپتای تڵ`` -> ``سەبتایتڵ``, ``پاراستا مۆڵ`` -> ``پەراسێتەمۆڵ``
+    - ``ئاپلیکەی شن`` -> ``ئەپلیکەیشن``
+    """
+    repairs: list[WordRepair] = []
+    i = 0
+    n = len(words)
+    while i < n:
+        t0_raw = words[i].w.strip(_STRIP_EDGE)
+        t0_num = t0_raw.translate(_ARABIC_TO_ASCII_DIGITS)
+        # 1. 3-token spoken compound numbers: "<1..9> سەو/سەد/سەدو <tens/units>" -> e.g. "250"
+        if i + 2 < n:
+            t1_raw = words[i + 1].w.strip(_STRIP_EDGE)
+            t2_raw = words[i + 2].w.strip(_STRIP_EDGE)
+            hundreds_digit: int | None = None
+            if t0_num.isdecimal() and 1 <= int(t0_num) <= 9:
+                hundreds_digit = int(t0_num)
+            elif t0_raw in _SPOKEN_UNITS_CKB:
+                hundreds_digit = _SPOKEN_UNITS_CKB[t0_raw]
+            if hundreds_digit is not None and t1_raw in _SPOKEN_HUNDRED_MARKERS:
+                rem = _parse_sorani_small_int(t2_raw)
+                if rem is not None:
+                    repairs.append(
+                        WordRepair(
+                            word_index=i,
+                            end_word_index=i + 2,
+                            op="merge",
+                            original=f"{words[i].w} {words[i + 1].w} {words[i + 2].w}",
+                            repaired=str(hundreds_digit * 100 + rem),
+                            reason="deterministic Sorani compound-hundreds merge (D-425)",
+                        )
+                    )
+                    i += 3
+                    continue
+            # "سەد و <1..99>" -> "150", "<20..90> و <1..9>" -> "45"
+            if t1_raw == "و":
+                if t0_raw == "سەد":
+                    # Never corrupt 4-token "دوو سەد و پەنجا" into "دوو 150": skip when preceded
+                    # by a hundreds multiplier (1..9 / یەک..نۆ).
+                    prev_is_mult = False
+                    if i > 0:
+                        prev_raw = words[i - 1].w.strip(_STRIP_EDGE)
+                        prev_num = prev_raw.translate(_ARABIC_TO_ASCII_DIGITS)
+                        prev_is_mult = (
+                            prev_num.isdecimal() and 1 <= int(prev_num) <= 9
+                        ) or prev_raw in _SPOKEN_UNITS_CKB
+                    rem = None if prev_is_mult else _parse_sorani_small_int(t2_raw)
+                    if rem is not None:
+                        repairs.append(
+                            WordRepair(
+                                word_index=i,
+                                end_word_index=i + 2,
+                                op="merge",
+                                original=f"{words[i].w} {words[i + 1].w} {words[i + 2].w}",
+                                repaired=str(100 + rem),
+                                reason="deterministic Sorani hundred-plus merge (D-425)",
+                            )
+                        )
+                        i += 3
+                        continue
+                elif t0_raw in _SPOKEN_TENS_20_90_CKB:
+                    unit_val: int | None = None
+                    t2_num = t2_raw.translate(_ARABIC_TO_ASCII_DIGITS)
+                    if t2_raw in _SPOKEN_UNITS_CKB:
+                        unit_val = _SPOKEN_UNITS_CKB[t2_raw]
+                    elif t2_num.isdecimal() and 1 <= int(t2_num) <= 9:
+                        unit_val = int(t2_num)
+                    if unit_val is not None:
+                        repairs.append(
+                            WordRepair(
+                                word_index=i,
+                                end_word_index=i + 2,
+                                op="merge",
+                                original=f"{words[i].w} {words[i + 1].w} {words[i + 2].w}",
+                                repaired=str(_SPOKEN_TENS_20_90_CKB[t0_raw] + unit_val),
+                                reason="deterministic Sorani tens-plus-units merge (D-425)",
+                            )
+                        )
+                        i += 3
+                        continue
+        # 2. High-precision 2-token split loanword merges.
+        if i + 1 < n:
+            t1_raw = words[i + 1].w.strip(_STRIP_EDGE)
+            merged_word = _SPLIT_LOANWORD_BIGRAMS_CKB.get((t0_raw, t1_raw))
+            if merged_word is not None:
+                repairs.append(
+                    WordRepair(
+                        word_index=i,
+                        end_word_index=i + 1,
+                        op="merge",
+                        original=f"{words[i].w} {words[i + 1].w}",
+                        repaired=merged_word,
+                        reason="deterministic Sorani split-loanword merge (D-425)",
+                    )
+                )
+                i += 2
+                continue
+        i += 1
+    return tuple(repairs)
+
+
+COHERENCE_AUDIT_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "word_repairs": EDITORIAL_POLISH_SCHEMA["properties"]["word_repairs"],
+    },
+    "required": ["word_repairs"],
+}
+
+_COHERENCE_SYSTEM_PROMPT: Final[str] = (
+    "You are a fast Native Central Kurdish (Sorani, Arabic script) Subtitle Copy-Editor.\n"
+    "You receive an ALREADY-REPAIRED short clip's numbered words `[idx] word`.\n"
+    "Return ONE strict JSON object `{word_repairs: [...]}` with ONLY 0 to 6 high-confidence "
+    "residual fixes (op: 'replace', 'merge' with end_word_index <= word_index+2, or 'split').\n"
+    "ONLY fix obvious leftover ASR artifacts:\n"
+    "- Orphan split loanword/compound syllables (e.g. `سەپتای`+`تڵ`->`سەبتایتڵ`, "
+    "`ئاپلیکەی`+`شن`->`ئەپلیکەیشن`, `باخ`+`لاوەیە`->`پاقلاوەیە`)\n"
+    "- Broken spoken numbers (e.g. `2`+`سەو`+`پەنجا`->`250`)\n"
+    "- Obvious glued verbal tokens (`دابەشیەکەین`->`دابەشی ئەکەین`)\n"
+    "NEVER delete words, NEVER rephrase valid colloquial Sorani, NEVER invent facts.\n"
+    'If the transcript is already clean, return `{"word_repairs": []}`.\n'
+    "Respond with strict JSON ONLY."
+)
+
+
+def audit_sorani_coherence_ckb(
+    words: Sequence[Word],
+    *,
+    backend: Literal["gemini"] = "gemini",
+    model_id: str | None = None,
+    transport: Transport | None = None,
+) -> tuple[WordRepair, ...]:
+    """Run a slim ~1.5 s post-repair Sorani coherence sweep (``thinkingBudget=0``, D-425)."""
+    if not words:
+        return ()
+    if backend != "gemini":
+        raise EditorialPolishError(f"Unsupported coherence audit backend: {backend!r}")
+    suspects = detect_kurdish_asr_suspects(words)
+    numbered = " ".join(
+        f"[{idx}*SUSPECT:{','.join(suspects[idx])}]{w.w}" if idx in suspects else f"[{idx}]{w.w}"
+        for idx, w in enumerate(words)
+    )
+    user_prompt = f"Post-repair Sorani clip transcript ({len(words)} words):\n{numbered}\n"
+    payload = _call_polish_llm(
+        user_prompt,
+        backend="gemini",
+        model_id=model_id or DEFAULT_GEMINI_FAST_MODEL,
+        base_url=None,
+        transport=transport,
+        system_prompt=_COHERENCE_SYSTEM_PROMPT,
+        schema=COHERENCE_AUDIT_SCHEMA,
+        max_tokens=384,
+        gemini_thinking_budget=0,
+    )
+    raw_repairs = payload.get("word_repairs")
+    if not isinstance(raw_repairs, list):
+        return ()
+    repairs: list[WordRepair] = []
+    seen_indices: set[int] = set()
+    for item in raw_repairs:
+        if len(repairs) >= 6 or not isinstance(item, Mapping):
+            continue
+        widx = item.get("word_index")
+        if type(widx) is not int or not (0 <= widx < len(words)):
+            continue
+        raw_op = _clean_single_line(item.get("op") or "replace").lower()
+        if raw_op not in ("replace", "merge", "split"):
+            continue
+        op: WordRepairOp = raw_op  # type: ignore[assignment]
+        raw_end = item.get("end_word_index")
+        end_idx: int | None = raw_end if type(raw_end) is int else None
+        if op != "merge":
+            end_idx = None
+        span_end = end_idx if end_idx is not None else widx
+        if span_end < widx or span_end >= len(words):
+            continue
+        if any(i in seen_indices for i in range(widx, span_end + 1)):
+            continue
+        rep = _clean_single_line(item.get("repaired"))
+        reason = _clean_single_line(item.get("reason") or "Sorani coherence audit")[:120]
+        if not _is_safe_multi_token_repair(
+            words,
+            op=op,
+            word_index=widx,
+            end_word_index=end_idx,
+            repaired=rep,
+        ):
+            continue
+        orig_span = " ".join(words[i].w for i in range(widx, span_end + 1))
+        repairs.append(
+            WordRepair(
+                word_index=widx,
+                end_word_index=end_idx,
+                op=op,
+                original=orig_span,
+                repaired=rep,
+                reason=reason or "Sorani coherence audit (D-425)",
+            )
+        )
+        seen_indices.update(range(widx, span_end + 1))
+    repairs.sort(key=lambda r: r.word_index)
+    return tuple(repairs)
+
+
 def _is_safe_multi_token_repair(
     words: Sequence[Word],
     *,
@@ -674,10 +980,14 @@ def _is_safe_multi_token_repair(
         orig_joined = "".join(span_toks)
         if len(rep) > max(28, len(orig_joined) + 8):
             return False
-        # Allow clean 4-digit year merges (e.g. "2000 و 30" -> "2030", "2000 و پەنجا" -> "2050").
+        # Allow clean year & compound-number merges (e.g. "2000 و 30" -> "2030", "250").
         rep_ascii = rep.translate(_ARABIC_TO_ASCII_DIGITS)
-        if _FOUR_DIGIT_YEAR_RE.match(rep_ascii):
-            return any(t.translate(_ARABIC_TO_ASCII_DIGITS).isdecimal() for t in span_toks)
+        if _FOUR_DIGIT_YEAR_RE.match(rep_ascii) or _CLEAN_NUMERIC_MERGE_RE.match(rep_ascii):
+            return any(
+                t.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS).isdecimal()
+                or t.strip(_STRIP_EDGE) in _SPOKEN_NUM_WORDS_ALL
+                for t in span_toks
+            )
         if _KURDISH_SCRIPT_RE.search(rep) is None:
             return False
         # Allow merging ASR digit-split Kurdish words like "سەیدە لە 1" -> "سەیدەلییەک"
@@ -959,7 +1269,7 @@ def polish_clip_editorial_ckb(
                 card_type = "insight"
 
             s_ms = max(4_200, words[aidx].start_ms)
-            card_dur = 3_400 if card_type in ("checklist", "vs") else 2_700
+            card_dur = 3_400 if card_type in ("checklist", "vs", "timeline") else 2_700
             e_ms = min(duration_ms - 2_600, s_ms + card_dur)
             if e_ms - s_ms < 1_800:
                 continue
@@ -986,7 +1296,33 @@ def polish_clip_editorial_ckb(
                     for t in b.split()
                     if t.strip(_STRIP_EDGE)
                 }
-            else:
+            elif card_type == "timeline":
+                raw_milestones = raw_bullets if isinstance(raw_bullets, list) else []
+                clean_milestones: list[str] = []
+                for rm in raw_milestones[:4]:
+                    cm = _clean_single_line(rm, strip_edge='"«» ', strip_wire_delims=True)
+                    toks_m = [t.strip(_STRIP_EDGE) for t in cm.split() if t.strip(_STRIP_EDGE)]
+                    if (
+                        cm
+                        and 1 <= len(toks_m) <= 4
+                        and len(cm) <= 24
+                        and (
+                            _DIGIT_RE.search(cm) is not None
+                            or _KURDISH_SCRIPT_RE.search(cm) is not None
+                        )
+                        and not _contains_broken_asr_token(cm, garbled_originals)
+                    ):
+                        clean_milestones.append(cm)
+                if len(clean_milestones) >= 2:
+                    title_part = _normalize_card_kicker(raw_kicker, "timeline", garbled_originals)
+                    text_ckb = f"TIMELINE:{title_part} | " + " ;; ".join(clean_milestones[:4])
+                    card_toks = {
+                        t.strip(_STRIP_EDGE)
+                        for m in clean_milestones[:4]
+                        for t in m.split()
+                        if t.strip(_STRIP_EDGE)
+                    }
+            if not text_ckb:
                 hl_tok_list = [
                     t.strip(_STRIP_EDGE) for t in headline.split() if t.strip(_STRIP_EDGE)
                 ]

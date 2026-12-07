@@ -24,11 +24,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -69,6 +71,7 @@ __all__ = [
     "cosine_similarity",
     "extract_kurdish_insight_callouts",
     "extract_kurdish_stat_interrupts",
+    "extract_studio_visual_mood",
     "generate_bespoke_broll_image",
     "resolve_visual_cues_to_broll",
     "search_local_broll",
@@ -982,9 +985,90 @@ def _is_allowed_https_url(
     return any(host == s.lstrip(".") or (s.startswith(".") and host.endswith(s)) for s in suffixes)
 
 
-def _cache_key(provider: str, query_en: str, layout: str) -> str:
+def _cache_key(provider: str, query_en: str, layout: str, mood: str = "") -> str:
     norm = " ".join(_TOKEN_RE.findall(query_en.lower()))
-    return hashlib.sha256(f"{provider}|{layout}|{norm}".encode()).hexdigest()[:16]
+    mood_norm = " ".join(_TOKEN_RE.findall(mood.lower()))
+    raw = f"{provider}|{layout}|{norm}|{mood_norm}" if mood_norm else f"{provider}|{layout}|{norm}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _describe_hex_hue_family(hex_color: str) -> str:
+    hx = hex_color.lstrip("#")
+    if len(hx) != 6:
+        return "warm amber"
+    try:
+        r = int(hx[0:2], 16) / 255.0
+        g = int(hx[2:4], 16) / 255.0
+        b = int(hx[4:6], 16) / 255.0
+    except ValueError:
+        return "warm amber"
+    cmax = max(r, g, b)
+    cmin = min(r, g, b)
+    delta = cmax - cmin
+    if delta < 0.10:
+        return "neutral silver"
+    if cmax == r:
+        hue = (60.0 * (((g - b) / delta) % 6.0)) % 360.0
+    elif cmax == g:
+        hue = (60.0 * (((b - r) / delta) + 2.0)) % 360.0
+    else:
+        hue = (60.0 * (((r - g) / delta) + 4.0)) % 360.0
+    if hue < 22.0 or hue >= 335.0:
+        return "deep crimson-warm"
+    if hue < 65.0:
+        return "warm tungsten amber-gold"
+    if hue < 155.0:
+        return "emerald-teal"
+    if hue < 235.0:
+        return "cool cyan-cobalt"
+    return "deep violet-indigo"
+
+
+def extract_studio_visual_mood(video_mp4: Path, *, sample_count: int = 4) -> str:
+    """Derive a concise palette & lighting directive from podcast keyframes (D-425).
+
+    Reuses ``style_cloner._extract_palette_offline_cv`` HSV buckets so generated B-roll stills
+    visually match the host studio's lighting temperature and accent color palette.
+    """
+    if not video_mp4.is_file() or sample_count <= 0:
+        return ""
+    import cv2
+    import numpy as np
+
+    from hawedit.v8.style_cloner import _extract_palette_offline_cv
+
+    cap = cv2.VideoCapture(str(video_mp4))
+    frames: list[Any] = []
+    lumas: list[float] = []
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            return ""
+        n_samples = min(sample_count, total_frames)
+        step = max(1, total_frames // (n_samples + 1))
+        for idx in range(1, n_samples + 1):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(min(total_frames - 1, idx * step)))
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            frames.append(bgr)
+            small = cv2.resize(bgr, (64, 64), interpolation=cv2.INTER_AREA)
+            gray = small if small.ndim == 2 else cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            lumas.append(float(np.asarray(gray, dtype=np.float64).mean()))
+    finally:
+        cap.release()
+    if not frames:
+        return ""
+    active_hex, _secondary_hex, _allow_moves, _max_scale = _extract_palette_offline_cv(frames)
+    mean_luma = sum(lumas) / len(lumas)
+    if mean_luma < 85.0:
+        backdrop = "moody dark studio backdrop"
+    elif mean_luma < 145.0:
+        backdrop = "balanced cinematic studio backdrop"
+    else:
+        backdrop = "clean bright editorial studio backdrop"
+    accent_desc = _describe_hex_hue_family(active_hex)
+    return f"{backdrop} with {accent_desc} key lighting accents ({active_hex})"
 
 
 def _find_cached_wikimedia(cache_dir: Path, key: str) -> Path | None:
@@ -1551,16 +1635,18 @@ def generate_bespoke_broll_image(
     cache_dir: Path,
     *,
     layout: str = "broll_fullscreen",
+    studio_mood: str = "",
     api_key: str | None = None,
     model_id: str = DEFAULT_IMAGE_GEN_MODEL,
     transport: Transport | None = None,
 ) -> BRollAsset | None:
-    """Generate a high-contrast dark-studio editorial still via ``gemini-nano-banana-2.1``."""
+    """Generate a studio-palette-matched editorial still via ``gemini-nano-banana-2.1``."""
     key = api_key.strip() if api_key and api_key.strip() else read_credential(GEMINI_API_KEY)
     if not key:
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
-    ck = _cache_key(model_id, query_en, layout)
+    clean_mood = " ".join(studio_mood.split()).strip()
+    ck = _cache_key(model_id, query_en, layout, mood=clean_mood)
     cached_png = cache_dir / f"nb_{ck}.png"
     if (
         cached_png.is_file()
@@ -1577,10 +1663,11 @@ def generate_bespoke_broll_image(
 
     tx = transport or _default_binary_transport(45.0)
     aspect = "vertical 9:16" if layout == "broll_fullscreen" else "clean 16:9 card"
+    mood_clause = f" Color & lighting harmony: {clean_mood}." if clean_mood else ""
     prompt = (
         f"Ultra-crisp cinematic dark-studio editorial photography/illustration ({aspect}): "
-        f"{query_en}. Dramatic lighting, high contrast, rich depth of field, documentary broadcast "
-        "quality, ZERO text, ZERO watermarks, ZERO logos."
+        f"{query_en}.{mood_clause} Dramatic lighting, high contrast, rich depth of field, "
+        "documentary broadcast quality, ZERO text, ZERO watermarks, ZERO logos."
     )
     payload = json.dumps(
         {
@@ -1650,16 +1737,18 @@ def resolve_visual_cues_to_broll(
     min_local_vision_score: float = DEFAULT_LOCAL_VISION_MIN_SCORE,
     max_broll_items: int | None = None,
     min_similarity: float = DEFAULT_BROLL_MIN_SIMILARITY,
+    studio_mood: str = "",
+    max_workers: int = 3,
     api_key: str | None = None,
     pixabay_api_key: str | None = None,
     ffmpeg: Path | None = None,
     transport: Transport | None = None,
 ) -> tuple[tuple[BRollItem, ...], tuple[VisualInterrupt, ...]]:
-    """Resolve ``VisualCue`` entries into verified ``BRollItem``s and fallback Skia Stat Cards."""
+    """Resolve ``VisualCue`` entries into verified ``BRollItem``s and fallback Stat Cards."""
     broll_items: list[BRollItem] = []
     stat_interrupts: list[VisualInterrupt] = []
     ai_generated = 0
-    occupied_broll: list[tuple[int, int]] = []
+    state_lock = threading.Lock()
     kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
 
     def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
@@ -1668,21 +1757,24 @@ def resolve_visual_cues_to_broll(
         from hawedit.v8.cactus_mirage import audit_broll_frame_with_mirage
 
         verdict = audit_broll_frame_with_mirage(cand.path, query_en, runner=mirage_runner)
-        if not verdict.passed:
+        with state_lock:
+            if not verdict.passed:
+                if mirage_stats is not None:
+                    mirage_stats["rejected"] = mirage_stats.get("rejected", 0) + 1
+                return False
             if mirage_stats is not None:
-                mirage_stats["rejected"] = mirage_stats.get("rejected", 0) + 1
-            return False
-        if mirage_stats is not None:
-            mirage_stats["approved"] = mirage_stats.get("approved", 0) + 1
-        prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
-        if prov_p.is_file() and verdict.detected_tags:
-            try:
-                pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
-                if isinstance(pdoc, dict) and not pdoc.get("mirage_tags"):
-                    pdoc["mirage_tags"] = list(verdict.detected_tags)
-                    write_text_atomic(prov_p, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n")
-            except (OSError, ValueError):
-                pass
+                mirage_stats["approved"] = mirage_stats.get("approved", 0) + 1
+            prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
+            if prov_p.is_file() and verdict.detected_tags:
+                try:
+                    pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+                    if isinstance(pdoc, dict) and not pdoc.get("mirage_tags"):
+                        pdoc["mirage_tags"] = list(verdict.detected_tags)
+                        write_text_atomic(
+                            prov_p, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                        )
+                except (OSError, ValueError):
+                    pass
         return True
 
     def _verify_candidate(cand: BRollAsset, query_en: str) -> BRollAsset | None:
@@ -1733,7 +1825,10 @@ def resolve_visual_cues_to_broll(
             )
         return cand
 
-    for cue in cues:
+    # 1. Pre-filter stat cards vs non-overlapping B-roll candidates sequentially.
+    broll_jobs: list[tuple[int, VisualCue, int, int]] = []
+    reserved_windows: list[tuple[int, int]] = []
+    for cue_idx, cue in enumerate(cues):
         anchor_ms = word_idx_to_output_ms.get(cue.anchor_word_idx)
         if anchor_ms is None:
             continue
@@ -1760,14 +1855,19 @@ def resolve_visual_cues_to_broll(
                 )
             continue
 
-        # Enforce strict per-reel B-roll cutaway cap (D-401: max 1 high-confidence cutaway).
-        if max_broll_items is not None and len(broll_items) >= max_broll_items:
+        if max_broll_items is not None and max_broll_items <= 0:
             continue
-
-        # Avoid overlapping two B-roll items within 1.5 s of each other.
-        if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in occupied_broll):
+        if max_broll_items is not None and len(broll_jobs) >= max_broll_items:
             continue
+        if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in reserved_windows):
+            continue
+        reserved_windows.append((start_ms, end_ms))
+        broll_jobs.append((cue_idx, cue, start_ms, end_ms))
 
+    def _resolve_stock_or_local(
+        job: tuple[int, VisualCue, int, int],
+    ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
+        cue_idx, cue, start_ms, end_ms = job
         asset: BRollAsset | None = None
         if broll_dir is not None:
             local_cand = search_local_broll(
@@ -1782,7 +1882,6 @@ def resolve_visual_cues_to_broll(
         if asset is None and enable_web_stock:
             cache_dir.mkdir(parents=True, exist_ok=True)
             px_key = _cache_key("pexels", cue.query_en, cue.layout)
-            # Stage unverified Pexels downloads in a temp dir so rejected clips never poison cache.
             with tempfile.TemporaryDirectory(dir=cache_dir, prefix=f".px-{px_key}-") as px_tmp_str:
                 px = search_pexels_broll(
                     cue.query_en,
@@ -1821,8 +1920,6 @@ def resolve_visual_cues_to_broll(
             ):
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
-                # Isolate unverified candidates in a per-call temp dir so concurrent jobs never
-                # unlink each other's shared Wikimedia candidates mid-verification.
                 with tempfile.TemporaryDirectory(
                     dir=cache_dir, prefix=f".wm-{wm_key}-"
                 ) as wm_tmp_str:
@@ -1842,28 +1939,72 @@ def resolve_visual_cues_to_broll(
                                 verified, cache_dir=cache_dir, key=wm_key
                             )
                             break
+        return cue_idx, cue, start_ms, end_ms, asset
 
-        if asset is None and enable_ai_images and ai_generated < max_ai_images:
-            ai_cand = generate_bespoke_broll_image(
-                cue.query_en, cache_dir, layout=cue.layout, api_key=api_key, transport=transport
-            )
-            if ai_cand is not None:
-                if _mirage_check(ai_cand, cue.query_en):
-                    asset = ai_cand
+    def _resolve_ai_only(
+        job: tuple[int, VisualCue, int, int, BRollAsset | None],
+    ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
+        cue_idx, cue, start_ms, end_ms, _ = job
+        asset: BRollAsset | None = None
+        ai_cand = generate_bespoke_broll_image(
+            cue.query_en,
+            cache_dir,
+            layout=cue.layout,
+            studio_mood=studio_mood,
+            api_key=api_key,
+            transport=transport,
+        )
+        if ai_cand is not None:
+            if _mirage_check(ai_cand, cue.query_en):
+                asset = ai_cand
+            else:
+                ai_retry = generate_bespoke_broll_image(
+                    f"{cue.query_en}, pure cinematic photograph without text or letters",
+                    cache_dir,
+                    layout=cue.layout,
+                    studio_mood=studio_mood,
+                    api_key=api_key,
+                    transport=transport,
+                )
+                if ai_retry is not None and _mirage_check(ai_retry, cue.query_en):
+                    asset = ai_retry
+        return cue_idx, cue, start_ms, end_ms, asset
+
+    # 2a. Phase 1: resolve local/stock cues concurrently in bounded worker pool.
+    eff_workers = max(1, min(int(max_workers), len(broll_jobs)))
+    if eff_workers > 1 and len(broll_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            resolved_jobs = list(pool.map(_resolve_stock_or_local, broll_jobs))
+    else:
+        resolved_jobs = [_resolve_stock_or_local(job) for job in broll_jobs]
+    resolved_jobs.sort(key=lambda row: row[0])
+
+    # 2b. Phase 2: deterministic AI fallback up to max_ai_images in cue order (no quota races).
+    if enable_ai_images and max_ai_images > 0:
+        unresolved_positions = [i for i, row in enumerate(resolved_jobs) if row[4] is None]
+        first_batch_pos = unresolved_positions[:max_ai_images]
+        overflow_pos = unresolved_positions[max_ai_images:]
+        if first_batch_pos:
+            ai_workers = max(1, min(int(max_workers), len(first_batch_pos)))
+            batch_inputs = [resolved_jobs[pos] for pos in first_batch_pos]
+            if ai_workers > 1 and len(batch_inputs) > 1:
+                with ThreadPoolExecutor(max_workers=ai_workers) as ai_pool:
+                    batch_out = list(ai_pool.map(_resolve_ai_only, batch_inputs))
+            else:
+                batch_out = [_resolve_ai_only(row) for row in batch_inputs]
+            for slot_pos, row_out in zip(first_batch_pos, batch_out, strict=True):
+                resolved_jobs[slot_pos] = row_out
+                if row_out[4] is not None:
                     ai_generated += 1
-                else:
-                    # Retry once with zero-text photography directive if Mirage flagged text.
-                    ai_retry = generate_bespoke_broll_image(
-                        f"{cue.query_en}, pure cinematic photograph without any text or letters",
-                        cache_dir,
-                        layout=cue.layout,
-                        api_key=api_key,
-                        transport=transport,
-                    )
-                    if ai_retry is not None and _mirage_check(ai_retry, cue.query_en):
-                        asset = ai_retry
-                        ai_generated += 1
+        for slot_pos in overflow_pos:
+            if ai_generated >= max_ai_images:
+                break
+            row_out = _resolve_ai_only(resolved_jobs[slot_pos])
+            resolved_jobs[slot_pos] = row_out
+            if row_out[4] is not None:
+                ai_generated += 1
 
+    for _cue_idx, cue, start_ms, end_ms, asset in resolved_jobs:
         if asset is not None:
             pos = "fullscreen" if cue.layout == "broll_fullscreen" else "top_pip"
             width = 1080 if pos == "fullscreen" else 860
@@ -1879,7 +2020,6 @@ def resolve_visual_cues_to_broll(
                     ken_burns_style=kb_style,
                 )
             )
-            occupied_broll.append((start_ms, end_ms))
         elif cue.stat_hero or cue.label_ckb:
             text_ckb = (
                 f"{cue.stat_hero} | {cue.label_ckb}"

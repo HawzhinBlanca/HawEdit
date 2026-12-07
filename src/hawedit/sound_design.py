@@ -15,6 +15,7 @@ loudnorm so speech loudness and true-peak ceilings remain strictly within broadc
 from __future__ import annotations
 
 import array
+import json
 import math
 import wave
 from collections.abc import Sequence
@@ -24,6 +25,7 @@ from typing import Final, Literal
 __all__ = [
     "DEFAULT_SFX_SAMPLE_RATE",
     "MusicMood",
+    "resolve_mood_music_stem",
     "select_sfx_transitions_ms",
     "write_cinema_sfx_wav",
 ]
@@ -178,11 +180,98 @@ def _build_duck_envelope(
     return env, duck_step
 
 
+_DISALLOWED_STEM_LICENSE_MARKERS: Final[tuple[str, ...]] = (
+    "noncommercial",
+    "non-commercial",
+    "non commercial",
+    "cc-by-nc",
+    "by-nc",
+    "by-nd",
+    "by-sa",
+    "agpl",
+    "gpl",
+    "lgpl",
+    "proprietary",
+    "all rights reserved",
+)
+_ALLOWED_STEM_LICENSE_MARKERS: Final[tuple[str, ...]] = (
+    "cc0",
+    "public domain",
+    "mit",
+    "apache",
+    "bsd",
+    "cc-by",
+    "cc by",
+    "royalty-free",
+    "royalty free",
+    "pixabay",
+    "pexels",
+)
+
+
+def resolve_mood_music_stem(
+    music_stem_dir: Path | None,
+    mood: MusicMood,
+) -> Path | None:
+    """Resolve ``<music_stem_dir>/<mood>.wav`` with strict provenance & commercial-licence checks.
+
+    Returns ``None`` when ``music_stem_dir`` is unset, ``mood == "none"``, or no stem exists for
+    ``mood``. Raises ``ProvenanceViolation``/``ValueError`` fail-stop if a stem file exists without
+    valid SHA-256 provenance or carries a missing, unknown, NonCommercial, or copyleft licence
+    (D-002, D-425).
+    """
+    if music_stem_dir is None or mood == "none":
+        return None
+    if mood not in ("curious", "cinematic", "energetic"):
+        raise ValueError(f"Unsupported music_mood: {mood!r}")
+    import os
+    import stat
+
+    from hawedit.atomic_fs import is_reparse_point, read_bound_file
+    from hawedit.render import ProvenanceViolation, assert_asset_provenance
+
+    try:
+        dir_st = os.lstat(music_stem_dir)
+    except OSError as exc:
+        raise ValueError(f"music_stem_dir does not exist: {music_stem_dir}") from exc
+    if stat.S_ISLNK(dir_st.st_mode) or is_reparse_point(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+        raise ValueError(f"music_stem_dir must be a real non-symlink directory: {music_stem_dir}")
+    candidate = music_stem_dir / f"{mood}.wav"
+    if not os.path.lexists(candidate):
+        return None
+
+    assert_asset_provenance(candidate)
+    prov_path = candidate.with_name(f"{candidate.name}.provenance.json")
+    raw_sidecar = read_bound_file(
+        prov_path,
+        f"music stem provenance sidecar for {candidate.name}",
+        max_bytes=65_536,
+        error_cls=ProvenanceViolation,
+    )
+    meta = json.loads(raw_sidecar.decode("utf-8"))
+    lic = " ".join(str(meta.get("license") or meta.get("licence") or "").strip().lower().split())
+    if not lic:
+        raise ValueError(
+            f"Refusing music stem with missing/empty licence in provenance sidecar: {candidate}"
+        )
+    if any(bad in lic for bad in _DISALLOWED_STEM_LICENSE_MARKERS):
+        raise ValueError(
+            f"Refusing non-commercial or restricted music stem licence {lic!r} for {candidate}"
+        )
+    if not any(ok in lic for ok in _ALLOWED_STEM_LICENSE_MARKERS):
+        raise ValueError(
+            f"Refusing unrecognized music stem licence {lic!r} for {candidate} "
+            "(must be CC0 / Public Domain / MIT / Apache / BSD / CC-BY / royalty-free commercial)"
+        )
+    return candidate
+
+
 def write_cinema_sfx_wav(
     path: Path,
     duration_ms: int,
     *,
     transition_ms: Sequence[int] = (),
+    broll_events_ms: Sequence[int] = (),
     pop_ms: Sequence[int] = (),
     riser_ms: Sequence[int] = (),
     sample_rate: int = DEFAULT_SFX_SAMPLE_RATE,
@@ -334,6 +423,34 @@ def write_cinema_sfx_wav(
             lp1 += alpha * (noise - lp1)
             lp2 += alpha * (lp1 - lp2)
             buf[idx] += (_WHOOSH_GAIN * 2.2) * env * lp2
+
+    # 2b. Subtle organic air-whoosh swells timed cleanly to visual B-roll reveals (D-425).
+    if broll_events_ms:
+        broll_chosen = select_sfx_transitions_ms(
+            broll_events_ms, duration_ms, min_spacing_ms=3_500, max_count=6
+        )
+        br_n = round(0.220 * sample_rate)
+        br_half = br_n // 2
+        br_state = 0xB401_15E3
+        for b_ms in broll_chosen:
+            center = round(b_ms * sample_rate / 1000.0)
+            start = center - br_half
+            lp1 = 0.0
+            lp2 = 0.0
+            for j in range(br_n):
+                idx = start + j
+                if idx < 0 or idx >= total_samples:
+                    continue
+                br_state = (1664525 * br_state + 1013904223) & 0xFFFFFFFF
+                noise = (br_state / 2147483648.0) - 1.0
+                p = j / max(1, br_n - 1)
+                hann = math.sin(math.pi * p)
+                env = hann * hann
+                cutoff = 140.0 + 500.0 * env
+                alpha = min(0.95, (_TWO_PI * cutoff) / (_TWO_PI * cutoff + sample_rate))
+                lp1 += alpha * (noise - lp1)
+                lp2 += alpha * (lp1 - lp2)
+                buf[idx] += (_WHOOSH_GAIN * 1.9) * env * lp2
 
     # 3. Crystalline broadcast chime-pop for Stat Cards & Insight Callouts (115 ms dual-layer)
     pop_n = round(0.115 * sample_rate)
