@@ -194,12 +194,22 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--show-hook-banner",
         action="store_true",
-        help="Opt-in 0-3 s top Kurdish hook banner overlay (off by default in V18 clean mode).",
+        help="Opt-in 0-3 s top Kurdish hook banner overlay (enabled by default in --pro).",
+    )
+    p.add_argument(
+        "--no-hook-banner",
+        action="store_true",
+        help="Explicitly disable 0-3 s top Kurdish hook banner overlay (even in --pro).",
     )
     p.add_argument(
         "--show-cards",
         action="store_true",
-        help="Opt-in mid-clip stat/insight/VS cards overlay (off by default in V18 clean mode).",
+        help="Opt-in mid-clip stat/insight/VS cards overlay (enabled by default in --pro).",
+    )
+    p.add_argument(
+        "--no-cards",
+        action="store_true",
+        help="Explicitly disable mid-clip stat/insight/VS cards overlay (even in --pro).",
     )
     p.add_argument(
         "--keep-overlay",
@@ -232,7 +242,34 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--audio-proofread",
         action="store_true",
-        help="Attach clip WAV to an audio-capable backend for ASR proofreading (strict).",
+        help="Force clip WAV audio proofreading on an audio-capable backend (strict fail-stop).",
+    )
+    p.add_argument(
+        "--no-audio-proofread",
+        action="store_true",
+        help="Explicitly disable automatic audio proofreading on Gemini/omni directors.",
+    )
+    p.add_argument(
+        "--vlm-backend",
+        choices=("auto", "cuda-4b", "cactus-mirage", "off"),
+        default=None,
+        help="Explicit local visual awareness backend (auto, cuda-4b, cactus-mirage, or off).",
+    )
+    p.add_argument(
+        "--mirage-qa",
+        action="store_true",
+        help="Enable strict Cactus Mirage zero-VRAM CPU B-roll QA & object safe zones (D-424).",
+    )
+    p.add_argument(
+        "--no-mirage-qa",
+        action="store_true",
+        help="Disable Cactus Mirage CPU B-roll QA & object safe zones.",
+    )
+    p.add_argument(
+        "--max-broll-items",
+        type=int,
+        default=4,
+        help="Maximum verified B-roll cutaways per reel (default 4, D-424).",
     )
     p.add_argument(
         "--confidential",
@@ -314,8 +351,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--encoder", type=str, default="h264_nvenc")
     p.add_argument("--condense", action="store_true", help="Condense long stories to 30-48s.")
     p.add_argument("--cold-open", action="store_true", help="Prepend a 1.8-3.4s payoff hook.")
-    p.add_argument("--silence-threshold-ms", type=int, default=420)
-    p.add_argument("--silence-target-gap-ms", type=int, default=140)
+    p.add_argument("--silence-threshold-ms", type=int, default=650)
+    p.add_argument("--silence-target-gap-ms", type=int, default=190)
     p.add_argument("--no-excise-fillers", action="store_true")
     p.add_argument("--no-progress-bar", action="store_true")
     p.add_argument("--asd-onnx", type=Path, default=None, help="Optional Light-ASD ONNX model.")
@@ -416,8 +453,8 @@ def build_episode_parser() -> argparse.ArgumentParser:
     p.add_argument("--encoder", type=str, default="h264_nvenc")
     p.add_argument("--condense", action="store_true", help="Condense long stories to 30-48s.")
     p.add_argument("--cold-open", action="store_true", help="Prepend a 1.8-3.4s payoff hook.")
-    p.add_argument("--silence-threshold-ms", type=int, default=420)
-    p.add_argument("--silence-target-gap-ms", type=int, default=140)
+    p.add_argument("--silence-threshold-ms", type=int, default=650)
+    p.add_argument("--silence-target-gap-ms", type=int, default=190)
     p.add_argument("--no-excise-fillers", action="store_true")
     p.add_argument("--no-progress-bar", action="store_true")
     p.add_argument("--asd-onnx", type=Path, default=None)
@@ -447,7 +484,15 @@ def build_episode_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--allow-web-stock",
         action="store_true",
-        help="Allow stock-media searches for this episode.",
+        help=(
+            "Allow commercial-safe stock-media searches "
+            "(enabled by default in --pro unless confidential)."
+        ),
+    )
+    p.add_argument(
+        "--no-web-stock",
+        action="store_true",
+        help="Explicitly disable external web stock B-roll searches (even in --pro).",
     )
     p.add_argument(
         "--no-broll",
@@ -1161,13 +1206,43 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
     story_mode: Any = (
         "semantic-multicut" if (args.pro and args.story_mode == "auto") else args.story_mode
     )
-    # In --pro mode, cap default max_duration_ms at 58s (true <60s Shorts/Reels) unless overridden.
+    # In --pro mode, target tight 38-65 s viral Shorts/Reels unless explicitly overridden.
     explicit_max_dur = _has_explicit_flag(argv, "--max-duration-ms")
     max_duration_ms = (
-        min(args.max_duration_ms, 58_000)
+        min(args.max_duration_ms, 65_000)
         if (args.pro and not explicit_max_dur)
         else args.max_duration_ms
     )
+    from hawedit.v8.cactus_mirage import resolve_mirage_paths
+
+    mirage_staged = resolve_mirage_paths()[0] is not None
+    enable_mirage_qa = (
+        False
+        if args.no_mirage_qa
+        else (True if args.mirage_qa else (bool(args.pro and mirage_staged)))
+    )
+    vlm_backend: Any = (
+        "off"
+        if args.no_local_vlm
+        else (args.vlm_backend if args.vlm_backend is not None else ("auto" if args.pro else None))
+    )
+    audio_proofread: bool | None = (
+        False if args.no_audio_proofread else (True if args.audio_proofread else None)
+    )
+    camera_planner: Any = (
+        "semi-markov"
+        if (args.pro and not _has_explicit_flag(argv, "--camera-planner"))
+        else args.camera_planner
+    )
+    allow_web_stock = (
+        False
+        if (args.no_web_stock or args.confidential)
+        else (True if args.pro else bool(args.allow_web_stock))
+    )
+    show_hook_banner = (
+        False if args.no_hook_banner else (True if args.pro else bool(args.show_hook_banner))
+    )
+    show_cards = False if args.no_cards else (True if args.pro else bool(args.show_cards))
 
     with machine_readable_stdout() as report_stream:
         try:
@@ -1203,13 +1278,13 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 silence_target_gap_ms=args.silence_target_gap_ms,
                 excise_fillers=not args.no_excise_fillers,
                 progress_bar=bool(args.progress_bar and not args.no_progress_bar),
-                show_hook_banner=bool(args.show_hook_banner),
-                show_cards=bool(args.show_cards),
+                show_hook_banner=show_hook_banner,
+                show_cards=show_cards,
                 keep_overlay=args.keep_overlay,
                 keep_clean_base=(
                     args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
                 ),
-                enable_audio_proofread=bool(args.audio_proofread),
+                enable_audio_proofread=audio_proofread,
                 style_preset=_resolve_cli_style_preset(args),
                 brand_accent_hex=args.brand_accent_hex,
                 speaker_name_ckb=args.speaker_name,
@@ -1226,18 +1301,17 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 subtitle_languages=tuple(args.subtitles),
                 dub_languages=tuple(args.dub),
                 translation_model=args.translation_model,
-                allow_web_stock=args.allow_web_stock,
-                enable_broll=(
-                    False
-                    if args.no_broll
-                    else (bool(args.broll_dir or args.allow_web_stock) if args.pro else True)
-                ),
+                allow_web_stock=allow_web_stock,
+                enable_broll=not args.no_broll,
                 broll_dir=args.broll_dir,
                 enable_banter_split=not args.no_banter_split,
                 music_mood=music_mood,
                 music_stem_path=args.music_stem,
                 overgenerate_candidates=not args.no_overgenerate,
                 enable_local_vlm=not args.no_local_vlm,
+                vlm_backend=vlm_backend,
+                enable_mirage_qa=enable_mirage_qa,
+                max_broll_items=args.max_broll_items,
                 measure_vmaf=bool(args.measure_vmaf),
                 asr_urls=tuple(args.asr_url),
                 align_urls=tuple(args.align_url),
@@ -1248,7 +1322,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 pose_onnx=args.pose_onnx,
                 pose_onnx_sha256=args.pose_onnx_sha256,
                 cut_picker_mode=args.cut_picker_mode,
-                camera_planner=args.camera_planner,
+                camera_planner=camera_planner,
                 export_otio=bool(args.export_otio),
                 platform_profile=args.platform_profile,
             )
@@ -1411,6 +1485,17 @@ def main(
                     enable_critique=not args.no_critique,
                     enable_asd=not args.no_asd,
                     enable_local_vlm=not args.no_local_vlm,
+                    vlm_backend=(
+                        "off"
+                        if args.no_local_vlm
+                        else (
+                            args.vlm_backend
+                            if args.vlm_backend is not None
+                            else ("auto" if args.pro else None)
+                        )
+                    ),
+                    enable_mirage_qa=(False if args.no_mirage_qa else bool(args.mirage_qa)),
+                    max_broll_items=args.max_broll_items,
                     encoder=args.encoder,
                     condense=condense,
                     cold_open=cold_open,
@@ -1418,8 +1503,14 @@ def main(
                     silence_target_gap_ms=args.silence_target_gap_ms,
                     excise_fillers=not args.no_excise_fillers,
                     progress_bar=bool(args.progress_bar and not args.no_progress_bar),
-                    show_hook_banner=bool(args.show_hook_banner),
-                    show_cards=bool(args.show_cards),
+                    show_hook_banner=(
+                        False
+                        if args.no_hook_banner
+                        else (True if args.pro else bool(args.show_hook_banner))
+                    ),
+                    show_cards=(
+                        False if args.no_cards else (True if args.pro else bool(args.show_cards))
+                    ),
                     asd_onnx_path=args.asd_onnx,
                     director_model=args.director_model,
                     fast_model=args.fast_model,
@@ -1438,14 +1529,22 @@ def main(
                     keep_clean_base=(
                         args.keep_clean_base if args.keep_clean_base is not None else bool(args.pro)
                     ),
-                    enable_audio_proofread=bool(args.audio_proofread),
+                    enable_audio_proofread=(
+                        False
+                        if args.no_audio_proofread
+                        else (True if args.audio_proofread else None)
+                    ),
                     confidential=bool(args.confidential),
                     graphic_det_onnx=args.graphic_det_onnx,
                     graphic_det_sha256=args.graphic_det_sha256,
                     pose_onnx=args.pose_onnx,
                     pose_onnx_sha256=args.pose_onnx_sha256,
                     cut_picker_mode=args.cut_picker_mode,
-                    camera_planner=args.camera_planner,
+                    camera_planner=(
+                        "semi-markov"
+                        if (args.pro and not _has_explicit_flag(argv_list, "--camera-planner"))
+                        else args.camera_planner
+                    ),
                     export_otio=bool(args.export_otio),
                     platform_profile=args.platform_profile,
                     # If --client-pack will build the pack, let it reclaim & log overlay bytes.

@@ -116,12 +116,15 @@ from hawedit.v8.tiktok_subs import (
 )
 from hawedit.v8.visual_aware import (
     ShotVisualProfile,
+    VisualAwareError,
+    VlmBackend,
     analyze_shot_visual_profiles,
     apply_visual_groundings_to_profiles,
     choreograph_cut_covers,
     format_visual_groundings_for_director,
     preflight_local_video_awareness,
     protect_visual_gestures_in_cuts,
+    resolve_vlm_backend,
     run_local_video_awareness,
 )
 
@@ -151,6 +154,7 @@ __all__ = [
     "VideoGrillReport",
     "apply_critique_patch",
     "apply_word_repairs",
+    "apply_word_repairs_with_index_map",
     "compile_v8_clip",
     "composite_subtitle_overlay_onto_clean_base",
     "export_v8_editorial_artifacts",
@@ -162,6 +166,7 @@ __all__ = [
     "parse_sentence_indices",
     "parse_word_fix_specs",
     "rebase_words_to_clip",
+    "remap_caption_beats_after_repairs",
     "remux_v8_clip_subtitles",
     "select_clip_span_from_sentences",
 ]
@@ -327,8 +332,8 @@ class V8CompileConfig:
     ffmpeg: Path | None = None
     condense: bool = False
     cold_open: bool = False
-    silence_threshold_ms: int = 420
-    silence_target_gap_ms: int = 140
+    silence_threshold_ms: int = 650
+    silence_target_gap_ms: int = 190
     excise_fillers: bool = True
     progress_bar: bool = False
     show_hook_banner: bool = False
@@ -350,7 +355,7 @@ class V8CompileConfig:
     end_card_handle: str | None = None
     keep_overlay: bool = False
     keep_clean_base: bool = False
-    enable_audio_proofread: bool = False
+    enable_audio_proofread: bool | None = None
     allow_web_stock: bool = False
     enable_broll: bool = False
     broll_dir: Path | None = None
@@ -358,9 +363,11 @@ class V8CompileConfig:
     enable_banter_split: bool = True
     music_mood: Literal["none", "curious", "cinematic", "energetic"] = "none"
     music_stem_path: Path | None = None
-    max_broll_items: int = 1
+    max_broll_items: int = 4
     min_broll_vision_score: float = 0.80
     enable_local_vlm: bool = True
+    vlm_backend: VlmBackend | None = None
+    enable_mirage_qa: bool = False
     measure_vmaf: bool = False
     crf_override: int | None = None
     confidential: bool = False
@@ -391,6 +398,13 @@ class V8CompileConfig:
             raise V8CompileError(
                 f"editorial_plan_out must be a Path or None, got {self.editorial_plan_out!r}"
             )
+        if self.vlm_backend is not None and self.vlm_backend not in (
+            "auto",
+            "cuda-4b",
+            "cactus-mirage",
+            "off",
+        ):
+            raise V8CompileError(f"Unsupported vlm_backend: {self.vlm_backend!r}")
         if self.platform_profile not in _PLATFORM_PROFILES:
             raise V8CompileError(f"Unsupported platform_profile: {self.platform_profile!r}")
         if not math.isfinite(self.fps) or self.fps <= 0.0:
@@ -419,10 +433,12 @@ class V8CompileConfig:
             raise V8CompileError(
                 f"min_broll_vision_score must be in [0, 1], got {self.min_broll_vision_score}"
             )
-        if self.enable_audio_proofread and not (
-            self.director_backend == "gemini"
-            or (self.director_backend == "local-omni" and self.local_modality == "omni")
-        ):
+        audio_capable = self.director_backend == "gemini" or (
+            self.director_backend == "local-omni" and self.local_modality == "omni"
+        )
+        if self.enable_audio_proofread is None:
+            object.__setattr__(self, "enable_audio_proofread", audio_capable)
+        elif self.enable_audio_proofread and not audio_capable:
             raise V8CompileError(
                 "--audio-proofread requires an audio-capable backend "
                 "(--director gemini or --director local-omni --local-modality omni)"
@@ -502,6 +518,14 @@ class VideoGrillReport:
     subtitle_min_cue_ms: int | None = None
     vmaf_score: float | None = None
     audio_true_peak_dbtp: float | None = None
+    micro_fragment_count: int = 0
+    broll_count: int = 0
+    visual_beat_count: int = 0
+    active_camera_moves: int = 0
+    moving_camera_pct: float = 0.0
+    vlm_models_used: tuple[str, ...] = ()
+    mirage_broll_rejections: int = 0
+    multi_token_repairs_applied: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -526,6 +550,14 @@ class VideoGrillReport:
             "subtitle_min_cue_ms": self.subtitle_min_cue_ms,
             "vmaf_score": self.vmaf_score,
             "audio_true_peak_dbtp": self.audio_true_peak_dbtp,
+            "micro_fragment_count": self.micro_fragment_count,
+            "broll_count": self.broll_count,
+            "visual_beat_count": self.visual_beat_count,
+            "active_camera_moves": self.active_camera_moves,
+            "moving_camera_pct": self.moving_camera_pct,
+            "vlm_models_used": list(self.vlm_models_used),
+            "mirage_broll_rejections": self.mirage_broll_rejections,
+            "multi_token_repairs_applied": self.multi_token_repairs_applied,
         }
 
 
@@ -3285,37 +3317,153 @@ def _sanitize_kurdish_repaired_token(text: str) -> str:
 
 
 def _sanitize_word_repair(repair: WordRepair) -> WordRepair:
+    if repair.op == "delete":
+        return repair
     cleaned = _sanitize_kurdish_repaired_token(repair.repaired)
     return replace(repair, repaired=cleaned) if cleaned != repair.repaired else repair
 
 
-def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> tuple[Word, ...]:
-    """Return a new word tuple with audio-grounded repairs applied (preserving CTC timing).
+def apply_word_repairs_with_index_map(
+    words: Sequence[Word], repairs: Sequence[WordRepair]
+) -> tuple[tuple[Word, ...], dict[int, tuple[int, ...]]]:
+    """Apply replace/merge/split/delete repairs preserving monotonic CTC timing (D-424).
 
-    Sanitizes stray ASCII hyphens inside Kurdish tokens (D-387, e.g. ``'جوابت-ئەداتەوە'`` ->
-    ``'جوابت ئەداتەوە'``) while preserving 1:1 word count, exact CTC timing, and pure-Latin
-    hyphenated names like ``'GPT-4'``.
+    Returns ``(repaired_words, old_index_to_new_indices)`` so downstream ``CaptionBeat`` indices
+    remap deterministically whenever tokens merge, split, or drop stutters.
     """
-    out = list(words)
-    seen: set[int] = set()
+    n_words = len(words)
+    by_start: dict[int, WordRepair] = {}
+    covered: set[int] = set()
     for r in repairs:
-        if r.word_index >= len(out):
+        end_idx = r.span_end_index
+        if r.word_index >= n_words or end_idx >= n_words:
             raise DirectorScriptError(
-                f"WordRepair.word_index ({r.word_index}) out of bounds for {len(out)} words"
+                f"WordRepair span ({r.word_index}..{end_idx}) out of bounds for {n_words} words"
             )
-        if r.word_index in seen:
-            raise DirectorScriptError(f"Duplicate WordRepair for word_index {r.word_index}")
-        seen.add(r.word_index)
-        orig = out[r.word_index]
-        if orig.w != r.original:
+        for idx in range(r.word_index, end_idx + 1):
+            if idx in covered:
+                raise DirectorScriptError(f"Duplicate/overlapping WordRepair for word_index {idx}")
+            covered.add(idx)
+        expected_orig = " ".join(words[i].w for i in range(r.word_index, end_idx + 1))
+        if expected_orig != r.original:
             raise DirectorScriptError(
-                f"WordRepair[{r.word_index}].original ({r.original!r}) != word ({orig.w!r})"
+                f"WordRepair[{r.word_index}].original ({r.original!r}) != "
+                f"word(s) ({expected_orig!r})"
             )
-        repaired_surface = _sanitize_kurdish_repaired_token(r.repaired)
-        out[r.word_index] = Word(
-            w=repaired_surface, start_ms=orig.start_ms, end_ms=orig.end_ms, conf=orig.conf
+        by_start[r.word_index] = r
+
+    out: list[Word] = []
+    index_map: dict[int, tuple[int, ...]] = {}
+    i = 0
+    while i < n_words:
+        rep = by_start.get(i)
+        if rep is None:
+            new_i = len(out)
+            out.append(words[i])
+            index_map[i] = (new_i,)
+            i += 1
+            continue
+        if rep.op == "delete":
+            index_map[i] = ()
+            i += 1
+            continue
+        if rep.op == "merge":
+            end_i = rep.span_end_index
+            span_ws = words[i : end_i + 1]
+            new_i = len(out)
+            out.append(
+                Word(
+                    w=_sanitize_kurdish_repaired_token(rep.repaired).strip(),
+                    start_ms=span_ws[0].start_ms,
+                    end_ms=max(span_ws[0].start_ms + 1, span_ws[-1].end_ms),
+                    conf=min(w.conf for w in span_ws),
+                )
+            )
+            for k in range(i, end_i + 1):
+                index_map[k] = (new_i,)
+            i = end_i + 1
+            continue
+        if rep.op == "split":
+            orig = words[i]
+            parts = [p for p in _sanitize_kurdish_repaired_token(rep.repaired).split() if p]
+            total_dur = max(len(parts), orig.end_ms - orig.start_ms)
+            weights = [max(1, len(p)) for p in parts]
+            total_w = sum(weights)
+            mapped: list[int] = []
+            cursor = orig.start_ms
+            for p_idx, (part, weight) in enumerate(zip(parts, weights, strict=True)):
+                if p_idx == len(parts) - 1:
+                    seg_end = max(cursor + 1, orig.end_ms)
+                else:
+                    rem = len(parts) - 1 - p_idx
+                    share = max(1, int(round(total_dur * (weight / float(total_w)))))
+                    seg_end = min(orig.end_ms - rem, cursor + share)
+                    seg_end = max(cursor + 1, seg_end)
+                mapped.append(len(out))
+                out.append(Word(w=part, start_ms=cursor, end_ms=seg_end, conf=orig.conf))
+                cursor = seg_end
+            index_map[i] = tuple(mapped)
+            i += 1
+            continue
+        # Standard 1:1 replace
+        orig = words[i]
+        new_i = len(out)
+        out.append(
+            Word(
+                w=_sanitize_kurdish_repaired_token(rep.repaired),
+                start_ms=orig.start_ms,
+                end_ms=orig.end_ms,
+                conf=orig.conf,
+            )
         )
-    return tuple(out)
+        index_map[i] = (new_i,)
+        i += 1
+    return tuple(out), index_map
+
+
+def remap_caption_beats_after_repairs(
+    beats: Sequence[CaptionBeat],
+    index_map: Mapping[int, tuple[int, ...]],
+    new_word_count: int,
+) -> tuple[CaptionBeat, ...]:
+    """Remap ``CaptionBeat.word_indices`` and ``power_word_index`` after merge/split/delete."""
+    if not beats or new_word_count <= 0:
+        return ()
+    remapped: list[CaptionBeat] = []
+    used: set[int] = set()
+    for beat in beats:
+        mapped_ids: list[int] = []
+        for old_i in beat.word_indices:
+            for new_i in index_map.get(old_i, ()):
+                if 0 <= new_i < new_word_count and new_i not in used and new_i not in mapped_ids:
+                    mapped_ids.append(new_i)
+        if not mapped_ids:
+            continue
+        mapped_ids.sort()
+        pw_mapped: int | None = None
+        if beat.power_word_index is not None:
+            pw_cands = [ni for ni in index_map.get(beat.power_word_index, ()) if ni in mapped_ids]
+            if pw_cands:
+                pw_mapped = pw_cands[0]
+        # Keep every chunk within CAPTION_MAX_WORDS (3) if a split expanded a 2-3 word beat.
+        for start in range(0, len(mapped_ids), 3):
+            chunk = tuple(mapped_ids[start : start + 3])
+            used.update(chunk)
+            chunk_pw = pw_mapped if pw_mapped in chunk else None
+            remapped.append(
+                CaptionBeat(
+                    word_indices=chunk,
+                    power_word_index=chunk_pw,
+                    accent_color=beat.accent_color,
+                )
+            )
+    return tuple(remapped)
+
+
+def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> tuple[Word, ...]:
+    """Return a new word tuple with audio-grounded repairs applied (preserving CTC timing)."""
+    repaired, _ = apply_word_repairs_with_index_map(words, repairs)
+    return repaired
 
 
 def measure_audio_seam_clicks_db(
@@ -4927,8 +5075,28 @@ def compile_v8_clip(
                 preflight_asd_onnx(resolved_onnx, use_gpu=False)
             except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
                 raise V8CompileError(f"Active speaker ONNX preflight failed: {exc}") from exc
-    if use_real_media and cfg.enable_local_vlm:
-        preflight_local_video_awareness(device="auto")
+    resolved_vlm: Literal["cuda-4b", "cactus-mirage", "off"] = "off"
+    if use_real_media:
+        eff_vlm_req: VlmBackend = (
+            cfg.vlm_backend
+            if cfg.vlm_backend is not None
+            else ("cuda-4b" if cfg.enable_local_vlm else "off")
+        )
+        if eff_vlm_req == "cuda-4b":
+            preflight_local_video_awareness(device="auto")
+            resolved_vlm = "cuda-4b"
+        elif eff_vlm_req != "off":
+            try:
+                resolved_vlm = resolve_vlm_backend(eff_vlm_req, device="auto", strict=False)
+            except VisualAwareError as exc:
+                raise V8CompileError(str(exc)) from exc
+        if cfg.enable_mirage_qa:
+            from hawedit.v8.cactus_mirage import CactusMirageError, preflight_cactus_mirage
+
+            try:
+                preflight_cactus_mirage()
+            except CactusMirageError as exc:
+                raise V8CompileError(f"Cactus Mirage QA preflight failed: {exc}") from exc
     with tempfile.TemporaryDirectory(prefix=f"hawedit-v8-{clip_id[:16]}-") as work_str:
         work_dir = Path(work_str)
         prepared: _PreparedTimeline | None = None
@@ -5192,7 +5360,7 @@ def compile_v8_clip(
         else:
             effective_locked_crops = locked_crops
 
-        # V10.2/V10.3 Visual-Aware Scene Profiling, §7 VideoChat3/TimeLens2 Grounding & B-Roll.
+        # V10.2/V10.3/D-424 Visual-Aware Scene Profiling, §7 VideoChat3/TimeLens2 & Cactus Mirage.
         shot_profiles: tuple[ShotVisualProfile, ...] = ()
         visual_groundings = (
             run_local_video_awareness(
@@ -5200,12 +5368,13 @@ def compile_v8_clip(
                 effective_duration_ms,
                 device="auto",
                 strict=True,
+                backend=resolved_vlm,
             )
             if (
                 use_real_media
                 and prepared is not None
                 and effective_proxy_mp4 is not None
-                and active_cfg.enable_local_vlm
+                and resolved_vlm != "off"
             )
             else None
         )
@@ -5448,6 +5617,24 @@ def compile_v8_clip(
                             sal_face_boxes_norm.append(
                                 (int(crop.start_ms), int(crop.end_ms), (0.20, fy0, 0.80, fy1))
                             )
+                mirage_extra_regions: tuple[Any, ...] = ()
+                if active_cfg.enable_mirage_qa or resolved_vlm == "cactus-mirage":
+                    from hawedit.v8.cactus_mirage import (
+                        CactusMirageError,
+                        analyze_video_keyframes_with_mirage,
+                    )
+
+                    try:
+                        m_scan = analyze_video_keyframes_with_mirage(
+                            sal_video,
+                            effective_duration_ms,
+                            crop_windows=sal_crop_windows,
+                        )
+                        mirage_extra_regions = m_scan.protected_regions
+                    except CactusMirageError as exc:
+                        raise V8CompileError(
+                            f"Cactus Mirage keyframe obstacle scan failed: {exc}"
+                        ) from exc
                 try:
                     saliency_timeline = analyze_visual_saliency(
                         sal_video,
@@ -5462,6 +5649,7 @@ def compile_v8_clip(
                         focus_points=sal_focus,
                         face_boxes_norm=sal_face_boxes_norm,
                         crop_windows=sal_crop_windows,
+                        extra_protected_regions=mirage_extra_regions,
                     )
                 except (VisualSaliencyError, ValueError) as exc:
                     raise V8CompileError(
@@ -5552,6 +5740,9 @@ def compile_v8_clip(
                 if (active_cfg.enable_audio_proofread and prepared is not None)
                 else None
             )
+            polish_visual_ctx = format_visual_groundings_for_director(
+                visual_groundings, shot_profiles
+            )
             try:
                 editorial_polish_res = polish_clip_editorial_ckb(
                     effective_words,
@@ -5569,6 +5760,7 @@ def compile_v8_clip(
                     include_visual_cues=active_cfg.enable_broll,
                     audio_wav=proofread_wav,
                     local_modality=_effective_local_modality(),
+                    visual_context=polish_visual_ctx,
                 )
             except EditorialPolishError as exc:
                 raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
@@ -5593,6 +5785,7 @@ def compile_v8_clip(
 
         resolved_broll: tuple[BRollItem, ...] = ()
         cue_stat_interrupts: tuple[VisualInterrupt, ...] = ()
+        mirage_broll_stats: dict[str, int] = {"approved": 0, "rejected": 0}
         if (
             use_real_media
             and active_cfg.enable_broll
@@ -5616,7 +5809,10 @@ def compile_v8_clip(
             for act in cover_actions:
                 if act.cue_index is not None and act.cue_index < len(protected_cues):
                     orig_cue = protected_cues[act.cue_index]
-                    aligned_map[orig_cue.anchor_word_idx] = act.start_ms
+                    # Visual J-cut anticipation: bring B-roll in 180 ms ahead of the jump cut
+                    # over continuous speech when safe (>= 2,400 ms from clip start).
+                    jcut_start = max(2_400, act.start_ms - 180)
+                    aligned_map[orig_cue.anchor_word_idx] = jcut_start
                     if act.kind == "broll_pip" and orig_cue.layout == "broll_fullscreen":
                         protected_cues[act.cue_index] = replace(orig_cue, layout="broll_pip")
             resolved_broll, cue_stat_interrupts = resolve_visual_cues_to_broll(
@@ -5632,6 +5828,8 @@ def compile_v8_clip(
                     active_cfg.director_backend == "local-omni"
                     and _effective_local_modality() != "text"
                 ),
+                verify_with_mirage=active_cfg.enable_mirage_qa,
+                mirage_stats=mirage_broll_stats,
                 local_vision_url=active_cfg.omni_url,
                 local_vision_model=active_cfg.director_model,
                 min_local_vision_score=active_cfg.min_broll_vision_score,
@@ -5732,7 +5930,7 @@ def compile_v8_clip(
         if isinstance(active_rnd, DefaultV8ClipRenderer):
             active_rnd.set_visual_extras(
                 b_roll=resolved_broll,
-                assembly_crossfade_ms=24 if semantic_assembly_spans else 0,
+                assembly_crossfade_ms=32 if semantic_assembly_spans else 0,
                 split_screen_windows=split_windows,
             )
         if isinstance(active_sub, DefaultV8SubtitleRenderer) and prepared is not None:
@@ -6018,9 +6216,15 @@ def compile_v8_clip(
             script = replace(script, word_repairs=())
 
         if editorial_polish_res is not None and editorial_polish_res.word_repairs:
-            existing_r = {r.word_index for r in script.word_repairs}
+            existing_r = {
+                idx
+                for r in script.word_repairs
+                for idx in range(r.word_index, r.span_end_index + 1)
+            }
             polish_repairs = [
-                r for r in editorial_polish_res.word_repairs if r.word_index not in existing_r
+                r
+                for r in editorial_polish_res.word_repairs
+                if all(idx not in existing_r for idx in range(r.word_index, r.span_end_index + 1))
             ]
             if polish_repairs:
                 script = replace(
@@ -6037,7 +6241,11 @@ def compile_v8_clip(
                 [Sentence(words=effective_words, complete=True)]
             )
             repaired_ortho = repaired_sents[0].words
-            existing_idxs = {r.word_index for r in script.word_repairs}
+            existing_idxs = {
+                idx
+                for r in script.word_repairs
+                for idx in range(r.word_index, r.span_end_index + 1)
+            }
             extra_repairs = [
                 WordRepair(
                     word_index=idx,
@@ -6312,7 +6520,18 @@ def compile_v8_clip(
                 )
                 if sanitized_repairs != effective_script.word_repairs:
                     effective_script = replace(effective_script, word_repairs=sanitized_repairs)
-            repaired = apply_word_repairs(effective_words, effective_script.word_repairs)
+            repaired, repair_idx_map = apply_word_repairs_with_index_map(
+                effective_words, effective_script.word_repairs
+            )
+            if (
+                effective_script.word_repairs
+                and any(r.op != "replace" for r in effective_script.word_repairs)
+                and effective_script.caption_beats
+            ):
+                remapped_beats = remap_caption_beats_after_repairs(
+                    effective_script.caption_beats, repair_idx_map, len(repaired)
+                )
+                effective_script = replace(effective_script, caption_beats=remapped_beats)
             if active_cfg.show_cards and effective_script.visual_interrupts:
                 grounded_vis = _validate_grounded_cards(
                     effective_script.visual_interrupts,
@@ -6782,6 +7001,37 @@ def compile_v8_clip(
                         f"Per-clip VMAF failed for {clip_id}: "
                         f"{measured_vmaf:.2f} < {VMAF_MIN_SCORE:.1f}"
                     )
+
+            if grill_report is not None:
+                micro_frags = (
+                    sum(1 for sp in prepared.assembly_spans if sp.duration_ms < 1_100)
+                    if (prepared is not None and prepared.assembly_spans)
+                    else 0
+                )
+                active_cam_moves = sum(1 for m in script.camera_moves if m.kind != "locked")
+                moving_cam_ms = sum(
+                    m.end_ms - m.start_ms for m in script.camera_moves if m.is_moving
+                )
+                moving_cam_pct = round(100.0 * moving_cam_ms / max(1, effective_duration_ms), 2)
+                vlm_used = visual_groundings.models_used if visual_groundings is not None else ()
+                if active_cfg.enable_mirage_qa and "cactus/mirage" not in vlm_used:
+                    vlm_used = (*vlm_used, "cactus/mirage")
+                multi_rep_count = sum(1 for r in script.word_repairs if r.op != "replace")
+                grill_report = replace(
+                    grill_report,
+                    micro_fragment_count=micro_frags,
+                    broll_count=len(resolved_broll),
+                    visual_beat_count=len(resolved_broll) + len(script.visual_interrupts),
+                    active_camera_moves=active_cam_moves,
+                    moving_camera_pct=moving_cam_pct,
+                    vlm_models_used=vlm_used,
+                    mirage_broll_rejections=mirage_broll_stats.get("rejected", 0),
+                    multi_token_repairs_applied=multi_rep_count,
+                )
+                write_text_atomic(
+                    grill_path,
+                    json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",
+                )
 
             compile_succeeded = True
         finally:

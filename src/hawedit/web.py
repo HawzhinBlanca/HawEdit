@@ -58,6 +58,7 @@ _V8_STORY_MODES: Final[frozenset[str]] = frozenset({"auto", "semantic-multicut",
 _V8_CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
 _V8_CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
 _V8_PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
+_V8_VLM_BACKENDS: Final[frozenset[str]] = frozenset({"auto", "cuda-4b", "cactus-mirage", "off"})
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}\Z")
 _SOURCE_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[a-f0-9]{32}\Z")
 _CLIENT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{15,127}\Z")
@@ -89,6 +90,14 @@ _V8_OPTION_KEYS: Final[frozenset[str]] = frozenset(
         "use_omni_asr",
         "music_mood",
         "enable_local_vlm",
+        "vlm_backend",
+        "enable_mirage_qa",
+        "enable_audio_proofread",
+        "enable_broll",
+        "max_broll_items",
+        "show_cards",
+        "show_hook_banner",
+        "silence_threshold_ms",
         "cut_picker_mode",
         "camera_planner",
         "platform_profile",
@@ -367,6 +376,64 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
             raise ValueError("enable_local_vlm must be a boolean")
         enable_local_vlm_opt = raw_vlm
 
+    vlm_backend_opt: str | None = None
+    if "vlm_backend" in merged and merged["vlm_backend"] is not None:
+        raw_vb = merged["vlm_backend"]
+        if not isinstance(raw_vb, str) or raw_vb not in _V8_VLM_BACKENDS:
+            raise ValueError(
+                f"Unsupported vlm_backend {raw_vb!r}; choose one of {sorted(_V8_VLM_BACKENDS)}"
+            )
+        vlm_backend_opt = raw_vb
+
+    enable_mirage_qa_opt: bool | None = None
+    if "enable_mirage_qa" in merged:
+        raw_mq = merged["enable_mirage_qa"]
+        if type(raw_mq) is not bool:
+            raise ValueError("enable_mirage_qa must be a boolean")
+        enable_mirage_qa_opt = raw_mq
+
+    enable_audio_proofread_opt: bool | None = None
+    if "enable_audio_proofread" in merged and merged["enable_audio_proofread"] is not None:
+        raw_ap = merged["enable_audio_proofread"]
+        if type(raw_ap) is not bool:
+            raise ValueError("enable_audio_proofread must be a boolean")
+        enable_audio_proofread_opt = raw_ap
+
+    enable_broll_opt: bool | None = None
+    if "enable_broll" in merged:
+        raw_eb = merged["enable_broll"]
+        if type(raw_eb) is not bool:
+            raise ValueError("enable_broll must be a boolean")
+        enable_broll_opt = raw_eb
+
+    max_broll_items_opt: int | None = None
+    if "max_broll_items" in merged and merged["max_broll_items"] is not None:
+        raw_mb = merged["max_broll_items"]
+        if type(raw_mb) is not int or not (0 <= raw_mb <= 8):
+            raise ValueError("max_broll_items must be an integer between 0 and 8")
+        max_broll_items_opt = raw_mb
+
+    show_cards_opt: bool | None = None
+    if "show_cards" in merged:
+        raw_sc = merged["show_cards"]
+        if type(raw_sc) is not bool:
+            raise ValueError("show_cards must be a boolean")
+        show_cards_opt = raw_sc
+
+    show_hook_banner_opt: bool | None = None
+    if "show_hook_banner" in merged:
+        raw_hb = merged["show_hook_banner"]
+        if type(raw_hb) is not bool:
+            raise ValueError("show_hook_banner must be a boolean")
+        show_hook_banner_opt = raw_hb
+
+    silence_threshold_opt: int | None = None
+    if "silence_threshold_ms" in merged and merged["silence_threshold_ms"] is not None:
+        raw_st = merged["silence_threshold_ms"]
+        if type(raw_st) is not int or not (0 <= raw_st <= 3_000):
+            raise ValueError("silence_threshold_ms must be an integer between 0 and 3000")
+        silence_threshold_opt = raw_st
+
     cut_picker_mode = merged.get("cut_picker_mode", "stock")
     if not isinstance(cut_picker_mode, str) or cut_picker_mode not in _V8_CUT_PICKER_MODES:
         raise ValueError(
@@ -430,6 +497,22 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         normalized["allow_web_stock"] = True
     if enable_local_vlm_opt is not None:
         normalized["enable_local_vlm"] = enable_local_vlm_opt
+    if vlm_backend_opt is not None:
+        normalized["vlm_backend"] = vlm_backend_opt
+    if enable_mirage_qa_opt is not None:
+        normalized["enable_mirage_qa"] = enable_mirage_qa_opt
+    if enable_audio_proofread_opt is not None:
+        normalized["enable_audio_proofread"] = enable_audio_proofread_opt
+    if enable_broll_opt is not None:
+        normalized["enable_broll"] = enable_broll_opt
+    if max_broll_items_opt is not None:
+        normalized["max_broll_items"] = max_broll_items_opt
+    if show_cards_opt is not None:
+        normalized["show_cards"] = show_cards_opt
+    if show_hook_banner_opt is not None:
+        normalized["show_hook_banner"] = show_hook_banner_opt
+    if silence_threshold_opt is not None:
+        normalized["silence_threshold_ms"] = silence_threshold_opt
     corrections = merged.get("transcript_corrections", [])
     if not isinstance(corrections, list) or len(corrections) > 32:
         raise ValueError("Expected at most 32 transcript corrections")
@@ -604,8 +687,14 @@ def _build_v8_episode_config(config_cls: Any, opts: Mapping[str, Any]) -> Any:
         "progress_bar": bool(opts.get("progress_bar", False)),
         "show_hook_banner": bool(opts.get("show_hook_banner", False)),
         "show_cards": bool(opts.get("show_cards", False)),
-        # Studio Web defaults local 4B CUDA VLMs off so CPU/Gemini hosts do not fail preflight.
+        # Studio Web defaults local 4B CUDA VLMs off unless vlm_backend/enable_local_vlm opted in.
         "enable_local_vlm": bool(opts.get("enable_local_vlm", False)),
+        "vlm_backend": opts.get("vlm_backend"),
+        "enable_mirage_qa": bool(opts.get("enable_mirage_qa", False)),
+        "enable_audio_proofread": opts.get("enable_audio_proofread"),
+        "enable_broll": bool(opts.get("enable_broll", True)),
+        "max_broll_items": int(opts.get("max_broll_items", 4)),
+        "silence_threshold_ms": int(opts.get("silence_threshold_ms", 650)),
         "cut_picker_mode": str(opts.get("cut_picker_mode", "stock")),
         "camera_planner": str(opts.get("camera_planner", "locked")),
         "platform_profile": str(opts.get("platform_profile", "reels")),

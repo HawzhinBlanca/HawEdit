@@ -50,7 +50,7 @@ from hawedit.v8.director import (
     _strip_json_wrappers,
     select_local_chat_model,
 )
-from hawedit.v8.schema import VisualInterrupt, WordRepair
+from hawedit.v8.schema import VisualInterrupt, WordRepair, WordRepairOp
 from hawedit.v8.story_editor import VisualCue
 
 __all__ = [
@@ -58,6 +58,7 @@ __all__ = [
     "EDITORIAL_POLISH_SCHEMA",
     "EditorialPolishError",
     "EditorialPolishResult",
+    "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
     "polish_clip_editorial_ckb",
 ]
@@ -100,6 +101,8 @@ EDITORIAL_POLISH_SCHEMA: Final[dict[str, Any]] = {
                 "type": "object",
                 "properties": {
                     "word_index": {"type": "integer"},
+                    "end_word_index": {"type": "integer", "nullable": True},
+                    "op": {"type": "string", "enum": ["replace", "merge", "split", "delete"]},
                     "original": {"type": "string"},
                     "repaired": {"type": "string"},
                     "reason": {"type": "string"},
@@ -164,16 +167,17 @@ _POLISH_CLEAN_SYSTEM_PROMPT: Final[str] = (
     "Write ONE clean Sorani clause (never glue two separate spoken sentences together). Use "
     "authentic Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic 1-2 word topic "
     "label and NEVER end on a dangling preposition or unclosed ezafe.\n"
-    "2. `word_repairs`: 0 to 8 precise 1:1 single-word Sorani ASR spelling/loanword fixes for "
-    "unmistakable speech-recognition corruptions (ONE single Kurdish-script word per repair, NO "
-    "spaces, NEVER change word count or numeric tokens, NEVER rewrite valid colloquial Sorani "
-    "like `ئەکا`, `ئەڵێم`, `یەعنی`, `هەنێ`). Check every word carefully for:\n"
-    "   - Phonetic Sorani/Arabic ASR slips: `مەستشانەی`->`مەسجانەی`, `جەگای`->`جێگای`, "
-    "`بەلاو`->`بەلاوە`, `ئەتوانە`->`ئەتوانێ`, `ئەگەزانی`->`ئەزانی`.\n"
-    "   - Missing Sorani double-yaa (`یی`): `دڵخۆشیە`->`دڵخۆشییە`, `زانیاریەکان`->`زانیارییەکان`.\n"
-    "   - Mangled English tech/brand loanwords (1:1 per token): `ئۆپنەی` (before `ئای`)->`ئۆپن`, "
-    "`نیورە` (before `لینک`)->`نیورا`, `کڵ` (before `ئەنترۆپیک`)->`کڵۆد`, `ڕیستیک`->`ڕیستریکت`, "
-    "`مۆدەڵە`->`مۆدێلە`.\n"
+    "2. `word_repairs`: 0 to 10 precise Sorani ASR spelling/loanword fixes for unmistakable "
+    "speech-recognition corruptions (NEVER alter numeric tokens or valid colloquial Sorani like "
+    "`ئەکا`, `ئەڵێم`, `یەعنی`, `هەنێ`). Supported `op` values (default `'replace'`):\n"
+    "   - `'replace'`: 1:1 spelling/loanword fix (e.g. `مەستشانەی`->`مەسجانەی`, `جەگای`->`جێگای`, "
+    "`دڵخۆشیە`->`دڵخۆشییە`, `ڕیستیک`->`ڕیستریکت`, `مۆدەڵە`->`مۆدێلە`).\n"
+    "   - `'merge'` (with `end_word_index`): join 2-3 ASR-split pieces of ONE spoken word into "
+    "one word (e.g. `کاڵکوڵەی` + `شنی` -> `کاڵکوڵەیشنی`, `original` = joined source tokens).\n"
+    "   - `'split'`: separate ONE ASR-glued token into 2-3 clean Sorani words (e.g. "
+    "`دابەشیەکەین` -> `دابەشی ئەکەین`, `تێئەگەی` -> `تێ ئەگەی`).\n"
+    "   - `'delete'` (`repaired` = `''`): remove ONLY an adjacent duplicate spoken stutter "
+    "(e.g. second `ماددە` in `ماددە ماددە`). Pay special attention to `[idx*SUSPECT:...]` tags!\n"
     "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
     "Respond with strict JSON ONLY."
 )
@@ -187,11 +191,13 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "Write ONE clean, cohesive Sorani clause (never glue two separate spoken sentences together). "
     "Use authentic native Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic "
     "1-2 word topic label and NEVER end on a dangling preposition or unclosed ezafe.\n"
-    "2. `word_repairs`: 0 to 5 CONSERVATIVE 1:1 single-word Sorani ASR spelling fixes ONLY for "
-    "unmistakable speech-recognition corruptions (must be ONE single Sorani word, no spaces; "
-    "NEVER invent facts and NEVER rewrite valid colloquial Sorani words).\n"
-    "3. `insight_cards`: 2 distinct, high-impact visual motion cards anchored between word 14 "
-    "and word N-9, spaced >= 22 words apart, NEVER repeating `hook_title_ckb`:\n"
+    "2. `word_repairs`: 0 to 8 precise Sorani ASR fixes (`op`: `'replace'`, `'merge'` with "
+    "`end_word_index` for split words like `کاڵکوڵەی`+`شنی`->`کاڵکوڵەیشنی`, `'split'` for glued "
+    "words like `دابەشیەکەین`->`دابەشی ئەکەین`, or `'delete'` with `repaired: ''` ONLY for "
+    "duplicate stutters like `ماددە ماددە`). Focus on `[idx*SUSPECT:...]` markers; NEVER invent "
+    "facts or rewrite valid colloquial Sorani.\n"
+    "3. `insight_cards`: 2 to 3 distinct, high-impact visual motion cards anchored between word 12 "
+    "and word N-8, spaced >= 18 words apart, NEVER repeating `hook_title_ckb`:\n"
     "   - `card_type`: pick the BEST visual format for what THIS speaker is saying:\n"
     "     * 'vs' whenever the speaker contrasts two perspectives, cultures, numbers, or choices "
     "(put EXACTLY 2 short 2-3 word Sorani sides in `bullets_ckb`).\n"
@@ -206,9 +212,10 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "   - `stat_hero`: compact numeric figure for 'stat' cards, else ''.\n"
     "   - STRICT: Every item in `bullets_ckb` MUST be 2 to 4 words (<= 26 chars, NEVER a full "
     "sentence!).\n"
-    "4. `visual_cues`: 2 to 3 ORIGINAL, specific English visual B-roll descriptions (3-5 words) "
-    "depicting concrete scenes or objects directly mentioned in THIS transcript, with "
-    "`layout` = 'broll_pip' or 'broll_fullscreen' and `duration_ms` = 2400..3000.\n"
+    "4. `visual_cues`: 3 to 4 ORIGINAL, specific English visual B-roll descriptions (3-5 words) "
+    "depicting concrete scenes or objects directly mentioned in THIS transcript (and responsive "
+    "to on-screen visual context when provided), with `layout` = 'broll_pip' or 'broll_fullscreen' "
+    "and `duration_ms` = 2400..3200.\n"
     "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
     "Respond with strict JSON ONLY."
 )
@@ -510,6 +517,64 @@ def _call_polish_llm(
     return parsed
 
 
+_EMPHATIC_DOUBLES: Final[frozenset[str]] = frozenset(
+    {"زۆر", "وردە", "کەم", "جار", "بەڵێ", "بەڵی", "نەخێر", "نا", "هێواش", "خێرا", "جیا"}
+)
+_SPLIT_SUFFIX_FRAGMENTS: Final[frozenset[str]] = frozenset(
+    {"شنی", "شن", "یشن", "تین", "ینگ", "ەرە", "ەتی", "کەی", "ێشن", "مێنت", "لۆژی", "گرافی"}
+)
+_GLUED_VERBAL_SUBSTRS: Final[tuple[str, ...]] = (
+    "یەکەین",
+    "یئەکەین",
+    "یەکات",
+    "یئەکات",
+    "یەکەم",
+    "یئەکەم",
+    "ئەگەی",
+    "دەگەی",
+    "ئەدەین",
+    "ئەدات",
+)
+
+
+def detect_kurdish_asr_suspects(
+    words: Sequence[Word],
+    *,
+    low_conf_threshold: float = 0.65,
+) -> dict[int, tuple[str, ...]]:
+    """Confidence-gated local pre-scanner flagging high-risk Sorani ASR tokens (D-424).
+
+    Adapts the Cactus Hybrid escalation pattern natively in pure Python: clean high-confidence
+    tokens stay untouched while low-confidence, stuttered, split-loanword, and glued-verb spans
+    are flagged for audio-grounded proofread inspection.
+    """
+    suspects: dict[int, list[str]] = {}
+
+    def _add(idx: int, tag: str) -> None:
+        bucket = suspects.setdefault(idx, [])
+        if tag not in bucket:
+            bucket.append(tag)
+
+    for idx, w in enumerate(words):
+        tok = w.w.strip(_STRIP_EDGE)
+        if not tok:
+            continue
+        if w.conf < low_conf_threshold:
+            _add(idx, f"low_conf:{w.conf:.2f}")
+        if idx > 0:
+            prev_tok = words[idx - 1].w.strip(_STRIP_EDGE)
+            if tok == prev_tok and tok not in _EMPHATIC_DOUBLES:
+                _add(idx, "stutter-delete")
+            if tok in _SPLIT_SUFFIX_FRAGMENTS and len(prev_tok) >= 4:
+                _add(idx - 1, "merge-candidate")
+                _add(idx, "merge-candidate")
+        if len(tok) >= 6 and any(
+            sub in tok and not tok.startswith(sub) for sub in _GLUED_VERBAL_SUBSTRS
+        ):
+            _add(idx, "split-candidate")
+    return {k: tuple(v) for k, v in suspects.items()}
+
+
 def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
     """Reject multi-word expansions, non-Kurdish hallucinations, or wild rewrites."""
     orig = original.strip()
@@ -528,6 +593,62 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
             return False
     # Never alter numeric tokens.
     return any(ch.isdecimal() for ch in orig) == any(ch.isdecimal() for ch in rep)
+
+
+def _is_safe_multi_token_repair(
+    words: Sequence[Word],
+    *,
+    op: WordRepairOp,
+    word_index: int,
+    end_word_index: int | None,
+    repaired: str,
+) -> bool:
+    """Validate replace/merge/split/delete repairs while protecting Sorani grammar & numbers."""
+    if op == "replace":
+        return end_word_index is None and _is_safe_single_word_repair(words[word_index].w, repaired)
+    if op == "merge":
+        if end_word_index is None or not (word_index < end_word_index <= word_index + 2):
+            return False
+        if end_word_index >= len(words):
+            return False
+        rep = repaired.strip()
+        if not rep or any(ch.isspace() for ch in rep) or _KURDISH_SCRIPT_RE.search(rep) is None:
+            return False
+        orig_joined = "".join(words[i].w.strip() for i in range(word_index, end_word_index + 1))
+        if len(rep) > max(28, len(orig_joined) + 8):
+            return False
+        return any(ch.isdecimal() for ch in orig_joined) == any(ch.isdecimal() for ch in rep)
+    if op == "split":
+        if end_word_index is not None:
+            return False
+        orig = words[word_index].w.strip()
+        parts = [p for p in repaired.strip().split() if p]
+        if not (2 <= len(parts) <= 3):
+            return False
+        if any(_KURDISH_SCRIPT_RE.search(p) is None for p in parts):
+            return False
+        joined_rep = "".join(parts)
+        if len(joined_rep) > max(28, len(orig) + 8):
+            return False
+        return any(ch.isdecimal() for ch in orig) == any(ch.isdecimal() for ch in joined_rep)
+    if op == "delete":
+        if end_word_index is not None or repaired != "":
+            return False
+        tok = words[word_index].w.strip(_STRIP_EDGE)
+        if not tok or any(ch.isdecimal() for ch in tok):
+            return False
+        prev_same = (
+            word_index > 0
+            and words[word_index - 1].w.strip(_STRIP_EDGE) == tok
+            and tok not in _EMPHATIC_DOUBLES
+        )
+        next_same = (
+            word_index + 1 < len(words)
+            and words[word_index + 1].w.strip(_STRIP_EDGE) == tok
+            and tok not in _EMPHATIC_DOUBLES
+        )
+        return prev_same or next_same
+    return False
 
 
 def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:
@@ -575,21 +696,33 @@ def polish_clip_editorial_ckb(
     include_visual_cues: bool = True,
     audio_wav: Path | None = None,
     local_modality: str | None = None,
+    visual_context: Sequence[str] = (),
 ) -> EditorialPolishResult:
-    """Synthesize a Sorani hook, conservative ASR fixes, and optional cards/B-roll cues."""
+    """Synthesize a Sorani hook, multi-token ASR fixes, and visual-grounded cards/B-roll cues."""
     if not words or duration_ms <= 0:
         raise EditorialPolishError("Cannot polish an empty clip transcript")
 
     clean_mode = not include_cards and not include_visual_cues
-    numbered = " ".join(f"[{idx}]{w.w}" for idx, w in enumerate(words))
+    suspects = detect_kurdish_asr_suspects(words)
+    numbered = " ".join(
+        f"[{idx}*SUSPECT:{','.join(suspects[idx])}]{w.w}" if idx in suspects else f"[{idx}]{w.w}"
+        for idx, w in enumerate(words)
+    )
     draft_line = (
         f"Draft hook title: {current_hook_ckb.strip()}\n"
         if len(current_hook_ckb.strip().split()) >= 3
         else ""
     )
+    visual_line = (
+        "On-screen visual context (VideoChat3/TimeLens2/Mirage):\n"
+        + "\n".join(f"- {ln.strip()}" for ln in visual_context[:8] if ln.strip())
+        + "\n"
+        if visual_context
+        else ""
+    )
     audio_note = (
         "Listen carefully to the attached Sorani clip WAV audio and correct misheard ASR tokens "
-        "using strict 1:1 word_repairs while preserving Sorani morphology.\n"
+        "(using replace, merge, split, or stutter delete) while preserving Sorani morphology.\n"
         if audio_wav is not None
         else ""
     )
@@ -597,6 +730,7 @@ def polish_clip_editorial_ckb(
         user_prompt = (
             f"Clip duration: {duration_ms / 1000.0:.1f}s\n"
             f"{draft_line}"
+            f"{visual_line}"
             f"{audio_note}"
             f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
         )
@@ -605,6 +739,7 @@ def polish_clip_editorial_ckb(
         user_prompt = (
             f"Clip duration: {duration_ms / 1000.0:.1f}s | Semantic jump cuts: {cuts_str}\n"
             f"{draft_line}"
+            f"{visual_line}"
             f"{audio_note}"
             f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
         )
@@ -621,8 +756,8 @@ def polish_clip_editorial_ckb(
         local_modality=local_modality,
     )
 
-    # 1. Validate conservative 1:1 ASR word repairs first so hook/cards never copy garbled tokens.
-    max_repairs = max(8 if clean_mode else 6, min(20, len(words) // 25))
+    # 1. Validate replace/merge/split/delete ASR repairs first so hook/cards never copy garbles.
+    max_repairs = max(10 if clean_mode else 8, min(24, len(words) // 20))
     repairs: list[WordRepair] = []
     seen_indices: set[int] = set()
     raw_repairs = payload.get("word_repairs")
@@ -631,26 +766,48 @@ def polish_clip_editorial_ckb(
             if len(repairs) >= max_repairs or not isinstance(item, Mapping):
                 continue
             widx = item.get("word_index")
-            if type(widx) is not int or not (0 <= widx < len(words)) or widx in seen_indices:
+            if type(widx) is not int or not (0 <= widx < len(words)):
                 continue
-            orig_expected = words[widx].w
+            raw_op = _clean_single_line(item.get("op") or "replace").lower()
+            if raw_op not in ("replace", "merge", "split", "delete"):
+                continue
+            op: WordRepairOp = raw_op  # type: ignore[assignment]
+            raw_end = item.get("end_word_index")
+            end_widx: int | None = raw_end if type(raw_end) is int else None
+            span_end = end_widx if (op == "merge" and end_widx is not None) else widx
+            if span_end >= len(words) or any(k in seen_indices for k in range(widx, span_end + 1)):
+                continue
+            orig_expected = " ".join(words[k].w for k in range(widx, span_end + 1))
             orig_claimed = _clean_single_line(item.get("original"))
-            rep = _clean_single_line(item.get("repaired"))
+            rep = "" if op == "delete" else _clean_single_line(item.get("repaired"))
             reason = _clean_single_line(item.get("reason") or "asr_polish")[:120]
             if orig_claimed and orig_claimed.strip(_STRIP_EDGE) != orig_expected.strip(_STRIP_EDGE):
                 continue
-            if not _is_safe_single_word_repair(orig_expected, rep):
+            if not _is_safe_multi_token_repair(
+                words,
+                op=op,
+                word_index=widx,
+                end_word_index=end_widx if op == "merge" else None,
+                repaired=rep,
+            ):
                 continue
-            seen_indices.add(widx)
+            seen_indices.update(range(widx, span_end + 1))
             repairs.append(
                 WordRepair(
                     word_index=widx,
                     original=orig_expected,
                     repaired=rep,
                     reason=reason or "asr_polish",
+                    end_word_index=end_widx if op == "merge" else None,
+                    op=op,
                 )
             )
-    garbled_originals = {r.original.strip(_STRIP_EDGE) for r in repairs}
+    garbled_originals = {
+        tok.strip(_STRIP_EDGE)
+        for r in repairs
+        for tok in r.original.split()
+        if tok.strip(_STRIP_EDGE)
+    }
 
     # 2. Validate hook_title_ckb (grammatically complete, 3..7 words, topically grounded)
     raw_hook = _clean_single_line(payload.get("hook_title_ckb"), strip_edge='"«»')
@@ -699,7 +856,7 @@ def polish_clip_editorial_ckb(
     raw_cards = payload.get("insight_cards")
     if include_cards and isinstance(raw_cards, list):
         for card in raw_cards:
-            if len(interrupts) >= 2 or not isinstance(card, Mapping):
+            if len(interrupts) >= 3 or not isinstance(card, Mapping):
                 continue
             aidx = card.get("anchor_word_idx")
             if type(aidx) is not int or not (0 <= aidx < len(words)):
@@ -805,7 +962,7 @@ def polish_clip_editorial_ckb(
     raw_cues = payload.get("visual_cues")
     if include_visual_cues and isinstance(raw_cues, list):
         for vc in raw_cues:
-            if len(cues) >= 3 or not isinstance(vc, Mapping):
+            if len(cues) >= 4 or not isinstance(vc, Mapping):
                 continue
             aidx = vc.get("anchor_word_idx")
             q_en = _clean_single_line(vc.get("query_en"))
@@ -818,7 +975,7 @@ def polish_clip_editorial_ckb(
             if words[aidx].start_ms < 4_000 or words[aidx].start_ms > duration_ms - 3_500:
                 continue
             if any(
-                abs(words[aidx].start_ms - words[c.anchor_word_idx].start_ms) < 6_500 for c in cues
+                abs(words[aidx].start_ms - words[c.anchor_word_idx].start_ms) < 5_500 for c in cues
             ):
                 continue
             layout: Literal["broll_pip", "broll_fullscreen", "stat_card"] = (

@@ -125,13 +125,23 @@ class DoctorReport:
     hyperframes: DoctorCheck | None = None
     wsl_asr_receipt: DoctorCheck | None = None
     vram_headroom: DoctorCheck | None = None
+    local_vlm_4b: DoctorCheck | None = None
+    cactus_mirage: DoctorCheck | None = None
+    broll_providers: DoctorCheck | None = None
 
     def get(self, name: str) -> DoctorCheck | None:
         """Look up a check by its canonical name."""
         for check in self.checks:
             if check.name == name:
                 return check
-        for extra in (self.hyperframes, self.wsl_asr_receipt, self.vram_headroom):
+        for extra in (
+            self.hyperframes,
+            self.wsl_asr_receipt,
+            self.vram_headroom,
+            self.local_vlm_4b,
+            self.cactus_mirage,
+            self.broll_providers,
+        ):
             if extra is not None and extra.name == name:
                 return extra
         return None
@@ -141,7 +151,13 @@ class DoctorReport:
         seen = {c.name for c in self.checks}
         extras = tuple(
             extra
-            for extra in (self.vram_headroom, self.wsl_asr_receipt)
+            for extra in (
+                self.vram_headroom,
+                self.wsl_asr_receipt,
+                self.local_vlm_4b,
+                self.cactus_mirage,
+                self.broll_providers,
+            )
             if extra is not None and extra.name not in seen
         )
         return self.checks + extras
@@ -178,6 +194,15 @@ class DoctorReport:
             ),
             "vram_headroom": (
                 self.vram_headroom.to_dict() if self.vram_headroom is not None else None
+            ),
+            "local_vlm_4b": (
+                self.local_vlm_4b.to_dict() if self.local_vlm_4b is not None else None
+            ),
+            "cactus_mirage": (
+                self.cactus_mirage.to_dict() if self.cactus_mirage is not None else None
+            ),
+            "broll_providers": (
+                self.broll_providers.to_dict() if self.broll_providers is not None else None
             ),
             "gpu_schedule": (
                 dict(self.vram_headroom.details["gpu_schedule"])
@@ -1276,6 +1301,95 @@ def _check_wsl_asr_receipt(
     )
 
 
+def _check_local_vlm_4b() -> DoctorCheck:
+    t0 = time.perf_counter()
+    from hawedit.v8.visual_aware import VisualAwareError, preflight_local_video_awareness
+
+    try:
+        vc, tl, py, dev = preflight_local_video_awareness(device="auto")
+    except VisualAwareError as exc:
+        return DoctorCheck(
+            name="local_vlm_4b",
+            status="warn",
+            summary=f"Local 4B CUDA VLM unavailable: {_bounded_text(str(exc), 140)}",
+            details={"ready": False},
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    return DoctorCheck(
+        name="local_vlm_4b",
+        status="ok",
+        summary=f"VideoChat3-4B + TimeLens2-4B ready on {dev}",
+        details={
+            "ready": True,
+            "device": dev,
+            "videochat3": str(vc) if vc else None,
+            "timelens2": str(tl) if tl else None,
+            "gpu_python": str(py),
+        },
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+    )
+
+
+def _check_cactus_mirage() -> DoctorCheck:
+    t0 = time.perf_counter()
+    from hawedit.v8.cactus_mirage import CactusMirageError, preflight_cactus_mirage
+
+    try:
+        w_path, lib_path, digest = preflight_cactus_mirage()
+    except CactusMirageError as exc:
+        return DoctorCheck(
+            name="cactus_mirage",
+            status="warn",
+            summary=f"Cactus Mirage CPU vision not staged: {_bounded_text(str(exc), 140)}",
+            details={"ready": False, "telemetry_disabled": True},
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+    return DoctorCheck(
+        name="cactus_mirage",
+        status="ok",
+        summary=f"Cactus Mirage ready (CPU 0-VRAM, telemetry=0, sha256={digest[:12]})",
+        details={
+            "ready": True,
+            "weights_path": str(w_path),
+            "lib_path": str(lib_path) if lib_path else None,
+            "sha256": digest,
+            "telemetry_disabled": True,
+        },
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+    )
+
+
+def _check_broll_providers() -> DoctorCheck:
+    t0 = time.perf_counter()
+    from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, PIXABAY_API_KEY, read_credential
+
+    has_gemini = bool(read_credential(GEMINI_API_KEY))
+    has_pexels = bool(read_credential(PEXELS_API_KEY))
+    has_pixabay = bool(read_credential(PIXABAY_API_KEY))
+    active = [
+        name
+        for name, ok in (
+            ("gemini-nano-banana-2.1", has_gemini),
+            ("pexels", has_pexels),
+            ("pixabay", has_pixabay),
+            ("wikimedia-cc0", True),
+        )
+        if ok
+    ]
+    return DoctorCheck(
+        name="broll_providers",
+        status="ok" if (has_gemini or has_pexels or has_pixabay) else "warn",
+        summary=f"B-roll providers: {', '.join(active)}",
+        details={
+            "gemini": has_gemini,
+            "pexels": has_pexels,
+            "pixabay": has_pixabay,
+            "wikimedia": True,
+        },
+        elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+    )
+
+
 def run_v8_doctor(
     *,
     work_dir: Path | None = None,
@@ -1297,7 +1411,7 @@ def run_v8_doctor(
     resolved_ffmpeg = ffmpeg if ffmpeg is not None else find_ffmpeg()
     pkg_dir = Path(__file__).resolve().parents[1]
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         fut_gpu = pool.submit(_check_gpu_nvenc, resolved_ffmpeg)
         fut_ffmpeg = pool.submit(_check_ffmpeg_rtl, resolved_ffmpeg)
         fut_skia = pool.submit(_check_skia_harfbuzz, fonts_dir)
@@ -1309,6 +1423,9 @@ def run_v8_doctor(
         fut_disk = pool.submit(_check_disk_space, work_dir, min_disk_gb=min_disk_gb)
         fut_hf = pool.submit(probe_hyperframes_readiness)
         fut_digest = pool.submit(_safe_package_digest, pkg_dir)
+        fut_vlm4b = pool.submit(_check_local_vlm_4b)
+        fut_mirage = pool.submit(_check_cactus_mirage)
+        fut_broll = pool.submit(_check_broll_providers)
 
         gpu_check, gpu_note = fut_gpu.result()
         asr_check = fut_asr.result()
@@ -1322,6 +1439,9 @@ def run_v8_doctor(
             fut_disk.result(),
         )
         hf_check = fut_hf.result()
+        vlm4b_check = fut_vlm4b.result()
+        mirage_check = fut_mirage.result()
+        broll_check = fut_broll.result()
         raw_gpus = gpu_check.details.get("gpus")
         vram_check = _check_vram_headroom(raw_gpus if isinstance(raw_gpus, list) else ())
         receipt_check = _check_wsl_asr_receipt(
@@ -1340,6 +1460,9 @@ def run_v8_doctor(
         hyperframes=hf_check,
         wsl_asr_receipt=receipt_check,
         vram_headroom=vram_check,
+        local_vlm_4b=vlm4b_check,
+        cactus_mirage=mirage_check,
+        broll_providers=broll_check,
     )
 
 

@@ -68,7 +68,12 @@ from hawedit.v8.story_editor import (
     synthesize_cold_open_span,
     verify_story_meaning_preservation,
 )
-from hawedit.v8.visual_aware import preflight_local_video_awareness
+from hawedit.v8.visual_aware import (
+    VisualAwareError,
+    VlmBackend,
+    preflight_local_video_awareness,
+    resolve_vlm_backend,
+)
 
 __all__ = [
     "V8EpisodeClipItem",
@@ -188,8 +193,8 @@ class V8EpisodeConfig:
     director: DirectorBackend = "offline"
     sub_engine: SubtitleEngine = "skia"
     max_clips: int = 3
-    min_duration_ms: int = 28_000
-    max_duration_ms: int = 68_000
+    min_duration_ms: int = 38_000
+    max_duration_ms: int = 65_000
     min_separation_ms: int = 30_000
     condense: bool = False
     cold_open: bool = False
@@ -199,15 +204,15 @@ class V8EpisodeConfig:
     enable_critique: bool = True
     enable_asd: bool = True
     enable_grill: bool = True
-    silence_threshold_ms: int = 420
-    silence_target_gap_ms: int = 140
+    silence_threshold_ms: int = 650
+    silence_target_gap_ms: int = 190
     excise_fillers: bool = True
     progress_bar: bool = False
     show_hook_banner: bool = False
     show_cards: bool = False
     keep_overlay: bool = False
     keep_clean_base: bool = False
-    enable_audio_proofread: bool = False
+    enable_audio_proofread: bool | None = None
     style_preset: str = "viral_gold"
     brand_accent_hex: str | None = None
     speaker_name_ckb: str | None = None
@@ -237,6 +242,9 @@ class V8EpisodeConfig:
     music_stem_path: Path | None = None
     overgenerate_candidates: bool = True
     enable_local_vlm: bool = True
+    vlm_backend: VlmBackend | None = None
+    enable_mirage_qa: bool = False
+    max_broll_items: int = 4
     measure_vmaf: bool = False
     asr_urls: tuple[str, ...] = ()
     align_urls: tuple[str, ...] = ()
@@ -262,6 +270,15 @@ class V8EpisodeConfig:
             raise V8EpisodeError(f"Unsupported camera_planner: {self.camera_planner!r}")
         if type(self.export_otio) is not bool:
             raise V8EpisodeError(f"export_otio must be bool, got {self.export_otio!r}")
+        if self.vlm_backend is not None and self.vlm_backend not in (
+            "auto",
+            "cuda-4b",
+            "cactus-mirage",
+            "off",
+        ):
+            raise V8EpisodeError(f"Unsupported vlm_backend: {self.vlm_backend!r}")
+        if self.max_broll_items < 0:
+            raise V8EpisodeError(f"max_broll_items must be >= 0, got {self.max_broll_items!r}")
         if self.platform_profile not in _PLATFORM_PROFILES:
             raise V8EpisodeError(f"Unsupported platform_profile: {self.platform_profile!r}")
         if isinstance(self.max_clips, bool) or self.max_clips < 1:
@@ -298,10 +315,12 @@ class V8EpisodeConfig:
             )
         if self.music_stem_path is not None and not self.music_stem_path.is_file():
             raise V8EpisodeError(f"Custom music stem WAV not found: {self.music_stem_path}")
-        if self.enable_audio_proofread and not (
-            self.director == "gemini"
-            or (self.director == "local-omni" and self.local_modality == "omni")
-        ):
+        audio_capable = self.director == "gemini" or (
+            self.director == "local-omni" and self.local_modality == "omni"
+        )
+        if self.enable_audio_proofread is None:
+            object.__setattr__(self, "enable_audio_proofread", audio_capable)
+        elif self.enable_audio_proofread and not audio_capable:
             raise V8EpisodeError(
                 "--audio-proofread requires an audio-capable backend "
                 "(--director gemini or --director local-omni --local-modality omni)"
@@ -419,6 +438,9 @@ class V8EpisodeConfig:
             "music_mood": self.music_mood,
             "music_stem_path": str(self.music_stem_path) if self.music_stem_path else None,
             "enable_local_vlm": self.enable_local_vlm,
+            "vlm_backend": self.vlm_backend,
+            "enable_mirage_qa": self.enable_mirage_qa,
+            "max_broll_items": self.max_broll_items,
             "measure_vmaf": self.measure_vmaf,
             "asr_urls": list(self.asr_urls),
             "align_urls": list(self.align_urls),
@@ -1198,6 +1220,9 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "music_mood": cfg.music_mood,
         "music_stem_path": cfg.music_stem_path,
         "enable_local_vlm": cfg.enable_local_vlm,
+        "vlm_backend": cfg.vlm_backend,
+        "enable_mirage_qa": cfg.enable_mirage_qa,
+        "max_broll_items": cfg.max_broll_items,
         "measure_vmaf": cfg.measure_vmaf,
         "keep_clean_base": cfg.keep_clean_base,
         "enable_audio_proofread": cfg.enable_audio_proofread,
@@ -1409,8 +1434,26 @@ def compile_v8_episode(
                 preflight_asd_onnx(resolved_onnx, use_gpu=False)
             except (ActiveSpeakerError, FileNotFoundError, ValueError) as exc:
                 raise V8EpisodeError(f"Active speaker ONNX preflight failed: {exc}") from exc
-    if clip_compiler is None and cfg.enable_local_vlm:
-        preflight_local_video_awareness(device="auto")
+    if clip_compiler is None:
+        eff_vlm_req: VlmBackend = (
+            cfg.vlm_backend
+            if cfg.vlm_backend is not None
+            else ("cuda-4b" if cfg.enable_local_vlm else "off")
+        )
+        if eff_vlm_req == "cuda-4b":
+            preflight_local_video_awareness(device="auto")
+        elif eff_vlm_req != "off":
+            try:
+                resolve_vlm_backend(eff_vlm_req, device="auto", strict=False)
+            except VisualAwareError as exc:
+                raise V8EpisodeError(str(exc)) from exc
+        if cfg.enable_mirage_qa:
+            from hawedit.v8.cactus_mirage import CactusMirageError, preflight_cactus_mirage
+
+            try:
+                preflight_cactus_mirage()
+            except CactusMirageError as exc:
+                raise V8EpisodeError(f"Cactus Mirage QA preflight failed: {exc}") from exc
 
     use_semantic_multicut = story_recipes is not None or (
         sentence_ranges is None
@@ -1608,6 +1651,10 @@ def compile_v8_episode(
                     verified_recipe,
                     audio_wav=resolved_wav_path,
                     source_duration_ms=src_dur_ms,
+                    max_internal_pause_ms=(
+                        max(cfg.silence_threshold_ms, 650) if cfg.silence_threshold_ms > 0 else 0
+                    ),
+                    target_pause_ms=max(cfg.silence_target_gap_ms, 140),
                     cut_picker_mode=cfg.cut_picker_mode,
                 )
                 min_compacted_ms = int(cfg.min_duration_ms * 0.78)

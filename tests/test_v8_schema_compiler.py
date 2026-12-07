@@ -213,12 +213,12 @@ def test_camera_restraint_rejects_scale_out_of_bounds() -> None:
     too_high = DirectorScript(
         clip_id="c2",
         hook_title_ckb="",
-        camera_moves=(CameraMove(1_000, 2_000, "slow_push", 1.00, 1.17, "above max scale"),),
+        camera_moves=(CameraMove(1_000, 2_000, "slow_push", 1.00, 1.19, "above max scale"),),
     )
     with pytest.raises(DirectorScriptError, match="scale_end"):
         validate_director_script(too_high, duration_ms=10_000, words=words)
 
-    # Exact bounds [1.00, 1.16] are permitted.
+    # Exact bounds [1.00, 1.18] are permitted (D-424).
     at_bounds = DirectorScript(
         clip_id="c3",
         hook_title_ckb="",
@@ -234,59 +234,59 @@ def test_camera_restraint_rejects_scale_out_of_bounds() -> None:
 def test_camera_restraint_max_moves_budget() -> None:
     words = _sample_words()
     assert max_camera_moves_for_duration(10_000) == 2
-    assert max_camera_moves_for_duration(30_000) == 2
-    assert max_camera_moves_for_duration(45_000) == 3
-    assert max_camera_moves_for_duration(60_000) == 4
+    assert max_camera_moves_for_duration(30_000) == 3
+    assert max_camera_moves_for_duration(45_000) == 5
+    assert max_camera_moves_for_duration(60_000) == 6
 
-    # 4 active moves on a 60 s clip: allowed.
-    four_moves = tuple(
-        CameraMove(i * 12_000, i * 12_000 + 3_000, "punch_cut", 1.10, 1.10, f"beat {i}")
-        for i in range(4)
+    # 6 active moves on a 60 s clip: allowed (D-424).
+    six_moves = tuple(
+        CameraMove(i * 8_000, i * 8_000 + 2_000, "punch_cut", 1.12, 1.12, f"beat {i}")
+        for i in range(6)
     )
     script_ok = DirectorScript(
         clip_id="c60",
         hook_title_ckb="",
         camera_moves=(
-            *four_moves,
+            *six_moves,
             CameraMove(50_000, 58_000, "locked", 1.00, 1.00, "explicit locked tripod"),
         ),
     )
     validate_director_script(script_ok, duration_ms=60_000, words=words)
 
-    # 5 active moves on a 60 s clip: rejected!
-    five_moves = tuple(
-        CameraMove(i * 11_000, i * 11_000 + 2_000, "punch_cut", 1.10, 1.10, f"beat {i}")
-        for i in range(5)
+    # 7 active moves on a 60 s clip: rejected!
+    seven_moves = tuple(
+        CameraMove(i * 8_000, i * 8_000 + 2_000, "punch_cut", 1.12, 1.12, f"beat {i}")
+        for i in range(7)
     )
-    script_too_many = DirectorScript(clip_id="c60-bad", hook_title_ckb="", camera_moves=five_moves)
-    with pytest.raises(DirectorScriptError, match="Too many active camera moves: 5 > max 4"):
+    script_too_many = DirectorScript(clip_id="c60-bad", hook_title_ckb="", camera_moves=seven_moves)
+    with pytest.raises(DirectorScriptError, match="Too many active camera moves: 7 > max 6"):
         validate_director_script(script_too_many, duration_ms=60_000, words=words)
 
 
 def test_camera_restraint_moving_screen_time_cap_25_percent() -> None:
     words = _sample_words()
-    # Exact 25.0% (15_000 / 60_000 ms): allowed.
-    exact_25 = DirectorScript(
-        clip_id="c25-ok",
+    # Exact 38.0% (22_800 / 60_000 ms): allowed (D-424).
+    exact_cap = DirectorScript(
+        clip_id="c38-ok",
         hook_title_ckb="",
         camera_moves=(
-            CameraMove(5_000, 12_500, "slow_push", 1.00, 1.07, "push 1"),
-            CameraMove(30_000, 37_500, "slow_push", 1.00, 1.08, "push 2"),
+            CameraMove(5_000, 16_400, "slow_push", 1.00, 1.14, "push 1"),
+            CameraMove(30_000, 41_400, "slow_push", 1.00, 1.16, "push 2"),
         ),
     )
-    validate_director_script(exact_25, duration_ms=60_000, words=words)
+    validate_director_script(exact_cap, duration_ms=60_000, words=words)
 
-    # 25.002% (15_001 / 60_000 ms): rejected!
-    over_25 = DirectorScript(
-        clip_id="c25-bad",
+    # 38.002% (22_801 / 60_000 ms): rejected!
+    over_cap = DirectorScript(
+        clip_id="c38-bad",
         hook_title_ckb="",
         camera_moves=(
-            CameraMove(5_000, 12_500, "slow_push", 1.00, 1.07, "push 1"),
-            CameraMove(30_000, 37_501, "slow_push", 1.00, 1.08, "push 2"),
+            CameraMove(5_000, 16_400, "slow_push", 1.00, 1.14, "push 1"),
+            CameraMove(30_000, 41_401, "slow_push", 1.00, 1.16, "push 2"),
         ),
     )
-    with pytest.raises(DirectorScriptError, match="exceeds 25.0% restraint budget"):
-        validate_director_script(over_25, duration_ms=60_000, words=words)
+    with pytest.raises(DirectorScriptError, match="exceeds 38.0% restraint budget"):
+        validate_director_script(over_cap, duration_ms=60_000, words=words)
 
 
 def test_camera_restraint_rejects_overlap_and_moving_locked() -> None:

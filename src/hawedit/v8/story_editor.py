@@ -4649,6 +4649,27 @@ def _is_sorani_finite_verb(raw_word: str) -> bool:
     return False
 
 
+_MULTIWORD_PREP_TAILS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("بە", "ناوی"),
+        ("لە", "ڕێگەی"),
+        ("لە", "ڕێگای"),
+        ("لە", "لایەن"),
+        ("بە", "هۆی"),
+        ("لە", "بارەی"),
+        ("سەر", "بنەمای"),
+        ("بە", "تەواوی"),
+        ("کە", "زۆر"),
+    }
+)
+_DIRECTIONAL_COMPLEMENT_VERBS: Final[frozenset[str]] = frozenset(
+    {"ئەچێتەوە", "دەچێتەوە", "ئەچێتە", "دەچێتە", "بچێتە", "دێتەوە", "ئەگەڕێتەوە", "دەگەڕێتەوە"}
+)
+_LIGHT_VERB_SECOND_TOKENS: Final[frozenset[str]] = frozenset(
+    {"دەکا", "ئەکا", "دەکات", "ئەکات", "دەکەن", "ئەکەن", "دەبێت", "ئەبێت", "دەبێ", "ئەبێ", "بوو"}
+)
+
+
 def _splice_breaks_clause(
     words: Sequence[Word],
     ds: int,
@@ -4659,8 +4680,8 @@ def _splice_breaks_clause(
     dropped: AbstractSet[int] = frozenset(),
 ) -> bool:
     """True when cutting ``words[ds..de]`` mid-sentence removes a single non-filler word, strands
-    a connector / preverbal clitic / ezafe-cliticized noun before the seam, or (1-3 word drops)
-    deletes a Sorani finite verb right after a non-verb constituent."""
+    a connector / preverbal clitic / ezafe-cliticized noun / multi-word preposition / directional
+    verb before the seam, or (1-3 word drops) deletes a Sorani finite verb."""
     left = ds - 1
     while left in dropped:
         left -= 1
@@ -4675,9 +4696,18 @@ def _splice_breaks_clause(
     if (
         left_tok in _SPLICE_DANGLING_CONNECTORS
         or left_tok in _PREVERBAL_CLITICS
+        or left_tok in _DIRECTIONAL_COMPLEMENT_VERBS
+        or left_tok == "زۆر"
         or (len(left_tok) >= 5 and left_tok.endswith(("ەکانی", "انی")))
     ):
         return True
+    prev_left = left - 1
+    while prev_left in dropped:
+        prev_left -= 1
+    if prev_left in kept:
+        prev_tok = words[prev_left].w.strip(_HOOK_EDGE)
+        if (prev_tok, left_tok) in _MULTIWORD_PREP_TAILS:
+            return True
     return (
         de - ds <= 2
         and any(_is_sorani_finite_verb(words[i].w) for i in content)
@@ -4933,19 +4963,45 @@ def _snap_keep_spans_to_clause_bounds(
     spans = list(keep_spans)
     n_words = len(words)
 
-    # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers or SOV verbs.
+    # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers,
+    #    SOV/compound light verbs ('لیمیت دەکا'), or stripped demonstratives ('ئەو گەشتانەی').
     first = spans[0]
     s = first.start_word_idx
-    if s > 0 and (words[s].start_ms - words[s - 1].end_ms) <= 420:
+    if s > 0 and (words[s].start_ms - words[s - 1].end_ms) <= 750:
         prev_tok = words[s - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
         start_tok = words[s].w.strip().strip(_STRIP_PUNCT_FILLER)
+        nxt_tok = (
+            words[s + 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if s + 1 <= first.end_word_idx and s + 1 < n_words
+            else ""
+        )
         starts_mid_verb = (
             len(start_tok) >= 5
             and start_tok.startswith(("ئە", "دە"))
             and start_tok not in {"ئەوەیە", "ئەمەیە", "ئەوانە", "ئەمانە"}
         )
+        starts_compound_verb = (
+            bool(nxt_tok)
+            and nxt_tok in _LIGHT_VERB_SECOND_TOKENS
+            and start_tok
+            not in {"من", "تۆ", "ئەو", "ئێمە", "ئەوان", "ئەم", "ئەمە", "ئەوە", "خەڵک", "کەس"}
+        )
         starts_mid_prep = start_tok in {"لە", "بە", "بۆ", "لەسەر", "بەسەر", "دابەش"}
-        if prev_tok in _OPENING_PREPOSITION_CONNECTORS or starts_mid_verb or starts_mid_prep:
+        stripped_demonstrative = prev_tok in {"ئەو", "ئەم", "هەموو"} and start_tok.endswith(
+            ("انەی", "انە", "ەکە", "ەکان", "ەی")
+        )
+        if stripped_demonstrative:
+            spans[0] = WordSpan(
+                start_word_idx=s - 1, end_word_idx=first.end_word_idx, role=first.role
+            )
+            first = spans[0]
+            s = s - 1
+        elif (
+            prev_tok in _OPENING_PREPOSITION_CONNECTORS
+            or starts_mid_verb
+            or starts_compound_verb
+            or starts_mid_prep
+        ):
             new_s = s
             for back in range(1, min(7, s + 1)):
                 cand = s - back
@@ -4955,7 +5011,7 @@ def _snap_keep_spans_to_clause_bounds(
                 if c_tok in {"حاڵ", "ئەوە", "ئەمە"}:
                     break
                 new_s = cand
-                if cand > 0 and (words[cand].start_ms - words[cand - 1].end_ms) >= 260:
+                if cand > 0 and (words[cand].start_ms - words[cand - 1].end_ms) >= 340:
                     break
                 if (
                     cand > 0
@@ -5487,8 +5543,8 @@ def _split_span_on_pcm_silences(
     samples: Sequence[int],
     sr: int,
     *,
-    max_silence_ms: int = 380,
-    keep_edge_ms: int = 55,
+    max_silence_ms: int = 650,
+    keep_edge_ms: int = 85,
     floor_db: float = -34.0,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
     offset_ms: int = 0,
@@ -5661,8 +5717,8 @@ def compile_story_to_assembly_spans(
     voice_clearance_ms: int = 25,
     source_duration_ms: int | None = None,
     auto_prune_fillers: bool = True,
-    max_internal_pause_ms: int = 750,
-    target_pause_ms: int = 120,
+    max_internal_pause_ms: int = 850,
+    target_pause_ms: int = 190,
     protected_intervals_ms: Sequence[tuple[int, int]] = (),
     cut_picker_mode: CutPickerMode = "stock",
 ) -> CompiledStoryTimeline:
@@ -6117,7 +6173,7 @@ def compile_story_to_assembly_spans(
             if r_role == "cold_open" or not r_ids:
                 continue
             r_speech_ms = eff_src_words[r_ids[-1]].end_ms - eff_src_words[r_ids[0]].start_ms
-            if r_speech_ms >= 450:
+            if r_speech_ms >= 1_100:
                 continue
             l_ids, l_role = raw_runs[ri - 1]
             rt_ids, rt_role = raw_runs[ri + 1]
@@ -6148,7 +6204,7 @@ def compile_story_to_assembly_spans(
         )
         / 1000.0
     )
-    max_total_spans = max(8, int(round(kept_est_s / 5.0)))
+    max_total_spans = max(5, min(10, int(round(kept_est_s / 8.5))))
 
     assembly_spans: list[AssemblySpan] = []
     span_src_indices: list[list[int]] = []  # source word indices per assembly span
@@ -6364,7 +6420,7 @@ def compile_story_to_assembly_spans(
         extra_split_budget = max(0, max_total_spans - (len(assembly_spans) + remaining_runs))
 
         # Split across any real 16 kHz silent trough >= max_internal_pause_ms (including troughs
-        # inside smeared single words) without creating < 500 ms fragments or over-splitting.
+        # inside smeared single words) without creating < 1,100 ms fragments or over-splitting.
         sub_windows = (
             _split_span_on_pcm_silences(
                 span_in,
@@ -6372,11 +6428,11 @@ def compile_story_to_assembly_spans(
                 pcm[0],
                 pcm[1],
                 max_silence_ms=max_internal_pause_ms,
-                keep_edge_ms=max(40, target_pause_ms // 2),
+                keep_edge_ms=max(65, target_pause_ms // 2),
                 protected_intervals_ms=all_protected,
                 offset_ms=pcm[2],
                 cut_picker_mode=cut_picker_mode,
-                min_fragment_ms=500,
+                min_fragment_ms=1_100,
                 max_extra_splits=extra_split_budget,
             )
             if pcm is not None and max_internal_pause_ms > 0

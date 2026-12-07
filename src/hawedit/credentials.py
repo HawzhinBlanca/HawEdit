@@ -52,6 +52,7 @@ __all__ = [
     "GEMINI_API_KEY",
     "HF_TOKEN",
     "PEXELS_API_KEY",
+    "PIXABAY_API_KEY",
     "TYPESAFE_API_KEY",
     "CredentialError",
     "KeyCheck",
@@ -74,6 +75,7 @@ GEMINI_API_KEY: Final = "GEMINI_API_KEY"
 # produces is a multi-gigabyte download that 401s.
 HF_TOKEN: Final = "HF_TOKEN"
 PEXELS_API_KEY: Final = "PEXELS_API_KEY"
+PIXABAY_API_KEY: Final = "PIXABAY_API_KEY"
 TYPESAFE_API_KEY: Final = "TYPESAFE_API_KEY"
 REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 

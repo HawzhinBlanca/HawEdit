@@ -1616,8 +1616,10 @@ def analyze_visual_saliency(
     face_boxes_norm: Sequence[tuple[int, int, tuple[float, float, float, float]]] = (),
     crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
     enable_temporal_graphics: bool = True,
+    extra_protected_regions: Sequence[ProtectedContentRegion] = (),
+    extra_backend_label: str | None = None,
 ) -> VisualSaliencyTimeline:
-    """Run unified zero-VRAM visual intelligence (Tier 0/1 + optional CPU-ONNX detectors).
+    """Run unified zero-VRAM visual intelligence (Tier 0/1 + optional CPU-ONNX/Mirage detectors).
 
     Strict fail-stop: if ``graphic_det_onnx`` or ``pose_onnx`` is supplied, it MUST verify and
     execute on ``CPUExecutionProvider``; failures raise ``VisualSaliencyError``.
@@ -1625,6 +1627,10 @@ def analyze_visual_saliency(
     backends: list[str] = []
     regions: list[ProtectedContentRegion] = []
     pose_obs: tuple[PoseFrameObservation, ...] = ()
+
+    if extra_protected_regions:
+        regions.extend(extra_protected_regions)
+        backends.append(extra_backend_label or "cactus_mirage_objects")
 
     reaction_spans = compute_landmark_reaction_energy(detections)
     if reaction_spans:

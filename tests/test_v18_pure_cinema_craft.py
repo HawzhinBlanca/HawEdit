@@ -153,11 +153,11 @@ def test_v18_strict_offline_planner_respects_cuts_and_forbidden_windows() -> Non
     pushes = [m for m in moves if m.kind == "slow_push"]
     assert len(punches) == 1
     assert (punches[0].start_ms, punches[0].end_ms) == (9_000, 13_500)
-    assert punches[0].scale_start == pytest.approx(1.08)
-    assert punches[0].scale_end == pytest.approx(1.08)
+    assert punches[0].scale_start == pytest.approx(1.14)
+    assert punches[0].scale_end == pytest.approx(1.14)
     assert len(pushes) == 1
     assert pushes[0].end_ms in (21_000, 28_000)
-    assert pushes[0].scale_end == pytest.approx(1.06)
+    assert pushes[0].scale_end == pytest.approx(1.14)
     for m in moves:
         assert not (m.start_ms < 18_000 and m.end_ms > 14_000)
 

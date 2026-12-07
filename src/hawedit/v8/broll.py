@@ -40,7 +40,7 @@ from hawedit.atomic_fs import (
     write_text_atomic,
 )
 from hawedit.captions import find_ffmpeg
-from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, read_credential
+from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, PIXABAY_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
 from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
 from hawedit.ingest import IngestError, probe_duration_ms
@@ -73,6 +73,7 @@ __all__ = [
     "resolve_visual_cues_to_broll",
     "search_local_broll",
     "search_pexels_broll",
+    "search_pixabay_broll",
     "search_wikimedia_broll",
     "verify_broll_relevance",
     "verify_broll_relevance_local",
@@ -881,8 +882,10 @@ def search_local_broll(
     query_en: str,
     *,
     cache_dir: Path | None = None,
+    tag_with_mirage: bool = False,
+    mirage_runner: Any = None,
 ) -> BRollAsset | None:
-    """Match a local commercial B-roll clip/image from ``broll_dir`` by keyword overlap."""
+    """Match a local commercial B-roll clip/image by filename tokens + Mirage visual tags."""
     if not broll_dir.is_dir():
         return None
     q_tokens = set(_TOKEN_RE.findall(query_en.lower()))
@@ -898,6 +901,25 @@ def search_local_broll(
         if ext not in _IMAGE_EXTS and ext not in _VIDEO_EXTS:
             continue
         c_tokens = set(_TOKEN_RE.findall(candidate.stem.lower().replace("_", " ")))
+        prov_sidecar = candidate.with_name(f"{candidate.name}.provenance.json")
+        mirage_tags: list[str] = []
+        if prov_sidecar.is_file():
+            try:
+                pdoc = json.loads(prov_sidecar.read_text(encoding="utf-8"))
+                if isinstance(pdoc, Mapping) and isinstance(pdoc.get("mirage_tags"), list):
+                    mirage_tags = [str(t) for t in pdoc["mirage_tags"] if str(t).strip()]
+            except (OSError, ValueError):
+                mirage_tags = []
+        if not mirage_tags and tag_with_mirage:
+            from hawedit.v8.cactus_mirage import tag_local_broll_asset_with_mirage
+
+            mirage_tags = list(
+                tag_local_broll_asset_with_mirage(
+                    candidate, persist_provenance=prov_sidecar.is_file(), runner=mirage_runner
+                )
+            )
+        if mirage_tags:
+            c_tokens.update(_TOKEN_RE.findall(" ".join(mirage_tags).lower()))
         if not c_tokens:
             continue
         overlap = len(q_tokens & c_tokens) / float(len(q_tokens))
@@ -944,6 +966,7 @@ def search_local_broll(
 
 _WIKIMEDIA_ALLOWED_HOSTS: Final[tuple[str, ...]] = ("upload.wikimedia.org", "commons.wikimedia.org")
 _PEXELS_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pexels.com", "pexels.com")
+_PIXABAY_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pixabay.com", "pixabay.com")
 
 
 def _is_allowed_https_url(
@@ -1371,6 +1394,158 @@ def search_pexels_broll(
     return None
 
 
+def _promote_verified_pixabay_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    """Atomically promote a verified Pixabay MP4 into permanent ``cache_dir`` under a lock."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                source_url = str(doc.get("source_url") or "")
+        except (OSError, ValueError):
+            pass
+    promoted = cache_dir / f"pb_{key}.mp4"
+    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
+    if asset.path == promoted and promoted_prov.is_file():
+        return asset
+    with exclusive_file_lock(
+        cache_dir / f".pb_{key}.lock",
+        label="pixabay broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        if not (promoted.is_file() and promoted_prov.is_file()):
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                source_url=source_url,
+                similarity=asset.similarity,
+            )
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=True,
+    )
+
+
+def search_pixabay_broll(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_fullscreen",
+    api_key: str | None = None,
+    staging_dir: Path | None = None,
+    transport: Transport | None = None,
+) -> BRollAsset | None:
+    """Fetch a commercial-safe HD MP4 clip from Pixabay when ``PIXABAY_API_KEY`` is set."""
+    resolved = api_key if api_key is not None else read_credential(PIXABAY_API_KEY)
+    key = (resolved or "").strip()
+    if not key:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ck = _cache_key("pixabay", query_en, layout)
+    cached_mp4 = cache_dir / f"pb_{ck}.mp4"
+    if (
+        cached_mp4.is_file()
+        and cached_mp4.with_name(f"{cached_mp4.name}.provenance.json").is_file()
+    ):
+        return BRollAsset(
+            path=cached_mp4,
+            provider="pixabay",
+            license_name="Pixabay Commercial License",
+            query_en=query_en,
+            similarity=0.6,
+            is_video=True,
+        )
+
+    tx = transport or _default_binary_transport(25.0)
+    params = urllib.parse.urlencode(
+        {"key": key, "q": query_en, "video_type": "film", "per_page": "4", "safesearch": "true"}
+    )
+    status, raw = tx(f"https://pixabay.com/api/videos/?{params}", None, {})
+    if status != 200:
+        return None
+    try:
+        hits = json.loads(raw.decode("utf-8")).get("hits", [])
+    except (ValueError, AttributeError):
+        return None
+    for hit in hits:
+        vids = hit.get("videos", {}) if isinstance(hit, Mapping) else {}
+        if not isinstance(vids, Mapping):
+            continue
+        for tier in ("medium", "large", "small"):
+            entry = vids.get(tier)
+            if not isinstance(entry, Mapping):
+                continue
+            link = str(entry.get("url", "")).strip()
+            width = _safe_nonneg_int(entry.get("width"))
+            if width < 640 or not _is_allowed_https_url(
+                link, suffixes=_PIXABAY_ALLOWED_HOST_SUFFIXES
+            ):
+                continue
+            try:
+                v_status, v_bytes = tx(link, None, {})
+            except _BRollSizeLimitError:
+                continue
+            if v_status != 200 or len(v_bytes) < 16_384:
+                continue
+            if staging_dir is not None:
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                target_mp4 = staging_dir / f"pb_{ck}.mp4"
+                _write_bytes_atomic(target_mp4, v_bytes)
+                write_asset_provenance(
+                    target_mp4,
+                    provider="pixabay",
+                    license_name="Pixabay Commercial License",
+                    query_en=query_en,
+                    source_url=link,
+                    similarity=0.6,
+                )
+            else:
+                target_mp4 = cached_mp4
+                with exclusive_file_lock(
+                    cache_dir / f".pb_{ck}.lock",
+                    label="pixabay broll cache lock",
+                    create_parent=True,
+                    timeout_s=30.0,
+                ):
+                    if not (
+                        target_mp4.is_file()
+                        and target_mp4.with_name(f"{target_mp4.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(target_mp4, v_bytes)
+                        write_asset_provenance(
+                            target_mp4,
+                            provider="pixabay",
+                            license_name="Pixabay Commercial License",
+                            query_en=query_en,
+                            source_url=link,
+                            similarity=0.6,
+                        )
+            return BRollAsset(
+                path=target_mp4,
+                provider="pixabay",
+                license_name="Pixabay Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
+    return None
+
+
 def generate_bespoke_broll_image(
     query_en: str,
     cache_dir: Path,
@@ -1464,15 +1639,19 @@ def resolve_visual_cues_to_broll(
     broll_dir: Path | None = None,
     enable_web_stock: bool = True,
     enable_ai_images: bool = True,
-    max_ai_images: int = 2,
+    max_ai_images: int = 3,
     verify_with_gemini: bool = True,
     verify_with_local_vision: bool = False,
+    verify_with_mirage: bool = False,
+    mirage_runner: Any = None,
+    mirage_stats: dict[str, int] | None = None,
     local_vision_url: str | None = None,
     local_vision_model: str | None = None,
     min_local_vision_score: float = DEFAULT_LOCAL_VISION_MIN_SCORE,
     max_broll_items: int | None = None,
     min_similarity: float = DEFAULT_BROLL_MIN_SIMILARITY,
     api_key: str | None = None,
+    pixabay_api_key: str | None = None,
     ffmpeg: Path | None = None,
     transport: Transport | None = None,
 ) -> tuple[tuple[BRollItem, ...], tuple[VisualInterrupt, ...]]:
@@ -1481,8 +1660,34 @@ def resolve_visual_cues_to_broll(
     stat_interrupts: list[VisualInterrupt] = []
     ai_generated = 0
     occupied_broll: list[tuple[int, int]] = []
+    kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
+
+    def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
+        if not verify_with_mirage:
+            return True
+        from hawedit.v8.cactus_mirage import audit_broll_frame_with_mirage
+
+        verdict = audit_broll_frame_with_mirage(cand.path, query_en, runner=mirage_runner)
+        if not verdict.passed:
+            if mirage_stats is not None:
+                mirage_stats["rejected"] = mirage_stats.get("rejected", 0) + 1
+            return False
+        if mirage_stats is not None:
+            mirage_stats["approved"] = mirage_stats.get("approved", 0) + 1
+        prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
+        if prov_p.is_file() and verdict.detected_tags:
+            try:
+                pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+                if isinstance(pdoc, dict) and not pdoc.get("mirage_tags"):
+                    pdoc["mirage_tags"] = list(verdict.detected_tags)
+                    write_text_atomic(prov_p, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n")
+            except (OSError, ValueError):
+                pass
+        return True
 
     def _verify_candidate(cand: BRollAsset, query_en: str) -> BRollAsset | None:
+        if not _mirage_check(cand, query_en):
+            return None
         if verify_with_gemini:
             passed, sim = verify_broll_relevance(
                 cand.path,
@@ -1565,7 +1770,13 @@ def resolve_visual_cues_to_broll(
 
         asset: BRollAsset | None = None
         if broll_dir is not None:
-            local_cand = search_local_broll(broll_dir, cue.query_en, cache_dir=cache_dir)
+            local_cand = search_local_broll(
+                broll_dir,
+                cue.query_en,
+                cache_dir=cache_dir,
+                tag_with_mirage=verify_with_mirage,
+                mirage_runner=mirage_runner,
+            )
             if local_cand is not None:
                 asset = _verify_candidate(local_cand, cue.query_en)
         if asset is None and enable_web_stock:
@@ -1586,7 +1797,28 @@ def resolve_visual_cues_to_broll(
                         asset = _promote_verified_pexels_candidate(
                             verified_px, cache_dir=cache_dir, key=px_key
                         )
-            if asset is None and (verify_with_gemini or verify_with_local_vision):
+            if asset is None:
+                pb_key = _cache_key("pixabay", cue.query_en, cue.layout)
+                with tempfile.TemporaryDirectory(
+                    dir=cache_dir, prefix=f".pb-{pb_key}-"
+                ) as pb_tmp_str:
+                    pb = search_pixabay_broll(
+                        cue.query_en,
+                        cache_dir,
+                        layout=cue.layout,
+                        api_key=pixabay_api_key,
+                        staging_dir=Path(pb_tmp_str),
+                        transport=transport,
+                    )
+                    if pb is not None:
+                        verified_pb = _verify_candidate(pb, cue.query_en)
+                        if verified_pb is not None:
+                            asset = _promote_verified_pixabay_candidate(
+                                verified_pb, cache_dir=cache_dir, key=pb_key
+                            )
+            if asset is None and (
+                verify_with_gemini or verify_with_local_vision or verify_with_mirage
+            ):
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
                 # Isolate unverified candidates in a per-call temp dir so concurrent jobs never
@@ -1612,15 +1844,30 @@ def resolve_visual_cues_to_broll(
                             break
 
         if asset is None and enable_ai_images and ai_generated < max_ai_images:
-            asset = generate_bespoke_broll_image(
+            ai_cand = generate_bespoke_broll_image(
                 cue.query_en, cache_dir, layout=cue.layout, api_key=api_key, transport=transport
             )
-            if asset is not None:
-                ai_generated += 1
+            if ai_cand is not None:
+                if _mirage_check(ai_cand, cue.query_en):
+                    asset = ai_cand
+                    ai_generated += 1
+                else:
+                    # Retry once with zero-text photography directive if Mirage flagged text.
+                    ai_retry = generate_bespoke_broll_image(
+                        f"{cue.query_en}, pure cinematic photograph without any text or letters",
+                        cache_dir,
+                        layout=cue.layout,
+                        api_key=api_key,
+                        transport=transport,
+                    )
+                    if ai_retry is not None and _mirage_check(ai_retry, cue.query_en):
+                        asset = ai_retry
+                        ai_generated += 1
 
         if asset is not None:
             pos = "fullscreen" if cue.layout == "broll_fullscreen" else "top_pip"
             width = 1080 if pos == "fullscreen" else 860
+            kb_style = kb_styles[len(broll_items) % len(kb_styles)]
             broll_items.append(
                 BRollItem(
                     path=asset.path,
@@ -1629,6 +1876,7 @@ def resolve_visual_cues_to_broll(
                     position=pos,
                     width=width,
                     ken_burns=not asset.is_video,
+                    ken_burns_style=kb_style,
                 )
             )
             occupied_broll.append((start_ms, end_ms))

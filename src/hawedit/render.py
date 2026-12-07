@@ -1891,6 +1891,7 @@ class BRollItem:
     ken_burns: bool = False
     hard_cut_in: bool = False
     hard_cut_out: bool = False
+    ken_burns_style: str = "zoom_in"
 
     def __post_init__(self) -> None:
         if not self.path.is_file():
@@ -1905,6 +1906,11 @@ class BRollItem:
             raise ValueError(
                 "position must be 'upper', 'center', 'top', 'top_pip', or 'fullscreen', "
                 f"got {self.position!r}"
+            )
+        if self.ken_burns_style not in ("zoom_in", "zoom_out", "pan_lr", "pan_rl"):
+            raise ValueError(
+                "ken_burns_style must be 'zoom_in', 'zoom_out', 'pan_lr', or 'pan_rl', "
+                f"got {self.ken_burns_style!r}"
             )
 
 
@@ -1952,11 +1958,28 @@ def build_broll_overlay_clause(
             )
         elif item.ken_burns:
             kb_w, kb_h = VERTICAL_WIDTH * 2, VERTICAL_HEIGHT * 2
+            if item.ken_burns_style == "zoom_out":
+                zp_expr = (
+                    f"zoompan=z='1.10-0.10*on/{total_frames}':"
+                    "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                )
+            elif item.ken_burns_style == "pan_lr":
+                zp_expr = (
+                    f"zoompan=z='1.08':x='(iw-iw/zoom)*on/{total_frames}':y='ih/2-(ih/zoom/2)'"
+                )
+            elif item.ken_burns_style == "pan_rl":
+                zp_expr = (
+                    f"zoompan=z='1.08':x='(iw-iw/zoom)*(1-on/{total_frames})':y='ih/2-(ih/zoom/2)'"
+                )
+            else:
+                zp_expr = (
+                    f"zoompan=z='1.0+0.10*on/{total_frames}':"
+                    "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                )
             prep_core = (
                 f"scale={kb_w}:{kb_h}:force_original_aspect_ratio=increase,"
                 f"crop={kb_w}:{kb_h},"
-                f"zoompan=z='1.0+0.07*on/{total_frames}':x='iw/2-(iw/zoom/2)':"
-                f"y='ih/2-(ih/zoom/2)':d={total_frames}:s={VERTICAL_WIDTH}x{VERTICAL_HEIGHT}:"
+                f"{zp_expr}:d={total_frames}:s={VERTICAL_WIDTH}x{VERTICAL_HEIGHT}:"
                 f"fps={fps:g},format=rgba"
             )
         else:
@@ -1995,11 +2018,26 @@ def build_broll_overlay_clause(
                 f"crop={pip_w}:{pip_h},fps={fps:g},{rounded_alpha}"
             )
         elif item.ken_burns:
+            if item.ken_burns_style == "zoom_out":
+                pip_zp = (
+                    f"zoompan=z='1.09-0.09*on/{total_frames}':"
+                    "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                )
+            elif item.ken_burns_style == "pan_lr":
+                pip_zp = f"zoompan=z='1.07':x='(iw-iw/zoom)*on/{total_frames}':y='ih/2-(ih/zoom/2)'"
+            elif item.ken_burns_style == "pan_rl":
+                pip_zp = (
+                    f"zoompan=z='1.07':x='(iw-iw/zoom)*(1-on/{total_frames})':y='ih/2-(ih/zoom/2)'"
+                )
+            else:
+                pip_zp = (
+                    f"zoompan=z='1.0+0.09*on/{total_frames}':"
+                    "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                )
             prep_core = (
                 f"scale={pip_w * 2}:{pip_h * 2}:force_original_aspect_ratio=increase,"
                 f"crop={pip_w * 2}:{pip_h * 2},"
-                f"zoompan=z='1.0+0.06*on/{total_frames}':x='iw/2-(iw/zoom/2)':"
-                f"y='ih/2-(ih/zoom/2)':d={total_frames}:s={pip_w}x{pip_h}:fps={fps:g},"
+                f"{pip_zp}:d={total_frames}:s={pip_w}x{pip_h}:fps={fps:g},"
                 f"{rounded_alpha}"
             )
         else:

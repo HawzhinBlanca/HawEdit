@@ -866,6 +866,22 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                   <option value="omni">Omni (Audio + Frames)</option>
                 </select>
               </div>
+              <div class="field">
+                <label for="optVlmBackend">زیرەکیی بینین — Visual Awareness</label>
+                <select id="optVlmBackend">
+                  <option value="">Off (Fastest)</option>
+                  <option value="auto">Auto (GPU 4B / Mirage CPU)</option>
+                  <option value="cuda-4b">VideoChat3 + TimeLens2 (GPU)</option>
+                  <option value="cactus-mirage">Cactus Mirage (CPU 0-VRAM)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="optCameraPlanner">پلانی کامێرا — Camera Planner</label>
+                <select id="optCameraPlanner">
+                  <option value="locked">Locked Active-Speaker</option>
+                  <option value="semi-markov">Semi-Markov Dynamic (10/10)</option>
+                </select>
+              </div>
             </div>
             <div class="field">
               <label for="optDirectorModel">مۆدێلی دەرهێنەر — Director Model (Optional)</label>
@@ -919,6 +935,27 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             <span>
               بڕگەی بینراوی سەلامەتی بازرگانی —
               <bdi dir="ltr">Commercial-Safe Web Stock B-Roll</bdi>
+            </span>
+          </label>
+          <label class="checkbox">
+            <input id="optShowCards" type="checkbox" />
+            <span>
+              کارتی زانیاری و ئامار —
+              <bdi dir="ltr">Animated Stat / Insight Cards</bdi>
+            </span>
+          </label>
+          <label class="checkbox">
+            <input id="optShowHookBanner" type="checkbox" />
+            <span>
+              ناونیشانی سەرەتایی ٠–٣ چرکە —
+              <bdi dir="ltr">0-3s Hook Banner</bdi>
+            </span>
+          </label>
+          <label class="checkbox">
+            <input id="optMirageQa" type="checkbox" />
+            <span>
+              پشکنینی بێ-VRAM بە Mirage —
+              <bdi dir="ltr">Cactus Mirage CPU B-Roll &amp; Safe-Zone QA</bdi>
             </span>
           </label>
           <details id="clientBrandKit">
@@ -1640,6 +1677,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const directorModel = trimOrNull('optDirectorModel');
           if (directorModel) v8Result.director_model = directorModel;
           if ($('optAllowWebStock').checked) v8Result.allow_web_stock = true;
+          if ($('optShowCards').checked) v8Result.show_cards = true;
+          if ($('optShowHookBanner').checked) v8Result.show_hook_banner = true;
+          if ($('optMirageQa').checked) v8Result.enable_mirage_qa = true;
+          const vlmBackend = $('optVlmBackend').value;
+          if (vlmBackend) v8Result.vlm_backend = vlmBackend;
+          const camPlanner = $('optCameraPlanner').value;
+          if (camPlanner && camPlanner !== 'locked') v8Result.camera_planner = camPlanner;
           return v8Result;
         }
         const result = {
@@ -1664,6 +1708,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             'local_modality',
             'story_mode',
             'allow_web_stock',
+            'show_cards',
+            'show_hook_banner',
+            'enable_mirage_qa',
+            'vlm_backend',
+            'camera_planner',
             'sub_engine',
             'music_mood',
             'condense',
@@ -1699,6 +1748,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               value.story_mode === null ||
               ['auto', 'semantic-multicut', 'legacy'].includes(value.story_mode)) &&
             (value.allow_web_stock === undefined || typeof value.allow_web_stock === 'boolean') &&
+            (value.show_cards === undefined || typeof value.show_cards === 'boolean') &&
+            (value.show_hook_banner === undefined || typeof value.show_hook_banner === 'boolean') &&
+            (value.enable_mirage_qa === undefined || typeof value.enable_mirage_qa === 'boolean') &&
+            (value.vlm_backend === undefined ||
+              value.vlm_backend === null ||
+              ['auto', 'cuda-4b', 'cactus-mirage', 'off'].includes(value.vlm_backend)) &&
+            (value.camera_planner === undefined ||
+              value.camera_planner === null ||
+              ['locked', 'semi-markov'].includes(value.camera_planner)) &&
             ['skia', 'libass', 'hyperframes'].includes(value.sub_engine) &&
             (value.music_mood === undefined ||
               ['none', 'curious', 'cinematic', 'energetic'].includes(value.music_mood)) &&
@@ -1742,6 +1800,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           $('optLocalModality').value = value.local_modality || '';
           $('optDirectorModel').value = value.director_model || '';
           $('optAllowWebStock').checked = value.allow_web_stock === true;
+          $('optShowCards').checked = value.show_cards === true;
+          $('optShowHookBanner').checked = value.show_hook_banner === true;
+          $('optMirageQa').checked = value.enable_mirage_qa === true;
+          $('optVlmBackend').value = value.vlm_backend || '';
+          $('optCameraPlanner').value = value.camera_planner || 'locked';
           $('optSubEngine').value = value.sub_engine || 'skia';
           $('optMusicMood').value = value.music_mood || 'none';
           $('optCondense').checked = value.condense !== false;
@@ -2975,6 +3038,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         $('optMusicMood').value = 'curious';
         $('optCondense').checked = true;
         $('optColdOpen').checked = true;
+        $('optAllowWebStock').checked = true;
+        $('optShowCards').checked = true;
+        $('optShowHookBanner').checked = true;
+        $('optVlmBackend').value = 'auto';
+        $('optCameraPlanner').value = 'semi-markov';
         if (state.localOmniReady) {
           $('optDirector').value = 'local-omni';
           $('optStoryMode').value = 'semantic-multicut';

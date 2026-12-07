@@ -46,6 +46,7 @@ __all__ = [
     "ShotVisualProfile",
     "VisualAwareError",
     "VisualGroundings",
+    "VlmBackend",
     "analyze_shot_visual_profiles",
     "apply_visual_groundings_to_profiles",
     "choreograph_cut_covers",
@@ -57,9 +58,12 @@ __all__ = [
     "protect_visual_gestures_in_cuts",
     "query_cuda_free_vram_mib",
     "resolve_local_visual_models",
+    "resolve_vlm_backend",
     "run_local_video_awareness",
     "select_local_vlm_device",
 ]
+
+VlmBackend = Literal["auto", "cuda-4b", "cactus-mirage", "off"]
 
 DEFAULT_VIDEOCHAT3_DIR: Final[Path] = Path(r"D:\HawEdit-media\models\MCG-NJU__VideoChat3-4B")
 DEFAULT_TIMELENS2_DIR: Final[Path] = Path(r"D:\HawEdit-media\models\MCG-NJU__TimeLens2-4B")
@@ -577,6 +581,75 @@ def resolve_local_visual_models(
     return vc_ok, tl_ok, py_ok
 
 
+def resolve_vlm_backend(
+    requested: VlmBackend = "auto",
+    *,
+    device: str = "auto",
+    videochat3_dir: Path | None = None,
+    timelens2_dir: Path | None = None,
+    gpu_python: Path | None = None,
+    min_free_vram_mib: int = MIN_LOCAL_VLM_FREE_VRAM_MIB,
+    free_vram_by_gpu: Mapping[int, int] | None = None,
+    mirage_weights: Path | None = None,
+    strict: bool = False,
+) -> Literal["cuda-4b", "cactus-mirage", "off"]:
+    """Resolve the active local VLM backend explicitly at preflight (zero silent mid-run fallback).
+
+    - ``"off"``: disabled explicitly.
+    - ``"cuda-4b"``: strictly requires VideoChat3-4B / TimeLens2-4B + CUDA VRAM headroom.
+    - ``"cactus-mirage"``: strictly requires SHA-256-verified Cactus Mirage CPU runtime.
+    - ``"auto"``: prefers ``"cuda-4b"`` when verified healthy, else ``"cactus-mirage"`` when
+      staged, else raises ``VisualAwareError`` if ``strict=True`` or returns ``"off"``.
+    """
+    from hawedit.v8.cactus_mirage import CactusMirageError, preflight_cactus_mirage
+
+    if requested not in ("auto", "cuda-4b", "cactus-mirage", "off"):
+        raise VisualAwareError(f"Unsupported vlm_backend: {requested!r}")
+    if requested == "off":
+        return "off"
+    if requested == "cuda-4b":
+        preflight_local_video_awareness(
+            videochat3_dir=videochat3_dir,
+            timelens2_dir=timelens2_dir,
+            gpu_python=gpu_python,
+            device=device,
+            min_free_vram_mib=min_free_vram_mib,
+            free_vram_by_gpu=free_vram_by_gpu,
+        )
+        return "cuda-4b"
+    if requested == "cactus-mirage":
+        try:
+            preflight_cactus_mirage(weights_path=mirage_weights)
+        except CactusMirageError as exc:
+            raise VisualAwareError(str(exc)) from exc
+        return "cactus-mirage"
+
+    # requested == "auto"
+    cuda_err: str | None = None
+    try:
+        preflight_local_video_awareness(
+            videochat3_dir=videochat3_dir,
+            timelens2_dir=timelens2_dir,
+            gpu_python=gpu_python,
+            device=device,
+            min_free_vram_mib=min_free_vram_mib,
+            free_vram_by_gpu=free_vram_by_gpu,
+        )
+        return "cuda-4b"
+    except VisualAwareError as exc:
+        cuda_err = str(exc)
+    try:
+        preflight_cactus_mirage(weights_path=mirage_weights)
+        return "cactus-mirage"
+    except CactusMirageError as exc:
+        if strict:
+            raise VisualAwareError(
+                f"vlm_backend='auto' found neither CUDA 4B VLM ({cuda_err}) "
+                f"nor staged Cactus Mirage ({exc})"
+            ) from exc
+        return "off"
+
+
 def preflight_local_video_awareness(
     *,
     videochat3_dir: Path | None = None,
@@ -926,8 +999,36 @@ def run_local_video_awareness(
     reaction_query: str = "person laughing, smiling broadly, or reacting with surprise",
     strict: bool = False,
     timeout_s: float = 180.0,
+    backend: VlmBackend = "cuda-4b",
+    mirage_weights: Path | None = None,
+    mirage_runner: object | None = None,
 ) -> VisualGroundings | None:
-    """Run pinned §7 VideoChat3-4B & dual-query TimeLens2-4B locally on a VRAM-verified GPU."""
+    """Run pinned §7 VideoChat3-4B/TimeLens2-4B on CUDA or Cactus Mirage on CPU."""
+    if backend == "off":
+        return None
+    if backend == "cactus-mirage":
+        from hawedit.v8.cactus_mirage import (
+            CactusMirageError,
+            analyze_video_keyframes_with_mirage,
+        )
+
+        try:
+            scan = analyze_video_keyframes_with_mirage(
+                video_mp4,
+                duration_ms,
+                weights_path=mirage_weights,
+                runner=mirage_runner,  # type: ignore[arg-type]
+            )
+        except CactusMirageError as exc:
+            if strict:
+                raise VisualAwareError(str(exc)) from exc
+            return None
+        return VisualGroundings(
+            sv6d_lines=scan.sv6d_lines,
+            gesture_intervals_ms=(),
+            models_used=("cactus/mirage",),
+            reaction_intervals_ms=(),
+        )
     if not video_mp4.is_file() or duration_ms <= 0:
         if strict:
             raise VisualAwareError(f"Invalid video input for visual grounding: {video_mp4}")

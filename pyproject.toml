@@ -122,6 +122,11 @@ agentic = [
     # again rather than guessing whether it was needed.
     "pydantic-ai-slim==2.28.0",
 ]
+# Zero-VRAM CPU vision sidekick (Mirage 21.6 MB, D-424). Apache-2.0 including native runtime
+# binaries. Telemetry is hard-disabled before lazy import in hawedit.v8.cactus_mirage.
+cactus = [
+    "cactus-compute==4.3.0",
+]
 
 [build-system]
 requires = ["setuptools==84.0.0"]
@@ -241,5 +246,8 @@ module = [
   # gate-linux-py311.txt` was regenerated with `--extra agentic`), so this override is for the
   # environments that lockfile does not cover: a bare `pip install -e .` with no extras.
   "dbos.*",
+  # Optional `cactus` extra (D-424): imported lazily inside hawedit.v8.cactus_mirage after
+  # enforcing CACTUS_TELEMETRY=0 and DO_NOT_TRACK=1; absent in bare CI environments.
+  "cactus.*",
 ]
 ignore_missing_imports = true

@@ -743,18 +743,18 @@ def test_offline_restrained_director_enforces_locked_tripod_and_earned_moves(
     assert repaired_map[2] == ("مۆدەی", "مۆدێل")
     assert repaired_map[12] == ("ڕیستیک", "ڕیستریکت")
 
-    # 2. Strict human camera restraint: >= 80% locked tripod, <= 3 moves, 0 sway!
+    # 2. D-424 active cut-aligned camera motion: <= 38% moving, <= 6 moves, 0 sway!
     slow_pushes = [m for m in script.camera_moves if m.kind == "slow_push"]
     punch_cuts = [m for m in script.camera_moves if m.kind == "punch_cut"]
     assert len(slow_pushes) == 1
     assert slow_pushes[0].scale_start == pytest.approx(1.00)
-    assert slow_pushes[0].scale_end == pytest.approx(1.08)
+    assert slow_pushes[0].scale_end == pytest.approx(1.15)
     assert slow_pushes[0].end_ms - slow_pushes[0].start_ms == 3_500
     assert 1 <= len(punch_cuts) <= 2
-    assert len(script.camera_moves) <= 3
+    assert len(script.camera_moves) <= 6
 
     moving_ms = sum(m.end_ms - m.start_ms for m in script.camera_moves if m.is_moving)
-    assert moving_ms / duration_ms <= 0.20  # >= 80% locked!
+    assert moving_ms / duration_ms <= 0.38  # D-424 moving budget!
 
     cam_filter, _ = compile_restrained_camera_filter(duration_ms, script.camera_moves)
     assert "sin(" not in cam_filter
@@ -1181,7 +1181,7 @@ def test_d415_gemini4_tiered_models_critique_fast_model_camera_emphasis_and_fast
     assert any(m.start_ms == 6_000 and m.end_ms == 9_500 for m in strict_moves)
     for m in strict_moves:
         assert not (m.start_ms < 14_000 and m.end_ms > 10_500)
-        assert m.scale_end <= 1.10
+        assert m.scale_end <= 1.18  # D-424 camera scale cap
 
     free_moves = OfflineRestrainedDirector._plan_restrained_camera_moves(
         words=clip_words,
@@ -1193,9 +1193,9 @@ def test_d415_gemini4_tiered_models_critique_fast_model_camera_emphasis_and_fast
         strict_cut_aligned=False,
         caption_beats=beats,
     )
-    assert any(m.start_ms == 6_000 and m.scale_end == pytest.approx(1.07) for m in free_moves)
+    assert any(m.start_ms == 6_000 and m.scale_end == pytest.approx(1.14) for m in free_moves)
     moving_ms = sum(m.end_ms - m.start_ms for m in free_moves if m.is_moving)
-    assert moving_ms <= int(30_000 * 0.25)
+    assert moving_ms <= int(30_000 * 0.38)  # D-424 moving budget
 
     # 3) ingest.extract_audio(normalize=False) omits -af loudnorm while default keeps it.
     seen_cmds: list[list[str]] = []

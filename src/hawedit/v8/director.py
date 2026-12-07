@@ -193,18 +193,17 @@ DIRECTOR_SYSTEM_PROMPT: Final[str] = (
     '   - `repaired` MUST be a non-empty string (minLength 1) — NEVER emit empty `""` to delete '
     "a token; `original` MUST match `words[word_index]` character-for-character.\n"
     "   - Preserve authentic spoken Sorani dialect; never translate or invent missing words.\n\n"
-    "2. RESTRAIN CAMERA MOVEMENT (`camera_moves`, D-382, D-397):\n"
-    "   - Default framing is a ROCK-STEADY `1.00x` LOCKED TRIPOD. ZERO wobble, ZERO sway.\n"
-    "   - Emit ONLY 1-3 genuinely earned, strictly non-overlapping camera moves per 60 s clip "
-    "(strictly inside `[0, duration_ms]`, total moving duration <= 18% of `duration_ms` so >= 82% "
-    "stays rock-steady 1.00x locked tripod — HARD REJECT above 25%):\n"
-    "     * `punch_cut` (`scale_start=1.08, scale_end=1.08`): cut-to-cut framing shift ONLY on "
-    "major editorial jump-cuts (>= 600 ms removed) that holds rock-steady until the NEXT real "
-    "shot/jump cut or clip ending — NEVER pop back out to 1.00x mid-sentence!\n"
-    "     * `slow_push` (subtle S-curve `1.00 -> 1.06` over 2.5-3.5 s): at most 1 per clip on "
-    "the emotional payoff, ending cleanly ON a real cut or clip end (never zoom out mid-shot).\n"
+    "2. DYNAMIC CUT-ALIGNED CAMERA MOTION (`camera_moves`, D-382, D-397, D-424):\n"
+    "   - Base framing is rock-steady `1.00x` with ZERO wobble and ZERO aimless sway.\n"
+    "   - Emit 4-6 crisp, strictly non-overlapping, earned camera moves per 50-60 s clip "
+    "(strictly inside `[0, duration_ms]`, total moving duration <= 38% of `duration_ms`):\n"
+    "     * `punch_cut` (`scale_start=1.12..1.16, scale_end=1.12..1.16`): crisp cut-to-cut "
+    "framing shift on editorial jump-cuts or key emphasis punchlines that holds rock-steady "
+    "until the NEXT real shot/jump cut or clip ending — NEVER pop back out mid-sentence!\n"
+    "     * `slow_push` (smooth S-curve `1.00 -> 1.14..1.18` over 2.5-4.0 s): up to 2 per clip "
+    "on hook tension and final payoff, ending cleanly ON a real cut or clip end.\n"
     "     * `wide_release` (`scale_start=1.00, scale_end=1.00`): release cleanly ON a real cut.\n"
-    "   - Keep `scale_start` and `scale_end` inside `[1.00, 1.10]` for natural framing.\n"
+    "   - Keep `scale_start` and `scale_end` inside `[1.00, 1.18]`.\n"
     "   - NEVER zoom during split-screen windows, tight closeups, or existing shot cuts.\n\n"
     "3. SELECT VIRAL TIKTOK CAPTION BEATS & POWER WORDS (`caption_beats`, D-383):\n"
     "   - Emit ONLY the 4-10 highest-impact semantic `power_word_index` highlights as 1-word "
@@ -231,8 +230,8 @@ CRITIQUE_SYSTEM_PROMPT: Final[str] = (
     "Watch the rendered 480p@2fps preview video and listen to its audio alongside the "
     "compiled DirectorScript JSON and transcript. Audit the reel against ALL FIVE checks:\n"
     "1. UNNECESSARY CAMERA MOTION & VISUAL VARIETY (`visual_variety`, `active_speaker_framing`): "
-    "Flag wobble, drift, unmotivated zoom, > 4 moves per 60 s, > 25% moving-camera time, or "
-    "misframed speaker on wide/2-person shots.\n"
+    "Flag wobble, sway, unmotivated zoom, > 6 moves per 60 s, > 38% moving-camera time, scale "
+    "> 1.18x, or misframed speaker on wide/2-person shots.\n"
     "2. BROKEN KURDISH TEXT (`kurdish_subtitle_accuracy`): Flag disconnected/reversed RTL Arabic "
     "glyphs, missing Sorani diacritics, or major surviving English/technical loanword garbles.\n"
     "3. AWKWARD CUTS & FILLER CLEANLINESS (`filler_cleanliness`): Flag unpruned verbal crutches "
@@ -2080,8 +2079,8 @@ class OfflineRestrainedDirector:
         strict_cut_aligned: bool = False,
         caption_beats: Sequence[CaptionBeat] = (),
     ) -> tuple[CameraMove, ...]:
-        max_moves = min(3, max(2, math.ceil(duration_ms / 15_000)))
-        max_moving_ms = int(duration_ms * 0.20)  # Guarantees >= 80% rock-steady locked tripod.
+        max_moves = min(6, max(2, math.ceil(duration_ms / 10_000)))
+        max_moving_ms = int(duration_ms * 0.34)  # Keeps >= 66% rock-steady with active punch-ins.
         moves: list[CameraMove] = []
         used_moving_ms = 0
         forbidden = tuple((int(s), int(e)) for s, e in forbidden_windows_ms if int(e) > int(s))
@@ -2133,7 +2132,7 @@ class OfflineRestrainedDirector:
                             end_ms=push_end,
                             kind="slow_push",
                             scale_start=1.00,
-                            scale_end=1.06,
+                            scale_end=1.14,
                             reason="earned cut-terminated payoff slow push",
                         )
                     )
@@ -2158,7 +2157,7 @@ class OfflineRestrainedDirector:
                                 end_ms=push_end,
                                 kind="slow_push",
                                 scale_start=1.00,
-                                scale_end=1.08,
+                                scale_end=1.15,
                                 reason="earned payoff build-up slow push",
                             )
                         )
@@ -2218,7 +2217,7 @@ class OfflineRestrainedDirector:
 
         selected_jumps.sort(key=lambda item: item[0])
         for at_ms, end_ms, rem_ms in selected_jumps:
-            punch_scale = 1.08 if strict_cut_aligned else 1.12
+            punch_scale = 1.14 if strict_cut_aligned else 1.16
             moves.append(
                 CameraMove(
                     start_ms=at_ms,
@@ -2230,9 +2229,9 @@ class OfflineRestrainedDirector:
                 )
             )
 
-        # (c) D-415: fill remaining slots with up to 3 subtle (1.07-1.08x) emphasis moves on
-        # the loudest unforbidden caption power words anywhere in [0.15, 0.88] of the clip.
-        emphasis_budget = int(duration_ms * 0.25) - used_moving_ms
+        # (c) D-415/D-424: fill remaining slots with up to 4 crisp (1.12-1.15x) emphasis moves on
+        # the loudest unforbidden caption power words anywhere in [0.12, 0.88] of the clip.
+        emphasis_budget = int(duration_ms * 0.36) - used_moving_ms
         power_idx = sorted(
             {
                 b.power_word_index
@@ -2243,10 +2242,10 @@ class OfflineRestrainedDirector:
         )
         n_emphasis = 0
         for idx in power_idx:
-            if n_emphasis >= 3 or len(moves) >= max_moves:
+            if n_emphasis >= 4 or len(moves) >= max_moves:
                 break
             at_ms = words[idx].start_ms
-            if not int(duration_ms * 0.15) <= at_ms <= int(duration_ms * 0.88):
+            if not int(duration_ms * 0.12) <= at_ms <= int(duration_ms * 0.88):
                 continue
             if any(abs(at_ms - c) < 900 for c in all_cuts):
                 continue  # a punch next to a real cut reads as a forensic double-cut
@@ -2259,13 +2258,13 @@ class OfflineRestrainedDirector:
                 else:
                     continue
                 kind: Literal["punch_cut", "slow_push"] = "punch_cut"
-                s0, s1 = 1.08, 1.08
+                s0, s1 = 1.13, 1.13
             else:
-                hold_ms = min(1_800, emphasis_budget, duration_ms - at_ms - 400)
+                hold_ms = min(2_200, emphasis_budget, duration_ms - at_ms - 400)
                 if hold_ms < 800:
                     continue
                 end_ms = at_ms + hold_ms
-                kind, s0, s1 = "slow_push", 1.00, 1.07
+                kind, s0, s1 = "slow_push", 1.00, 1.14
             if _is_forbidden(at_ms, end_ms):
                 continue
             if any(not (end_ms <= m.start_ms - 900 or at_ms >= m.end_ms + 900) for m in moves):
@@ -2453,25 +2452,25 @@ class OfflineRestrainedDirector:
         issues: list[str] = []
         patch: dict[str, Any] = {}
 
-        # Check 1: Unnecessary camera motion (D-382).
-        max_moves = max(2, math.ceil(resolved_dur / 15_000))
+        # Check 1: Unnecessary camera motion (D-382, D-424).
+        max_moves = max(2, math.ceil(resolved_dur / 10_000))
         active_moves = [m for m in script.camera_moves if m.kind != "locked"]
         moving_ms = sum(m.end_ms - m.start_ms for m in script.camera_moves if m.is_moving)
         bad_scale = any(
-            not (1.00 <= m.scale_start <= 1.16 and 1.00 <= m.scale_end <= 1.16)
+            not (1.00 <= m.scale_start <= 1.18 and 1.00 <= m.scale_end <= 1.18)
             for m in script.camera_moves
         )
         if bad_scale:
-            issues.append("unnecessary_motion: camera scale outside [1.00, 1.16]")
+            issues.append("unnecessary_motion: camera scale outside [1.00, 1.18]")
             patch["camera_moves"] = []
         if len(active_moves) > max_moves:
             issues.append(
                 f"unnecessary_motion: {len(active_moves)} active moves exceeds cap {max_moves}"
             )
             patch["camera_moves"] = [m.to_dict() for m in active_moves[:max_moves]]
-        if moving_ms * 4 > resolved_dur:
+        if moving_ms > resolved_dur * 0.38 + 1e-6:
             issues.append(
-                f"unnecessary_motion: moving time {moving_ms}ms exceeds 25% of {resolved_dur}ms"
+                f"unnecessary_motion: moving time {moving_ms}ms exceeds 38% of {resolved_dur}ms"
             )
             patch["camera_moves"] = []
 

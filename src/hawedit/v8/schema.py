@@ -33,6 +33,7 @@ __all__ = [
     "VisualInterrupt",
     "VisualInterruptPosition",
     "WordRepair",
+    "WordRepairOp",
     "compile_restrained_camera_filter",
     "extract_native_punch_ins",
     "max_camera_moves_for_duration",
@@ -43,8 +44,10 @@ __all__ = [
 CutKind = Literal["filler", "silence", "tangent", "cold_open"]
 CameraMoveKind = Literal["locked", "punch_cut", "slow_push", "wide_release"]
 VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left"]
+WordRepairOp = Literal["replace", "merge", "split", "delete"]
 
 _CUT_KINDS: Final[frozenset[str]] = frozenset({"filler", "silence", "tangent", "cold_open"})
+_WORD_REPAIR_OPS: Final[frozenset[str]] = frozenset({"replace", "merge", "split", "delete"})
 _CAMERA_MOVE_KINDS: Final[frozenset[str]] = frozenset(
     {"locked", "punch_cut", "slow_push", "wide_release"}
 )
@@ -55,10 +58,10 @@ _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _T = TypeVar("_T")
 
 CAMERA_MIN_SCALE: Final[float] = 1.00
-CAMERA_MAX_SCALE: Final[float] = 1.16
-CAMERA_MAX_MOVING_FRACTION: Final[float] = 0.25
+CAMERA_MAX_SCALE: Final[float] = 1.18
+CAMERA_MAX_MOVING_FRACTION: Final[float] = 0.38
 CAMERA_MOTION_EPS: Final[float] = 1e-3
-CAMERA_MOVE_STEP_MS: Final[int] = 15_000
+CAMERA_MOVE_STEP_MS: Final[int] = 10_000
 CAMERA_CUT_SNAP_WINDOW_MS: Final[int] = 700
 SLOW_PUSH_EASE_OUT_MS: Final[int] = 450
 CAPTION_MAX_WORDS: Final[int] = 3
@@ -155,35 +158,94 @@ def max_camera_moves_for_duration(duration_ms: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class WordRepair:
-    """Audio-grounded spelling or loanword repair for one aligned transcript word."""
+    """Audio-grounded spelling, merge, split, or stutter-deletion repair (D-424)."""
 
     word_index: int
     original: str
     repaired: str
     reason: str
+    end_word_index: int | None = None
+    op: WordRepairOp = "replace"
 
     def __post_init__(self) -> None:
         _req_int(self.word_index, "WordRepair.word_index", min_value=0)
         _req_str(self.original, "WordRepair.original", single_line=True)
-        _req_str(self.repaired, "WordRepair.repaired", single_line=True)
+        if self.op not in _WORD_REPAIR_OPS:
+            raise DirectorScriptError(f"WordRepair.op invalid: {self.op!r}")
+        if self.op == "delete":
+            _req_str(self.repaired, "WordRepair.repaired", allow_empty=True, single_line=True)
+            if self.repaired != "":
+                raise DirectorScriptError(
+                    f"WordRepair(op='delete') requires empty repaired string, got {self.repaired!r}"
+                )
+            if self.end_word_index is not None:
+                raise DirectorScriptError("WordRepair(op='delete') forbids end_word_index")
+        elif self.op == "merge":
+            if self.end_word_index is None:
+                raise DirectorScriptError("WordRepair(op='merge') requires end_word_index")
+            end_i = _req_int(
+                self.end_word_index, "WordRepair.end_word_index", min_value=self.word_index + 1
+            )
+            if end_i - self.word_index > 2:
+                raise DirectorScriptError(
+                    "WordRepair(op='merge') merges at most 3 tokens, "
+                    f"got {self.word_index}..{end_i}"
+                )
+            rep = _req_str(self.repaired, "WordRepair.repaired", single_line=True)
+            if any(ch.isspace() for ch in rep.strip()):
+                raise DirectorScriptError(
+                    f"WordRepair(op='merge') repaired must be one token, got {rep!r}"
+                )
+        elif self.op == "split":
+            if self.end_word_index is not None:
+                raise DirectorScriptError("WordRepair(op='split') forbids end_word_index")
+            rep = _req_str(self.repaired, "WordRepair.repaired", single_line=True)
+            parts = [p for p in rep.split() if p]
+            if not (2 <= len(parts) <= 3):
+                raise DirectorScriptError(
+                    f"WordRepair(op='split') requires 2-3 space-separated tokens, got {rep!r}"
+                )
+        else:
+            if self.end_word_index is not None:
+                raise DirectorScriptError("WordRepair(op='replace') forbids end_word_index")
+            _req_str(self.repaired, "WordRepair.repaired", single_line=True)
         _req_str(self.reason, "WordRepair.reason")
 
+    @property
+    def span_end_index(self) -> int:
+        return self.end_word_index if self.end_word_index is not None else self.word_index
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "word_index": self.word_index,
             "original": self.original,
             "repaired": self.repaired,
             "reason": self.reason,
         }
+        if self.end_word_index is not None:
+            out["end_word_index"] = self.end_word_index
+        if self.op != "replace":
+            out["op"] = self.op
+        return out
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> WordRepair:
-        o = _obj(data, "WordRepair", frozenset({"word_index", "original", "repaired", "reason"}))
+        o = _obj(
+            data,
+            "WordRepair",
+            frozenset({"word_index", "original", "repaired", "reason"}),
+            frozenset({"end_word_index", "op"}),
+        )
+        raw_op = o.get("op", "replace")
+        if raw_op is None:
+            raw_op = "replace"
         return cls(
             word_index=o["word_index"],
             original=o["original"],
             repaired=o["repaired"],
             reason=o["reason"],
+            end_word_index=o.get("end_word_index"),
+            op=cast(WordRepairOp, raw_op),
         )
 
 
@@ -573,11 +635,12 @@ def _validate_camera_moves(
         )
 
     moving_ms = sum(m.end_ms - m.start_ms for m in sorted_moves if m.is_moving)
-    if moving_ms * 4 > duration_ms:
+    if moving_ms > duration_ms * CAMERA_MAX_MOVING_FRACTION + 1e-6:
         pct = 100.0 * moving_ms / duration_ms
+        limit_pct = 100.0 * CAMERA_MAX_MOVING_FRACTION
         raise DirectorScriptError(
-            f"Moving-camera screen time {moving_ms} ms ({pct:.1f}%) exceeds 25.0% restraint "
-            f"budget for {duration_ms} ms clip (D-382: >= 75% locked tripod required)"
+            f"Moving-camera screen time {moving_ms} ms ({pct:.1f}%) exceeds {limit_pct:.1f}% "
+            f"restraint budget for {duration_ms} ms clip (D-424)"
         )
     return sorted_moves
 
@@ -603,19 +666,24 @@ def validate_director_script(
     word_texts = [word.w for word in words]
     seen_repairs: set[int] = set()
     for r in script.word_repairs:
-        if r.word_index >= len(words):
+        end_idx = r.span_end_index
+        if r.word_index >= len(words) or end_idx >= len(words):
             raise DirectorScriptError(
-                f"WordRepair.word_index ({r.word_index}) out of bounds for {len(words)} words"
+                f"WordRepair span ({r.word_index}..{end_idx}) out of bounds for {len(words)} words"
             )
-        if r.word_index in seen_repairs:
-            raise DirectorScriptError(f"Duplicate WordRepair for word_index {r.word_index}")
-        seen_repairs.add(r.word_index)
-        if words[r.word_index].w != r.original:
+        for idx in range(r.word_index, end_idx + 1):
+            if idx in seen_repairs:
+                raise DirectorScriptError(f"Duplicate/overlapping WordRepair for word_index {idx}")
+            seen_repairs.add(idx)
+        expected_orig = " ".join(words[i].w for i in range(r.word_index, end_idx + 1))
+        if expected_orig != r.original:
             raise DirectorScriptError(
                 f"WordRepair[{r.word_index}].original ({r.original!r}) "
-                f"does not match transcript word ({words[r.word_index].w!r})"
+                f"does not match transcript word(s) ({expected_orig!r})"
             )
         word_texts[r.word_index] = r.repaired
+        for idx in range(r.word_index + 1, end_idx + 1):
+            word_texts[idx] = ""
 
     removal_cuts: list[CutRegion] = []
     for cut in sorted(script.cuts, key=lambda c: (c.start_ms, c.end_ms)):
@@ -666,8 +734,9 @@ def validate_director_script(
             if w_idx in seen_cap:
                 raise DirectorScriptError(f"CaptionBeat[{b_idx}] duplicates word_index {w_idx}")
             seen_cap.add(w_idx)
-        if len(beat.word_indices) == CAPTION_MAX_WORDS:
-            joined = " ".join(word_texts[i] for i in beat.word_indices)
+        non_empty = [word_texts[i] for i in beat.word_indices if word_texts[i]]
+        if len(non_empty) == CAPTION_MAX_WORDS:
+            joined = " ".join(non_empty)
             if len(joined) > CAPTION_MAX_SHORT_3_CHARS:
                 raise DirectorScriptError(
                     f"CaptionBeat[{b_idx}] 3-word chunk {joined!r} is {len(joined)} chars "
