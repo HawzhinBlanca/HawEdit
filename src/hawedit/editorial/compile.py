@@ -7,7 +7,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
@@ -331,7 +331,7 @@ class SpanRecord:
     source_id: str | None = None
     is_repeat: bool = False
     span_id: str | None = None
-    metadata: Mapping[str, Any] = _EMPTY_MAP
+    metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
 
 
 def _extract_box_norm(

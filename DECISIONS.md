@@ -18012,3 +18012,14 @@ Resolved all 44 remaining GitHub Actions `ubuntu-latest` failures reported in Ru
    - `tests/test_rooted_linux_image.py` & `tests/test_rooted_wsl_gpu.py`: when host `libffi` leaves no open regular ELF descriptor in `/proc/self/fd` (modern `ubuntu-24.04` / static `libffi`), open a real readonly `O_CLOEXEC` ELF descriptor on `Path(sys.executable).resolve(strict=True)` so `_rebind_retained()`, `lseek` preservation, `CFUNCTYPE` callbacks, and `os.dup2` substitution refusal remain strictly exercised; passed `SnapshotFile(source, 'input.bin', ...)` in `test_snapshot_default_excludes_private_wsl_gpu` so `LinuxSnapshot` always mounts a non-empty rooted image.
 4. **WSL-ASR VEX Re-Pin:**
    - Re-pinned `security/wsl-asr-vex.json` (`source_sha256=8cde33f2c653555b749114e260946e9944c318daaa4d749d63bb53ae941510f2`) and `tests/test_vex.py` (`REVIEWED_VEX_SOURCE`).
+
+
+## D-422 — Python 3.11 Dataclass `MappingProxyType` `default_factory` Fix & VEX Re-Pin (2026-12-07)
+
+Resolved the Python 3.11 collection error caught by GitHub Actions Run #310 (`676e5d9`, where `python-312-compat` passed `7,720/7,720` in `25m 42s`, and `gate` on Python `3.11.18` failed during collection with `ValueError: mutable default <class 'mappingproxy'> for field metadata is not allowed: use default_factory`):
+
+1. **`src/hawedit/editorial/plan.py` (`SpanUse.metadata`) & `src/hawedit/editorial/compile.py` (`SpanRecord.metadata`):**
+   - Replaced bare `MappingProxyType({})` dataclass field defaults (`_EMPTY_METADATA` and `_EMPTY_MAP`, which CPython 3.11 rejects as unhashable mutable defaults while CPython 3.12+ allows them) with `field(default_factory=lambda: _EMPTY_METADATA)` and `field(default_factory=lambda: _EMPTY_MAP)`.
+   - Audited all 534 Python files via `py_compile` under CPython `3.11.15` (`0` syntax errors) and AST-scanned all `@dataclass` definitions across `src/` and `tests/` (`0` remaining mutable/unhashable defaults).
+2. **WSL-ASR VEX Re-Pin:**
+   - Re-pinned `security/wsl-asr-vex.json` (`source_sha256=949f17cba35e249527ae8208f598184de504288617fcb4078fc35310decd22d5`) and `tests/test_vex.py` (`REVIEWED_VEX_SOURCE`).
