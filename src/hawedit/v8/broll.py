@@ -1825,9 +1825,9 @@ def resolve_visual_cues_to_broll(
             )
         return cand
 
-    # 1. Pre-filter stat cards vs non-overlapping B-roll candidates sequentially.
+    # 1. Pre-filter stat cards vs candidate B-roll cues sequentially (never pre-burn
+    #    max_broll_items or overlap windows on candidates that fail verification).
     broll_jobs: list[tuple[int, VisualCue, int, int]] = []
-    reserved_windows: list[tuple[int, int]] = []
     for cue_idx, cue in enumerate(cues):
         anchor_ms = word_idx_to_output_ms.get(cue.anchor_word_idx)
         if anchor_ms is None:
@@ -1857,11 +1857,6 @@ def resolve_visual_cues_to_broll(
 
         if max_broll_items is not None and max_broll_items <= 0:
             continue
-        if max_broll_items is not None and len(broll_jobs) >= max_broll_items:
-            continue
-        if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in reserved_windows):
-            continue
-        reserved_windows.append((start_ms, end_ms))
         broll_jobs.append((cue_idx, cue, start_ms, end_ms))
 
     def _resolve_stock_or_local(
@@ -1979,11 +1974,43 @@ def resolve_visual_cues_to_broll(
         resolved_jobs = [_resolve_stock_or_local(job) for job in broll_jobs]
     resolved_jobs.sort(key=lambda row: row[0])
 
-    # 2b. Phase 2: deterministic AI fallback up to max_ai_images in cue order (no quota races).
-    if enable_ai_images and max_ai_images > 0:
-        unresolved_positions = [i for i, row in enumerate(resolved_jobs) if row[4] is None]
-        first_batch_pos = unresolved_positions[:max_ai_images]
-        overflow_pos = unresolved_positions[max_ai_images:]
+    # Reserve non-overlapping Phase 1 winners first so Phase 2 never spends AI tokens on filled
+    # slots or windows already covered by verified stock/local assets.
+    occupied_windows: list[tuple[int, int]] = []
+    phase1_kept: set[int] = set()
+    for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+        if asset is None:
+            continue
+        if max_broll_items is not None and len(phase1_kept) >= max_broll_items:
+            break
+        if any(
+            not (e_ms + 1_500 <= os_ms or s_ms >= oe_ms + 1_500)
+            for os_ms, oe_ms in occupied_windows
+        ):
+            continue
+        occupied_windows.append((s_ms, e_ms))
+        phase1_kept.add(pos_i)
+
+    # 2b. Phase 2: deterministic AI fallback up to remaining quota in cue order (no quota races).
+    remaining_broll = (
+        max(0, max_broll_items - len(phase1_kept)) if max_broll_items is not None else None
+    )
+    ai_cap = min(max_ai_images, remaining_broll) if remaining_broll is not None else max_ai_images
+    if enable_ai_images and ai_cap > 0:
+        cand_ai_pos: list[int] = []
+        provisional_win = list(occupied_windows)
+        for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+            if asset is not None:
+                continue
+            if any(
+                not (e_ms + 1_500 <= os_ms or s_ms >= oe_ms + 1_500)
+                for os_ms, oe_ms in provisional_win
+            ):
+                continue
+            provisional_win.append((s_ms, e_ms))
+            cand_ai_pos.append(pos_i)
+        first_batch_pos = cand_ai_pos[:ai_cap]
+        overflow_pos = cand_ai_pos[ai_cap:]
         if first_batch_pos:
             ai_workers = max(1, min(int(max_workers), len(first_batch_pos)))
             batch_inputs = [resolved_jobs[pos] for pos in first_batch_pos]
@@ -1997,15 +2024,21 @@ def resolve_visual_cues_to_broll(
                 if row_out[4] is not None:
                     ai_generated += 1
         for slot_pos in overflow_pos:
-            if ai_generated >= max_ai_images:
+            if ai_generated >= ai_cap:
                 break
             row_out = _resolve_ai_only(resolved_jobs[slot_pos])
             resolved_jobs[slot_pos] = row_out
             if row_out[4] is not None:
                 ai_generated += 1
 
+    final_windows: list[tuple[int, int]] = []
     for _cue_idx, cue, start_ms, end_ms, asset in resolved_jobs:
         if asset is not None:
+            if max_broll_items is not None and len(broll_items) >= max_broll_items:
+                continue
+            if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in final_windows):
+                continue
+            final_windows.append((start_ms, end_ms))
             pos = "fullscreen" if cue.layout == "broll_fullscreen" else "top_pip"
             width = 1080 if pos == "fullscreen" else 860
             kb_style = kb_styles[len(broll_items) % len(kb_styles)]
