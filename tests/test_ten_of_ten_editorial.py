@@ -607,3 +607,86 @@ def test_ten_of_ten_pro_cli_studio_doctor_and_grill_metrics(
     assert doc_dict["broll_providers"] is not None
     assert doc.get("cactus_mirage") is not None
     assert doc.get("broll_providers") is not None
+
+
+def test_spoken_year_merge_digit_split_merge_and_micro_fragment_bridge() -> None:
+    """Real-world Sorani year triples, digit-split merges, and 1-word micro-fragment fusion."""
+    from hawedit.v8.editorial_polish import (
+        _is_safe_multi_token_repair,
+        repair_kurdish_spoken_years,
+    )
+    from hawedit.v8.story_editor import (
+        DropRange,
+        MultiCutStoryRecipe,
+        WordSpan,
+        compile_story_to_assembly_spans,
+    )
+
+    # 1. Deterministic Sorani spoken-year merges: "2000 و 30" -> "2030", "2000 و پەنجە" -> "2050".
+    yr_words = _make_words(["لەدوای", "2000", "و", "30", "تا", "2000", "و", "پەنجە", "مرۆڤ"])
+    yr_repairs = repair_kurdish_spoken_years(yr_words)
+    assert len(yr_repairs) == 2
+    assert (yr_repairs[0].word_index, yr_repairs[0].end_word_index, yr_repairs[0].repaired) == (
+        1,
+        3,
+        "2030",
+    )
+    assert (yr_repairs[1].word_index, yr_repairs[1].end_word_index, yr_repairs[1].repaired) == (
+        5,
+        7,
+        "2050",
+    )
+    merged_words, _ = apply_word_repairs_with_index_map(yr_words, yr_repairs)
+    assert [w.w for w in merged_words] == ["لەدوای", "2030", "تا", "2050", "مرۆڤ"]
+
+    # 2. Multi-token safety allows stray-"1" Kurdish merges and 4-digit year merges.
+    split_words = _make_words(["چوومەتە", "سەیدە", "لە", "1", "دەرمانێکم"])
+    assert _is_safe_multi_token_repair(
+        split_words, op="merge", word_index=1, end_word_index=3, repaired="سەیدەلییەک"
+    )
+    assert _is_safe_multi_token_repair(
+        yr_words, op="merge", word_index=1, end_word_index=3, repaired="2030"
+    )
+
+    # 3. Interior < 1,100 ms micro-run separated by 1 dropped word bridges cleanly (0 micro-frags).
+    story_words = _make_words(
+        [
+            "سەرەتا",
+            "پلانێکی",
+            "گرنگە",
+            "بۆ",
+            "داهاتووی",
+            "مرۆڤ",
+            "لەسەر",
+            "مانگ",
+            "و",
+            "مەریخ",
+            "ئێ",  # dropped filler #1
+            "ئەو",  # 2-word micro-run (640 ms)
+            "پلانەش",
+            "ئا",  # dropped filler #2 (1 word between micro-run and next span)
+            "زۆر",
+            "بە",
+            "چڕی",
+            "کاری",
+            "لەسەر",
+            "دەکرێت",
+            "لە",
+            "جیهاندا",
+        ],
+        step_ms=320,
+    )
+    recipe = MultiCutStoryRecipe(
+        story_id="micro-bridge",
+        hook_title_ckb="پلانی داهاتووی مرۆڤ لەسەر مانگ",
+        keep_spans=(WordSpan(0, len(story_words) - 1, "hook"),),
+        drop_ranges=(
+            DropRange(10, 10, "filler", "pause"),
+            DropRange(13, 13, "filler", "pause"),
+        ),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=90.0,
+    )
+    compiled = compile_story_to_assembly_spans(story_words, recipe)
+    assert all(sp.duration_ms >= 1_100 for sp in compiled.assembly_spans)

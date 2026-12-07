@@ -61,6 +61,7 @@ __all__ = [
     "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
     "polish_clip_editorial_ckb",
+    "repair_kurdish_spoken_years",
 ]
 
 MAX_POLISH_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
@@ -173,7 +174,9 @@ _POLISH_CLEAN_SYSTEM_PROMPT: Final[str] = (
     "   - `'replace'`: 1:1 spelling/loanword fix (e.g. `مەستشانەی`->`مەسجانەی`, `جەگای`->`جێگای`, "
     "`دڵخۆشیە`->`دڵخۆشییە`, `ڕیستیک`->`ڕیستریکت`, `مۆدەڵە`->`مۆدێلە`).\n"
     "   - `'merge'` (with `end_word_index`): join 2-3 ASR-split pieces of ONE spoken word into "
-    "one word (e.g. `کاڵکوڵەی` + `شنی` -> `کاڵکوڵەیشنی`, `original` = joined source tokens).\n"
+    "one word (e.g. `کاڵکوڵەی`+`شنی`->`کاڵکوڵەیشنی`, `باخ`+`لاوەیە`->`پاقلاوەیە`, "
+    "`پاراستا`+`مۆڵ`->`پەراسێتەمۆڵ`, `سەیدە`+`لە`+`1`->`سەیدەلییەک`, `خۆی`+`گیان`->`خۆیان`; "
+    "`original` = space-separated source tokens).\n"
     "   - `'split'`: separate ONE ASR-glued token into 2-3 clean Sorani words (e.g. "
     "`دابەشیەکەین` -> `دابەشی ئەکەین`, `تێئەگەی` -> `تێ ئەگەی`).\n"
     "   - `'delete'` (`repaired` = `''`): remove ONLY an adjacent duplicate spoken stutter "
@@ -192,7 +195,8 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "Use authentic native Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic "
     "1-2 word topic label and NEVER end on a dangling preposition or unclosed ezafe.\n"
     "2. `word_repairs`: 0 to 8 precise Sorani ASR fixes (`op`: `'replace'`, `'merge'` with "
-    "`end_word_index` for split words like `کاڵکوڵەی`+`شنی`->`کاڵکوڵەیشنی`, `'split'` for glued "
+    "`end_word_index` for split words like `باخ`+`لاوەیە`->`پاقلاوەیە`, "
+    "`پاراستا`+`مۆڵ`->`پەراسێتەمۆڵ`, `سەیدە`+`لە`+`1`->`سەیدەلییەک`, `'split'` for glued "
     "words like `دابەشیەکەین`->`دابەشی ئەکەین`, or `'delete'` with `repaired: ''` ONLY for "
     "duplicate stutters like `ماددە ماددە`). Focus on `[idx*SUSPECT:...]` markers; NEVER invent "
     "facts or rewrite valid colloquial Sorani.\n"
@@ -595,6 +599,58 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
     return any(ch.isdecimal() for ch in orig) == any(ch.isdecimal() for ch in rep)
 
 
+_SPOKEN_YEAR_OFFSET_CKB: Final[dict[str, int]] = {
+    "دە": 10,
+    "بیست": 20,
+    "سی": 30,
+    "چل": 40,
+    "پەنجا": 50,
+    "پەنجە": 50,
+    "شەست": 60,
+    "حەفتا": 70,
+    "هەشتا": 80,
+    "نەوەد": 90,
+}
+_FOUR_DIGIT_YEAR_RE: Final[re.Pattern[str]] = re.compile(r"^(?:19|20)\d{2}$")
+_ARABIC_TO_ASCII_DIGITS: Final[dict[int, int]] = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
+)
+
+
+def repair_kurdish_spoken_years(words: Sequence[Word]) -> tuple[WordRepair, ...]:
+    """Deterministically merge spoken Sorani year triples like ``2000 و 30`` -> ``2030``."""
+    repairs: list[WordRepair] = []
+    i = 0
+    n = len(words)
+    while i + 2 < n:
+        t0 = words[i].w.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
+        t1 = words[i + 1].w.strip(_STRIP_EDGE)
+        t2_raw = words[i + 2].w.strip(_STRIP_EDGE)
+        t2_norm = t2_raw.translate(_ARABIC_TO_ASCII_DIGITS)
+        if t0 in ("1900", "2000") and t1 == "و":
+            offset: int | None = None
+            if t2_norm.isdecimal() and 1 <= int(t2_norm) <= 99:
+                offset = int(t2_norm)
+            elif t2_raw in _SPOKEN_YEAR_OFFSET_CKB:
+                offset = _SPOKEN_YEAR_OFFSET_CKB[t2_raw]
+            if offset is not None:
+                year_str = str(int(t0) + offset)
+                repairs.append(
+                    WordRepair(
+                        word_index=i,
+                        end_word_index=i + 2,
+                        op="merge",
+                        original=f"{words[i].w} {words[i + 1].w} {words[i + 2].w}",
+                        repaired=year_str,
+                        reason="deterministic Sorani spoken-year merge (D-424)",
+                    )
+                )
+                i += 3
+                continue
+        i += 1
+    return tuple(repairs)
+
+
 def _is_safe_multi_token_repair(
     words: Sequence[Word],
     *,
@@ -612,12 +668,27 @@ def _is_safe_multi_token_repair(
         if end_word_index >= len(words):
             return False
         rep = repaired.strip()
-        if not rep or any(ch.isspace() for ch in rep) or _KURDISH_SCRIPT_RE.search(rep) is None:
+        if not rep or any(ch.isspace() for ch in rep):
             return False
-        orig_joined = "".join(words[i].w.strip() for i in range(word_index, end_word_index + 1))
+        span_toks = [words[i].w.strip() for i in range(word_index, end_word_index + 1)]
+        orig_joined = "".join(span_toks)
         if len(rep) > max(28, len(orig_joined) + 8):
             return False
-        return any(ch.isdecimal() for ch in orig_joined) == any(ch.isdecimal() for ch in rep)
+        # Allow clean 4-digit year merges (e.g. "2000 و 30" -> "2030", "2000 و پەنجا" -> "2050").
+        rep_ascii = rep.translate(_ARABIC_TO_ASCII_DIGITS)
+        if _FOUR_DIGIT_YEAR_RE.match(rep_ascii):
+            return any(t.translate(_ARABIC_TO_ASCII_DIGITS).isdecimal() for t in span_toks)
+        if _KURDISH_SCRIPT_RE.search(rep) is None:
+            return False
+        # Allow merging ASR digit-split Kurdish words like "سەیدە لە 1" -> "سەیدەلییەک"
+        # where ASR hallucinated a bare "1" for the Sorani suffix "یەک".
+        has_non_one_digit = any(
+            ch.isdecimal()
+            for tok in span_toks
+            if tok.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS) != "1"
+            for ch in tok
+        )
+        return has_non_one_digit == any(ch.isdecimal() for ch in rep)
     if op == "split":
         if end_word_index is not None:
             return False
@@ -778,11 +849,17 @@ def polish_clip_editorial_ckb(
             if span_end >= len(words) or any(k in seen_indices for k in range(widx, span_end + 1)):
                 continue
             orig_expected = " ".join(words[k].w for k in range(widx, span_end + 1))
+            orig_compact = "".join(words[k].w.strip() for k in range(widx, span_end + 1))
             orig_claimed = _clean_single_line(item.get("original"))
             rep = "" if op == "delete" else _clean_single_line(item.get("repaired"))
             reason = _clean_single_line(item.get("reason") or "asr_polish")[:120]
-            if orig_claimed and orig_claimed.strip(_STRIP_EDGE) != orig_expected.strip(_STRIP_EDGE):
-                continue
+            if orig_claimed:
+                claimed_norm = orig_claimed.strip(_STRIP_EDGE)
+                if claimed_norm != orig_expected.strip(_STRIP_EDGE) and (
+                    op != "merge"
+                    or claimed_norm.replace(" ", "") != orig_compact.strip(_STRIP_EDGE)
+                ):
+                    continue
             if not _is_safe_multi_token_repair(
                 words,
                 op=op,

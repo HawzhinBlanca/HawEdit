@@ -1026,7 +1026,7 @@ def _parse_and_validate_recipes(
 
         est_dur = _estimate_kept_duration_ms(words, keeps, drops)
         if est_dur < max(18_000, int(min_duration_ms * 0.78)) or est_dur > int(
-            max_duration_ms * 1.45
+            max_duration_ms * 1.15
         ):
             continue
 
@@ -6148,18 +6148,30 @@ def compile_story_to_assembly_spans(
         ):
             word_beat_owner.setdefault(w_i, b_idx)
 
-    def _clean_pause_gap_ms(left_ids: Sequence[int], right_ids: Sequence[int]) -> int | None:
+    def _clean_pause_gap_ms(
+        left_ids: Sequence[int], right_ids: Sequence[int], *, max_dropped_bridge: int = 1
+    ) -> int | None:
         if not left_ids or not right_ids:
             return None
         l_end_i, r_start_i = left_ids[-1], right_ids[0]
-        if l_end_i + 1 != r_start_i:
+        skipped_words = r_start_i - l_end_i - 1
+        if skipped_words < 0 or skipped_words > max_dropped_bridge:
             return None
         if word_beat_owner.get(l_end_i) != word_beat_owner.get(r_start_i):
             return None
+        if skipped_words == 1:
+            mid_i = l_end_i + 1
+            mid_tok = eff_src_words[mid_i].w.strip(_STRIP_PUNCT_FILLER)
+            l_tok = eff_src_words[l_end_i].w.strip(_STRIP_PUNCT_FILLER)
+            r_tok = eff_src_words[r_start_i].w.strip(_STRIP_PUNCT_FILLER)
+            # Never undo an adjacent duplicate stumble dedup or explicit 'بەخوا' drop.
+            if mid_tok in (l_tok, r_tok) or mid_tok in {"بەخوا", "وەڵا", "وەڵڵا"}:
+                return None
         g_s = eff_src_words[l_end_i].end_ms
         g_e = eff_src_words[r_start_i].start_ms
         g_ms = g_e - g_s
-        if not (0 <= g_ms < 1_500):
+        max_gap = 1_500 if skipped_words == 0 else 1_200
+        if not (0 <= g_ms < max_gap):
             return None
         if any(hs >= g_s and he <= g_e for hs, he in hesitation_spans):
             return None
@@ -6180,18 +6192,21 @@ def compile_story_to_assembly_spans(
             gap_l = _clean_pause_gap_ms(l_ids, r_ids) if l_role != "cold_open" else None
             gap_r = _clean_pause_gap_ms(r_ids, rt_ids) if rt_role != "cold_open" else None
             if gap_l is not None and (gap_r is None or gap_l <= gap_r):
+                bridge = list(range(l_ids[-1] + 1, r_ids[0]))
                 all_protected.append(
                     (eff_src_words[l_ids[-1]].end_ms, eff_src_words[r_ids[0]].start_ms)
                 )
+                l_ids.extend(bridge)
                 l_ids.extend(r_ids)
                 raw_runs.pop(ri)
                 coalesced_any = True
                 break
             if gap_r is not None:
+                bridge = list(range(r_ids[-1] + 1, rt_ids[0]))
                 all_protected.append(
                     (eff_src_words[r_ids[-1]].end_ms, eff_src_words[rt_ids[0]].start_ms)
                 )
-                raw_runs[ri + 1] = ([*r_ids, *rt_ids], rt_role)
+                raw_runs[ri + 1] = ([*r_ids, *bridge, *rt_ids], rt_role)
                 raw_runs.pop(ri)
                 coalesced_any = True
                 break

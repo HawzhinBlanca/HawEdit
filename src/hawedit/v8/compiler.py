@@ -6225,27 +6225,43 @@ def compile_v8_clip(
             script = replace(script, word_repairs=())
 
         if editorial_polish_res is not None and editorial_polish_res.word_repairs:
-            existing_r = {
-                idx
+            # Audio-grounded multi-token repairs (merge/split/delete) preempt overlapping 1:1
+            # Director guesses so split compounds like "باخ + لاوەیە -> پاقلاوەیە" never leave
+            # orphan trailing tokens (D-424).
+            multi_polish = [r for r in editorial_polish_res.word_repairs if r.op != "replace"]
+            multi_covered = {
+                idx for r in multi_polish for idx in range(r.word_index, r.span_end_index + 1)
+            }
+            kept_director = [
+                r
                 for r in script.word_repairs
+                if all(
+                    idx not in multi_covered for idx in range(r.word_index, r.span_end_index + 1)
+                )
+            ]
+            occupied_r = {
+                idx
+                for r in (*kept_director, *multi_polish)
                 for idx in range(r.word_index, r.span_end_index + 1)
             }
-            polish_repairs = [
+            single_polish = [
                 r
                 for r in editorial_polish_res.word_repairs
-                if all(idx not in existing_r for idx in range(r.word_index, r.span_end_index + 1))
+                if r.op == "replace"
+                and all(idx not in occupied_r for idx in range(r.word_index, r.span_end_index + 1))
             ]
-            if polish_repairs:
-                script = replace(
-                    script,
-                    word_repairs=tuple(
-                        sorted((*script.word_repairs, *polish_repairs), key=lambda r: r.word_index)
-                    ),
-                )
+            combined_repairs = tuple(
+                sorted((*kept_director, *multi_polish, *single_polish), key=lambda r: r.word_index)
+            )
+            if combined_repairs != script.word_repairs:
+                script = replace(script, word_repairs=combined_repairs)
 
-        # Augment multimodal Director repairs with deterministic Sorani ASR orthography fixes
-        # on untouched word indices (Director's audio-grounded repairs always win on overlap).
+        # Augment multimodal Director repairs with deterministic Sorani spoken-year merges
+        # ("2000 و 30" -> "2030") and orthography fixes on untouched word indices.
         if use_real_media and director is None and effective_words:
+            from hawedit.v8.editorial_polish import repair_kurdish_spoken_years
+
+            year_repairs_all = repair_kurdish_spoken_years(effective_words)
             repaired_sents, _ = repair_kurdish_asr_orthography(
                 [Sentence(words=effective_words, complete=True)]
             )
@@ -6255,15 +6271,29 @@ def compile_v8_clip(
                 for r in script.word_repairs
                 for idx in range(r.word_index, r.span_end_index + 1)
             }
-            extra_repairs = [
-                WordRepair(
-                    word_index=idx,
-                    original=orig.w,
-                    repaired=rep.w,
-                    reason="deterministic Sorani ASR orthography repair (D-381)",
+            year_repairs = [
+                yr
+                for yr in year_repairs_all
+                if all(
+                    idx not in existing_idxs for idx in range(yr.word_index, yr.span_end_index + 1)
                 )
-                for idx, (orig, rep) in enumerate(zip(effective_words, repaired_ortho, strict=True))
-                if orig.w != rep.w and idx not in existing_idxs
+            ]
+            for yr in year_repairs:
+                existing_idxs.update(range(yr.word_index, yr.span_end_index + 1))
+            extra_repairs = [
+                *year_repairs,
+                *(
+                    WordRepair(
+                        word_index=idx,
+                        original=orig.w,
+                        repaired=rep.w,
+                        reason="deterministic Sorani ASR orthography repair (D-381)",
+                    )
+                    for idx, (orig, rep) in enumerate(
+                        zip(effective_words, repaired_ortho, strict=True)
+                    )
+                    if orig.w != rep.w and idx not in existing_idxs
+                ),
             ]
             repaired_hook = script.hook_title_ckb
             if repaired_hook and repaired_hook.strip():
