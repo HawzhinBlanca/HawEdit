@@ -79,20 +79,34 @@ be a pure no-op and importing this module is not one.
 
 from __future__ import annotations
 
+import atexit
+import errno
+import importlib
 import json
+import os
+import stat
+import sys
+import threading
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from dbos import DBOS, SetWorkflowID
+from dbos import DBOS, DBOSPortableJSONSerializer, SetWorkflowID
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import is_reparse_point, write_text_atomic
 from hawedit.events import JsonlEventSink, read_events
 from hawedit.pipeline import build_and_run, build_parser
+from hawedit.windows_security import (
+    WindowsSecurityError,
+    assert_private_windows_path,
+    create_private_directory,
+)
 
 _build_and_run = build_and_run
 
 __all__ = [
     "configure_dbos",
+    "is_dbos_locked_by_other_process",
     # Re-exported: `read_events` moved to `events.py` (D-A8, the ledger format's own home), and
     # every existing caller imported it from here. Kept so that move is not a breaking change
     # for them, rather than making the format's relocation their problem.
@@ -102,6 +116,160 @@ __all__ = [
 ]
 
 _DEFAULT_SYSTEM_DB = Path(".dbos") / "hawedit.sqlite"
+_DBOS_LOCK_GUARD = threading.Lock()
+_DBOS_PROCESS_LOCKS: dict[Path, BinaryIO] = {}
+
+
+def _unlock_and_close_dbos_stream(stream: BinaryIO) -> None:
+    with suppress(OSError):
+        if os.name == "nt":
+            msvcrt = importlib.import_module("msvcrt")
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl = importlib.import_module("fcntl")
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    with suppress(OSError):
+        stream.close()
+
+
+def _release_dbos_process_lock(db_path: Path) -> None:
+    lock_path = _dbos_lock_path(db_path)
+    with _DBOS_LOCK_GUARD:
+        stream = _DBOS_PROCESS_LOCKS.pop(lock_path, None)
+    if stream is not None:
+        _unlock_and_close_dbos_stream(stream)
+
+
+def _release_dbos_process_locks() -> None:
+    with _DBOS_LOCK_GUARD:
+        held = list(_DBOS_PROCESS_LOCKS.items())
+        _DBOS_PROCESS_LOCKS.clear()
+    for _, stream in held:
+        _unlock_and_close_dbos_stream(stream)
+
+
+atexit.register(_release_dbos_process_locks)
+
+
+def _dbos_lock_path(db_path: Path) -> Path:
+    return db_path.parent.resolve() / f"{db_path.name}.lock"
+
+
+def _try_nonblocking_os_lock(stream: BinaryIO) -> bool:
+    try:
+        if os.name == "nt":
+            msvcrt = importlib.import_module("msvcrt")
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl = importlib.import_module("fcntl")
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, 36):
+            return False
+        raise
+
+
+def _open_dbos_lock_stream(lock_path: Path) -> BinaryIO:
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
+    stream = os.fdopen(fd, "r+b", buffering=0)
+    try:
+        if stream.seek(0, os.SEEK_END) == 0:
+            try:
+                os.write(stream.fileno(), b"\0")
+            except PermissionError as exc:
+                if os.name != "nt" or (
+                    exc.errno != errno.EACCES and getattr(exc, "winerror", None) not in (5, 32, 33)
+                ):
+                    raise
+        stream.seek(0)
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _acquire_dbos_process_lock(db_path: Path) -> bool:
+    """Hold a process-lifetime non-blocking lock on ``db_path`` so two workers never collide."""
+    lock_path = _dbos_lock_path(db_path)
+    with _DBOS_LOCK_GUARD:
+        if lock_path in _DBOS_PROCESS_LOCKS:
+            return False
+        stream = _open_dbos_lock_stream(lock_path)
+        try:
+            if not _try_nonblocking_os_lock(stream):
+                raise RuntimeError(
+                    f"Another live HawEdit DBOS process already owns {db_path}; "
+                    "refusing to launch a competing recovery worker"
+                )
+        except BaseException:
+            stream.close()
+            raise
+        _DBOS_PROCESS_LOCKS[lock_path] = stream
+        return True
+
+
+def is_dbos_locked_by_other_process(db_path: Path) -> bool:
+    """Return True when another live OS process currently holds the DBOS launch lock."""
+    lock_path = _dbos_lock_path(db_path)
+    with _DBOS_LOCK_GUARD:
+        if lock_path in _DBOS_PROCESS_LOCKS:
+            return False
+    if not lock_path.exists():
+        return False
+    stream = _open_dbos_lock_stream(lock_path)
+    try:
+        acquired = _try_nonblocking_os_lock(stream)
+        if acquired:
+            with suppress(OSError):
+                if os.name == "nt":
+                    msvcrt = importlib.import_module("msvcrt")
+                    stream.seek(0)
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl = importlib.import_module("fcntl")
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return not acquired
+    finally:
+        stream.close()
+
+
+def _sqlite_path_from_url(url: str) -> Path | None:
+    if not url.startswith("sqlite:///"):
+        return None
+    raw = url[len("sqlite:///") :].split("?", 1)[0]
+    if not raw or raw == ":memory:":
+        return None
+    return Path(raw)
+
+
+def _ensure_private_db_dir(db_dir: Path, *, tighten_existing_posix: bool = False) -> None:
+    try:
+        info = os.lstat(db_dir)
+    except FileNotFoundError:
+        info = None
+    if info is not None and (
+        db_dir.is_symlink() or stat.S_ISLNK(info.st_mode) or is_reparse_point(info)
+    ):
+        raise OSError(f"refusing symlinked DBOS directory: {db_dir}")
+    if info is None:
+        if db_dir.parent != db_dir:
+            db_dir.parent.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            try:
+                create_private_directory(db_dir)
+            except WindowsSecurityError:
+                if not db_dir.is_dir():
+                    raise
+                assert_private_windows_path(db_dir, require_protected=True)
+        else:
+            db_dir.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(db_dir, 0o700)
+    elif tighten_existing_posix and os.name != "nt":
+        os.chmod(db_dir, 0o700)
 
 
 def configure_dbos(system_database_url: str | None = None) -> None:
@@ -122,10 +290,31 @@ def configure_dbos(system_database_url: str | None = None) -> None:
             fixture never touches this default file.
     """
     url = system_database_url or f"sqlite:///{_DEFAULT_SYSTEM_DB}"
-    if url.startswith("sqlite:///") and not url.startswith("sqlite:////"):
-        Path(url[len("sqlite:///") :]).parent.mkdir(parents=True, exist_ok=True)
-    DBOS(config={"name": "hawedit", "system_database_url": url})
-    DBOS.launch()
+    db_path = _sqlite_path_from_url(url)
+    dbos_mod = sys.modules.get("dbos._dbos")
+    instance = getattr(dbos_mod, "_dbos_global_instance", None) if dbos_mod is not None else None
+    if instance is None:
+        # Release any stale locks left over after an in-process DBOS.destroy().
+        _release_dbos_process_locks()
+    already_launched = instance is not None and bool(getattr(instance, "_launched", False))
+    acquired_db_lock: Path | None = None
+    if db_path is not None:
+        _ensure_private_db_dir(db_path.parent, tighten_existing_posix=(system_database_url is None))
+        if not already_launched and _acquire_dbos_process_lock(db_path):
+            acquired_db_lock = db_path
+    try:
+        DBOS(
+            config={
+                "name": "hawedit",
+                "system_database_url": url,
+                "serializer": DBOSPortableJSONSerializer(),
+            }
+        )
+        DBOS.launch()
+    except BaseException:
+        if acquired_db_lock is not None:
+            _release_dbos_process_lock(acquired_db_lock)
+        raise
 
 
 @DBOS.step()

@@ -100,8 +100,10 @@ functions), so `mutating_tool_names()` (`policy.py`) stays `()`.
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -344,21 +346,87 @@ class CancelRunProposal:
         }
 
 
+def _resolve_system_db_path() -> tuple[Path | None, Any]:
+    """Locate the active DBOS SQLite path and any already-launched in-process DBOS instance."""
+    db_path: Path | None = None
+    dbos_mod = sys.modules.get("dbos._dbos")
+    instance = getattr(dbos_mod, "_dbos_global_instance", None) if dbos_mod is not None else None
+    if instance is not None:
+        sys_db = getattr(instance, "_sys_db", None)
+        engine_url = getattr(getattr(sys_db, "engine", None), "url", None)
+        drivername = str(getattr(engine_url, "drivername", "") or "")
+        database = getattr(engine_url, "database", None)
+        if (
+            drivername.startswith("sqlite")
+            and isinstance(database, str)
+            and database not in ("", ":memory:")
+        ):
+            db_path = Path(database)
+    if db_path is None:
+        durable_mod = sys.modules.get("hawedit.durable_workflow")
+        default_db = getattr(durable_mod, "_DEFAULT_SYSTEM_DB", Path(".dbos") / "hawedit.sqlite")
+        db_path = Path(default_db)
+    return db_path, instance
+
+
+def _resolve_system_db_url(db_path: Path | None, instance: Any) -> str | None:
+    if instance is not None:
+        sys_db = getattr(instance, "_sys_db", None)
+        engine_url = getattr(getattr(sys_db, "engine", None), "url", None)
+        render_as_string = getattr(engine_url, "render_as_string", None)
+        if callable(render_as_string):
+            rendered = str(render_as_string(hide_password=False))
+            if rendered:
+                return rendered
+    return f"sqlite:///{db_path}" if db_path is not None else None
+
+
+def _read_workflow_status(run_id: str) -> str | None:
+    """Read DBOS workflow status strictly read-only without launching DBOS or recovery threads."""
+    db_path, instance = _resolve_system_db_path()
+    if instance is not None:
+        sys_db = getattr(instance, "_sys_db", None)
+        engine_url = getattr(getattr(sys_db, "engine", None), "url", None)
+        drivername = str(getattr(engine_url, "drivername", "") or "")
+        database = getattr(engine_url, "database", None)
+        is_file_sqlite = (
+            drivername.startswith("sqlite")
+            and isinstance(database, str)
+            and database not in ("", ":memory:")
+        )
+        if not is_file_sqlite and sys_db is not None and getattr(instance, "_launched", False):
+            status_row = sys_db.get_workflow_status(run_id)
+            if isinstance(status_row, dict) and status_row.get("status"):
+                return str(status_row["status"])
+            return None
+    if db_path is None or not db_path.is_file():
+        return None
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5.0)) as conn:
+        conn.execute("PRAGMA query_only = ON")
+        try:
+            row = conn.execute(
+                "SELECT status FROM workflow_status WHERE workflow_uuid = ?",
+                (run_id,),
+            ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
+    if row is None or row[0] is None:
+        return None
+    return str(row[0])
+
+
 def propose_cancel_run(work_dir: Path) -> CancelRunProposal:
     """Check whether the run at `work_dir` has a cancellable DBOS workflow.
 
-    A read, never a write: asks `DBOS.get_workflow_status`, the same "propose never mutates"
-    guarantee every other proposal in this codebase holds — this one just needs `dbos`
-    (deferred-imported) to answer it, since "is there a run in flight" is a question only DBOS's
-    system database can answer, not the filesystem.
+    Strictly read-only: queries DBOS's SQLite system database directly (`mode=ro`) without
+    calling `configure_dbos()` or `DBOS.launch()`, so a read-only proposal never triggers
+    DBOS crash-recovery threads or creates a database file on disk.
     """
     run_id = dbos_run_id_for(work_dir)
-    from dbos import DBOS
-
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
-
-    configure_dbos()
-    status = DBOS.get_workflow_status(run_id)
+    status = _read_workflow_status(run_id)
     if status is None:
         return CancelRunProposal(
             work_dir=str(work_dir),
@@ -370,27 +438,27 @@ def propose_cancel_run(work_dir: Path) -> CancelRunProposal:
                 f"durably here, or DBOS's system database does not know this run_id."
             ),
         )
-    if status.status in ("SUCCESS", "ERROR"):
+    if status in ("SUCCESS", "ERROR"):
         return CancelRunProposal(
             work_dir=str(work_dir),
             run_id=run_id,
             valid=False,
-            current_status=status.status,
-            violation=f"run already finished ({status.status}) — nothing to cancel.",
+            current_status=status,
+            violation=f"run already finished ({status}) — nothing to cancel.",
         )
-    if status.status == "CANCELLED":
+    if status == "CANCELLED":
         return CancelRunProposal(
             work_dir=str(work_dir),
             run_id=run_id,
             valid=False,
-            current_status=status.status,
+            current_status=status,
             violation="run is already cancelled.",
         )
     return CancelRunProposal(
         work_dir=str(work_dir),
         run_id=run_id,
         valid=True,
-        current_status=status.status,
+        current_status=status,
         violation=None,
     )
 
@@ -461,17 +529,35 @@ def commit_cancel_run(
         approved_by=approved_by,
     )
 
-    from dbos import DBOS
+    db_path, instance = _resolve_system_db_path()
+    after_status: str | None
+    if instance is not None and getattr(instance, "_launched", False):
+        from dbos import DBOS
 
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
+        DBOS.cancel_workflow(proposal.run_id, cancel_children=False)
+        after = DBOS.get_workflow_status(proposal.run_id)
+        after_status = after.status if after else None
+    else:
+        # Cancel via DBOSClient rather than DBOS.launch(), so a second process never triggers
+        # crash recovery and double-executes another terminal's live PENDING workflow.
+        sys_url = _resolve_system_db_url(db_path, instance)
+        if sys_url is None or (db_path is not None and not db_path.is_file()):
+            raise WorkflowRejected(f"no DBOS system database found for {proposal.run_id}")
+        from dbos import DBOSClient, DBOSPortableJSONSerializer
 
-    configure_dbos()
-    DBOS.cancel_workflow(proposal.run_id, cancel_children=False)
-    after = DBOS.get_workflow_status(proposal.run_id)
+        client = DBOSClient(
+            system_database_url=sys_url,
+            serializer=DBOSPortableJSONSerializer(),
+        )
+        try:
+            client.cancel_workflow(proposal.run_id, cancel_children=False)
+        finally:
+            client.destroy()
+        after_status = _read_workflow_status(proposal.run_id)
     return {
         "run_id": proposal.run_id,
         "previous_status": proposal.current_status,
-        "status": after.status if after else None,
+        "status": after_status,
     }
 
 
@@ -503,17 +589,11 @@ def propose_resume_run(work_dir: Path) -> ResumeRunProposal:
 
     Valid only for `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED` — the two states a human
     resuming something is actually acting on. `PENDING`/`ENQUEUED` are already in flight (DBOS's
-    own recovery already owns those); `SUCCESS`/`ERROR` are terminal. A read, same as
-    `propose_cancel_run` — see that function for why this is the one place `propose_*`
-    legitimately needs `dbos`.
+    own recovery already owns those); `SUCCESS`/`ERROR` are terminal. Strictly read-only: queries
+    the SQLite system database directly without calling `configure_dbos()` / `DBOS.launch()`.
     """
     run_id = dbos_run_id_for(work_dir)
-    from dbos import DBOS
-
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
-
-    configure_dbos()
-    status = DBOS.get_workflow_status(run_id)
+    status = _read_workflow_status(run_id)
     if status is None:
         return ResumeRunProposal(
             work_dir=str(work_dir),
@@ -522,30 +602,30 @@ def propose_resume_run(work_dir: Path) -> ResumeRunProposal:
             current_status=None,
             violation=f"no DBOS workflow found for {work_dir} — nothing to resume.",
         )
-    if status.status in ("SUCCESS", "ERROR"):
+    if status in ("SUCCESS", "ERROR"):
         return ResumeRunProposal(
             work_dir=str(work_dir),
             run_id=run_id,
             valid=False,
-            current_status=status.status,
+            current_status=status,
             violation=(
-                f"run already finished ({status.status}) — nothing to resume; start a new run "
+                f"run already finished ({status}) — nothing to resume; start a new run "
                 f"into a different work_dir instead."
             ),
         )
-    if status.status in ("PENDING", "ENQUEUED"):
+    if status in ("PENDING", "ENQUEUED"):
         return ResumeRunProposal(
             work_dir=str(work_dir),
             run_id=run_id,
             valid=False,
-            current_status=status.status,
-            violation=f"run is already {status.status.lower()} — nothing to resume.",
+            current_status=status,
+            violation=f"run is already {status.lower()} — nothing to resume.",
         )
     return ResumeRunProposal(
         work_dir=str(work_dir),
         run_id=run_id,
         valid=True,
-        current_status=status.status,
+        current_status=status,
         violation=None,
     )
 
@@ -617,13 +697,43 @@ def commit_resume_run(
         approved_by=approved_by,
     )
 
-    from dbos import DBOS
+    db_path, instance = _resolve_system_db_path()
+    if instance is not None and getattr(instance, "_launched", False):
+        from dbos import DBOS
 
-    from hawedit.durable_workflow import configure_dbos  # deferred: needs dbos (D-A2/D-A3)
+        handle = DBOS.resume_workflow(proposal.run_id)
+        result: dict[str, Any] = handle.get_result()
+        return result
+
+    from hawedit.durable_workflow import (  # deferred: needs dbos (D-A2/D-A3)
+        configure_dbos,
+        is_dbos_locked_by_other_process,
+    )
+
+    if db_path is not None and is_dbos_locked_by_other_process(db_path):
+        # Another live worker owns the DBOS system DB; delegate resume via DBOSClient so we
+        # never launch a competing recovery pass over its live PENDING workflows.
+        sys_url = _resolve_system_db_url(db_path, instance)
+        if sys_url is None:
+            raise WorkflowRejected(f"no DBOS system database found for {proposal.run_id}")
+        from dbos import DBOSClient, DBOSPortableJSONSerializer
+
+        client = DBOSClient(
+            system_database_url=sys_url,
+            serializer=DBOSPortableJSONSerializer(),
+        )
+        try:
+            resumed = client.resume_workflow(proposal.run_id)
+            client_result: dict[str, Any] = resumed.get_result()
+            return client_result
+        finally:
+            client.destroy()
+
+    from dbos import DBOS
 
     configure_dbos()
     handle = DBOS.resume_workflow(proposal.run_id)
-    result: dict[str, Any] = handle.get_result()
+    result = handle.get_result()
     return result
 
 

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from hawedit.artifact_bundle import ArtifactBundle
-from hawedit.judge import BilledCall
+from hawedit.judge import KURDISH_EDITORIAL_JUDGE, BilledCall
 from hawedit.pipeline import (
     _prepare_selection,
     _raw_text_for_words,
@@ -87,7 +87,7 @@ def test_api_rejects_nonvideo_source_before_enqueue(tmp_path: Path) -> None:
     status_code, _, body = _handle_request(req)
     assert status_code == 400
     res = json.loads(body.decode("utf-8"))
-    assert "supported video container" in res["error"]
+    assert "supported video bytes" in res["error"] and "server paths are refused" in res["error"]
 
 
 def test_app_two_sources_return_their_own_rendered_artifacts(tmp_path: Path) -> None:
@@ -321,19 +321,75 @@ def test_face_check_missing_resources_cannot_pass(tmp_path: Path) -> None:
 
 
 def test_ui_handles_failed_missing_and_disconnected_jobs() -> None:
-    """RB-14: UI includes failed status handling and download link synchronization."""
-    assert "job.status === 'failed'" in DASHBOARD_HTML
-    assert "dlBtn.href = clip.video_url" in DASHBOARD_HTML
+    """RB-14: Failed reads/media stay visible; private copies are not published export."""
+    assert "failed:" in DASHBOARD_HTML
+    assert "message('jobError', error.message)" in DASHBOARD_HTML
+    assert "$('player').addEventListener('error'" in DASHBOARD_HTML
+    assert "link.download = clip.clip_id + '-private.mp4'" in DASHBOARD_HTML
+    assert 'id="exportBtn" type="button" disabled' in DASHBOARD_HTML
 
 
-def test_all_offered_candidates_are_playable_and_bound() -> None:
-    """RB-15: Candidate 2 media path (/media/ep29-pro-threat-story.mp4) is resolved with 200 OK."""
-    req = b"GET /media/ep29-pro-threat-story.mp4 HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
-    status_code, headers, body = _handle_request(req)
-    candidate_file = Path("work/pro-threat-master/ep29-pro-threat-story.mp4")
-    if candidate_file.is_file():
-        assert status_code == 200
-        assert len(body) > 0
+def test_all_offered_candidates_are_playable_and_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RB-15: Duplicate filenames resolve to exact measured, manifest-scoped job bytes."""
+    import hashlib
+    import subprocess
+
+    import hawedit.web as web
+    from hawedit.captions import find_ffmpeg
+    from hawedit.measure import measure_clip
+    from test_studio_artifacts import install_preview
+
+    fixture = Path("tests/fixtures/kurdish-speech-3cuts.mp4")
+    _, _, first = install_preview(tmp_path, monkeypatch, measure_clip(fixture).to_dict())
+    first_manager = web.JOB_MANAGER
+    _, second_media, _ = install_preview(
+        tmp_path, monkeypatch, measure_clip(fixture).to_dict(), job_id="job-two"
+    )
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None
+    subprocess.run(
+        [
+            str(ffmpeg),
+            "-v",
+            "error",
+            "-nostdin",
+            "-y",
+            "-ss",
+            "2",
+            "-i",
+            str(fixture),
+            "-t",
+            "1",
+            "-c:v",
+            "libx264",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            str(second_media),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    second_media.with_suffix(".measured.json").write_text(
+        measure_clip(second_media).to_json(), encoding="utf-8"
+    )
+    first_manager._jobs["job-two"] = web.JOB_MANAGER._jobs["job-two"]
+    monkeypatch.setattr(web, "JOB_MANAGER", first_manager)
+    second = second_media.read_bytes()
+    assert first != second
+    for job_id, expected in (("job-one", first), ("job-two", second)):
+        req = (
+            f"GET /api/jobs/{job_id}/clips/clip-one/preview HTTP/1.1\r\n"
+            "Host: localhost:8080\r\n\r\n"
+        ).encode()
+        status_code, headers, body = _handle_request(req)
+        assert status_code == 200 and body == expected
+        assert headers["etag"] == '"' + hashlib.sha256(expected).hexdigest() + '"'
+        assert headers["x-hawedit-artifact-state"] == "private-preview"
 
 
 def test_artifact_mutation_invalidates_approval(tmp_path: Path) -> None:
@@ -354,7 +410,7 @@ def test_artifact_mutation_invalidates_approval(tmp_path: Path) -> None:
 
 def test_uncertain_external_call_is_not_blindly_rebilled() -> None:
     """RB-17: Tracked external calls record retry parameters."""
-    call1 = BilledCall("gemini-2.5-pro", 100, 0.001, "editorial")
+    call1 = BilledCall(KURDISH_EDITORIAL_JUDGE, 100, 0.001, "editorial")
     assert call1.cost_usd_estimate > 0
 
 
@@ -377,3 +433,74 @@ def test_quality_report_cannot_claim_unperformed_checks() -> None:
     d = report.to_dict()
     assert not d["framing_pass"]
     assert len(d["defect_messages"]) > 0
+
+
+def test_http_repurpose_queue_cap_and_etag_lru(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP repurpose rejects overflow with 409 studio_busy and V8 ETag cache evicts LRU."""
+    import json
+    from collections import OrderedDict
+
+    import hawedit.web as web
+    from hawedit.studio_uploads import UploadStore
+
+    jm = JobManager(jobs_dir=tmp_path / "jobs")
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(b"fake-video")
+    j1 = jm.submit_job(str(src), client_token="client-token-0001", start_worker=False)
+    j2 = jm.submit_job(str(src), client_token="client-token-0002", start_worker=False)
+    assert jm.active_queue_depth() == 2
+    assert jm.active_queue_depth(client_token="client-token-0001") == 0
+
+    monkeypatch.setattr(web, "JOB_MANAGER", jm)
+    store = UploadStore(tmp_path / "uploads")
+    monkeypatch.setattr(store, "source", lambda _sid: src)
+    monkeypatch.setattr(web, "_upload_store", lambda: store)
+    payload = json.dumps(
+        {
+            "schema": 1,
+            "engine": "v8",
+            "source_id": "a" * 32,
+            "client_token": "client-token-0003",
+        }
+    ).encode()
+    req = (
+        "POST /api/repurpose HTTP/1.1\r\n"
+        "Host: localhost:8080\r\n"
+        "Origin: http://localhost:8080\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n\r\n"
+    ).encode() + payload
+    status, _, body = _handle_request(req)
+    assert status == 409
+    assert json.loads(body)["code"] == "studio_busy"
+    assert j1["job_id"] != j2["job_id"]
+
+    assert isinstance(web._V8_ETAG_CACHE, OrderedDict)
+    monkeypatch.setattr(web, "_V8_ETAG_CACHE", OrderedDict())
+    monkeypatch.setattr(web, "_V8_ETAG_CACHE_MAX", 2)
+    jobs_dir2 = tmp_path / "jobs2"
+    job_id = "v8-etag-job"
+    run_root = jobs_dir2 / job_id
+    run_root.mkdir(parents=True)
+    files = []
+    for idx in range(3):
+        p = run_root / f"reel-{idx}.v8.mp4"
+        p.write_bytes(f"mp4-payload-{idx}".encode())
+        files.append(p)
+    monkeypatch.setattr(web, "JOB_MANAGER", JobManager(jobs_dir=jobs_dir2))
+    for name in ("reel-0.v8.mp4", "reel-1.v8.mp4", "reel-0.v8.mp4", "reel-2.v8.mp4"):
+        req = (
+            f"GET /api/jobs/{job_id}/artifacts/{name} HTTP/1.1\r\nHost: localhost:8080\r\n\r\n"
+        ).encode()
+        status, _, _ = _handle_request(req)
+        assert status == 200
+    assert len(web._V8_ETAG_CACHE) == 2
+    st0, st1, st2 = (f.stat() for f in files)
+    k0 = (st0.st_dev, st0.st_ino, st0.st_size, st0.st_mtime_ns)
+    k1 = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns)
+    k2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns)
+    assert k0 in web._V8_ETAG_CACHE
+    assert k2 in web._V8_ETAG_CACHE
+    assert k1 not in web._V8_ETAG_CACHE

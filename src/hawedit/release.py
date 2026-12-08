@@ -49,6 +49,9 @@ _REQUIRED_WHEEL_MEMBERS: Final = (
     "hawedit/release.py",
     "share/hawedit/assets/fonts/NotoNaskhArabic-Regular.ttf",
     "share/hawedit/assets/fonts/OFL.txt",
+    "share/hawedit/assets/fonts/Vazirmatn.ttf",
+    "share/hawedit/assets/fonts/Vazirmatn.ttf.provenance.json",
+    "share/hawedit/assets/fonts/Vazirmatn-COPYRIGHT.txt",
     "share/hawedit/models/sources.json",
     "share/hawedit/models/revisions.json",
     "share/hawedit/models/integrity.json",
@@ -61,6 +64,7 @@ _REQUIRED_WHEEL_MEMBERS: Final = (
     "share/hawedit/requirements/host-models-windows-py311.txt",
     "share/hawedit/requirements/host-models-windows-py312.txt",
     "share/hawedit/requirements/host-gpu-windows-py311.txt",
+    "share/hawedit/requirements/host-studio-windows-py311.txt",
     "share/hawedit/security/wsl-asr-vex.json",
     "share/hawedit/scripts/fetch-ffmpeg.sh",
 )
@@ -79,6 +83,8 @@ _GATE_BRANCH: Final = "main"
 _GITHUB_API: Final = f"https://api.github.com/repos/{_GITHUB_REPOSITORY}"
 _MAX_GITHUB_RESPONSE_BYTES: Final = 2_000_000
 _REQUIRED_GATE_STEPS: Final = (
+    "the shell scripts must lint",
+    "the CODYSTEM guard must hold its boundary",
     "install",
     "fetch the pinned ffmpeg (libass + HarfBuzz + FriBidi)",
     "gate",
@@ -87,6 +93,7 @@ _REQUIRED_GATE_STEPS: Final = (
     "the pipeline must run over real media and refuse to claim completeness",
     "the gate must have left fresh test evidence",
     "the test-count floor must not have been ratcheted by this run",
+    "the coverage floor must not have been ratcheted by this run",
 )
 
 
@@ -654,11 +661,9 @@ def _create_locked_builder(
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+    from hawedit.atomic_fs import sha256_file
+
+    return sha256_file(path)
 
 
 def _build_once(project_root: Path, destination: Path, python: Path, epoch: int) -> Path:
@@ -944,6 +949,33 @@ def _spdx_sbom(
             "relatedSpdxElement": font_id,
         }
     )
+    studio_font_path = "share/hawedit/assets/fonts/Vazirmatn.ttf"
+    studio_font = _wheel_member_bytes(wheel, studio_font_path)
+    studio_font_id = "SPDXRef-Package-Vazirmatn"
+    packages.append(
+        {
+            "SPDXID": studio_font_id,
+            "name": "Vazirmatn",
+            "packageFileName": studio_font_path,
+            "downloadLocation": "NOASSERTION",
+            "filesAnalyzed": False,
+            "checksums": [
+                {"algorithm": "SHA256", "checksumValue": hashlib.sha256(studio_font).hexdigest()}
+            ],
+            "licenseConcluded": "OFL-1.1",
+            "licenseDeclared": "OFL-1.1",
+            "copyrightText": "Copyright 2015 The Vazirmatn Project Authors",
+            "primaryPackagePurpose": "FILE",
+            "comment": "Bundled studio font with provenance, copyright notice and OFL text.",
+        }
+    )
+    relationships.append(
+        {
+            "spdxElementId": root_id,
+            "relationshipType": "CONTAINS",
+            "relatedSpdxElement": studio_font_id,
+        }
+    )
     for requirement in requirements:
         dependency_id = _spdx_id(requirement)
         dependency_name = _requirement_name(requirement)
@@ -1083,7 +1115,9 @@ def build_local_reproducible_wheel(
             _publish_directory(staging, output)
         finally:
             if staging.exists():
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
 
     return LocalWheelArtifact(
         output_dir=output,
@@ -1187,7 +1221,9 @@ def build_reproducible_wheel(
             _publish_directory(staging, output)
         finally:
             if staging.exists():
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
 
     return ReleaseArtifact(
         output_dir=output,

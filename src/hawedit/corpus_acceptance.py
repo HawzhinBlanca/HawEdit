@@ -13,10 +13,7 @@ import hashlib
 import json
 import math
 import os
-import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator, Mapping, Sequence
@@ -25,7 +22,46 @@ from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit._acceptance_common import (
+    RFC3339_UTC_RE as _RFC3339_UTC,
+)
+from hawedit._acceptance_common import (
+    load_strict_json_file as _shared_load_json,
+)
+from hawedit._acceptance_common import (
+    validate_exact_bool as _shared_exact_bool,
+)
+from hawedit._acceptance_common import (
+    validate_exact_fields as _shared_exact_fields,
+)
+from hawedit._acceptance_common import (
+    validate_one_line as _shared_one_line,
+)
+from hawedit._acceptance_common import (
+    validate_sha256_digest as _shared_sha256_digest,
+)
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
+from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
+    file_identity as _identity,
+)
+from hawedit.atomic_fs import (
+    is_reparse_point as _is_reparse,
+)
+from hawedit.atomic_fs import (
+    read_bound_file as _shared_read_bound_file,
+)
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
+from hawedit.atomic_fs import rename_directory_noreplace, sha256_bound_file
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.corpus import Corpus, CorpusItem, Provenance
 
@@ -43,16 +79,11 @@ __all__ = [
 SIGNATURE_NAMESPACE: Final = "hawedit-corpus-acceptance-v1"
 _SCHEMA: Final = 1
 _MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 _KIT_FILENAMES: Final = (
     "INSTRUCTIONS.txt",
     "approval.template.json",
     "corpus-acceptance.json",
     "coverage.json",
-)
-_PLACEHOLDERS: Final = frozenset(
-    {"", "unknown", "tbd", "todo", "none", "n/a", "unrecorded", "placeholder"}
 )
 
 
@@ -61,173 +92,47 @@ class CorpusAcceptanceError(ValueError):
 
 
 def _one_line(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise CorpusAcceptanceError(f"{field} must be a string")
-    if (
-        not value
-        or value.strip() != value
-        or not value.isprintable()
-        or value.splitlines() != [value]
-    ):
-        raise CorpusAcceptanceError(f"{field} must be non-empty, trimmed, printable, and one line")
-    if value.casefold() in _PLACEHOLDERS:
-        raise CorpusAcceptanceError(f"{field} is placeholder text, not acceptance evidence")
-    return value
+    return _shared_one_line(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _exact_bool(value: object, field: str) -> bool:
-    if type(value) is not bool:
-        raise CorpusAcceptanceError(f"{field} must be a JSON boolean")
-    return value
+    return _shared_exact_bool(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _sha256(value: object, field: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise CorpusAcceptanceError(f"{field} must be a lowercase SHA-256 digest")
-    return value
+    return _shared_sha256_digest(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise CorpusAcceptanceError(f"{field} must be a JSON object")
-    return value
+    return _shared_strict_object(value, field, error_cls=CorpusAcceptanceError)
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
-    actual = set(value)
-    if actual != expected:
-        missing = sorted(expected - actual)
-        extra = sorted(actual - expected)
-        raise CorpusAcceptanceError(
-            f"{field} fields do not match schema; missing={missing}, extra={extra}"
-        )
+    _shared_exact_fields(value, expected, field, error_cls=CorpusAcceptanceError)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise CorpusAcceptanceError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _is_reparse(info: os.stat_result) -> bool:
-    attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return bool(getattr(info, "st_file_attributes", 0) & attribute)
-
-
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+    return _shared_reject_duplicate_keys(pairs, error_cls=CorpusAcceptanceError)
 
 
 def _read_bound_file(path: Path, label: str, *, max_bytes: int | None) -> bytes:
-    try:
-        before_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot inspect {label} {path}: {exc}") from exc
-    if stat.S_ISLNK(before_path.st_mode) or _is_reparse(before_path):
-        raise CorpusAcceptanceError(f"{label} must not be a symlink or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode):
-        raise CorpusAcceptanceError(f"{label} must be a regular file: {path}")
-    if before_path.st_nlink != 1:
-        raise CorpusAcceptanceError(f"{label} must not be a hardlink: {path}")
-    if max_bytes is not None and before_path.st_size > max_bytes:
-        raise CorpusAcceptanceError(
-            f"{label} exceeds the {max_bytes}-byte acceptance limit: {path}"
-        )
-
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise CorpusAcceptanceError(f"{label} changed while it was being opened: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if max_bytes is not None and total > max_bytes:
-                raise CorpusAcceptanceError(
-                    f"{label} exceeds the {max_bytes}-byte acceptance limit: {path}"
-                )
-            chunks.append(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise CorpusAcceptanceError(f"{label} changed while it was being read: {path}")
-    finally:
-        os.close(descriptor)
-    try:
-        after_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot re-inspect {label} {path}: {exc}") from exc
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise CorpusAcceptanceError(f"{label} path changed while it was being read: {path}")
-    return b"".join(chunks)
+    return _shared_read_bound_file(
+        path, label, max_bytes=max_bytes, error_cls=CorpusAcceptanceError
+    )
 
 
 def _stable_digest(path: Path, label: str) -> str:
-    digest = hashlib.sha256()
-    try:
-        before_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot inspect {label} {path}: {exc}") from exc
-    if stat.S_ISLNK(before_path.st_mode) or _is_reparse(before_path):
-        raise CorpusAcceptanceError(f"{label} must not be a symlink or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode):
-        raise CorpusAcceptanceError(f"{label} must be a regular file: {path}")
-    if before_path.st_nlink != 1:
-        raise CorpusAcceptanceError(f"{label} must not be a hardlink: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise CorpusAcceptanceError(f"{label} changed while it was being opened: {path}")
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise CorpusAcceptanceError(f"{label} changed while it was being hashed: {path}")
-    finally:
-        os.close(descriptor)
-    try:
-        after_path = os.lstat(path)
-    except OSError as exc:
-        raise CorpusAcceptanceError(f"cannot re-inspect {label} {path}: {exc}") from exc
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise CorpusAcceptanceError(f"{label} path changed while it was being hashed: {path}")
-    return digest.hexdigest()
+    return sha256_bound_file(path, label, error_cls=CorpusAcceptanceError)
 
 
 def _load_json_bytes(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-    payload = _read_bound_file(path, label, max_bytes=_MAX_JSON_BYTES)
-    try:
-        decoded = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise CorpusAcceptanceError(f"{label} is not strict UTF-8 JSON: {exc}") from exc
-    return _strict_object(decoded, label), payload
+    return _shared_load_json(
+        path,
+        label,
+        max_bytes=_MAX_JSON_BYTES,
+        error_cls=CorpusAcceptanceError,
+        read_file=lambda target, lbl, maximum: _read_bound_file(target, lbl, max_bytes=maximum),
+    )
 
 
 def _load_corpus_bytes(path: Path) -> tuple[Corpus, bytes]:
@@ -316,12 +221,6 @@ def _validate_corpus_item_json(document: Mapping[str, Any]) -> None:
             or not math.isfinite(float(confidence))
         ):
             raise CorpusAcceptanceError("corpus reference word confidence must be finite numeric")
-
-
-def _canonical_json(document: Mapping[str, Any]) -> bytes:
-    return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
 
 
 def _item_digest(item: CorpusItem) -> str:
@@ -894,43 +793,22 @@ def _verify_approval(
     allowed_signers = _read_bound_file(
         allowed_signers_path, "allowed signers", max_bytes=1024 * 1024
     )
-    executable = shutil.which(ssh_keygen)
-    if executable is None:
-        raise CorpusAcceptanceError(f"OpenSSH signature verifier {ssh_keygen!r} is unavailable")
-    with tempfile.TemporaryDirectory(prefix="hawedit-corpus-signature-") as temporary:
-        snapshot = Path(temporary)
-        signature_snapshot = snapshot / "approval.sig"
-        signers_snapshot = snapshot / "allowed_signers"
-        signature_snapshot.write_bytes(signature)
-        signers_snapshot.write_bytes(allowed_signers)
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(signers_snapshot),
-                    "-I",
-                    approved_by,
-                    "-n",
-                    SIGNATURE_NAMESPACE,
-                    "-s",
-                    str(signature_snapshot),
-                ],
-                input=approval_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise CorpusAcceptanceError(f"approval signature verification failed: {exc}") from exc
-    if result.returncode != 0:
-        raise CorpusAcceptanceError("approval signature verification failed")
+    verified = _shared_verify_openssh_signature(
+        document_bytes=approval_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed_signers,
+        identity=approved_by,
+        namespace=SIGNATURE_NAMESPACE,
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-corpus-signature-",
+        error_cls=CorpusAcceptanceError,
+        label="approval signature",
+        require_fingerprint=False,
+    )
     return (
-        hashlib.sha256(approval_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        hashlib.sha256(allowed_signers).hexdigest(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.allowed_signers_sha256,
         approved_at,
     )
 

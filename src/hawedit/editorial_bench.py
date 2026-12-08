@@ -210,7 +210,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.output.write_text(payload + "\n", encoding="utf-8")
             else:
                 print(payload, file=report_stream)
-    except (FileNotFoundError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+    except (
+        FileExistsError,
+        FileNotFoundError,
+        KeyError,
+        TypeError,
+        ValueError,
+        json.JSONDecodeError,
+    ) as exc:
         print(f"✗ {exc}", file=sys.stderr)
         return 2
     return 0

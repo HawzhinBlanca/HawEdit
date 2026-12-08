@@ -25,8 +25,10 @@ a suite that quietly got smaller between two green runs.
 
 from __future__ import annotations
 
+import ast
 import importlib
 import json
+import os
 import sys
 import types
 from dataclasses import dataclass
@@ -158,8 +160,76 @@ class CoverageEvidence:
         return (self.total_covered / self.total_executable) * 100.0
 
 
-def get_executable_lines(code: types.CodeType) -> set[int]:
-    """Recursively collect line numbers from CPython's bytecode line table (`co_lines`)."""
+def _version_dependent_lines(source: str, filename: str) -> set[int]:
+    """Lines whose `co_lines()` presence differs across CPython 3.11 and 3.12."""
+    tree = ast.parse(source, filename=filename)
+    excluded: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.body:
+            first_stmt = node.body[0]
+            first_body = first_stmt.lineno
+            if (
+                isinstance(first_stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                and first_stmt.decorator_list
+            ):
+                first_body = min(first_body, *(dec.lineno for dec in first_stmt.decorator_list))
+            default_lines: set[int] = set()
+            for default in (*node.args.defaults, *node.args.kw_defaults):
+                if default is not None:
+                    default_lines.update(
+                        range(default.lineno, (default.end_lineno or default.lineno) + 1)
+                    )
+            for line_no in range(node.lineno + 1, first_body):
+                if line_no not in default_lines:
+                    excluded.add(line_no)
+            if node.returns is not None and node.returns.lineno > node.lineno:
+                excluded.update(
+                    range(
+                        node.returns.lineno,
+                        (node.returns.end_lineno or node.returns.lineno) + 1,
+                    )
+                )
+        elif isinstance(node, ast.If | ast.While | ast.Assert):
+            test = node.test
+            first_test_line = (
+                test.operand.lineno
+                if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+                else test.lineno
+            )
+            if first_test_line > node.lineno:
+                excluded.add(node.lineno)
+        elif isinstance(node, ast.IfExp):
+            # CPython 3.11 emits a line event on `body.lineno` before evaluating `test`,
+            # crediting `body.lineno` even when `test` is False; CPython 3.12 skips it.
+            if node.test.lineno > node.body.lineno:
+                excluded.add(node.body.lineno)
+        elif isinstance(node, ast.ListComp | ast.SetComp | ast.DictComp):
+            # CPython 3.12 (PEP 709) credits a multiline filtered comprehension's element line
+            # even when `if` filters out every item; CPython 3.11 does not.
+            if any(gen.ifs for gen in node.generators):
+                elt_line = node.key.lineno if isinstance(node, ast.DictComp) else node.elt.lineno
+                if elt_line > node.lineno:
+                    excluded.add(elt_line)
+        elif isinstance(node, ast.With | ast.AsyncWith):
+            if node.items and node.items[0].context_expr.lineno > node.lineno:
+                excluded.add(node.lineno)
+        elif isinstance(node, ast.JoinedStr):
+            end_line = node.end_lineno or node.lineno
+            if end_line > node.lineno:
+                expr_lines: set[int] = set()
+                for value in node.values:
+                    if isinstance(value, ast.FormattedValue):
+                        expr_lines.update(
+                            range(value.lineno, (value.end_lineno or value.lineno) + 1)
+                        )
+                for line_no in range(node.lineno + 1, end_line + 1):
+                    if line_no not in expr_lines:
+                        excluded.add(line_no)
+    return excluded
+
+
+def get_executable_lines(code: types.CodeType, *, source: str | None = None) -> set[int]:
+    """Recursively collect executable line numbers, normalized across Python 3.11/3.12."""
     lines: set[int] = set()
     for _, _, line in code.co_lines():
         if line is not None:
@@ -167,56 +237,175 @@ def get_executable_lines(code: types.CodeType) -> set[int]:
     for const in code.co_consts:
         if isinstance(const, types.CodeType):
             lines |= get_executable_lines(const)
+    if source is not None:
+        lines -= _version_dependent_lines(source, code.co_filename)
     return lines
 
 
 class CoverageTracer:
-    """Zero-dependency line coverage tracer scoped to target modules."""
+    """Zero-dependency line coverage tracer scoped to exact target module files."""
 
-    def __init__(self, target_names: tuple[str, ...] = TARGET_COVERAGE_MODULES) -> None:
+    def __init__(
+        self,
+        target_names: tuple[str, ...] = TARGET_COVERAGE_MODULES,
+        *,
+        src_dir: Path | None = None,
+    ) -> None:
         self.target_names: tuple[str, ...] = target_names
+        self._target_basenames: frozenset[str] = frozenset(
+            os.path.normcase(os.path.basename(name)) for name in target_names
+        )
+        self._explicit_src_dir: Path | None = None if src_dir is None else Path(src_dir).resolve()
+        resolved_src_dir = (
+            Path(__file__).resolve().parent
+            if self._explicit_src_dir is None
+            else self._explicit_src_dir
+        )
+        self._target_paths: dict[str, str] = {
+            os.path.normcase(os.path.realpath(resolved_src_dir / name)): name
+            for name in target_names
+        }
+        self._filename_cache: dict[str, str | None] = {}
         self.covered_lines: dict[str, set[int]] = {name: set() for name in target_names}
+        self._line_tracers: dict[str, Any] = {}
         self._active: bool = False
+        self._monitoring_tool_id: int | None = None
+        self._monitored_codes: set[types.CodeType] = set()
+        self._previous_trace: Any = None
 
-    def _line_tracer(self, frame: types.FrameType, event: str, arg: Any) -> Any:
-        if event == "line":
-            fn = frame.f_code.co_filename
-            for name in self.target_names:
-                if fn.endswith(name):
-                    self.covered_lines[name].add(frame.f_lineno)
-                    break
-        return self._line_tracer
+    def _resolve_filename(self, fn: str) -> str | None:
+        if fn in self._filename_cache:
+            return self._filename_cache[fn]
+        if not fn or fn.startswith("<"):
+            self._filename_cache[fn] = None
+            return None
+        if os.path.normcase(os.path.basename(fn)) not in self._target_basenames:
+            self._filename_cache[fn] = None
+            return None
+        normalized = os.path.normcase(os.path.realpath(fn))
+        target = self._target_paths.get(normalized)
+        if os.path.isabs(fn):
+            self._filename_cache[fn] = target
+        return target
+
+    def _build_line_tracer(self, lines: set[int]) -> Any:
+        def _trace_lines(frame: types.FrameType, event: str, arg: Any) -> Any:
+            if event == "line":
+                lines.add(frame.f_lineno)
+            return _trace_lines
+
+        return _trace_lines
 
     def _call_tracer(self, frame: types.FrameType, event: str, arg: Any) -> Any:
         if event == "call":
-            fn = frame.f_code.co_filename
-            for name in self.target_names:
-                if fn.endswith(name):
-                    return self._line_tracer
+            target = self._resolve_filename(frame.f_code.co_filename)
+            if target is not None:
+                return self._line_tracers[target]
         return None
 
+    def _start_monitoring(self) -> bool:
+        mon: Any = getattr(sys, "monitoring", None)
+        if mon is None:
+            return False
+        events = mon.events
+        disable = mon.DISABLE
+        candidate_ids = (mon.COVERAGE_ID, 3, 4, mon.PROFILER_ID)
+        tool_id: int | None = None
+        for candidate in candidate_ids:
+            if mon.get_tool(candidate) is None:
+                try:
+                    mon.use_tool_id(candidate, "hawedit-coverage")
+                except ValueError:
+                    continue
+                tool_id = candidate
+                break
+        if tool_id is None:
+            return False
+
+        self._monitoring_tool_id = tool_id
+        self._monitored_codes = set()
+        resolve = self._resolve_filename
+        covered_lines = self.covered_lines
+        monitored_codes = self._monitored_codes
+        line_event = events.LINE
+
+        def _on_code_enter(code: types.CodeType, _instruction_offset: int) -> Any:
+            if not self._active:
+                return None
+            target = resolve(code.co_filename)
+            if target is not None:
+                monitored_codes.add(code)
+                try:
+                    mon.set_local_events(tool_id, code, line_event)
+                except ValueError:
+                    return None
+            return disable
+
+        def _on_line(code: types.CodeType, line_number: int) -> Any:
+            target = resolve(code.co_filename)
+            if target is not None:
+                covered_lines[target].add(line_number)
+            return disable
+
+        mon.register_callback(tool_id, events.PY_START, _on_code_enter)
+        mon.register_callback(tool_id, events.PY_RESUME, _on_code_enter)
+        mon.register_callback(tool_id, events.LINE, _on_line)
+        mon.set_events(tool_id, events.PY_START | events.PY_RESUME)
+        mon.restart_events()
+        return True
+
     def start(self) -> None:
+        if self._active:
+            self.stop()
         self.covered_lines = {name: set() for name in self.target_names}
+        self._line_tracers = {
+            name: self._build_line_tracer(lines) for name, lines in self.covered_lines.items()
+        }
         self._active = True
-        sys.settrace(self._call_tracer)
+        if not self._start_monitoring():
+            self._previous_trace = sys.gettrace()
+            sys.settrace(self._call_tracer)
 
     def stop(self) -> None:
-        if self._active:
-            sys.settrace(None)
-            self._active = False
+        if not self._active:
+            return
+        self._active = False
+        if self._monitoring_tool_id is not None:
+            mon: Any = getattr(sys, "monitoring", None)
+            tool_id = self._monitoring_tool_id
+            self._monitoring_tool_id = None
+            if mon is not None:
+                events = mon.events
+                mon.set_events(tool_id, 0)
+                for code in list(self._monitored_codes):
+                    mon.set_local_events(tool_id, code, 0)
+                self._monitored_codes.clear()
+                mon.register_callback(tool_id, events.PY_START, None)
+                mon.register_callback(tool_id, events.PY_RESUME, None)
+                mon.register_callback(tool_id, events.LINE, None)
+                mon.free_tool_id(tool_id)
+                mon.restart_events()
+        else:
+            sys.settrace(self._previous_trace)
+            self._previous_trace = None
 
     def compute_evidence(self, project_root: Path) -> CoverageEvidence:
         total_covered = 0
         total_executable = 0
         by_module: dict[str, tuple[int, int]] = {}
 
-        src_dir = project_root / "src" / "hawedit"
+        src_dir = (
+            self._explicit_src_dir
+            if self._explicit_src_dir is not None
+            else project_root / "src" / "hawedit"
+        )
         for name in sorted(self.target_names):
             module_path = src_dir / name
             if not module_path.is_file():
                 continue
-            code = compile(module_path.read_text(encoding="utf-8"), str(module_path), "exec")
-            executable = get_executable_lines(code)
+            source = module_path.read_text(encoding="utf-8")
+            code = compile(source, str(module_path), "exec")
+            executable = get_executable_lines(code, source=source)
             covered = self.covered_lines.get(name, set()) & executable
             cov_count = len(covered)
             exec_count = len(executable)

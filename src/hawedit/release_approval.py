@@ -14,7 +14,6 @@ import io
 import json
 import os
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -30,7 +29,25 @@ from typing import Final
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
+from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
+    is_reparse_point as _is_reparse,
+)
+from hawedit.atomic_fs import (
+    read_bound_file as _shared_read_bound_file,
+)
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
+from hawedit.atomic_fs import rename_directory_noreplace, stream_bound_file
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 
 __all__ = [
@@ -151,23 +168,14 @@ class _Candidate:
     tag: str
 
 
-def _canonical_json(document: Mapping[str, object]) -> bytes:
-    return (json.dumps(document, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode()
-
-
 def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    document: dict[str, object] = {}
-    for key, value in pairs:
-        if key in document:
-            raise ReleaseApprovalError(f"duplicate JSON field {key!r}")
-        document[key] = value
-    return document
+    return _shared_reject_duplicate_keys(
+        pairs, error_cls=ReleaseApprovalError, label="duplicate JSON field"
+    )
 
 
 def _strict_object(value: object, label: str) -> dict[str, object]:
-    if not isinstance(value, dict) or any(not isinstance(key, str) for key in value):
-        raise ReleaseApprovalError(f"{label} must be one JSON object")
-    return value
+    return _shared_strict_object(value, label, error_cls=ReleaseApprovalError, article="one")
 
 
 def _exact_keys(document: Mapping[str, object], expected: set[str], label: str) -> None:
@@ -198,93 +206,16 @@ def _integer(document: Mapping[str, object], key: str, label: str, *, minimum: i
     return value
 
 
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
-
-
-def _is_reparse(info: os.stat_result) -> bool:
-    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return bool(getattr(info, "st_file_attributes", 0) & reparse)
-
-
-def _regular_file(path: Path, label: str) -> os.stat_result:
-    try:
-        info = os.lstat(path)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot inspect {label} {path}: {exc}") from exc
-    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        raise ReleaseApprovalError(f"{label} must be one real regular file: {path}")
-    if info.st_nlink != 1:
-        raise ReleaseApprovalError(f"{label} must not be hardlinked: {path}")
-    return info
-
-
 def _read_bound(path: Path, label: str, *, max_bytes: int) -> bytes:
-    before_path = _regular_file(path, label)
-    if before_path.st_size > max_bytes:
-        raise ReleaseApprovalError(f"{label} exceeds the {max_bytes}-byte limit")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise ReleaseApprovalError(f"{label} changed while opening: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while chunk := os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total)):
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > max_bytes:
-                raise ReleaseApprovalError(f"{label} exceeds the {max_bytes}-byte limit")
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise ReleaseApprovalError(f"{label} changed while reading: {path}")
-    finally:
-        os.close(descriptor)
-    after_path = _regular_file(path, label)
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise ReleaseApprovalError(f"{label} path changed while reading: {path}")
-    return b"".join(chunks)
+    return _shared_read_bound_file(path, label, max_bytes=max_bytes, error_cls=ReleaseApprovalError)
 
 
 def _digest(path: Path, label: str) -> _FileEvidence:
-    before_path = _regular_file(path, label)
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise ReleaseApprovalError(f"cannot open {label} {path}: {exc}") from exc
     digest = hashlib.sha256()
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise ReleaseApprovalError(f"{label} changed while opening: {path}")
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise ReleaseApprovalError(f"{label} changed while hashing: {path}")
-    finally:
-        os.close(descriptor)
-    after_path = _regular_file(path, label)
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise ReleaseApprovalError(f"{label} path changed while hashing: {path}")
-    return _FileEvidence(path=path, sha256=digest.hexdigest(), size_bytes=before_path.st_size)
+    size_bytes = stream_bound_file(
+        path, label, digest.update, max_bytes=None, error_cls=ReleaseApprovalError
+    )
+    return _FileEvidence(path=path, sha256=digest.hexdigest(), size_bytes=size_bytes)
 
 
 def _json_file(path: Path, label: str) -> tuple[dict[str, object], bytes]:
@@ -394,22 +325,28 @@ def _validate_gate(gate_value: object, revision: str) -> dict[str, object]:
     expected = {
         "branch",
         "completed_at",
+        "conclusion",
         "event",
+        "job",
         "job_id",
         "job_url",
         "repository",
         "revision",
         "run_attempt",
         "run_id",
+        "status",
         "url",
         "workflow",
     }
     _exact_keys(gate, expected, "release provenance gate")
     required_text = {
         "branch": "main",
+        "conclusion": "success",
         "event": "push",
+        "job": "gate",
         "repository": _OFFICIAL_REPOSITORY,
         "revision": revision,
+        "status": "completed",
         "workflow": _GATE_WORKFLOW,
     }
     for field, required in required_text.items():
@@ -713,12 +650,13 @@ def _attestations(
     return tuple(evidence)
 
 
-def _commands(revision: str, version: str, tag: str) -> tuple[str, ...]:
+def _commands(revision: str, version: str, tag: str, release_run_id: int) -> tuple[str, ...]:
     return (
         "git fetch origin main --tags",
         f'test "$(git rev-parse origin/main^{{commit}})" = "{revision}"',
         f'git tag -a {tag} {revision} -m "HawEdit {version} approved release"',
         f"git push origin refs/tags/{tag}",
+        f"gh run rerun {release_run_id}",
     )
 
 
@@ -754,9 +692,10 @@ def _approval_template(
     }
 
 
-def _tag_commands(candidate: _Candidate) -> bytes:
+def _tag_commands(candidate: _Candidate, release_run_id: int) -> bytes:
     return (
-        "\n".join(_commands(candidate.revision, candidate.version, candidate.tag)) + "\n"
+        "\n".join(_commands(candidate.revision, candidate.version, candidate.tag, release_run_id))
+        + "\n"
     ).encode("utf-8")
 
 
@@ -771,12 +710,13 @@ def _manifest(
         item.path.name: {"sha256": item.sha256, "size_bytes": item.size_bytes}
         for item in (candidate.wheel, candidate.sbom, candidate.provenance, candidate.checksums)
     }
+    run_id = _integer(release_run, "id", "release run")
     return {
         "acceptance_boundary": (
             "verified candidate evidence and commands only; no tag, push or release approval exists"
         ),
         "attestations": list(attestations),
-        "commands": list(_commands(candidate.revision, candidate.version, candidate.tag)),
+        "commands": list(_commands(candidate.revision, candidate.version, candidate.tag, run_id)),
         "gate": candidate.provenance_document["gate"],
         "payloads": payloads,
         "project": project,
@@ -836,7 +776,9 @@ def _publish(output_dir: Path, payloads: Mapping[str, bytes]) -> Path:
     except BaseException as primary:
         if staging.exists():
             try:
-                shutil.rmtree(staging)
+                from hawedit.atomic_fs import rmtree_readonly_safe
+
+                rmtree_readonly_safe(staging)
             except OSError as cleanup:
                 primary.add_note(f"release approval staging cleanup also failed: {cleanup}")
         if isinstance(primary, FileExistsError):
@@ -879,7 +821,7 @@ def prepare_release_approval(
         "INSTRUCTIONS.txt": _instructions(),
         "owner-approval.template.json": _canonical_json(template),
         "release-approval.json": manifest_bytes,
-        "tag-commands.txt": _tag_commands(candidate),
+        "tag-commands.txt": _tag_commands(candidate, release_run_id),
     }
     directory = _publish(output_dir, payloads)
     return PreparedReleaseApproval(
@@ -915,66 +857,25 @@ def _verify_signature(
 ) -> tuple[str, str, str]:
     signature = _read_bound(signature_path, "release approval signature", max_bytes=1024 * 1024)
     allowed = _read_bound(allowed_signers_path, "release allowed signers", max_bytes=1024 * 1024)
-    try:
-        signature_text = signature.decode("ascii")
-    except UnicodeDecodeError as exc:
-        raise ReleaseApprovalError(
-            "release approval signature is not canonical OpenSSH ASCII"
-        ) from exc
-    if (
-        re.fullmatch(
-            r"-----BEGIN SSH SIGNATURE-----\n(?:[A-Za-z0-9+/=]+\n)+"
-            r"-----END SSH SIGNATURE-----\n",
-            signature_text,
-        )
-        is None
-    ):
-        raise ReleaseApprovalError("release approval signature is not canonical OpenSSH armor")
-    with tempfile.TemporaryDirectory(prefix="hawedit-release-signature-") as temp_root:
-        private_signature = Path(temp_root) / "approval.sig"
-        private_allowed = Path(temp_root) / "allowed_signers"
-        _write(private_signature, signature)
-        _write(private_allowed, allowed)
-        try:
-            result = subprocess.run(
-                [
-                    ssh_keygen,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(private_allowed),
-                    "-I",
-                    principal,
-                    "-n",
-                    "hawedit-release-approval",
-                    "-s",
-                    str(private_signature),
-                ],
-                input=approval_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ReleaseApprovalError(
-                f"release approval signature verification failed: {exc}"
-            ) from exc
-        signature_after = _read_bound(
-            private_signature, "private release approval signature", max_bytes=1024 * 1024
-        )
-        allowed_after = _read_bound(
-            private_allowed, "private release allowed signers", max_bytes=1024 * 1024
-        )
-        if signature_after != signature or allowed_after != allowed:
-            raise ReleaseApprovalError(
-                "private release signature evidence changed during verification"
-            )
-    if result.returncode != 0:
-        raise ReleaseApprovalError("release approval signature verification failed")
+    verified = _shared_verify_openssh_signature(
+        document_bytes=approval_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed,
+        identity=principal,
+        namespace="hawedit-release-approval",
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-release-signature-",
+        error_cls=ReleaseApprovalError,
+        label="release approval signature",
+        resolve_which=False,
+        require_ascii_armor=True,
+        verify_temp_unchanged=True,
+        require_fingerprint=False,
+    )
     return (
-        hashlib.sha256(approval_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        hashlib.sha256(allowed).hexdigest(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.allowed_signers_sha256,
     )
 
 
@@ -1036,7 +937,7 @@ def verify_release_approval(
     tag_commands = _read_bound(
         packet_root / "tag-commands.txt", "release tag commands", max_bytes=64 * 1024
     )
-    if tag_commands != _tag_commands(candidate):
+    if tag_commands != _tag_commands(candidate, release_run_id):
         raise ReleaseApprovalError("release approval packet tag commands changed")
     approval, approval_bytes = _json_file(approval_path, "release owner approval")
     if approval_bytes != _canonical_json(approval):
@@ -1087,7 +988,7 @@ def verify_release_approval(
         principal=principal,
         ssh_keygen=ssh_keygen,
     )
-    commands = list(_commands(candidate.revision, candidate.version, candidate.tag))
+    commands = list(_commands(candidate.revision, candidate.version, candidate.tag, release_run_id))
     return {
         "allowed_signers_sha256": allowed_sha,
         "approval_sha256": approval_sha,

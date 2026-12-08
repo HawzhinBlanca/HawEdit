@@ -1,4 +1,4 @@
-"""The real §3 Stage 4 judge: `gemini-2.5-pro` behind the `EditorialJudge` interface.
+"""The real §3 Stage 4 judge (`KURDISH_EDITORIAL_JUDGE`) behind the `EditorialJudge` interface.
 
     All routing goes through the `KURDISH_EDITORIAL_JUDGE` interface. Swapping providers
     must be a config change, never a refactor.
@@ -70,6 +70,7 @@ __all__ = [
     "VertexGeminiJudge",
     "adc_access_token",
     "count_tokens",
+    "extract_response_text",
 ]
 
 API_ROOT: Final = "https://generativelanguage.googleapis.com/v1beta"
@@ -263,7 +264,9 @@ Judge it on:
     کە دەستبەجێ بینەر رادەگرێت (high-voltage provocation, startling claim, scroll-stopping hook).
 - hook_type: the category of opening hook — one of question, claim, contrast,
   story_open, confession
-- self_contained: whether it makes sense with no surrounding context
+- self_contained: whether it makes sense with no surrounding context — mark false if the first
+  3 seconds open on an unresolved pronoun or subject-less reference whose referent was only named
+  earlier in the episode, or if the ending drifts into a second unfinished tangent
 - payoff_at_ms: the millisecond position of the payoff. MUST be between {in_ms} and {out_ms}.
 - payoff_strength: how strongly and satisfyingly the clip resolves or delivers on its hook (0..1)
 - ends_on_a_beat: true if the ending lands cleanly on an emphatic beat or pause;
@@ -300,7 +303,11 @@ def _bounded_response_text(stream: Any) -> str:
 
 
 def _https(
-    url: str, body: bytes | None = None, headers: Mapping[str, str] | None = None
+    url: str,
+    body: bytes | None = None,
+    headers: Mapping[str, str] | None = None,
+    *,
+    timeout_s: float = 300.0,
 ) -> tuple[int, str]:
     request_headers = dict(headers or {})
     if body:
@@ -312,12 +319,46 @@ def _https(
         method="POST" if body else "GET",
     )
     try:
-        with open_without_redirects(request, timeout=120) as response:
+        with open_without_redirects(request, timeout=timeout_s) as response:
             return response.status, _bounded_response_text(response)
     except urllib.error.HTTPError as exc:
         return exc.code, _bounded_response_text(exc)
     except OSError as exc:
         return 0, str(exc)
+
+
+def extract_response_text(body: str) -> str:
+    """Extract the non-thought text payload from a Gemini generateContent response."""
+    decoded = json.loads(body)
+    if not isinstance(decoded, dict):
+        raise ValueError("Gemini response must be a JSON object")
+    candidates = decoded.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        raise ValueError("Gemini response lacks candidate completion")
+    candidate = candidates[0]
+    finish_reason = candidate.get("finishReason")
+    if finish_reason is not None and finish_reason != "STOP":
+        raise ValueError(
+            f"Gemini completion did not finish cleanly (finishReason={finish_reason!r})"
+        )
+    content = candidate.get("content")
+    if not isinstance(content, dict):
+        raise ValueError("Gemini completion lacks content object")
+    parts = content.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("Gemini completion lacks content parts")
+    texts: list[str] = []
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        text = part.get("text")
+        if isinstance(text, str):
+            texts.append(text)
+    if not texts:
+        raise ValueError("Gemini completion contained no non-thought text parts")
+    return "".join(texts)
 
 
 def _api_error(status: int, body: str) -> str:
@@ -592,7 +633,7 @@ class GeminiJudge:
 
     def _to_verdict(self, body: str, request: JudgeRequest) -> JudgeVerdict:
         try:
-            text = json.loads(body)["candidates"][0]["content"]["parts"][0]["text"]
+            text = extract_response_text(body)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise JudgeUnusable(f"no content in the judge's response: {exc}") from exc
         try:
@@ -633,7 +674,7 @@ class GeminiJudge:
                 clip_in_ms=request.clip_in_ms,
                 clip_out_ms=request.clip_out_ms,
                 hook_type=_strict_string(fields.get("hook_type", "claim"), "hook_type"),
-                payoff_strength=float(fields.get("payoff_strength", 0.5)),
+                payoff_strength=fields.get("payoff_strength", 0.5),
                 ends_on_a_beat=_strict_bool(fields.get("ends_on_a_beat", True), "ends_on_a_beat"),
                 reason_ckb=_strict_string(
                     fields.get("reason_ckb", "پەسەندکراوە لەسەر بنەمای بەهێزی دەربڕین."),

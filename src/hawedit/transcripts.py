@@ -30,25 +30,26 @@ blueprint does not permit is refused rather than stored and discovered later.
 
 from __future__ import annotations
 
+import errno
 import hashlib
-import importlib
 import json
 import math
 import os
 import stat
 import tempfile
 import threading
-import time
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, Final
+from typing import Any, Final
 
 from hawedit.alignment import CTC_VITERBI, assert_ctc_viterbi
+from hawedit.atomic_fs import exclusive_file_lock
+from hawedit.boundary import json_object_fields
 from hawedit.normalize import normalize_sorani
-from hawedit.registry import resolve_role
+from hawedit.registry import ModelNotInRegistry, resolve_role
 
 __all__ = [
     "MIN_KURDISH_LETTER_SHARE",
@@ -60,6 +61,7 @@ __all__ = [
     "RawTranscriptTampered",
     "RejectedValidatorCorrection",
     "SegmentConfidence",
+    "SegmentOrigin",
     "StaleNormalizedTranscript",
     "TranscriptStore",
     "UnalignedSpeech",
@@ -110,15 +112,6 @@ _RAW_LOCK_RETRY_S = 0.05
 _WINDOWS_HOST: Final = os.name == "nt"
 
 
-def _invalid_lock_metadata(metadata: os.stat_result) -> bool:
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    return (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_nlink != 1
-        or bool(getattr(metadata, "st_file_attributes", 0) & reparse_flag)
-    )
-
-
 def _invalid_store_root_metadata(metadata: os.stat_result) -> bool:
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
     return not stat.S_ISDIR(metadata.st_mode) or bool(
@@ -135,134 +128,22 @@ def _exclusive_file_lock(path: Path) -> Iterator[None]:
         raise RuntimeError(f"cannot prepare transcript publication lock {path}: {exc}") from exc
     with _RAW_LOCKS_GUARD:
         local_lock = _RAW_LOCKS.setdefault(resolved, threading.Lock())
-    with local_lock, _open_lock_file(resolved) as stream:
-        try:
-            if stream.seek(0, os.SEEK_END) == 0:
-                stream.write(b"\0")
-                stream.flush()
-                os.fsync(stream.fileno())
-            stream.seek(0)
-        except OSError as exc:
-            raise RuntimeError(
-                f"cannot initialize transcript publication lock {resolved}: {exc}"
-            ) from exc
-        if _WINDOWS_HOST:
-            msvcrt = importlib.import_module("msvcrt")
-            deadline = time.monotonic() + _RAW_LOCK_TIMEOUT_S
-            while True:
-                try:
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(
-                            f"timed out after {_RAW_LOCK_TIMEOUT_S:.0f}s waiting for transcript "
-                            f"publication lock {resolved}"
-                        ) from exc
-                    time.sleep(_RAW_LOCK_RETRY_S)
-            try:
-                _assert_lock_path_identity(resolved, stream)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                raise
-            else:
-                try:
-                    stream.seek(0)
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"cannot release transcript publication lock {resolved}: {exc}"
-                    ) from exc
-        else:
-            fcntl = importlib.import_module("fcntl")
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
-            except OSError as exc:
-                raise RuntimeError(
-                    f"cannot acquire transcript publication lock {resolved}: {exc}"
-                ) from exc
-            try:
-                _assert_lock_path_identity(resolved, stream)
-                yield
-            except BaseException:
-                with suppress(OSError):
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                raise
-            else:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-                except OSError as exc:
-                    raise RuntimeError(
-                        f"cannot release transcript publication lock {resolved}: {exc}"
-                    ) from exc
-
-
-def _open_lock_file(path: Path) -> BinaryIO:
-    """Open one unshared regular lock inode without following a final-component link."""
-    try:
-        checked = os.lstat(path)
-    except FileNotFoundError:
-        checked = None
-    except OSError as exc:
-        raise RuntimeError(f"cannot inspect transcript publication lock {path}: {exc}") from exc
-    if checked is not None and _invalid_lock_metadata(checked):
-        raise RuntimeError(
-            "transcript publication lock must be one regular link without symlink or "
-            f"reparse indirection: {path}"
-        )
-
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise RuntimeError(f"cannot safely open transcript publication lock {path}: {exc}") from exc
-    try:
-        opened = os.fstat(descriptor)
-        if _invalid_lock_metadata(opened):
-            raise RuntimeError(
-                "transcript publication lock must be one regular link without symlink or "
-                f"reparse indirection: {path}"
-            )
-        current = os.lstat(path)
-        if checked is not None and (checked.st_dev, checked.st_ino) != (
-            opened.st_dev,
-            opened.st_ino,
-        ):
-            raise RuntimeError(f"transcript publication lock was replaced before open: {path}")
-        if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-            raise RuntimeError(f"transcript publication lock path changed during open: {path}")
-        return os.fdopen(descriptor, "r+b")
-    except BaseException as exc:
-        with suppress(OSError):
-            os.close(descriptor)
-        if isinstance(exc, OSError):
-            raise RuntimeError(
-                f"cannot initialize transcript publication lock {path}: {exc}"
-            ) from exc
-        raise
-
-
-def _assert_lock_path_identity(path: Path, stream: BinaryIO) -> None:
-    try:
-        opened = os.fstat(stream.fileno())
-        current = os.lstat(path)
-    except FileNotFoundError as exc:
-        raise RuntimeError(
-            f"transcript publication lock disappeared while waiting: {path}"
-        ) from exc
-    except OSError as exc:
-        raise RuntimeError(
-            f"cannot inspect transcript publication lock after waiting {path}: {exc}"
-        ) from exc
-    if (
-        _invalid_lock_metadata(opened)
-        or _invalid_lock_metadata(current)
-        or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+    with (
+        local_lock,
+        exclusive_file_lock(
+            resolved,
+            label="transcript publication lock",
+            error_cls=RuntimeError,
+            timeout_s=_RAW_LOCK_TIMEOUT_S,
+            retry_s=_RAW_LOCK_RETRY_S,
+            windows_host=_WINDOWS_HOST,
+            timeout_message=(
+                f"timed out after {_RAW_LOCK_TIMEOUT_S:.0f}s waiting for transcript "
+                f"publication lock {resolved}"
+            ),
+        ),
     ):
-        raise RuntimeError(f"transcript publication lock changed while waiting: {path}")
+        yield
 
 
 def validate_media_id(media_id: str) -> str:
@@ -359,23 +240,6 @@ def _decode_transcript_json(payload: str, *, label: str) -> dict[str, Any]:
     if not isinstance(decoded, dict):
         raise ValueError(f"{label} must be a JSON object")
     return decoded
-
-
-def json_object_fields(
-    value: object,
-    *,
-    field: str,
-    required: frozenset[str],
-    optional: frozenset[str] = frozenset(),
-) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        raise ValueError(f"{field} must be a JSON object")
-    keys = set(value)
-    missing = sorted(required - keys)
-    extra = sorted(keys - required - optional)
-    if missing or extra:
-        raise ValueError(f"{field} has invalid fields; missing={missing}, extra={extra}")
-    return value
 
 
 _json_object_fields = json_object_fields
@@ -516,9 +380,18 @@ class SegmentConfidence:
     # compatibility with artifacts produced before the CTC hypothesis was persisted.
     llm_text: str = ""
     ctc_text: str = ""
+    # D-332: "beam5_retry" when greedy looped and one beam-5 decode replaced it, with why.
+    # Greedy segments omit both keys from JSON, so their artifact bytes are unchanged.
+    decode_mode: str = "greedy"
+    retry_reason: str | None = None
 
     def __post_init__(self) -> None:
         _assert_media_clock_span(self.start_ms, self.end_ms, label="segment confidence")
+        if (self.decode_mode, self.retry_reason is None) not in (
+            ("greedy", True),
+            ("beam5_retry", False),
+        ) or (self.retry_reason is not None and not isinstance(self.retry_reason, str)):
+            raise ValueError("segment decode_mode must be greedy, or beam5_retry with a reason")
         if self.end_ms <= self.start_ms:
             raise ValueError(
                 f"segment confidence spans {self.start_ms}..{self.end_ms} ms, which has no length"
@@ -526,6 +399,138 @@ class SegmentConfidence:
         if not isinstance(self.llm_text, str) or not isinstance(self.ctc_text, str):
             raise ValueError("segment hypotheses must be strings")
         _assert_log_probability(self.mean_logprob, label="segment mean_logprob")
+
+
+@dataclass(frozen=True, slots=True)
+class SegmentOrigin:
+    """Actual routing inputs and selected content, not human-verified speech."""
+
+    draft: SegmentConfidence
+    selected: SegmentConfidence
+    selected_words: tuple[Word, ...]
+    escalated: bool
+    route_reason: str
+    outcome: str
+    validator: str | None = None
+    validator_text: str | None = None
+    rejection_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.draft, SegmentConfidence) or not isinstance(
+            self.selected, SegmentConfidence
+        ):
+            raise ValueError("segment origin requires draft and selected confidence")
+        if (self.draft.start_ms, self.draft.end_ms) != (
+            self.selected.start_ms,
+            self.selected.end_ms,
+        ):
+            raise ValueError("segment origin clock binding differs")
+        if not self.draft.llm_text.strip() or not self.selected.llm_text.strip():
+            raise ValueError("segment origin hypotheses must include speech text")
+        if type(self.escalated) is not bool:
+            raise ValueError("segment origin escalation must be a boolean")
+        _assert_reportable_reason(self.route_reason, label="segment origin routing")
+        if not isinstance(self.selected_words, tuple) or not self.selected_words:
+            raise ValueError("segment origin requires immutable selected words")
+        for word in self.selected_words:
+            if (
+                not isinstance(word, Word)
+                or word.start_ms < self.selected.start_ms
+                or word.end_ms > self.selected.end_ms + 100
+            ):
+                raise ValueError("segment origin words differ from the selected clock")
+        if not isinstance(self.outcome, str):
+            raise ValueError("segment origin outcome must be text")
+        if self.outcome in {"not-routed", "validator-disabled"}:
+            if (
+                self.escalated
+                or self.draft != self.selected
+                or self.validator is not None
+                or self.validator_text is not None
+                or self.rejection_reason is not None
+            ):
+                raise ValueError("non-routed segment origin claims validator content")
+            return
+        if not self.escalated or self.outcome not in {
+            "validator-selected",
+            "validator-transcription-refused",
+            "validator-alignment-refused",
+        }:
+            raise ValueError("segment origin outcome contradicts escalation")
+        if not isinstance(self.validator, str):
+            raise ValueError("routed segment origin requires its actual validator")
+        try:
+            resolve_role(self.validator, frozenset({"asr_validator"}), "the ASR validator")
+        except ModelNotInRegistry as exc:
+            raise ValueError("segment origin validator is not registered") from exc
+        if self.outcome == "validator-selected":
+            if not isinstance(self.validator_text, str) or self.rejection_reason is not None:
+                raise ValueError(
+                    "selected validator origin needs an actual response, not rejection"
+                )
+        else:
+            if self.draft != self.selected:
+                raise ValueError("refused validator origin must retain the draft")
+            _assert_reportable_reason(self.rejection_reason, label="segment origin rejection")
+            if self.outcome == "validator-transcription-refused":
+                if self.validator_text is not None:
+                    raise ValueError("failed transcription cannot claim a validator response")
+            elif not isinstance(self.validator_text, str):
+                raise ValueError("failed alignment requires the actual validator response")
+
+    @staticmethod
+    def from_object(value: object) -> SegmentOrigin:
+        data = _json_object_fields(
+            value,
+            field="segment origin",
+            required=frozenset(
+                {
+                    "draft",
+                    "selected",
+                    "selected_words",
+                    "escalated",
+                    "route_reason",
+                    "outcome",
+                    "validator",
+                    "validator_text",
+                    "rejection_reason",
+                }
+            ),
+        )
+        confidences = {
+            key: SegmentConfidence(
+                **_json_object_fields(
+                    data[key],
+                    field=f"segment origin {key}",
+                    required=frozenset(
+                        {"start_ms", "end_ms", "mean_logprob", "llm_text", "ctc_text"}
+                    ),
+                    optional=frozenset({"decode_mode", "retry_reason"}),
+                )
+            )
+            for key in ("draft", "selected")
+        }
+        words = _json_object_array(data["selected_words"], field="segment origin selected words")
+        return SegmentOrigin(
+            draft=confidences["draft"],
+            selected=confidences["selected"],
+            selected_words=tuple(
+                Word(
+                    **_json_object_fields(
+                        word,
+                        field=f"segment origin word {index}",
+                        required=frozenset({"w", "start_ms", "end_ms", "conf"}),
+                    )
+                )
+                for index, word in enumerate(words)
+            ),
+            escalated=data["escalated"],
+            route_reason=data["route_reason"],
+            outcome=data["outcome"],
+            validator=data["validator"],
+            validator_text=data["validator_text"],
+            rejection_reason=data["rejection_reason"],
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,6 +602,8 @@ class RawTranscript:
     # Hard segments whose canonical timed words were retained because a validator correction
     # could not itself be aligned. These are not transcript gaps: speech remains represented.
     rejected_validator_corrections: tuple[RejectedValidatorCorrection, ...] = ()
+    # None means historical/aborted origins are unknown; never infer from validated_by.
+    segment_origins: tuple[SegmentOrigin, ...] | None = None
 
     def __post_init__(self) -> None:
         validate_media_id(self.media_id)
@@ -665,8 +672,88 @@ class RawTranscript:
             text_cursor = surface_at + len(matched_surface)
             previous = word
 
+        if self.segment_origins is not None:
+            self._validate_origins()
+
+    def _validate_origins(self) -> None:
+        from hawedit.escalation import SegmentScore, select_for_validation
+
+        origins = self.segment_origins
+        if not isinstance(origins, tuple) or not origins:
+            raise ValueError("present segment origins must be a nonempty immutable tuple")
+        previous_end = -1
+        for origin in origins:
+            if not isinstance(origin, SegmentOrigin) or origin.draft.start_ms < previous_end:
+                raise ValueError("segment origins must be distinct and chronological")
+            previous_end = origin.draft.end_ms
+        if (
+            "\n".join(origin.selected.llm_text for origin in origins) != self.text_ckb
+            or tuple(word for origin in origins for word in origin.selected_words) != self.words
+            or tuple(origin.selected for origin in origins) != self.segment_confidence
+        ):
+            raise ValueError("segment origin selected content differs from canonical transcript")
+        scores = tuple(
+            SegmentScore(
+                segment_id=f"{origin.draft.start_ms}-{origin.draft.end_ms}",
+                mean_logprob=origin.draft.mean_logprob,
+                llm_text=origin.draft.llm_text,
+                ctc_text=origin.draft.ctc_text,
+                duration_s=(origin.draft.end_ms - origin.draft.start_ms) / 1000.0,
+            )
+            for origin in origins
+        )
+        disabled_flags = [origin.outcome == "validator-disabled" for origin in origins]
+        if any(disabled_flags) and not all(disabled_flags):
+            raise ValueError(
+                "segment origins cannot mix validator-disabled and active validation outcomes"
+            )
+        validator_disabled = all(disabled_flags)
+        for origin, decision in zip(origins, select_for_validation(scores), strict=True):
+            if validator_disabled:
+                if origin.escalated or origin.route_reason != decision.reason:
+                    raise ValueError(
+                        "validator-disabled segment origin differs from batch counterfactual policy"
+                    )
+            elif origin.escalated != decision.escalate or origin.route_reason != decision.reason:
+                raise ValueError("segment origin routing differs from original batch policy")
+        accepted = {
+            origin.validator
+            for origin in origins
+            if origin.outcome == "validator-selected" and origin.validator is not None
+        }
+        if len(accepted) > 1 or self.asr.validated_by != next(iter(accepted), None):
+            raise ValueError("segment origin validator differs from canonical provenance")
+        if self.asr.mean_logprob != sum(origin.selected.mean_logprob for origin in origins) / len(
+            origins
+        ):
+            raise ValueError(
+                "segment origin aggregate confidence differs from canonical provenance"
+            )
+        rejected = tuple(
+            RejectedValidatorCorrection(
+                origin.draft.start_ms,
+                origin.draft.end_ms,
+                origin.validator,
+                origin.rejection_reason,
+            )
+            for origin in origins
+            if origin.validator is not None and origin.rejection_reason is not None
+        )
+        if rejected != self.rejected_validator_corrections:
+            raise ValueError("segment origin refusals differ from canonical rejection records")
+
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, indent=2)
+        data = asdict(self)
+        scored = list(data["segment_confidence"])
+        if self.segment_origins is None:
+            del data["segment_origins"]
+        else:
+            scored += [o[key] for o in data["segment_origins"] for key in ("draft", "selected")]
+        for item in scored:
+            # D-332: greedy segments omit decode provenance, so their bytes are unchanged.
+            if item["decode_mode"] == "greedy":
+                del item["decode_mode"], item["retry_reason"]
+        return json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2)
 
     def sha256(self) -> str:
         return hashlib.sha256(self.to_json().encode("utf-8")).hexdigest()
@@ -683,6 +770,7 @@ class RawTranscript:
                     "unaligned",
                     "segment_confidence",
                     "rejected_validator_corrections",
+                    "segment_origins",
                 }
             ),
         )
@@ -716,6 +804,12 @@ class RawTranscript:
             ),
             asr=AsrProvenance(**asr_object),
             media_sha256=data.get("media_sha256"),
+            segment_origins=tuple(
+                SegmentOrigin.from_object(item)
+                for item in _json_object_array(data["segment_origins"], field="segment_origins")
+            )
+            if "segment_origins" in data
+            else None,
             # `.get`: transcripts written before D-103 have no such key, and refusing to read
             # them would make an old canonical artifact unreadable to satisfy a new field.
             unaligned=tuple(
@@ -734,7 +828,7 @@ class RawTranscript:
                         item,
                         field=f"segment_confidence[{index}]",
                         required=frozenset({"start_ms", "end_ms", "mean_logprob"}),
-                        optional=frozenset({"llm_text", "ctc_text"}),
+                        optional=frozenset({"llm_text", "ctc_text", "decode_mode", "retry_reason"}),
                     )
                 )
                 for index, item in enumerate(confidence_objects)
@@ -961,7 +1055,13 @@ class TranscriptStore:
         return self.root / f"{self._safe(media_id)}.transcript.raw.provenance.json"
 
     def reusable_raw(
-        self, media_id: str, audio_sha256: str, producer: str, media_sha256: str
+        self,
+        media_id: str,
+        audio_sha256: str,
+        producer: str,
+        media_sha256: str,
+        *,
+        admission_policy: str | None = None,
     ) -> RawTranscript | None:
         """The stored canonical transcript, if this exact audio and producer made it.
 
@@ -984,20 +1084,96 @@ class TranscriptStore:
         D-136. Restored across the readiness merge, which dropped it with no conflict because
         HEAD's additions lived inside regions that branch had rewritten.
         """
+        if admission_policy is not None and (
+            not isinstance(admission_policy, str) or not admission_policy.strip()
+        ):
+            raise ValueError("admission policy must be a nonempty string")
+        safe_id = self._safe(media_id)
         path = self.raw_path(media_id)
         provenance = self._audio_provenance_path(media_id)
+        admission_error = RawTranscriptImmutable(
+            f"{path} lacks matching canonical admission provenance; "
+            "use a new work directory or media_id. Historical transcript bytes are preserved."
+        )
+        self._assert_root_identity()
+        lock = self.root / f".{safe_id}.transcript.raw.lock"
+
+        def _read_once() -> RawTranscript | None:
+            self._assert_root_identity()
+            return self._reusable_raw_locked(
+                media_id,
+                audio_sha256,
+                producer,
+                media_sha256,
+                path=path,
+                provenance=provenance,
+                admission_policy=admission_policy,
+                admission_error=admission_error,
+            )
+
+        def _read_with_lock() -> RawTranscript | None:
+            try:
+                with _exclusive_file_lock(lock):
+                    return _read_once()
+            except RuntimeError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, PermissionError) or (
+                    isinstance(cause, OSError)
+                    and cause.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+                ):
+                    # Read-only store root cannot open a lock file (and cannot admit concurrent
+                    # writers); fall back to a verified direct read.
+                    return _read_once()
+                raise
+
+        if os.path.lexists(lock):
+            return _read_with_lock()
+        try:
+            result = _read_once()
+        except RawTranscriptImmutable:
+            if os.path.lexists(lock):
+                return _read_with_lock()
+            raise
+        if result is None and os.path.lexists(lock):
+            return _read_with_lock()
+        return result
+
+    def _reusable_raw_locked(
+        self,
+        media_id: str,
+        audio_sha256: str,
+        producer: str,
+        media_sha256: str,
+        *,
+        path: Path,
+        provenance: Path,
+        admission_policy: str | None,
+        admission_error: RawTranscriptImmutable,
+    ) -> RawTranscript | None:
         if not path.is_file() or not provenance.is_file():
+            if admission_policy is not None and (
+                path.exists() or provenance.exists() or self._digest_path(media_id).exists()
+            ):
+                raise admission_error
             return None
         try:
             recorded = json.loads(provenance.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            recorded = None
+        if admission_policy is not None and (
+            not self._digest_path(media_id).is_file()
+            or not isinstance(recorded, dict)
+            or recorded.get("admission_policy") != admission_policy
+            or recorded.get("audio_sha256") != audio_sha256
+            or recorded.get("producer") != producer
+        ):
+            raise admission_error
         if not isinstance(recorded, dict):
             return None
         if recorded.get("audio_sha256") != audio_sha256 or recorded.get("producer") != producer:
             return None
-        self.verify_raw_integrity(media_id)
-        raw = self.read_raw(media_id)
+        self._verify_raw_integrity_locked(media_id)
+        raw = self._read_raw_locked(media_id)
         if raw.media_sha256 != media_sha256:
             raise RawTranscriptImmutable(
                 f"{path} is not bound to source media SHA-256 {media_sha256}. The canonical "
@@ -1010,31 +1186,46 @@ class TranscriptStore:
         raw: RawTranscript,
         audio_sha256: str | None = None,
         producer: str | None = None,
+        *,
+        admission_policy: str | None = None,
     ) -> Path:
         """Publish the canonical transcript once.
 
         `audio_sha256` and `producer` record what made it so `reusable_raw` can answer. Both
         optional, and both required together: half a key cannot decide reuse. The sidecar is
-        written inside the same lock that publishes the raw, so a killed publish cannot leave a
-        reuse record pointing at a transcript that never appeared. D-136.
+        published atomically inside the same lock before the raw link appears, so a killed
+        publish cannot leave a half-written provenance file or an unbacked raw transcript. D-136.
         """
+        if admission_policy is not None:
+            if not isinstance(admission_policy, str) or not admission_policy.strip():
+                raise ValueError("admission policy must be a nonempty string")
+            if audio_sha256 is None or producer is None:
+                raise ValueError("admission policy requires audio and producer provenance")
+        provenance_payload: bytes | None = None
+        if audio_sha256 is not None and producer is not None:
+            provenance_payload = (
+                json.dumps(
+                    {
+                        "audio_sha256": audio_sha256,
+                        "producer": producer,
+                        **({"admission_policy": admission_policy} if admission_policy else {}),
+                    },
+                    indent=2,
+                )
+                + "\n"
+            ).encode("utf-8")
         self._assert_root_identity()
         lock = self.root / f".{self._safe(raw.media_id)}.transcript.raw.lock"
         with _exclusive_file_lock(lock):
             self._assert_root_identity()
-            path = self._write_raw_locked(raw)
-            if audio_sha256 is not None and producer is not None:
-                self._audio_provenance_path(raw.media_id).write_text(
-                    json.dumps(
-                        {"audio_sha256": audio_sha256, "producer": producer},
-                        indent=2,
-                    )
-                    + "\n",
-                    encoding="utf-8",
-                )
-            return path
+            return self._write_raw_locked(raw, provenance_payload=provenance_payload)
 
-    def _write_raw_locked(self, raw: RawTranscript) -> Path:
+    def _write_raw_locked(
+        self,
+        raw: RawTranscript,
+        *,
+        provenance_payload: bytes | None = None,
+    ) -> Path:
         """Write the canonical transcript once.
 
         Raises:
@@ -1055,12 +1246,20 @@ class TranscriptStore:
         nonce = f"{os.getpid()}.{uuid.uuid4().hex}"
         staging = path.with_name(f".{path.name}.{nonce}.tmp")
         digest_staging = digest_path.with_name(f".{digest_path.name}.{nonce}.tmp")
+        provenance_path: Path | None = None
+        provenance_staging: Path | None = None
+        if provenance_payload is not None:
+            provenance_path = self._audio_provenance_path(raw.media_id)
+            provenance_staging = provenance_path.with_name(f".{provenance_path.name}.{nonce}.tmp")
         digest_published = False
+        provenance_published = False
         raw_published = False
 
         try:
             staging.write_bytes(payload)
             digest_staging.write_text(digest, encoding="ascii")
+            if provenance_staging is not None and provenance_payload is not None:
+                provenance_staging.write_bytes(provenance_payload)
             # Reserve the media_id by publishing the complete sidecar first. Crucially this
             # is itself write-once: a refused second writer must not replace the digest that
             # authenticates the already-published raw file.
@@ -1075,6 +1274,18 @@ class TranscriptStore:
                 ) from None
             digest_published = True
 
+            if provenance_staging is not None and provenance_path is not None:
+                try:
+                    os.link(provenance_staging, provenance_path)
+                except FileExistsError:
+                    raise RawTranscriptImmutable(
+                        f"{path} provenance sidecar already exists. transcript.raw.json is never "
+                        "modified after write (Kurdish invariant #1) — not even with identical "
+                        "content. If the ASR output genuinely changed, that is a new media_id or "
+                        "a new run directory."
+                    ) from None
+                provenance_published = True
+
             try:
                 os.link(staging, path)
             except FileExistsError:
@@ -1085,17 +1296,30 @@ class TranscriptStore:
                 ) from None
             raw_published = True
         finally:
-            # If publication of the raw name failed after this writer reserved the sidecar,
+            # If publication of the raw name failed after this writer reserved a sidecar,
             # remove only our own hard link. `samefile` prevents deleting a sidecar that an
             # external actor replaced while this writer was failing.
-            if digest_published and not raw_published:
-                try:
-                    if digest_path.samefile(digest_staging):
-                        digest_path.unlink()
-                except FileNotFoundError:
-                    pass
+            if not raw_published:
+                if (
+                    provenance_published
+                    and provenance_path is not None
+                    and provenance_staging is not None
+                ):
+                    try:
+                        if provenance_path.samefile(provenance_staging):
+                            provenance_path.unlink()
+                    except FileNotFoundError:
+                        pass
+                if digest_published:
+                    try:
+                        if digest_path.samefile(digest_staging):
+                            digest_path.unlink()
+                    except FileNotFoundError:
+                        pass
             staging.unlink(missing_ok=True)
             digest_staging.unlink(missing_ok=True)
+            if provenance_staging is not None:
+                provenance_staging.unlink(missing_ok=True)
         path.chmod(0o444)  # advisory: root ignores this, the digest is the real evidence
         return path
 
@@ -1104,18 +1328,21 @@ class TranscriptStore:
         lock = self.root / f".{self._safe(media_id)}.transcript.raw.lock"
         with _exclusive_file_lock(lock):
             self._assert_root_identity()
-            path = self.raw_path(media_id)
-            try:
-                content = path.read_text(encoding="utf-8")
-            except FileNotFoundError as exc:
-                if self._digest_path(media_id).exists():
-                    raise RawTranscriptTampered(
-                        f"{path} is missing while its write-once digest exists. A previous "
-                        "publication was interrupted or the canonical raw was removed; use a "
-                        "new work directory rather than reconstructing immutable evidence."
-                    ) from exc
-                raise
-            return RawTranscript.from_json(content)
+            return self._read_raw_locked(media_id)
+
+    def _read_raw_locked(self, media_id: str) -> RawTranscript:
+        path = self.raw_path(media_id)
+        try:
+            content = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            if self._digest_path(media_id).exists():
+                raise RawTranscriptTampered(
+                    f"{path} is missing while its write-once digest exists. A previous "
+                    "publication was interrupted or the canonical raw was removed; use a "
+                    "new work directory rather than reconstructing immutable evidence."
+                ) from exc
+            raise
+        return RawTranscript.from_json(content)
 
     def raw_digest(self, media_id: str) -> str:
         """The digest of the raw file as it is on disk right now."""

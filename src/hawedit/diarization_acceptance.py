@@ -18,9 +18,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from collections.abc import Mapping, Sequence
@@ -29,7 +27,64 @@ from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any, Final, cast
 
+from hawedit._acceptance_common import (
+    RFC3339_UTC_RE as _RFC3339_UTC,
+)
+from hawedit._acceptance_common import (
+    assert_directory as _shared_assert_directory,
+)
+from hawedit._acceptance_common import (
+    bound_directory as _shared_bound_directory,
+)
+from hawedit._acceptance_common import (
+    discard_private_staging as _shared_discard_private_staging,
+)
+from hawedit._acceptance_common import (
+    load_strict_json_file as _shared_load_json,
+)
+from hawedit._acceptance_common import (
+    publish_exact_private_dir as _shared_publish_exact_private_dir,
+)
+from hawedit._acceptance_common import (
+    validate_exact_bool as _shared_exact_bool,
+)
+from hawedit._acceptance_common import (
+    validate_exact_fields as _shared_exact_fields,
+)
+from hawedit._acceptance_common import (
+    validate_exact_int as _shared_exact_int,
+)
+from hawedit._acceptance_common import (
+    validate_one_line as _shared_one_line,
+)
+from hawedit._acceptance_common import (
+    validate_relative_path as _shared_relative_path,
+)
+from hawedit._acceptance_common import (
+    validate_sha256_digest as _shared_sha256_digest,
+)
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
+from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
+    is_reparse_point as _is_reparse,
+)
+from hawedit.atomic_fs import (
+    read_bound_file as _shared_read_bound_file,
+)
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
 from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    sha256_bound_file as _shared_sha256_bound_file,
+)
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.diarization import (
     BoundaryReconciliation,
@@ -68,13 +123,7 @@ CONTROL_MODEL_ID: Final = "pyannote/speaker-diarization-3.1"
 SIGNATURE_NAMESPACE: Final = "hawedit-diarization-study-v1"
 _SCHEMA: Final = 1
 _MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _REVISION = re.compile(r"[0-9a-f]{40}\Z")
-_RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_SIGNER_FINGERPRINT = re.compile(rb"\bkey (SHA256:[A-Za-z0-9+/=]{20,})\b")
-_PLACEHOLDERS: Final = frozenset(
-    {"", "unknown", "tbd", "todo", "none", "n/a", "unrecorded", "placeholder"}
-)
 _PREPARED_FILES: Final = frozenset(
     {
         "INSTRUCTIONS.txt",
@@ -92,38 +141,21 @@ class DiarizationAcceptanceError(ValueError):
 
 
 def _one_line(value: object, field: str, *, allow_placeholder: bool = False) -> str:
-    if not isinstance(value, str):
-        raise DiarizationAcceptanceError(f"{field} must be a string")
-    if (
-        not value
-        or value.strip() != value
-        or not value.isprintable()
-        or value.splitlines() != [value]
-    ):
-        raise DiarizationAcceptanceError(
-            f"{field} must be non-empty, trimmed, printable, and one line"
-        )
-    if not allow_placeholder and value.casefold() in _PLACEHOLDERS:
-        raise DiarizationAcceptanceError(f"{field} is placeholder text, not acceptance evidence")
-    return value
+    return _shared_one_line(
+        value, field, error_cls=DiarizationAcceptanceError, allow_placeholder=allow_placeholder
+    )
 
 
 def _exact_bool(value: object, field: str) -> bool:
-    if type(value) is not bool:
-        raise DiarizationAcceptanceError(f"{field} must be a JSON boolean")
-    return value
+    return _shared_exact_bool(value, field, error_cls=DiarizationAcceptanceError)
 
 
 def _exact_int(value: object, field: str, *, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise DiarizationAcceptanceError(f"{field} must be an integer >= {minimum}")
-    return value
+    return _shared_exact_int(value, field, error_cls=DiarizationAcceptanceError, minimum=minimum)
 
 
 def _digest(value: object, field: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise DiarizationAcceptanceError(f"{field} must be a lowercase SHA-256 digest")
-    return value
+    return _shared_sha256_digest(value, field, error_cls=DiarizationAcceptanceError)
 
 
 def _revision(value: object, field: str) -> str:
@@ -133,134 +165,43 @@ def _revision(value: object, field: str) -> str:
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise DiarizationAcceptanceError(f"{field} must be a JSON object")
-    return value
+    return _shared_strict_object(value, field, error_cls=DiarizationAcceptanceError)
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
-    actual = set(value)
-    if actual != expected:
-        raise DiarizationAcceptanceError(
-            f"{field} fields do not match schema; "
-            f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
-        )
+    _shared_exact_fields(value, expected, field, error_cls=DiarizationAcceptanceError)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    document: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in document:
-            raise DiarizationAcceptanceError(f"duplicate JSON key {key!r}")
-        document[key] = value
-    return document
-
-
-def _canonical_json(document: Mapping[str, Any]) -> bytes:
-    return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
-
-
-def _is_reparse(info: os.stat_result) -> bool:
-    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return bool(getattr(info, "st_file_attributes", 0) & flag)
-
-
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+    return _shared_reject_duplicate_keys(pairs, error_cls=DiarizationAcceptanceError)
 
 
 def _read_bound_file(path: Path, label: str, maximum: int | None) -> bytes:
-    try:
-        before_path = os.lstat(path)
-    except OSError as exc:
-        raise DiarizationAcceptanceError(f"cannot inspect {label} {path}: {exc}") from exc
-    if stat.S_ISLNK(before_path.st_mode) or _is_reparse(before_path):
-        raise DiarizationAcceptanceError(f"{label} must not be a link or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode) or before_path.st_nlink != 1:
-        raise DiarizationAcceptanceError(
-            f"{label} must be one regular, non-hardlinked file: {path}"
-        )
-    if maximum is not None and before_path.st_size > maximum:
-        raise DiarizationAcceptanceError(f"{label} exceeds its {maximum}-byte limit: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise DiarizationAcceptanceError(f"cannot open {label} {path}: {exc}") from exc
-    chunks: list[bytes] = []
-    try:
-        before_fd = os.fstat(descriptor)
-        if _identity(before_fd) != _identity(before_path):
-            raise DiarizationAcceptanceError(f"{label} changed while opening: {path}")
-        total = 0
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if maximum is not None and total > maximum:
-                raise DiarizationAcceptanceError(
-                    f"{label} exceeds its {maximum}-byte limit: {path}"
-                )
-            chunks.append(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _identity(after_fd) != _identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise DiarizationAcceptanceError(f"{label} changed while being read: {path}")
-    finally:
-        os.close(descriptor)
-    try:
-        after_path = os.lstat(path)
-    except OSError as exc:
-        raise DiarizationAcceptanceError(f"cannot re-inspect {label} {path}: {exc}") from exc
-    if (
-        _identity(after_path) != _identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise DiarizationAcceptanceError(f"{label} path changed while being read: {path}")
-    return b"".join(chunks)
+    return _shared_read_bound_file(
+        path, label, max_bytes=maximum, error_cls=DiarizationAcceptanceError
+    )
 
 
 def _load_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-    payload = _read_bound_file(path, label, _MAX_JSON_BYTES)
-    try:
-        value = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise DiarizationAcceptanceError(f"{label} is not strict UTF-8 JSON: {exc}") from exc
-    return _strict_object(value, label), payload
+    return _shared_load_json(
+        path,
+        label,
+        max_bytes=_MAX_JSON_BYTES,
+        error_cls=DiarizationAcceptanceError,
+        read_file=_read_bound_file,
+    )
 
 
 def _relative_path(value: object, field: str) -> str:
-    text = _one_line(value, field)
-    if "\\" in text:
-        raise DiarizationAcceptanceError(f"{field} must use forward slashes")
-    relative = PurePosixPath(text)
-    if relative.is_absolute() or any(
-        part in {"", ".", ".."} or ":" in part for part in relative.parts
-    ):
-        raise DiarizationAcceptanceError(f"{field} must be one contained relative path")
-    return text
+    return _shared_relative_path(value, field, error_cls=DiarizationAcceptanceError)
 
 
 def _bound_directory(path: Path, label: str) -> tuple[Path, tuple[int, int]]:
-    absolute = Path(os.path.abspath(path))
-    try:
-        info = os.lstat(absolute)
-    except OSError as exc:
-        raise DiarizationAcceptanceError(f"cannot inspect {label} {absolute}: {exc}") from exc
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        raise DiarizationAcceptanceError(f"{label} must be one real directory: {absolute}")
-    return absolute, (info.st_dev, info.st_ino)
+    return _shared_bound_directory(path, label, error_cls=DiarizationAcceptanceError)
 
 
 def _assert_directory(path: Path, identity: tuple[int, int], label: str) -> None:
-    _, current = _bound_directory(path, label)
-    if current != identity:
-        raise DiarizationAcceptanceError(f"{label} identity changed: {path}")
+    _shared_assert_directory(path, identity, label, error_cls=DiarizationAcceptanceError)
 
 
 def _contained_file(root: Path, relative: str) -> Path:
@@ -282,7 +223,7 @@ def _contained_file(root: Path, relative: str) -> Path:
 
 
 def _video_identity(path: Path, duration_ms: int, frame_width: int) -> str:
-    before = hashlib.sha256(_read_bound_file(path, "study video", None)).hexdigest()
+    before = _shared_sha256_bound_file(path, "study video", error_cls=DiarizationAcceptanceError)
     try:
         dimensions = probe_stream(path, "stream=width,height", video_only=True)
         measured_duration = probe_duration_ms(path)
@@ -294,7 +235,7 @@ def _video_identity(path: Path, duration_ms: int, frame_width: int) -> str:
         raise DiarizationAcceptanceError(
             f"study video returned malformed dimensions {dimensions!r}"
         ) from exc
-    after = hashlib.sha256(_read_bound_file(path, "study video", None)).hexdigest()
+    after = _shared_sha256_bound_file(path, "study video", error_cls=DiarizationAcceptanceError)
     if after != before:
         raise DiarizationAcceptanceError("study video changed while ffprobe inspected it")
     if measured_duration != duration_ms:
@@ -321,77 +262,41 @@ def _write_private(path: Path, payload: bytes) -> None:
 
 
 def _discard_private(staging: Path, identity: tuple[int, int], expected: frozenset[str]) -> None:
-    if not os.path.lexists(staging):
-        return
-    _assert_directory(staging, identity, "private diarization-evidence directory")
+    _shared_discard_private_staging(
+        staging,
+        identity,
+        expected,
+        label="private diarization-evidence directory",
+        error_cls=DiarizationAcceptanceError,
+    )
+
+
+def _create_staging_dir(parent: Path, prefix: str, suffix: str) -> tuple[Path, tuple[int, int]]:
     try:
-        children = tuple(staging.iterdir())
-        unexpected = sorted(child.name for child in children if child.name not in expected)
-        if unexpected:
-            raise DiarizationAcceptanceError(
-                "refusing to clean unexpected private evidence: " + ", ".join(unexpected)
-            )
-        for child in children:
-            info = os.lstat(child)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or stat.S_ISLNK(info.st_mode)
-                or _is_reparse(info)
-                or info.st_nlink != 1
-            ):
-                raise DiarizationAcceptanceError(f"refusing to clean unsafe evidence file {child}")
-            child.unlink()
-        staging.rmdir()
-    except DiarizationAcceptanceError:
-        raise
+        staging = Path(tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=parent))
     except OSError as exc:
-        raise DiarizationAcceptanceError(f"cannot clean private evidence {staging}: {exc}") from exc
+        raise DiarizationAcceptanceError(
+            f"cannot create private evidence under {parent}: {exc}"
+        ) from exc
+    _, staging_identity = _bound_directory(staging, "private diarization-evidence directory")
+    return staging, staging_identity
 
 
 def _publish_exact(output_dir: Path, payloads: Mapping[str, bytes]) -> Path:
     expected = frozenset(payloads)
     if expected not in {_PREPARED_FILES, _RESULT_FILES}:
         raise DiarizationAcceptanceError("diarization evidence is not an exact supported file set")
-    destination = Path(os.path.abspath(output_dir))
-    parent, parent_identity = _bound_directory(destination.parent, "diarization output parent")
-    if os.path.lexists(destination):
-        raise DiarizationAcceptanceError(
-            f"refusing to overwrite diarization evidence {destination}"
-        )
-    try:
-        staging = Path(
-            tempfile.mkdtemp(prefix=f".{destination.name}.", suffix=".staging", dir=parent)
-        )
-    except OSError as exc:
-        raise DiarizationAcceptanceError(
-            f"cannot create private evidence under {parent}: {exc}"
-        ) from exc
-    _, staging_identity = _bound_directory(staging, "private diarization-evidence directory")
-    try:
-        for name in sorted(expected):
-            _write_private(staging / name, payloads[name])
-        _assert_directory(parent, parent_identity, "diarization output parent")
-        _assert_directory(staging, staging_identity, "private diarization-evidence directory")
-        if frozenset(path.name for path in staging.iterdir()) != expected:
-            raise DiarizationAcceptanceError("private diarization evidence set changed")
-        rename_directory_noreplace(staging, destination)
-        _assert_directory(destination, staging_identity, "published diarization evidence")
-        _assert_directory(parent, parent_identity, "diarization output parent")
-    except BaseException as primary:
-        try:
-            _discard_private(staging, staging_identity, expected)
-        except DiarizationAcceptanceError as cleanup:
-            primary.add_note(f"HawEdit diarization-evidence cleanup also failed: {cleanup}")
-        if isinstance(primary, FileExistsError):
-            raise DiarizationAcceptanceError(
-                f"refusing to overwrite diarization evidence {destination}; another publisher won"
-            ) from primary
-        if isinstance(primary, OSError):
-            raise DiarizationAcceptanceError(
-                f"cannot atomically publish diarization evidence {destination}: {primary}"
-            ) from primary
-        raise
-    return destination
+    return _shared_publish_exact_private_dir(
+        output_dir,
+        payloads,
+        expected,
+        subject="diarization",
+        error_cls=DiarizationAcceptanceError,
+        create_staging=_create_staging_dir,
+        write_file=_write_private,
+        assert_staging=_assert_directory,
+        rename_dir=rename_directory_noreplace,
+    )
 
 
 def _segment(value: object, field: str) -> Segment:
@@ -887,55 +792,22 @@ def _verify_signature(
     ssh_keygen: str,
 ) -> _SignatureEvidence:
     signature = _read_bound_file(signature_path, "diarization approval signature", 1024 * 1024)
-    executable = shutil.which(ssh_keygen)
-    if executable is None:
-        raise DiarizationAcceptanceError(f"OpenSSH verifier {ssh_keygen!r} is unavailable")
-    with tempfile.TemporaryDirectory(prefix="hawedit-diarization-signature-") as temporary:
-        directory = Path(temporary)
-        signature_snapshot = directory / "approval.sig"
-        signers_snapshot = directory / "allowed_signers"
-        signature_snapshot.write_bytes(signature)
-        signers_snapshot.write_bytes(allowed_signers_bytes)
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(signers_snapshot),
-                    "-I",
-                    identity,
-                    "-n",
-                    SIGNATURE_NAMESPACE,
-                    "-s",
-                    str(signature_snapshot),
-                ],
-                input=document_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise DiarizationAcceptanceError(
-                f"approval signature verification failed: {exc}"
-            ) from exc
-    if result.returncode != 0:
-        raise DiarizationAcceptanceError("approval signature verification failed")
-    output = result.stdout + b"\n" + result.stderr
-    if len(output) > 8192:
-        raise DiarizationAcceptanceError("signature verifier output exceeded 8192 bytes")
-    fingerprints = {
-        match.group(1).decode("ascii") for match in _SIGNER_FINGERPRINT.finditer(output)
-    }
-    if len(fingerprints) != 1:
-        raise DiarizationAcceptanceError(
-            "OpenSSH signature verification did not identify exactly one signing key"
-        )
+    verified = _shared_verify_openssh_signature(
+        document_bytes=document_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed_signers_bytes,
+        identity=identity,
+        namespace=SIGNATURE_NAMESPACE,
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-diarization-signature-",
+        error_cls=DiarizationAcceptanceError,
+        label="approval signature",
+    )
+    assert verified.key_fingerprint is not None
     return _SignatureEvidence(
-        document_sha256=hashlib.sha256(document_bytes).hexdigest(),
-        signature_sha256=hashlib.sha256(signature).hexdigest(),
-        key_fingerprint=fingerprints.pop(),
+        document_sha256=verified.document_sha256,
+        signature_sha256=verified.signature_sha256,
+        key_fingerprint=verified.key_fingerprint,
     )
 
 

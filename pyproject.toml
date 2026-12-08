@@ -30,7 +30,11 @@ media = [
     "silero-vad==5.1.2",    # MIT — §7 VAD; ships its own ONNX weights in the wheel
     "onnxruntime==1.20.1",  # MIT — silero-vad's ONNX backend
     "torch==2.13.0",        # BSD-3-Clause — silero-vad's tensor interface
-    "numpy==2.2.1",         # BSD-3-Clause — WAV frames to tensor without torchaudio
+    "numpy==2.2.2",         # BSD-3-Clause — minimum compatible pyannote-metrics patch (D-297)
+    # HawEdit V8 Viral TikTok Animated Kurdish RTL Subtitles (DECISIONS.md D-383).
+    # Commercial-safe BSD-3-Clause / Apache-2.0 (python-bidi LGPL-3.0 deliberately excluded).
+    "skia-python==144.0.post2", # BSD-3-Clause — antialiased RGBA rounded active-word pill & spring physics
+    "uharfbuzz==0.56.0",        # Apache-2.0 — native HarfBuzz Sorani Kurdish RTL ligature shaping
 ]
 # §3 Stages 2, 3 Path B and 5 — the models that need a GPU. Split from `media` because Stage 0
 # runs on CPU by design (§6) and nothing in §4.1/§4.2/§4.3/§8.1 needs any of this.
@@ -72,8 +76,8 @@ gpu = [
 # by registry.attribution_notices().
 #
 # READ D-252 BEFORE WIDENING THIS. pyannote.audio 4.x hard-depends on `pyannoteai-sdk`, a cloud
-# SDK that uploads audio to dashboard.pyannote.ai and publishes no licence anywhere this project
-# could find. It is inert unless a client is constructed, and nothing here constructs one.
+# SDK that uploads audio to dashboard.pyannote.ai. D-252 accepted inert inclusion; D-297
+# verifies MIT in the selected 0.4.0 wheel. The adapter must never touch that SDK.
 diarization = [
     # PINNED, not a floor. §3 Stage 0 names the 4.x family (BLUEPRINT.md:108) and an open floor
     # would let the diarization runtime move underneath any DER number recorded against it.
@@ -118,6 +122,11 @@ agentic = [
     # again rather than guessing whether it was needed.
     "pydantic-ai-slim==2.28.0",
 ]
+# Zero-VRAM CPU vision sidekick (Mirage 21.6 MB, D-424). Apache-2.0 including native runtime
+# binaries. Telemetry is hard-disabled before lazy import in hawedit.v8.cactus_mirage.
+cactus = [
+    "cactus-compute==4.3.0",
+]
 
 [build-system]
 requires = ["setuptools==84.0.0"]
@@ -130,6 +139,9 @@ where = ["src"]
 "share/hawedit/assets/fonts" = [
     "assets/fonts/NotoNaskhArabic-Regular.ttf",
     "assets/fonts/OFL.txt",
+    "assets/fonts/Vazirmatn.ttf",
+    "assets/fonts/Vazirmatn.ttf.provenance.json",
+    "assets/fonts/Vazirmatn-COPYRIGHT.txt",
 ]
 "share/hawedit/models" = [
     "models/sources.json",
@@ -146,6 +158,7 @@ where = ["src"]
     "requirements/host-models-windows-py311.txt",
     "requirements/host-models-windows-py312.txt",
     "requirements/host-gpu-windows-py311.txt",
+    "requirements/host-studio-windows-py311.txt",
 ]
 "share/hawedit/security" = ["security/wsl-asr-vex.json"]
 "share/hawedit/scripts" = ["scripts/fetch-ffmpeg.sh"]
@@ -191,8 +204,8 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 python_version = "3.11"
 strict = true
 # Must stay equal to verify.sh's LINT_CMD/FORMAT_CMD path list; tests/test_gate.py asserts it
-# both ways, and that every .py file in the repository falls under one of these roots. D-161.
-files = ["src", "tests", "scripts"]
+# both ways, and that every .py file in the repository falls under one of these roots. D-161, D-413.
+files = ["src", "tests", "scripts", ".agents"]
 # google-auth 2.56.3 ships Credentials.refresh without a typed signature.  The call is checked
 # by HawEdit's own credential contract tests; exclude exactly that external API rather than
 # weakening disallow_untyped_calls for gemini.py or the optional-dependency environment.
@@ -233,5 +246,8 @@ module = [
   # gate-linux-py311.txt` was regenerated with `--extra agentic`), so this override is for the
   # environments that lockfile does not cover: a bare `pip install -e .` with no extras.
   "dbos.*",
+  # Optional `cactus` extra (D-424): imported lazily inside hawedit.v8.cactus_mirage after
+  # enforcing CACTUS_TELEMETRY=0 and DO_NOT_TRACK=1; absent in bare CI environments.
+  "cactus.*",
 ]
 ignore_missing_imports = true

@@ -10,12 +10,17 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from fractions import Fraction
+from itertools import pairwise
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Final
 
 from hawedit.captions import (
@@ -27,9 +32,11 @@ from hawedit.captions import (
     parse_ass_colour,
     relative_luminance,
 )
+from hawedit.studio_private import PrivateDirectory, StudioStorageError
 
 __all__ = [
     "AudioMeasurement",
+    "BroadcastScorecard",
     "CaptionMeasurement",
     "ClipMeasurement",
     "FaceSample",
@@ -40,6 +47,7 @@ __all__ = [
     "VideoMeasurement",
     "VmafMeasurement",
     "detect_caption_ink_in_band",
+    "evaluate_broadcast_scorecard",
     "measure_caption_events_contrast",
     "measure_clip",
     "probe_caption_ink",
@@ -50,9 +58,23 @@ _SILENCE_END_RE: Final = re.compile(
     r"silence_end:\s*(-?[\d.]+)\s*\|\s*silence_duration:\s*([\d.]+)"
 )
 _SCENE_SHOWINFO_RE: Final = re.compile(r"pts_time:([\d.]+)")
-_EBUR128_I_RE: Final = re.compile(r"Integrated loudness:\s+I:\s*(-?[\d.]+)\s*LUFS")
-_EBUR128_TP_RE: Final = re.compile(r"True peak:\s+Peak:\s*(-?[\d.]+)\s*dBFS")
-_EBUR128_LRA_RE: Final = re.compile(r"Loudness range:\s+LRA:\s*(-?[\d.]+)\s*LU")
+_EBUR128_I_RE: Final = re.compile(
+    r"Integrated loudness:\s+I:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*LUFS",
+    re.IGNORECASE,
+)
+_EBUR128_TP_RE: Final = re.compile(
+    r"True peak:\s+Peak:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*dBFS",
+    re.IGNORECASE,
+)
+_EBUR128_LRA_RE: Final = re.compile(
+    r"Loudness range:\s+LRA:\s*(-?(?:inf|\d+(?:\.\d+)?))\s*LU",
+    re.IGNORECASE,
+)
+# Finite floor for FFmpeg ebur128 `-inf` silence readings so serialized JSON stays RFC-8259 valid.
+_SILENCE_DB_FLOOR: Final = -120.0
+
+# D-335: a Haar box shorter than this share of the frame height is caption text, not a face.
+MIN_FACE_HEIGHT_SHARE: Final = 0.05
 
 
 class MeasureError(RuntimeError):
@@ -165,6 +187,86 @@ class VmafMeasurement:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class BroadcastScorecard:
+    """Deterministic broadcast quality scorecard derived from clip measurements (D-359)."""
+
+    double_cuts_count: int
+    zero_double_cuts: bool
+    loudness_ok: bool
+    contrast_ok: bool
+    face_framing_ok: bool
+    all_passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "double_cuts_count": self.double_cuts_count,
+            "zero_double_cuts": self.zero_double_cuts,
+            "loudness_ok": self.loudness_ok,
+            "contrast_ok": self.contrast_ok,
+            "face_framing_ok": self.face_framing_ok,
+            "all_passed": self.all_passed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> BroadcastScorecard:
+        return cls(
+            double_cuts_count=int(data["double_cuts_count"]),
+            zero_double_cuts=bool(data["zero_double_cuts"]),
+            loudness_ok=bool(data["loudness_ok"]),
+            contrast_ok=bool(data["contrast_ok"]),
+            face_framing_ok=bool(data["face_framing_ok"]),
+            all_passed=bool(data["all_passed"]),
+        )
+
+
+def evaluate_broadcast_scorecard(measured: ClipMeasurement) -> BroadcastScorecard:
+    """Evaluate deterministic broadcast delivery quality checks on a measured clip (D-359)."""
+    cuts = sorted(int(c) for c in measured.scenes.get("cuts_ms", ()))
+    double_cuts_count = sum(1 for a, b in pairwise(cuts) if (b - a) <= 80)
+    zero_double_cuts = double_cuts_count == 0
+
+    has_audio = measured.audio.channels > 0 and measured.audio.codec.lower() != "none"
+    if has_audio:
+        lufs = measured.audio.integrated_lufs
+        peak = measured.audio.true_peak_db
+        loudness_ok = (
+            math.isfinite(lufs)
+            and math.isfinite(peak)
+            and (-16.0 <= lufs <= -12.5)
+            and (peak <= -0.5)
+        )
+    else:
+        loudness_ok = False
+
+    if measured.captions.events_count > 0:
+        contrast_ok = (
+            measured.captions.median_contrast_ratio is not None
+            and math.isfinite(measured.captions.median_contrast_ratio)
+            and measured.captions.median_contrast_ratio >= 12.0
+        )
+    else:
+        contrast_ok = True
+
+    faces = measured.faces
+    if faces.samples_count <= 0 or faces.face_detected_frames_count <= 0:
+        face_framing_ok = True
+    elif faces.speaking_samples_count > 0:
+        face_framing_ok = faces.speaking_face_share >= 0.90 or faces.face_detected_share >= 0.90
+    else:
+        face_framing_ok = faces.face_detected_share >= 0.90
+
+    all_passed = zero_double_cuts and loudness_ok and contrast_ok and face_framing_ok
+    return BroadcastScorecard(
+        double_cuts_count=double_cuts_count,
+        zero_double_cuts=zero_double_cuts,
+        loudness_ok=loudness_ok,
+        contrast_ok=contrast_ok,
+        face_framing_ok=face_framing_ok,
+        all_passed=all_passed,
+    )
+
+
 @dataclass(frozen=True)
 class ClipMeasurement:
     schema: int
@@ -176,9 +278,10 @@ class ClipMeasurement:
     captions: CaptionMeasurement
     vmaf: VmafMeasurement | None
     tool_metadata: dict[str, str]
+    broadcast_scorecard: BroadcastScorecard | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema": self.schema,
             "file": self.file.to_dict(),
             "video": self.video.to_dict(),
@@ -189,13 +292,17 @@ class ClipMeasurement:
             "vmaf": self.vmaf.to_dict() if self.vmaf else None,
             "tool_metadata": self.tool_metadata,
         }
+        if self.broadcast_scorecard is not None:
+            payload["broadcast_scorecard"] = self.broadcast_scorecard.to_dict()
+        return payload
 
     def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent)
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ClipMeasurement:
         vmaf_data = data.get("vmaf")
+        scorecard_data = data.get("broadcast_scorecard")
         audio_data = data["audio"]
         silences = [
             SilenceInterval(
@@ -264,6 +371,11 @@ class ClipMeasurement:
             if vmaf_data
             else None,
             tool_metadata=data.get("tool_metadata", {}),
+            broadcast_scorecard=(
+                BroadcastScorecard.from_dict(scorecard_data)
+                if isinstance(scorecard_data, dict)
+                else None
+            ),
         )
 
     @classmethod
@@ -277,6 +389,76 @@ def _file_sha256(path: Path) -> str:
         while chunk := handle.read(65536):
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def _probe_optional_str(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() == "n/a":
+        return None
+    return text
+
+
+def _parse_probe_float(
+    value: Any,
+    *,
+    field: str,
+    video_path: Path,
+    allow_zero: bool = False,
+) -> float | None:
+    text = _probe_optional_str(value)
+    if text is None:
+        return None
+    try:
+        parsed = float(text)
+    except ValueError as exc:
+        raise MeasureError(f"invalid ffprobe {field} for {video_path}: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0 or (not allow_zero and parsed == 0.0):
+        raise MeasureError(f"invalid ffprobe {field} for {video_path}: {value!r}")
+    return parsed
+
+
+def _parse_fps_ratio_value(raw: str, video_path: Path) -> float | None:
+    try:
+        if "/" in raw:
+            num_s, den_s = raw.split("/", 1)
+            num, den = float(num_s), float(den_s)
+            if not (math.isfinite(num) and math.isfinite(den)):
+                raise MeasureError(f"invalid frame rate {raw!r} in {video_path}")
+            if num <= 0.0 or den <= 0.0:
+                return None
+            return num / den
+        fps = float(raw)
+    except ValueError as exc:
+        raise MeasureError(f"invalid frame rate {raw!r} in {video_path}") from exc
+    if not math.isfinite(fps):
+        raise MeasureError(f"invalid frame rate {raw!r} in {video_path}")
+    return None if fps <= 0.0 else fps
+
+
+def _parse_probe_fps(video_stream: dict[str, Any], video_path: Path) -> tuple[float, str]:
+    fps: float | None = None
+    raw_ratio = ""
+    for key in ("avg_frame_rate", "r_frame_rate"):
+        candidate = _probe_optional_str(video_stream.get(key))
+        if candidate is None:
+            continue
+        parsed = _parse_fps_ratio_value(candidate, video_path)
+        if parsed is not None:
+            fps, raw_ratio = parsed, candidate
+            break
+    if fps is None:
+        raise MeasureError(
+            f"missing or zero frame rate in {video_path} "
+            f"(avg_frame_rate={video_stream.get('avg_frame_rate')!r}, "
+            f"r_frame_rate={video_stream.get('r_frame_rate')!r})"
+        )
+    if not (1.0 <= fps <= 240.0):
+        raise MeasureError(
+            f"frame rate out of valid range [1.0, 240.0] for {video_path}: {raw_ratio!r} ({fps})"
+        )
+    return fps, raw_ratio
 
 
 def probe_container(
@@ -326,32 +508,51 @@ def probe_container(
     height = int(video_stream.get("height", 0))
     codec = str(video_stream.get("codec_name", "unknown"))
     pix_fmt = str(video_stream.get("pix_fmt", "unknown"))
-    r_frame_rate = str(video_stream.get("r_frame_rate", "25/1"))
+    fps, fps_ratio = _parse_probe_fps(video_stream, video_path)
 
-    if "/" in r_frame_rate:
-        num, den = r_frame_rate.split("/", 1)
-        fps = float(num) / float(den) if float(den) != 0 else 25.0
-    else:
-        fps = float(r_frame_rate) if r_frame_rate else 25.0
-
-    dur_str = video_stream.get("duration") or format_info.get("duration", "0")
-    duration_s = float(dur_str)
+    dur_raw = _probe_optional_str(video_stream.get("duration"))
+    duration_s = _parse_probe_float(
+        video_stream.get("duration"), field="stream duration", video_path=video_path
+    )
+    if duration_s is None:
+        dur_raw = _probe_optional_str(format_info.get("duration"))
+        duration_s = _parse_probe_float(
+            format_info.get("duration"), field="format duration", video_path=video_path
+        )
+    if duration_s is None:
+        raise MeasureError(f"missing ffprobe duration for {video_path}")
     duration_ms = int(round(duration_s * 1000.0))
+    if duration_ms <= 0:
+        raise MeasureError(
+            f"ffprobe returned non-positive duration for {video_path}: {duration_s!r} s"
+        )
 
     nb_frames = video_stream.get("nb_frames")
-    if nb_frames is not None and str(nb_frames).isdigit():
+    if nb_frames is not None and str(nb_frames).isdecimal():
         frames_count = int(nb_frames)
     else:
         frames_count = int(round(duration_s * fps))
 
-    bitrate_raw = format_info.get("bit_rate") or video_stream.get("bit_rate", "0")
-    bitrate_kbps = float(bitrate_raw) / 1000.0 if bitrate_raw else 0.0
+    bitrate_bps = _parse_probe_float(
+        format_info.get("bit_rate"),
+        field="format bit_rate",
+        video_path=video_path,
+        allow_zero=True,
+    )
+    if bitrate_bps is None:
+        bitrate_bps = _parse_probe_float(
+            video_stream.get("bit_rate"),
+            field="stream bit_rate",
+            video_path=video_path,
+            allow_zero=True,
+        )
+    bitrate_kbps = (bitrate_bps / 1000.0) if bitrate_bps is not None else 0.0
 
     video_meas = VideoMeasurement(
         width=width,
         height=height,
         fps=round(fps, 4),
-        fps_ratio=r_frame_rate,
+        fps_ratio=fps_ratio,
         duration_ms=duration_ms,
         frames_count=frames_count,
         bitrate_kbps=round(bitrate_kbps, 2),
@@ -362,17 +563,28 @@ def probe_container(
         color_primaries=video_stream.get("color_primaries"),
     )
 
+    size_raw = _probe_optional_str(format_info.get("size"))
+    if size_raw is None:
+        size_bytes = video_path.stat().st_size
+    else:
+        try:
+            size_bytes = int(size_raw)
+        except ValueError as exc:
+            raise MeasureError(f"invalid ffprobe size for {video_path}: {size_raw!r}") from exc
+        if size_bytes < 0:
+            raise MeasureError(f"invalid ffprobe size for {video_path}: {size_raw!r}")
+
     file_summary = FileSummary(
         path=str(video_path.resolve()),
         sha256=_file_sha256(video_path),
-        size_bytes=int(format_info.get("size", video_path.stat().st_size)),
+        size_bytes=size_bytes,
     )
 
     audio_info = audio_stream or {
         "codec_name": "none",
         "sample_rate": 0,
         "channels": 0,
-        "duration": dur_str,
+        "duration": dur_raw or str(duration_s),
     }
     return video_meas, audio_info, file_summary
 
@@ -406,10 +618,34 @@ def probe_audio_dynamics(
     i_match = _EBUR128_I_RE.search(stderr)
     tp_match = _EBUR128_TP_RE.search(stderr)
     lra_match = _EBUR128_LRA_RE.search(stderr)
+    if i_match is None or tp_match is None or lra_match is None:
+        missing = [
+            name
+            for name, match in (
+                ("integrated_lufs", i_match),
+                ("true_peak_db", tp_match),
+                ("lra_lu", lra_match),
+            )
+            if match is None
+        ]
+        raise MeasureError(
+            f"missing ebur128 summary ({', '.join(missing)}) in ffmpeg output for {video_path}"
+        )
 
-    integrated_lufs = float(i_match.group(1)) if i_match else -70.0
-    true_peak_db = float(tp_match.group(1)) if tp_match else -70.0
-    lra_lu = float(lra_match.group(1)) if lra_match else 0.0
+    integrated_lufs = float(i_match.group(1))
+    true_peak_db = float(tp_match.group(1))
+    lra_lu = float(lra_match.group(1))
+    if (
+        math.isnan(integrated_lufs)
+        or integrated_lufs == math.inf
+        or math.isnan(true_peak_db)
+        or true_peak_db == math.inf
+        or not math.isfinite(lra_lu)
+    ):
+        raise MeasureError(
+            f"invalid ebur128 summary values for {video_path}: "
+            f"I={integrated_lufs}, TP={true_peak_db}, LRA={lra_lu}"
+        )
 
     silences: list[SilenceInterval] = []
     current_start: float | None = None
@@ -428,16 +664,36 @@ def probe_audio_dynamics(
             silences.append(SilenceInterval(start_ms=start_ms, end_ms=end_ms, duration_ms=dur_ms))
             current_start = None
 
+    audio_dur_s = _parse_probe_float(
+        audio_info.get("duration"),
+        field="audio stream duration",
+        video_path=video_path,
+        allow_zero=True,
+    )
+    audio_duration_ms = (
+        int(round(audio_dur_s * 1000.0)) if audio_dur_s is not None else total_duration_ms
+    )
+
     total_silence_ms = sum(s.duration_ms for s in silences)
-    silence_share = round(total_silence_ms / total_duration_ms, 4) if total_duration_ms > 0 else 0.0
+    silence_share = round(total_silence_ms / audio_duration_ms, 4) if audio_duration_ms > 0 else 0.0
+
+    sr_raw = _probe_optional_str(audio_info.get("sample_rate"))
+    ch_raw = _probe_optional_str(audio_info.get("channels"))
+    try:
+        sample_rate = int(sr_raw) if sr_raw is not None else 0
+        channels = int(ch_raw) if ch_raw is not None else 0
+    except ValueError as exc:
+        raise MeasureError(f"invalid audio stream metadata for {video_path}: {exc}") from exc
 
     return AudioMeasurement(
         codec=str(audio_info.get("codec_name", "unknown")),
-        sample_rate=int(audio_info.get("sample_rate", 0)),
-        channels=int(audio_info.get("channels", 0)),
-        duration_ms=total_duration_ms,
-        integrated_lufs=round(integrated_lufs, 2),
-        true_peak_db=round(true_peak_db, 2),
+        sample_rate=sample_rate,
+        channels=channels,
+        duration_ms=audio_duration_ms,
+        integrated_lufs=(
+            _SILENCE_DB_FLOOR if integrated_lufs == -math.inf else round(integrated_lufs, 2)
+        ),
+        true_peak_db=_SILENCE_DB_FLOOR if true_peak_db == -math.inf else round(true_peak_db, 2),
         lra_lu=round(lra_lu, 2),
         silences=silences,
         total_silence_ms=total_silence_ms,
@@ -480,26 +736,63 @@ def _ass_time_to_ms(time_str: str) -> int:
     return int(h) * 3600000 + int(m) * 60000 + int(s) * 1000 + int(cs.ljust(3, "0")[:3])
 
 
-def _parse_ass_dialogue_cues(ass_path: Path) -> list[tuple[int, int]]:
-    """Parse dialogue cue start and end times in milliseconds from ASS file."""
-    cues: list[tuple[int, int]] = []
+def _parse_ass_dialogue_cues_with_bands(ass_path: Path) -> list[tuple[int, int, str]]:
+    """Parse dialogue cue start/end times (ms) and vertical screen band from an ASS file."""
+    cues: list[tuple[int, int, str]] = []
     if not ass_path.is_file():
         return cues
 
     content = ass_path.read_text(encoding="utf-8", errors="replace")
+    style_alignments: dict[str, int] = {}
+    for line in content.splitlines():
+        trimmed = line.strip()
+        if trimmed.startswith("Style:"):
+            s_parts = [p.strip() for p in trimmed.split(":", 1)[1].split(",")]
+            if len(s_parts) >= 23:
+                with suppress(ValueError):
+                    style_alignments[s_parts[0]] = int(s_parts[18])
+
     for line in content.splitlines():
         if line.startswith("Dialogue:"):
             parts = line.split(",", 9)
             if len(parts) >= 10:
                 start_str, end_str = parts[1].strip(), parts[2].strip()
+                style_name = parts[3].strip()
+                text = parts[9]
                 try:
                     start_ms = _ass_time_to_ms(start_str)
                     end_ms = _ass_time_to_ms(end_str)
-                    if end_ms > start_ms:
-                        cues.append((start_ms, end_ms))
                 except Exception:
                     continue
+                if end_ms <= start_ms:
+                    continue
+                alignment: int | None = None
+                an_match = re.search(r"\\an([1-9])\b", text)
+                if an_match:
+                    alignment = int(an_match.group(1))
+                elif style_name in style_alignments:
+                    alignment = style_alignments[style_name]
+                if alignment in (7, 8, 9):
+                    band = "top"
+                elif alignment in (4, 5, 6):
+                    band = "center"
+                elif alignment in (1, 2, 3):
+                    band = "bottom"
+                elif style_name.startswith(("KurdishTop", "Hook", "Callout")):
+                    band = "top"
+                elif style_name == "EndCard":
+                    band = "center"
+                else:
+                    band = "bottom"
+                cues.append((start_ms, end_ms, band))
     return cues
+
+
+def _parse_ass_dialogue_cues(ass_path: Path) -> list[tuple[int, int]]:
+    """Parse dialogue cue start and end times in milliseconds from ASS file."""
+    return [
+        (start_ms, end_ms) for start_ms, end_ms, _ in _parse_ass_dialogue_cues_with_bands(ass_path)
+    ]
 
 
 def probe_face_tracking(
@@ -541,6 +834,15 @@ def probe_face_tracking(
 
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1920
 
+    def faces(cascade: Any, image: Any) -> list[tuple[int, int, int, int]]:
+        """One cascade's detections that are tall enough to be a face (D-335)."""
+        found = cascade.detectMultiScale(image, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
+        return [
+            (int(x), int(y), int(w), int(h))
+            for (x, y, w, h) in found
+            if float(h) / float(height) >= MIN_FACE_HEIGHT_SHARE
+        ]
+
     samples_count = 0
     face_detected_count = 0
     speaking_samples_count = 0
@@ -568,25 +870,17 @@ def probe_face_tracking(
                     speaking_samples_count += 1
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            boxes = frontal.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
-            )
-            if len(boxes) == 0 and not profile.empty():
-                boxes = profile.detectMultiScale(
-                    gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
-                )
-                if len(boxes) == 0:
-                    flipped = cv2.flip(gray, 1)
-                    flipped_boxes = profile.detectMultiScale(
-                        flipped, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30)
-                    )
-                    if len(flipped_boxes) > 0:
-                        frame_w = gray.shape[1]
-                        boxes = [
-                            (frame_w - (fx + fw), fy, fw, fh) for (fx, fy, fw, fh) in flipped_boxes
-                        ]
+            boxes = faces(frontal, gray)
+            if not boxes and not profile.empty():
+                boxes = faces(profile, gray)
+                if not boxes:
+                    frame_w = gray.shape[1]
+                    boxes = [
+                        (frame_w - (fx + fw), fy, fw, fh)
+                        for (fx, fy, fw, fh) in faces(profile, cv2.flip(gray, 1))
+                    ]
 
-            if len(boxes) > 0:
+            if boxes:
                 face_detected_count += 1
                 if is_speaking:
                     speaking_face_count += 1
@@ -636,6 +930,28 @@ def probe_face_tracking(
     )
 
 
+def _caption_stroke_contrast(band: Any, mask: Any) -> float | None:
+    """Observe detected stroke pixels against their immediate surround in linear RGB."""
+    import cv2
+    import numpy as np
+
+    foreground = mask.astype(bool)
+    surround = cv2.dilate(mask.astype(np.uint8), np.ones((5, 5), dtype=np.uint8)).astype(bool)
+    surround &= ~foreground
+    if not np.any(foreground) or not np.any(surround):
+        return None
+
+    def luminance(selected: Any) -> float:
+        pixels = band[selected]
+        if len(band.shape) == 2:
+            value = int(round(float(np.median(pixels))))
+            return relative_luminance(value, value, value)
+        b, g, r = np.median(pixels, axis=0)
+        return relative_luminance(int(round(r)), int(round(g)), int(round(b)))
+
+    return round(contrast_ratio(luminance(foreground), luminance(surround)), 2)
+
+
 def detect_caption_ink_in_band(
     frame: Any,
     band_top: int,
@@ -661,10 +977,6 @@ def detect_caption_ink_in_band(
         return False, None
 
     gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY) if len(band.shape) == 3 else band
-    float_gray = np.asarray(gray, dtype=float)
-    p95 = float(np.percentile(float_gray, 95))
-    p10 = max(1.0, float(np.percentile(float_gray, 10)))
-    contrast = round((p95 + 0.05) / (p10 + 0.05), 2)
 
     # Differential observation if source_frame is available
     if (
@@ -683,7 +995,7 @@ def detect_caption_ink_in_band(
         diff_count = int(np.sum(diff_high))
         min_diff_pixels = max(10, int(50 * scale_y * scale_y))
         if diff_count >= min_diff_pixels:
-            return True, contrast
+            return True, _caption_stroke_contrast(band, diff_high)
         if float(np.mean(diff)) < 3.0:
             return False, None
 
@@ -695,6 +1007,7 @@ def detect_caption_ink_in_band(
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
     text_pixels = 0
     text_comps = 0
+    text_mask = np.zeros(gray.shape, dtype=np.uint8)
     min_comp_h = max(4, int(10 * scale_y))
     max_comp_h = max(20, int(120 * scale_y))
     min_comp_w = max(2, int(4 * scale_y))
@@ -702,20 +1015,30 @@ def detect_caption_ink_in_band(
     min_comp_area = max(5, int(15 * scale_y * scale_y))
     min_outline_overlap = max(1, int(4 * scale_y))
 
+    band_h, band_w = gray.shape
+    pad = 1 if scale_y < 0.5 else 2
+    mean_gray = float(np.mean(gray))
     for i in range(1, num_labels):
-        w = stats[i, cv2.CC_STAT_WIDTH]
-        h_c = stats[i, cv2.CC_STAT_HEIGHT]
-        area = stats[i, cv2.CC_STAT_AREA]
+        w = int(stats[i, cv2.CC_STAT_WIDTH])
+        h_c = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
         if (
             min_comp_h <= h_c <= max_comp_h
             and min_comp_w <= w <= max_comp_w
             and area >= min_comp_area
         ):
-            comp_mask = (labels == i).astype(np.uint8)
-            comp_outline = cv2.dilate(comp_mask, kernel) & dark
-            if int(np.sum(comp_outline)) >= min_outline_overlap or float(np.mean(gray)) < 70:
+            left = int(stats[i, cv2.CC_STAT_LEFT])
+            top = int(stats[i, cv2.CC_STAT_TOP])
+            y0 = max(0, top - pad)
+            y1 = min(band_h, top + h_c + pad)
+            x0 = max(0, left - pad)
+            x1 = min(band_w, left + w + pad)
+            comp_mask = (labels[y0:y1, x0:x1] == i).astype(np.uint8)
+            comp_outline = cv2.dilate(comp_mask, kernel) & dark[y0:y1, x0:x1]
+            if int(np.sum(comp_outline)) >= min_outline_overlap or mean_gray < 70:
                 text_pixels += area
                 text_comps += 1
+                text_mask[y0:y1, x0:x1] |= comp_mask
 
     row_bright = np.sum(bright, axis=1)
     max_row = float(np.max(row_bright)) if len(row_bright) > 0 else 0.0
@@ -728,26 +1051,32 @@ def detect_caption_ink_in_band(
         and text_pixels >= min_text_pixels
         and (peak_ratio >= 1.3 or text_pixels >= min_text_pixels * 3)
     ):
-        return True, contrast
+        return True, _caption_stroke_contrast(band, text_mask)
 
     # Dark text / plate on bright background:
-    if float(np.mean(gray)) > 165:
-        num_dark_labels, _, dark_stats, _ = cv2.connectedComponentsWithStats(dark)
+    if mean_gray > 165:
+        num_dark_labels, dark_labels, dark_stats, _ = cv2.connectedComponentsWithStats(dark)
         dark_text_comps = 0
         dark_pixels = 0
+        dark_mask = np.zeros(gray.shape, dtype=np.uint8)
         for i in range(1, num_dark_labels):
-            w = dark_stats[i, cv2.CC_STAT_WIDTH]
-            h_c = dark_stats[i, cv2.CC_STAT_HEIGHT]
-            area = dark_stats[i, cv2.CC_STAT_AREA]
+            w = int(dark_stats[i, cv2.CC_STAT_WIDTH])
+            h_c = int(dark_stats[i, cv2.CC_STAT_HEIGHT])
+            area = int(dark_stats[i, cv2.CC_STAT_AREA])
             if (
                 min_comp_h <= h_c <= max_comp_h
                 and min_comp_w <= w <= max_comp_w
                 and area >= min_comp_area
             ):
+                left = int(dark_stats[i, cv2.CC_STAT_LEFT])
+                top = int(dark_stats[i, cv2.CC_STAT_TOP])
                 dark_text_comps += 1
                 dark_pixels += area
+                dark_mask[top : top + h_c, left : left + w] |= (
+                    dark_labels[top : top + h_c, left : left + w] == i
+                ).astype(np.uint8)
         if dark_text_comps >= 1 and dark_pixels >= min_text_pixels:
-            return True, contrast
+            return True, _caption_stroke_contrast(band, dark_mask)
 
     return False, None
 
@@ -758,7 +1087,7 @@ def probe_caption_ink(
     source_video_path: Path | None = None,
 ) -> CaptionMeasurement:
     """Measure subtitle ink presence and contrast in the caption band."""
-    cues = _parse_ass_dialogue_cues(ass_path) if ass_path else []
+    cues = _parse_ass_dialogue_cues_with_bands(ass_path) if ass_path else []
     if not cues:
         return CaptionMeasurement(
             events_count=0,
@@ -787,13 +1116,16 @@ def probe_caption_ink(
 
     try:
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 1920
-        band_top = int(height * 0.65)
-        band_bottom = int(height * 0.95)
+        band_ranges = {
+            "top": (int(height * 0.02), int(height * 0.40)),
+            "center": (int(height * 0.30), int(height * 0.70)),
+            "bottom": (int(height * 0.65), int(height * 0.95)),
+        }
 
         events_with_ink = 0
         contrast_ratios: list[float] = []
 
-        for start_ms, end_ms in cues:
+        for start_ms, end_ms, band_name in cues:
             mid_ms = (start_ms + end_ms) / 2.0
             cap.set(cv2.CAP_PROP_POS_MSEC, mid_ms)
             ret, frame = cap.read()
@@ -807,6 +1139,7 @@ def probe_caption_ink(
                 if ret_src:
                     src_frame = s_frame
 
+            band_top, band_bottom = band_ranges[band_name]
             has_ink, contrast = detect_caption_ink_in_band(
                 frame, band_top, band_bottom, source_frame=src_frame
             )
@@ -893,36 +1226,219 @@ def measure_caption_events_contrast(
     return records
 
 
+def _read_vmaf_json(path: Path, *, limit: int) -> object:
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if not data or len(data) > limit:
+        raise ValueError("native comparison report is empty or oversized")
+
+    def pairs(items: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("native comparison report contains a duplicate key")
+            result[key] = value
+        return result
+
+    def constant(value: str) -> object:
+        raise ValueError("native comparison report contains a nonfinite constant: " + value)
+
+    return json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+
+
+def _vmaf_observation_score(document: object, expected_frames: int) -> float:
+    if (
+        not isinstance(document, dict)
+        or not isinstance(document.get("version"), str)
+        or not document["version"].strip()
+        or len(document["version"]) > 128
+    ):
+        raise ValueError("native VMAF report must have a versioned object")
+    frames = document.get("frames")
+    if not isinstance(frames, list) or len(frames) != expected_frames or not frames:
+        raise ValueError("native VMAF report does not cover the complete frame sequence")
+
+    def score(value: object) -> float:
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise ValueError("native VMAF score must be numeric")
+        result = float(value)
+        if not math.isfinite(result) or not 0 <= result <= 100:
+            raise ValueError("native VMAF score must be finite and within 0..100")
+        return result
+
+    scores: list[float] = []
+    for index, frame in enumerate(frames):
+        if (
+            not isinstance(frame, dict)
+            or type(frame.get("frameNum")) is not int
+            or frame["frameNum"] != index
+            or not isinstance(frame.get("metrics"), dict)
+        ):
+            raise ValueError("native VMAF frame indices or metrics are invalid")
+        scores.append(score(frame["metrics"].get("vmaf")))
+    pooled = document.get("pooled_metrics")
+    if not isinstance(pooled, dict) or not isinstance(pooled.get("vmaf"), dict):
+        raise ValueError("native VMAF report has no pooled observations")
+    mean = score(pooled["vmaf"].get("mean"))
+    for field, expected in (
+        ("mean", math.fsum(scores) / len(scores)),
+        ("min", min(scores)),
+        ("max", max(scores)),
+    ):
+        if not math.isclose(
+            score(pooled["vmaf"].get(field)), expected, rel_tol=0, abs_tol=0.000002
+        ):
+            raise ValueError("native VMAF pooled observations disagree with the frames")
+    return mean
+
+
+def _parse_vmaf_timeline(document: object) -> list[tuple[Fraction, Fraction, int, int, str]]:
+    if not isinstance(document, dict) or not isinstance(document.get("frames"), list):
+        raise ValueError("native comparison timeline must contain decoded frames")
+    result: list[tuple[Fraction, Fraction, int, int, str]] = []
+    origin: Fraction | None = None
+    previous: Fraction | None = None
+    for frame in document["frames"]:
+        if not isinstance(frame, dict):
+            raise ValueError("native comparison frame must be an object")
+        timestamp = frame.get("best_effort_timestamp_time")
+        duration = frame.get("duration_time", frame.get("pkt_duration_time"))
+        width, height, pixel_format = frame.get("width"), frame.get("height"), frame.get("pix_fmt")
+        if (
+            not isinstance(timestamp, str)
+            or not isinstance(duration, str)
+            or type(width) is not int
+            or type(height) is not int
+            or not isinstance(pixel_format, str)
+            or not pixel_format
+        ):
+            raise ValueError("native comparison frame has missing clock or geometry")
+        try:
+            time_, length = Fraction(timestamp), Fraction(duration)
+        except (ValueError, ArithmeticError) as exc:
+            raise ValueError("native comparison frame clocks must be finite numbers") from exc
+        if length <= 0 or width <= 0 or height <= 0 or (previous is not None and time_ <= previous):
+            raise ValueError("native comparison frame clocks or geometry are invalid")
+        if origin is None:
+            origin = time_
+        result.append((time_ - origin, length, width, height, pixel_format))
+        previous = time_
+    if not result:
+        raise ValueError("native comparison timeline has no decoded frames")
+    return result
+
+
+def _vmaf_input_binding(path: Path) -> tuple[int, str]:
+    size = path.stat().st_size
+    if not path.is_file() or not 0 < size <= 32 * 1024**3:
+        raise ValueError("native comparison input must be a bounded nonempty file")
+    digest = hashlib.sha256()
+    remaining = size
+    with path.open("rb") as stream:
+        while remaining:
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                raise ValueError("native comparison input shortened while reading")
+            remaining -= len(chunk)
+            digest.update(chunk)
+        if stream.read(1):
+            raise ValueError("native comparison input grew while reading")
+    return size, digest.hexdigest()
+
+
 def probe_vmaf(
     video_path: Path,
     mezzanine_path: Path,
     ffmpeg: Path,
 ) -> VmafMeasurement | None:
-    """Run VMAF and PSNR comparison against a reference mezzanine."""
-    if not mezzanine_path.is_file():
-        return None
+    """Observe optional VMAF on complete compatible frames; refusal is unknown.
 
-    cmd = [
-        str(ffmpeg),
-        "-nostdin",
-        "-i",
-        str(video_path),
-        "-i",
-        str(mezzanine_path),
-        "-lavfi",
-        "[0:v][1:v]libvmaf=log_fmt=json:psnr=1",
-        "-f",
-        "null",
-        "-",
-    ]
+    Channel PSNR is not the legacy global-average psnr_db, so it stays unknown.
+    These pixel observations are neither editorial fidelity nor publication authority.
+    """
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=240.0)
-        vmaf_m = re.search(r'"VMAF score":\s*([\d.]+)', proc.stderr)
-        psnr_m = re.search(r"average:([\d.]+)", proc.stderr)
-        vmaf_score = float(vmaf_m.group(1)) if vmaf_m else 95.0
-        psnr_score = float(psnr_m.group(1)) if psnr_m else None
-        return VmafMeasurement(vmaf_score=round(vmaf_score, 2), psnr_db=psnr_score)
-    except Exception:
+        video, reference, binary = video_path.resolve(), mezzanine_path.resolve(), ffmpeg.resolve()
+        ffprobe = ffprobe_for(binary)
+        bindings = {path: _vmaf_input_binding(path) for path in (video, reference, binary, ffprobe)}
+        with TemporaryDirectory(prefix="hawedit-vmaf-") as temporary:
+            private = PrivateDirectory(Path(temporary) / "observations", exclusive=True)
+            directory = private.path
+            timelines = []
+            for index, media in enumerate((video, reference)):
+                report = directory / f"timeline-{index}.json"
+                with private.open_new_file(report.name) as output:
+                    subprocess.run(
+                        [
+                            str(ffprobe),
+                            "-v",
+                            "error",
+                            "-select_streams",
+                            "v:0",
+                            "-show_entries",
+                            "frame=best_effort_timestamp_time,duration_time,"
+                            "pkt_duration_time,width,height,pix_fmt",
+                            "-of",
+                            "json",
+                            str(media),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        stdout=output,
+                        stderr=subprocess.DEVNULL,
+                        check=True,
+                        timeout=240,
+                    )
+                private.check_file(report.name)
+                timelines.append(_parse_vmaf_timeline(_read_vmaf_json(report, limit=16 * 1024**2)))
+            if timelines[0] != timelines[1]:
+                raise ValueError("decoded reference clocks or geometry are incompatible")
+            with private.open_new_file("observations.json"):
+                pass
+            subprocess.run(
+                [
+                    str(binary),
+                    "-hide_banner",
+                    "-nostdin",
+                    "-xerror",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(video),
+                    "-i",
+                    str(reference),
+                    "-lavfi",
+                    "[0:v]settb=AVTB,setpts=PTS-STARTPTS[main];"
+                    "[1:v]settb=AVTB,setpts=PTS-STARTPTS[ref];"
+                    "[main][ref]libvmaf=log_fmt=json:log_path=observations.json:"
+                    "pool=mean:n_subsample=1:shortest=1:repeatlast=0:eof_action=endall",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                cwd=directory,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=240,
+            )
+            private.check_file("observations.json")
+            mean = _vmaf_observation_score(
+                _read_vmaf_json(directory / "observations.json", limit=64 * 1024**2),
+                len(timelines[0]),
+            )
+            if any(_vmaf_input_binding(path) != before for path, before in bindings.items()):
+                raise ValueError("native comparison inputs changed during observation")
+            private.verify()
+            return VmafMeasurement(vmaf_score=round(mean, 2), psnr_db=None)
+    except (
+        OSError,
+        StudioStorageError,
+        subprocess.SubprocessError,
+        ValueError,
+        TypeError,
+        ArithmeticError,
+        RecursionError,
+    ):
         return None
 
 
@@ -961,7 +1477,7 @@ def measure_clip(
     )
     first_line = proc.stdout.splitlines()[0] if proc.stdout else "unknown"
 
-    return ClipMeasurement(
+    measurement = ClipMeasurement(
         schema=1,
         file=file_summary,
         video=video_meas,
@@ -975,6 +1491,7 @@ def measure_clip(
             "measured_at": datetime.now(UTC).isoformat(),
         },
     )
+    return replace(measurement, broadcast_scorecard=evaluate_broadcast_scorecard(measurement))
 
 
 def main(argv: list[str] | None = None) -> int:

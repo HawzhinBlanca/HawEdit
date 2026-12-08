@@ -1,0 +1,2071 @@
+"""HawEdit V10.2 Component 3: Content-Aware B-Roll Retrieval, Semantic Verification & Generation.
+
+Provides commercial-safe, provenance-signed B-roll resolution with strict relevance gating:
+1. Local content-addressable cache (``broll_cache/``) writing valid ``.provenance.json`` sidecars
+   for ``hawedit.render.assert_asset_provenance``.
+2. Provider 1: Local commercial studio B-roll folder (``--broll-dir``).
+3. Provider 2: Free commercial stock APIs (Pexels, Pixabay, Wikimedia Commons CC0/PD/CC-BY only;
+   NonCommercial licences are strictly rejected per DECISIONS.md).
+4. Semantic Verification Gate (``verify_broll_relevance``): computes cosine similarity between
+   candidate image/middle-frame and ``query_en`` via ``gemini-embedding-2`` (multimodal text+image
+   vector space) and hard-rejects candidates below ``0.26``.
+5. Provider 3: Bespoke editorial still fallback via ``gemini-nano-banana-2.1`` (<= 2 per reel,
+   animated via subtle Ken Burns zoom in FFmpeg).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final
+
+from hawedit.atomic_fs import (
+    exclusive_file_lock,
+    sha256_file,
+    write_bytes_atomic,
+    write_text_atomic,
+)
+from hawedit.captions import find_ffmpeg
+from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, PIXABAY_API_KEY, read_credential
+from hawedit.gemini import API_ROOT
+from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
+from hawedit.ingest import IngestError, probe_duration_ms
+from hawedit.render import BRollItem
+from hawedit.transcripts import Word
+from hawedit.v8.ckb_lexicon import CKB_INSIGHT_ANCHORS, CKB_WEAK_EDGE_WORDS
+from hawedit.v8.director import (
+    DEFAULT_OMNI_URL,
+    OMNI_MODEL_ENV,
+    OMNI_URL_ENV,
+    _openai_strict_schema,
+    _strip_json_wrappers,
+)
+from hawedit.v8.editorial_polish import has_unclosed_sorani_ezafe
+from hawedit.v8.schema import VisualInterrupt
+from hawedit.v8.story_editor import VisualCue
+
+__all__ = [
+    "DEFAULT_BROLL_CACHE_DIR",
+    "DEFAULT_BROLL_MIN_SIMILARITY",
+    "DEFAULT_EMBEDDING_MODEL",
+    "DEFAULT_IMAGE_GEN_MODEL",
+    "DEFAULT_LOCAL_VISION_MIN_SCORE",
+    "BRollAsset",
+    "BRollError",
+    "cosine_similarity",
+    "extract_kurdish_insight_callouts",
+    "extract_kurdish_stat_interrupts",
+    "extract_studio_visual_mood",
+    "generate_bespoke_broll_image",
+    "resolve_visual_cues_to_broll",
+    "search_local_broll",
+    "search_pexels_broll",
+    "search_pixabay_broll",
+    "search_wikimedia_broll",
+    "verify_broll_relevance",
+    "verify_broll_relevance_local",
+    "write_asset_provenance",
+]
+
+DEFAULT_EMBEDDING_MODEL: Final[str] = "gemini-embedding-2"
+DEFAULT_IMAGE_GEN_MODEL: Final[str] = "gemini-nano-banana-2.1"
+DEFAULT_BROLL_MIN_SIMILARITY: Final[float] = 0.26
+DEFAULT_LOCAL_VISION_MIN_SCORE: Final[float] = 0.70
+DEFAULT_BROLL_CACHE_DIR: Final[Path] = Path(
+    (os.environ.get("HAWEDIT_BROLL_CACHE_DIR") or "").strip()
+    or (Path.home() / ".cache" / "hawedit" / "broll_cache")
+)
+MAX_BROLL_DOWNLOAD_BYTES: Final[int] = 25 * 1024 * 1024
+MAX_API_RESPONSE_BYTES: Final[int] = 8 * 1024 * 1024
+
+_IMAGE_EXTS: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_VIDEO_EXTS: Final[frozenset[str]] = frozenset({".mp4", ".mov", ".mkv", ".webm"})
+_DISALLOWED_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:non[\s-]*commercial|\bnc\b|all\s+rights\s+reserved|copyrighted|fair\s+use)",
+    re.IGNORECASE,
+)
+_COMMERCIAL_SAFE_LICENSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:cc0|public\s+domain|\bpd\b|cc[\s-]*by(?:\s*-sa)?(?:\s*[0-9.]+)?|pexels|pixabay|local)",
+    re.IGNORECASE,
+)
+_WIKIMEDIA_CLUTTER_TITLE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:book|cover|poster|flyer|brochure|logo|icon|diagram|chart|graph|slide|pdf|scan|"
+    r"page|text|campaign|title|ebay|pda|screenshot|webpage|browser|newspaper|magazine|"
+    r"advertisement|advert|screen|interface|desktop|software|windows|linux|map|flag|"
+    r"coat_of_arms|signature|stamp|tablet|mockup|menu|receipt|invoice|label|barcode)",
+    re.IGNORECASE,
+)
+_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+_LOCAL_BROLL_VERIFY_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "relevant": {"type": "boolean"},
+        "score": {"type": "number"},
+        "has_text_clutter": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["relevant", "score", "has_text_clutter", "reason"],
+}
+
+Transport = Callable[[str, bytes | None, Mapping[str, str]], tuple[int, bytes]]
+
+
+class BRollError(RuntimeError):
+    """Raised when B-roll retrieval, provenance writing, or semantic verification fails."""
+
+
+class _BRollSizeLimitError(BRollError):
+    """Raised when a single stock candidate download exceeds MAX_BROLL_DOWNLOAD_BYTES."""
+
+
+@dataclass(frozen=True, slots=True)
+class BRollAsset:
+    """A locally cached, provenance-verified B-roll image or video asset."""
+
+    path: Path
+    provider: str
+    license_name: str
+    query_en: str
+    similarity: float
+    is_video: bool
+
+
+def _default_binary_transport(timeout_s: float = 30.0) -> Transport:
+    def _send(url: str, body: bytes | None, headers: Mapping[str, str]) -> tuple[int, bytes]:
+        req_headers = {"User-Agent": "HawEdit/10.2 (https://github.com/hawedit)"}
+        req_headers.update(headers)
+        if body is not None:
+            req_headers.setdefault("Content-Type", "application/json")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers=req_headers,
+            method="POST" if body is not None else "GET",
+        )
+        max_bytes = MAX_BROLL_DOWNLOAD_BYTES if body is None else MAX_API_RESPONSE_BYTES
+        try:
+            with open_without_redirects(req, timeout=timeout_s) as resp:
+                raw = resp.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise _BRollSizeLimitError(f"Response from {url} exceeded {max_bytes} bytes")
+                return int(resp.status), raw
+        except urllib.error.HTTPError as exc:
+            try:
+                err_raw = exc.read(65_536)
+            except OSError:
+                err_raw = b""
+            return int(exc.code), err_raw
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return 0, str(exc).encode("utf-8", errors="replace")
+
+    return _send
+
+
+def write_asset_provenance(
+    asset_path: Path,
+    *,
+    provider: str,
+    license_name: str,
+    query_en: str,
+    source_url: str = "",
+    similarity: float = 1.0,
+) -> Path:
+    """Write a cryptographic ``.provenance.json`` sidecar for ``assert_asset_provenance``."""
+    if not asset_path.is_file():
+        raise FileNotFoundError(f"Cannot write provenance for missing asset: {asset_path}")
+    if _DISALLOWED_LICENSE_RE.search(license_name):
+        raise BRollError(f"Refusing NonCommercial or restricted license: {license_name!r}")
+    sha256 = hashlib.sha256(asset_path.read_bytes()).hexdigest()
+    sidecar = asset_path.with_name(f"{asset_path.name}.provenance.json")
+    payload = {
+        "sha256": sha256,
+        "provider": provider,
+        "license": license_name,
+        "query_en": query_en,
+        "source_url": source_url,
+        "similarity": round(float(similarity), 4),
+    }
+    write_text_atomic(sidecar, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return sidecar
+
+
+def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """Compute exact cosine similarity in ``[-1.0, 1.0]`` between two equal-length embeddings."""
+    if not vec_a or len(vec_a) != len(vec_b):
+        raise ValueError("Embedding vectors must be non-empty and of equal length")
+    dot = sum(a * b for a, b in zip(vec_a, vec_b, strict=True))
+    norm_a = math.sqrt(sum(a * a for a in vec_a))
+    norm_b = math.sqrt(sum(b * b for b in vec_b))
+    if norm_a <= 1e-12 or norm_b <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, dot / (norm_a * norm_b)))
+
+
+_write_bytes_atomic = write_bytes_atomic
+
+
+def _sniff_image_ext(data: bytes, fallback_mime: str = "image/jpeg") -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if fallback_mime == "image/png":
+        return ".png"
+    if fallback_mime == "image/webp":
+        return ".webp"
+    return ".jpg"
+
+
+def _sniff_image_mime(data: bytes, asset_path: Path) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    suffix = asset_path.suffix.lower()
+    if suffix == ".png":
+        return "image/png"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _stage_file_atomic(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with src.open("rb") as rfh, tmp.open("wb") as wfh:
+            shutil.copyfileobj(rfh, wfh, length=1024 * 1024)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _extract_middle_frame_jpeg(asset_path: Path, *, ffmpeg: Path | None = None) -> bytes:
+    suffix = asset_path.suffix.lower()
+    if suffix in (".jpg", ".jpeg", ".png", ".webp"):
+        return asset_path.read_bytes()
+    binary = ffmpeg or find_ffmpeg()
+    if binary is None:
+        raise BRollError("No ffmpeg binary available to extract B-roll verification frame")
+    try:
+        dur_ms = probe_duration_ms(asset_path, ffmpeg=binary)
+    except (IngestError, OSError) as exc:
+        raise BRollError(
+            f"Failed to probe duration for B-roll verification frame from {asset_path.name}: {exc}"
+        ) from exc
+    seek_s = min(1.0, max(0.0, (dur_ms / 1000.0) / 2.0))
+    with tempfile.TemporaryDirectory(prefix="hawedit-broll-frame-") as tmp_dir:
+        out_jpg = Path(tmp_dir) / "mid.jpg"
+        proc = subprocess.run(
+            [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{seek_s:.3f}",
+                "-i",
+                str(asset_path),
+                "-vframes",
+                "1",
+                "-vf",
+                "scale=512:-2",
+                "-y",
+                str(out_jpg),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30.0,
+        )
+        if proc.returncode != 0 or not out_jpg.is_file() or out_jpg.stat().st_size == 0:
+            raise BRollError(f"Failed to extract verification frame from {asset_path.name}")
+        return out_jpg.read_bytes()
+
+
+def _embed_gemini_parts(
+    parts: list[dict[str, Any]],
+    *,
+    api_key: str,
+    model_id: str = DEFAULT_EMBEDDING_MODEL,
+    transport: Transport,
+) -> list[float]:
+    url = f"{API_ROOT}/models/{model_id}:embedContent"
+    payload = json.dumps(
+        {
+            "content": {"parts": parts},
+            "outputDimensionality": 768,
+        }
+    ).encode("utf-8")
+    status, raw = transport(url, payload, {"x-goog-api-key": api_key})
+    if status != 200:
+        detail = raw.decode("utf-8", errors="replace")[:300]
+        raise BRollError(f"{model_id} embedContent failed (HTTP {status}): {detail}")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        values = data["embedding"]["values"]
+        if not isinstance(values, list) or not values:
+            raise ValueError("empty embedding values")
+        return [float(v) for v in values]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise BRollError(f"Malformed {model_id} response: {exc}") from exc
+
+
+def verify_broll_relevance(
+    asset_path: Path,
+    query_en: str,
+    *,
+    api_key: str | None = None,
+    min_similarity: float = DEFAULT_BROLL_MIN_SIMILARITY,
+    model_id: str = DEFAULT_EMBEDDING_MODEL,
+    ffmpeg: Path | None = None,
+    transport: Transport | None = None,
+) -> tuple[bool, float]:
+    """Verify B-roll visual relevance against ``query_en`` using ``gemini-embedding-2``."""
+    key = api_key.strip() if api_key and api_key.strip() else read_credential(GEMINI_API_KEY)
+    if not key:
+        raise BRollError(f"Missing {GEMINI_API_KEY} for {model_id} B-roll semantic verification")
+    tx = transport or _default_binary_transport(25.0)
+    img_bytes = _extract_middle_frame_jpeg(asset_path, ffmpeg=ffmpeg)
+    mime = _sniff_image_mime(img_bytes, asset_path)
+    text_vec = _embed_gemini_parts(
+        [{"text": query_en}], api_key=key, model_id=model_id, transport=tx
+    )
+    img_vec = _embed_gemini_parts(
+        [{"inlineData": {"mimeType": mime, "data": base64.b64encode(img_bytes).decode("ascii")}}],
+        api_key=key,
+        model_id=model_id,
+        transport=tx,
+    )
+    sim = cosine_similarity(text_vec, img_vec)
+    return sim >= min_similarity, round(sim, 4)
+
+
+def _resolve_local_vision_model(
+    base_url: str,
+    explicit_model: str | None,
+    transport: Transport,
+) -> str:
+    if explicit_model and explicit_model.strip():
+        return explicit_model.strip()
+    env_m = os.environ.get(OMNI_MODEL_ENV, "").strip()
+    if env_m:
+        return env_m
+    status, raw = transport(f"{base_url.rstrip('/')}/models", None, {})
+    if status != 200:
+        raise BRollError(f"Local vision server at {base_url} unavailable (HTTP {status})")
+    try:
+        models = json.loads(raw.decode("utf-8", errors="replace")).get("data", [])
+        for entry in models:
+            if isinstance(entry, Mapping):
+                mid = str(entry.get("id", "")).strip()
+                if mid and "embed" not in mid.lower():
+                    return mid
+    except (ValueError, AttributeError) as exc:
+        raise BRollError(f"Malformed /models payload from {base_url}: {exc}") from exc
+    raise BRollError(f"No vision-capable model loaded at {base_url}")
+
+
+def verify_broll_relevance_local(
+    asset_path: Path,
+    query_en: str,
+    *,
+    base_url: str | None = None,
+    model_id: str | None = None,
+    min_score: float = DEFAULT_LOCAL_VISION_MIN_SCORE,
+    ffmpeg: Path | None = None,
+    transport: Transport | None = None,
+) -> tuple[bool, float]:
+    """Verify B-roll visual relevance & zero text clutter using local VLM vision (D-398)."""
+    raw_url = (
+        base_url.strip()
+        if base_url and base_url.strip()
+        else os.environ.get(OMNI_URL_ENV, DEFAULT_OMNI_URL).strip() or DEFAULT_OMNI_URL
+    )
+    try:
+        resolved_url = validate_local_endpoint_url(raw_url, label="verify_broll_relevance_local")
+    except ValueError as exc:
+        raise BRollError(str(exc)) from exc
+    tx = transport or _default_binary_transport(45.0)
+    resolved_model = _resolve_local_vision_model(resolved_url, model_id, tx)
+    img_bytes = _extract_middle_frame_jpeg(asset_path, ffmpeg=ffmpeg)
+    mime = _sniff_image_mime(img_bytes, asset_path)
+    b64 = base64.b64encode(img_bytes).decode("ascii")
+    prompt = (
+        f'Evaluate this candidate B-roll image for the editorial visual query: "{query_en}".\n'
+        "Return JSON with:\n"
+        "- `relevant`: true ONLY if the image clearly and cinematically illustrates the query.\n"
+        "- `score`: float in [0.0, 1.0] measuring visual match quality.\n"
+        "- `has_text_clutter`: true if the image is a book cover, poster, slide, screenshot, "
+        "document scan, meme, or contains prominent English text/watermarks.\n"
+        "- `reason`: concise 5-12 word explanation."
+    )
+    payload = json.dumps(
+        {
+            "model": resolved_model,
+            "temperature": 0.0,
+            "max_tokens": 160,
+            "reasoning_effort": "none",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+                    ],
+                }
+            ],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "hawedit_local_broll_verify",
+                    "strict": True,
+                    "schema": _openai_strict_schema(_LOCAL_BROLL_VERIFY_SCHEMA),
+                },
+            },
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    status, raw = tx(f"{resolved_url}/chat/completions", payload, {})
+    if status != 200:
+        detail = raw.decode("utf-8", errors="replace")[:260]
+        raise BRollError(f"Local vision B-roll check failed (HTTP {status}): {detail}")
+    try:
+        outer = json.loads(raw.decode("utf-8", errors="replace"))
+        content = _strip_json_wrappers(str(outer["choices"][0]["message"]["content"]))
+        verdict = json.loads(content)
+        relevant = bool(verdict.get("relevant", False))
+        score = float(verdict.get("score", 0.0))
+        clutter = bool(verdict.get("has_text_clutter", True))
+    except (ValueError, KeyError, IndexError, TypeError) as exc:
+        raise BRollError(f"Malformed local vision B-roll verdict: {exc}") from exc
+    passed = relevant and (not clutter) and score >= min_score
+    return passed, round(max(0.0, min(1.0, score)), 4)
+
+
+_ARABIC_TO_ASCII_DIGITS: Final[dict[int, int]] = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
+)
+_SORANI_NUMBER_WORDS: Final[dict[str, str]] = {
+    "یەک": "1",
+    "دوو": "2",
+    "سێ": "3",
+    "چوار": "4",
+    "پێنج": "5",
+    "شەش": "6",
+    "حەوت": "7",
+    "هەشت": "8",
+    "نۆ": "9",
+    "دە": "10",
+    "پازدە": "15",
+    "بیست": "20",
+    "سی": "30",
+    "چل": "40",
+    "پەنجا": "50",
+    "شەست": "60",
+    "حەفتا": "70",
+    "هەشتا": "80",
+    "هەشتای": "80",
+    "نەوەد": "90",
+    "سەد": "100",
+}
+_PCT_PREFIX_CKB: Final[frozenset[str]] = frozenset({"سەتا", "سەدا", "لەسەدا", "لەسەتا"})
+_UNIT_WORDS_CKB: Final[dict[str, str]] = {
+    "ساڵ": "ساڵ",
+    "ساڵە": "ساڵ",
+    "ساڵەی": "ساڵ",
+    "ساڵی": "ساڵ",
+    "ملیۆن": "ملیۆن",
+    "ملیار": "ملیار",
+    "هەزار": "هەزار",
+    "ئاست": "ئاست",
+    "گرام": "گرام",
+    "گرامی": "گرام",
+    "گرامە": "گرام",
+    "چرکە": "چرکە",
+    "چرکەی": "چرکە",
+    "دۆلار": "دۆلار",
+    "دۆلاری": "دۆلار",
+    "دۆلارە": "دۆلار",
+    "خولەک": "خولەک",
+    "کاتژمێر": "کاتژمێر",
+    "کیلۆ": "کیلۆ",
+    "لیتر": "لیتر",
+    "مەتر": "مەتر",
+}
+_SALIENT_ONE_UNITS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "گرام",
+        "چرکە",
+        "دۆلار",
+        "خولەک",
+        "کاتژمێر",
+        "ساڵ",
+        "کیلۆ",
+        "لیتر",
+        "مەتر",
+        "ملیۆن",
+        "ملیار",
+        "هەزار",
+    }
+)
+_STAT_STOP_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "و",
+        "کە",
+        "لە",
+        "بە",
+        "بۆ",
+        "ئەو",
+        "ئەم",
+        "ئەوەی",
+        "ی",
+        "ئەگەر",
+        "ڕەنگە",
+        "بەڵێ",
+        "کەمە",
+        "زۆر",
+        "دەمێنێتەوە",
+        "پێچەوانەوە",
+        "یانی",
+        "یەعنی",
+        "ئێ",
+        "ئا",
+        "وەڵا",
+    }
+)
+_STAT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]"
+
+
+def _parse_stat_num(raw: str) -> str | None:
+    cleaned = raw.strip().strip(_STAT_STRIP).translate(_ARABIC_TO_ASCII_DIGITS)
+    if not cleaned:
+        return None
+    if cleaned.isdecimal():
+        return cleaned
+    return _SORANI_NUMBER_WORDS.get(cleaned)
+
+
+def _stat_context_label(words: Sequence[Word], start_idx: int, end_idx: int) -> str:
+    """Pick 2-4 crisp surrounding Sorani context words for a numeric Stat Card label."""
+    after = [
+        words[k].w.strip().strip(_STAT_STRIP)
+        for k in range(end_idx + 1, min(len(words), end_idx + 6))
+    ]
+    meaningful = [t for t in after if t and t not in _STAT_STOP_CKB][:3]
+    if len(meaningful) >= 2:
+        return " ".join(meaningful)
+    before = [
+        words[k].w.strip().strip(_STAT_STRIP) for k in range(max(0, start_idx - 4), start_idx)
+    ]
+    meaningful_before = [t for t in before if t and t not in _STAT_STOP_CKB][-3:]
+    chosen = meaningful_before or meaningful
+    return " ".join(chosen)
+
+
+def extract_kurdish_stat_interrupts(
+    words: Sequence[Word],
+    *,
+    duration_ms: int,
+    existing_interrupts: Sequence[VisualInterrupt] = (),
+    occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    excluded_windows_ms: Sequence[tuple[int, int]] = (),
+    max_cards: int = 2,
+    min_spacing_ms: int = 8_000,
+) -> tuple[VisualInterrupt, ...]:
+    """Extract crisp Skia Stat Cards from spoken Sorani percentages, years, and numeric units."""
+    if not words or duration_ms < 8_000 or max_cards <= 0:
+        return ()
+
+    excluded = tuple((int(s), int(e)) for s, e in excluded_windows_ms if int(e) > int(s))
+    candidates: list[tuple[int, int, str]] = []  # (priority, anchor_ms, "HERO | LABEL")
+    n = len(words)
+    i = 0
+    while i < n:
+        tok = words[i].w.strip().strip(_STAT_STRIP)
+        norm = tok.translate(_ARABIC_TO_ASCII_DIGITS)
+
+        # 1. Explicit percentage token (e.g. '80%')
+        if norm.endswith("%") and norm[:-1].isdecimal():
+            label = _stat_context_label(words, i, i)
+            if label:
+                candidates.append((3, words[i].start_ms, f"{norm} | {label}"))
+            i += 1
+            continue
+
+        # 2. Spoken Sorani percentage: 'سەتا 15 بۆ 20' or 'سەتا هەشتای'
+        if tok in _PCT_PREFIX_CKB and i + 1 < n:
+            n1 = _parse_stat_num(words[i + 1].w)
+            if n1 is not None:
+                if (
+                    i + 3 < n
+                    and words[i + 2].w.strip().strip(_STAT_STRIP) in ("بۆ", "تا")
+                    and (n2 := _parse_stat_num(words[i + 3].w)) is not None
+                ):
+                    label = _stat_context_label(words, i, i + 3)
+                    if label:
+                        candidates.append((3, words[i].start_ms, f"{n1}–{n2}% | {label}"))
+                    i += 4
+                    continue
+                label = _stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"{n1}% | {label}"))
+                i += 2
+                continue
+
+        # 2b. Spoken Sorani rank '#1': 'بە پلەی یەک' / 'بە پلەی 1' / 'بە پلەی یەکەم'
+        if (
+            tok == "پلەی"
+            and i + 1 < n
+            and words[i + 1].w.strip().strip(_STAT_STRIP).translate(_ARABIC_TO_ASCII_DIGITS)
+            in ("1", "یەک", "یەکەم")
+        ):
+            label = _stat_context_label(words, i, i + 1)
+            if label:
+                candidates.append((3, words[i].start_ms, f"#1 | {label}"))
+            i += 2
+            continue
+
+        # 3. 4-digit historical/future year (1900..2150) or meaningful unit ('50 ساڵ', '12 ساڵەی')
+        num_val = _parse_stat_num(tok)
+        if num_val is not None:
+            int_v = int(num_val)
+            if 1900 <= int_v <= 2150 and norm.isdecimal():
+                label = _stat_context_label(words, i, i)
+                if label:
+                    candidates.append((2, words[i].start_ms, f"{num_val} | {label}"))
+                i += 1
+                continue
+            if i + 1 < n:
+                nxt_tok = words[i + 1].w.strip().strip(_STAT_STRIP)
+                unit = _UNIT_WORDS_CKB.get(nxt_tok)
+                if unit is not None and (
+                    int_v >= 2 or (int_v == 1 and unit in _SALIENT_ONE_UNITS_CKB)
+                ):
+                    label = _stat_context_label(words, i, i + 1)
+                    if label:
+                        candidates.append((2, words[i].start_ms, f"{num_val} {unit} | {label}"))
+                    i += 2
+                    continue
+        i += 1
+
+    # Prioritize percentages > years/units, enforce safe margins (clear of hook & end card).
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[VisualInterrupt] = []
+    occupied = [
+        *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
+        *occupied_broll_ms,
+    ]
+    for _prio, anchor_ms, text_ckb in candidates:
+        if len(chosen) >= max_cards:
+            break
+        s_ms = max(3_200, anchor_ms)
+        e_ms = min(duration_ms - 2_600, s_ms + 2_800)
+        if excluded:
+            if any(ex_s <= s_ms < ex_e for ex_s, ex_e in excluded):
+                continue
+            for ex_s, _ex_e in excluded:
+                if s_ms < ex_s < e_ms:
+                    e_ms = min(e_ms, ex_s)
+            if any(ex_s < e_ms and ex_e > s_ms for ex_s, ex_e in excluded):
+                continue
+        if e_ms - s_ms < 1_800:
+            continue
+        if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):
+            continue
+        if any(abs(s_ms - c.start_ms) < min_spacing_ms for c in chosen):
+            continue
+        chosen.append(
+            VisualInterrupt(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                text_ckb=text_ckb,
+                position="top",
+            )
+        )
+    chosen.sort(key=lambda vi: vi.start_ms)
+    return tuple(chosen)
+
+
+_INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
+_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS
+_INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "با",
+        "بڵێین",
+        "بڵێم",
+        "یانی",
+        "یەعنی",
+        "وەڵا",
+        "وەڵڵا",
+        "ئینجا",
+        "ئاخر",
+        "ئێستا",
+        "ئەیاتە",
+        "ئەیات",
+        "دەداتە",
+        "ئەبێ",
+        "ئەکات",
+        "ئەبمە",
+        "بچێتە",
+        "بکاتە",
+        "شناوە",
+        "شناوەکەن",
+        "دەکەن",
+        "ئەکەن",
+        "بات",
+        "باتەوە",
+    }
+)
+
+
+def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
+    """Return a clean verbatim 2..4 word Sorani phrase around ``idx`` not crossing >450ms pauses."""
+    n = len(words)
+    lo = max(0, idx - 2)
+    hi = min(n - 1, idx + 2)
+    for k in range(idx, lo, -1):
+        if words[k].start_ms - words[k - 1].end_ms > 450:
+            lo = k
+            break
+    for k in range(idx, hi):
+        if words[k + 1].start_ms - words[k].end_ms > 450:
+            hi = k
+            break
+    for s_k, e_k in (
+        (max(lo, idx - 1), min(hi, idx + 2)),
+        (max(lo, idx - 2), min(hi, idx + 1)),
+        (max(lo, idx - 1), min(hi, idx + 1)),
+        (lo, hi),
+    ):
+        raw_toks = [words[k].w.strip().strip(_STAT_STRIP) for k in range(s_k, e_k + 1)]
+        while raw_toks and raw_toks[0] in _INSIGHT_WEAK_EDGE_CKB:
+            raw_toks.pop(0)
+        while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
+            raw_toks.pop()
+        if (
+            2 <= len(raw_toks) <= 4
+            and raw_toks[0] != "پێویستە"
+            and not ({"کە", "پێویستە"} <= set(raw_toks))
+            and not any(t.isdecimal() for t in raw_toks)
+            and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
+        ):
+            joined = " ".join(raw_toks)
+            if 10 <= len(joined) <= 32 and not has_unclosed_sorani_ezafe(joined):
+                # Also refuse truncating a Sorani ezafe chain when a modifier follows immediately.
+                last_tok = raw_toks[-1]
+                if not (
+                    last_tok.endswith("ی")
+                    and e_k + 1 < n
+                    and (words[e_k + 1].start_ms - words[e_k].end_ms) <= 320
+                    and words[e_k + 1].w.strip().strip(_STAT_STRIP) not in _INSIGHT_WEAK_EDGE_CKB
+                ):
+                    return raw_toks
+    return []
+
+
+def extract_kurdish_insight_callouts(
+    words: Sequence[Word],
+    *,
+    duration_ms: int,
+    existing_interrupts: Sequence[VisualInterrupt] = (),
+    occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    excluded_windows_ms: Sequence[tuple[int, int]] = (),
+    max_cards: int = 1,
+    min_spacing_ms: int = 9_500,
+) -> tuple[VisualInterrupt, ...]:
+    """Extract 1–2 verbatim Kurdish Editorial Insight callouts during long visual droughts.
+
+    Uses two-tier topic-agnostic extraction:
+    1. General Sorani emphasis/thesis/conclusion markers (`CKB_INSIGHT_ANCHORS`).
+    2. Domain-agnostic substantive-phrase salience fallback (high-density multi-word Sorani
+       content phrases) so unseen topics (sports, medicine, history, politics) still receive
+       clean verbatim callouts.
+    """
+    if not words or duration_ms < 22_000 or max_cards <= 0:
+        return ()
+
+    excluded = tuple((int(s), int(e)) for s, e in excluded_windows_ms if int(e) > int(s))
+    occupied = [
+        *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
+        *occupied_broll_ms,
+    ]
+    candidates: list[tuple[int, int, str]] = []  # (score, start_ms, "خاڵی سەرەکی | PHRASE")
+    fallback_candidates: list[tuple[int, int, str]] = []
+    for idx, w in enumerate(words):
+        t_ms = w.start_ms
+        if t_ms < 11_000 or t_ms > duration_ms - 4_600:
+            continue
+        if excluded and any(ex_s <= t_ms < ex_e for ex_s, ex_e in excluded):
+            continue
+        tok = w.w.strip().strip(_STAT_STRIP)
+        if not tok:
+            continue
+        is_anchor = tok in _INSIGHT_ANCHOR_CKB
+        if not is_anchor and (tok in _INSIGHT_WEAK_EDGE_CKB or len(tok) < 5 or tok.isdecimal()):
+            continue
+        best_slice = _extract_clean_ckb_phrase(words, idx)
+        if not best_slice:
+            continue
+        phrase = " ".join(best_slice)
+        if is_anchor:
+            score = sum(3 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
+            candidates.append((score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+        else:
+            substantive = sum(
+                1 for t in best_slice if t not in _INSIGHT_WEAK_EDGE_CKB and len(t) >= 4
+            )
+            if substantive >= 2:
+                # Score by substantive word count + total lexical weight (topic-agnostic).
+                fb_score = substantive * 10 + min(24, len(phrase))
+                fallback_candidates.append((fb_score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    fallback_candidates.sort(key=lambda item: (-item[0], item[1]))
+    ranked = [*candidates, *fallback_candidates]
+    chosen: list[VisualInterrupt] = []
+    for _score, anchor_ms, text_ckb in ranked:
+        if len(chosen) >= max_cards:
+            break
+        s_ms = max(11_000, anchor_ms)
+        e_ms = min(duration_ms - 3_200, s_ms + 2_600)
+        if excluded:
+            if any(ex_s <= s_ms < ex_e for ex_s, ex_e in excluded):
+                continue
+            for ex_s, _ex_e in excluded:
+                if s_ms < ex_s < e_ms:
+                    e_ms = min(e_ms, ex_s)
+            if any(ex_s < e_ms and ex_e > s_ms for ex_s, ex_e in excluded):
+                continue
+        if e_ms - s_ms < 1_800:
+            continue
+        if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):
+            continue
+        if any(abs(s_ms - c.start_ms) < min_spacing_ms for c in chosen):
+            continue
+        chosen.append(
+            VisualInterrupt(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                text_ckb=text_ckb,
+                position="chest",
+            )
+        )
+    chosen.sort(key=lambda vi: vi.start_ms)
+    return tuple(chosen)
+
+
+def search_local_broll(
+    broll_dir: Path,
+    query_en: str,
+    *,
+    cache_dir: Path | None = None,
+    tag_with_mirage: bool = False,
+    mirage_runner: Any = None,
+) -> BRollAsset | None:
+    """Match a local commercial B-roll clip/image by filename tokens + Mirage visual tags."""
+    if not broll_dir.is_dir():
+        return None
+    q_tokens = set(_TOKEN_RE.findall(query_en.lower()))
+    if not q_tokens:
+        return None
+
+    best_path: Path | None = None
+    best_score = 0.0
+    for candidate in sorted(broll_dir.rglob("*")):
+        if not candidate.is_file():
+            continue
+        ext = candidate.suffix.lower()
+        if ext not in _IMAGE_EXTS and ext not in _VIDEO_EXTS:
+            continue
+        c_tokens = set(_TOKEN_RE.findall(candidate.stem.lower().replace("_", " ")))
+        prov_sidecar = candidate.with_name(f"{candidate.name}.provenance.json")
+        mirage_tags: list[str] = []
+        if prov_sidecar.is_file():
+            try:
+                pdoc = json.loads(prov_sidecar.read_text(encoding="utf-8"))
+                if isinstance(pdoc, Mapping) and isinstance(pdoc.get("mirage_tags"), list):
+                    mirage_tags = [str(t) for t in pdoc["mirage_tags"] if str(t).strip()]
+            except (OSError, ValueError):
+                mirage_tags = []
+        if not mirage_tags and tag_with_mirage:
+            from hawedit.v8.cactus_mirage import tag_local_broll_asset_with_mirage
+
+            mirage_tags = list(
+                tag_local_broll_asset_with_mirage(
+                    candidate, persist_provenance=prov_sidecar.is_file(), runner=mirage_runner
+                )
+            )
+        if mirage_tags:
+            c_tokens.update(_TOKEN_RE.findall(" ".join(mirage_tags).lower()))
+        if not c_tokens:
+            continue
+        overlap = len(q_tokens & c_tokens) / float(len(q_tokens))
+        if overlap > best_score:
+            best_score = overlap
+            best_path = candidate
+
+    if best_path is None or best_score < 0.25:
+        return None
+    prov = best_path.with_name(f"{best_path.name}.provenance.json")
+    asset_path = best_path
+    if not prov.is_file():
+        target_cache = (cache_dir if cache_dir is not None else DEFAULT_BROLL_CACHE_DIR) / "local"
+        target_cache.mkdir(parents=True, exist_ok=True)
+        digest = sha256_file(best_path)[:16]
+        staged = target_cache / f"{best_path.stem}_{digest}{best_path.suffix.lower()}"
+        staged_prov = staged.with_name(f"{staged.name}.provenance.json")
+        if not staged.is_file() or not staged_prov.is_file():
+            with exclusive_file_lock(
+                target_cache / f".{staged.name}.lock",
+                label="local broll cache lock",
+                create_parent=True,
+                timeout_s=30.0,
+            ):
+                if not staged.is_file() or not staged_prov.is_file():
+                    _stage_file_atomic(best_path, staged)
+                    write_asset_provenance(
+                        staged,
+                        provider="local_broll_dir",
+                        license_name="local_studio_commercial",
+                        query_en=query_en,
+                        similarity=best_score,
+                    )
+        asset_path = staged
+    return BRollAsset(
+        path=asset_path,
+        provider="local_broll_dir",
+        license_name="local_studio_commercial",
+        query_en=query_en,
+        similarity=round(best_score, 4),
+        is_video=asset_path.suffix.lower() in _VIDEO_EXTS,
+    )
+
+
+_WIKIMEDIA_ALLOWED_HOSTS: Final[tuple[str, ...]] = ("upload.wikimedia.org", "commons.wikimedia.org")
+_PEXELS_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pexels.com", "pexels.com")
+_PIXABAY_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pixabay.com", "pixabay.com")
+
+
+def _is_allowed_https_url(
+    url: str, *, exact: tuple[str, ...] = (), suffixes: tuple[str, ...] = ()
+) -> bool:
+    """Refuse non-HTTPS or unexpected hosts in API-returned media download URLs (SSRF guard)."""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or not host:
+        return False
+    if host in exact:
+        return True
+    return any(host == s.lstrip(".") or (s.startswith(".") and host.endswith(s)) for s in suffixes)
+
+
+def _cache_key(provider: str, query_en: str, layout: str, mood: str = "") -> str:
+    norm = " ".join(_TOKEN_RE.findall(query_en.lower()))
+    mood_norm = " ".join(_TOKEN_RE.findall(mood.lower()))
+    raw = f"{provider}|{layout}|{norm}|{mood_norm}" if mood_norm else f"{provider}|{layout}|{norm}"
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _describe_hex_hue_family(hex_color: str) -> str:
+    hx = hex_color.lstrip("#")
+    if len(hx) != 6:
+        return "warm amber"
+    try:
+        r = int(hx[0:2], 16) / 255.0
+        g = int(hx[2:4], 16) / 255.0
+        b = int(hx[4:6], 16) / 255.0
+    except ValueError:
+        return "warm amber"
+    cmax = max(r, g, b)
+    cmin = min(r, g, b)
+    delta = cmax - cmin
+    if delta < 0.10:
+        return "neutral silver"
+    if cmax == r:
+        hue = (60.0 * (((g - b) / delta) % 6.0)) % 360.0
+    elif cmax == g:
+        hue = (60.0 * (((b - r) / delta) + 2.0)) % 360.0
+    else:
+        hue = (60.0 * (((r - g) / delta) + 4.0)) % 360.0
+    if hue < 22.0 or hue >= 335.0:
+        return "deep crimson-warm"
+    if hue < 65.0:
+        return "warm tungsten amber-gold"
+    if hue < 155.0:
+        return "emerald-teal"
+    if hue < 235.0:
+        return "cool cyan-cobalt"
+    return "deep violet-indigo"
+
+
+def extract_studio_visual_mood(video_mp4: Path, *, sample_count: int = 4) -> str:
+    """Derive a concise palette & lighting directive from podcast keyframes (D-425).
+
+    Reuses ``style_cloner._extract_palette_offline_cv`` HSV buckets so generated B-roll stills
+    visually match the host studio's lighting temperature and accent color palette.
+    """
+    if not video_mp4.is_file() or sample_count <= 0:
+        return ""
+    import cv2
+    import numpy as np
+
+    from hawedit.v8.style_cloner import _extract_palette_offline_cv
+
+    cap = cv2.VideoCapture(str(video_mp4))
+    frames: list[Any] = []
+    lumas: list[float] = []
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            return ""
+        n_samples = min(sample_count, total_frames)
+        step = max(1, total_frames // (n_samples + 1))
+        for idx in range(1, n_samples + 1):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(min(total_frames - 1, idx * step)))
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            frames.append(bgr)
+            small = cv2.resize(bgr, (64, 64), interpolation=cv2.INTER_AREA)
+            gray = small if small.ndim == 2 else cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            lumas.append(float(np.asarray(gray, dtype=np.float64).mean()))
+    finally:
+        cap.release()
+    if not frames:
+        return ""
+    active_hex, _secondary_hex, _allow_moves, _max_scale = _extract_palette_offline_cv(frames)
+    mean_luma = sum(lumas) / len(lumas)
+    if mean_luma < 85.0:
+        backdrop = "moody dark studio backdrop"
+    elif mean_luma < 145.0:
+        backdrop = "balanced cinematic studio backdrop"
+    else:
+        backdrop = "clean bright editorial studio backdrop"
+    accent_desc = _describe_hex_hue_family(active_hex)
+    return f"{backdrop} with {accent_desc} key lighting accents ({active_hex})"
+
+
+def _find_cached_wikimedia(cache_dir: Path, key: str) -> Path | None:
+    for ext in (".jpg", ".png", ".webp"):
+        cand = cache_dir / f"wm_{key}{ext}"
+        if cand.is_file() and cand.with_name(f"{cand.name}.provenance.json").is_file():
+            return cand
+    return None
+
+
+def _promote_verified_wikimedia_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    if asset.path.stem == f"wm_{key}":
+        return asset
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            raw_prov = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(raw_prov, Mapping):
+                source_url = str(raw_prov.get("source_url", ""))
+        except (OSError, ValueError):
+            source_url = ""
+    ext = asset.path.suffix.lower() if asset.path.suffix.lower() in _IMAGE_EXTS else ".jpg"
+    lock_path = cache_dir / f".wm_{key}.lock"
+    with exclusive_file_lock(
+        lock_path,
+        label="wikimedia broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        existing = _find_cached_wikimedia(cache_dir, key)
+        if existing is not None:
+            return BRollAsset(
+                path=existing,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                similarity=asset.similarity,
+                is_video=asset.is_video,
+            )
+        promoted = cache_dir / f"wm_{key}{ext}"
+        _stage_file_atomic(asset.path, promoted)
+        write_asset_provenance(
+            promoted,
+            provider=asset.provider,
+            license_name=asset.license_name,
+            query_en=asset.query_en,
+            source_url=source_url,
+            similarity=asset.similarity,
+        )
+        for other_ext in (".jpg", ".png", ".webp"):
+            if other_ext == ext:
+                continue
+            stale = cache_dir / f"wm_{key}{other_ext}"
+            stale.unlink(missing_ok=True)
+            stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=asset.is_video,
+    )
+
+
+def _search_wikimedia_candidates(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_pip",
+    max_candidates: int = 3,
+    promote_first: bool = False,
+    staging_dir: Path | None = None,
+    transport: Transport | None = None,
+) -> list[BRollAsset]:
+    """Fetch up to ``max_candidates`` commercial-safe, clutter-filtered Wikimedia Commons photos."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    key = _cache_key("wikimedia", query_en, layout)
+    cached_asset = _find_cached_wikimedia(cache_dir, key)
+    if cached_asset is not None:
+        return [
+            BRollAsset(
+                path=cached_asset,
+                provider="wikimedia_commons",
+                license_name="CC0/CC-BY",
+                query_en=query_en,
+                similarity=0.5,
+                is_video=False,
+            )
+        ]
+
+    tx = transport or _default_binary_transport(20.0)
+    params = urllib.parse.urlencode(
+        {
+            "action": "query",
+            "generator": "search",
+            "gsrsearch": f"{query_en} filetype:bitmap",
+            "gsrnamespace": "6",
+            "gsrlimit": "10",
+            "prop": "imageinfo",
+            "iiprop": "url|size|extmetadata|mime",
+            "iiurlwidth": "1280",
+            "format": "json",
+        }
+    )
+    url = f"https://commons.wikimedia.org/w/api.php?{params}"
+    status, raw = tx(url, None, {})
+    if status != 200:
+        return []
+    try:
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        pages = data.get("query", {}).get("pages", {})
+    except (ValueError, AttributeError):
+        return []
+    if not isinstance(pages, Mapping):
+        return []
+
+    found: list[BRollAsset] = []
+    for page in pages.values():
+        if len(found) >= max_candidates:
+            break
+        if not isinstance(page, Mapping):
+            continue
+        title = str(page.get("title", ""))
+        if _WIKIMEDIA_CLUTTER_TITLE_RE.search(title):
+            continue
+        infos = page.get("imageinfo")
+        if not isinstance(infos, list) or not infos:
+            continue
+        info = infos[0]
+        if not isinstance(info, Mapping):
+            continue
+        mime = str(info.get("mime", "")).lower()
+        if mime not in ("image/jpeg", "image/png"):
+            continue
+        width = _safe_nonneg_int(info.get("width"))
+        height = _safe_nonneg_int(info.get("height"))
+        if width < 800 or height < 540:
+            continue
+        aspect = width / float(height)
+        if aspect < 0.5 or aspect > 2.4:
+            continue
+        meta = info.get("extmetadata", {})
+        lic_short = (
+            str(meta.get("LicenseShortName", {}).get("value", ""))
+            if isinstance(meta, Mapping)
+            else ""
+        )
+        if _DISALLOWED_LICENSE_RE.search(lic_short) or not _COMMERCIAL_SAFE_LICENSE_RE.search(
+            lic_short
+        ):
+            continue
+        img_url = str(info.get("thumburl") or info.get("url") or "").strip()
+        if not _is_allowed_https_url(img_url, exact=_WIKIMEDIA_ALLOWED_HOSTS):
+            continue
+        try:
+            img_status, img_bytes = tx(img_url, None, {})
+        except _BRollSizeLimitError:
+            continue
+        if img_status != 200 or len(img_bytes) < 4096:
+            continue
+        ext = _sniff_image_ext(img_bytes, mime)
+        cand_root = staging_dir if staging_dir is not None else cache_dir
+        is_direct_promote = promote_first and not found
+        if is_direct_promote:
+            with exclusive_file_lock(
+                cache_dir / f".wm_{key}.lock",
+                label="wikimedia broll cache lock",
+                create_parent=True,
+                timeout_s=30.0,
+            ):
+                existing_wm = _find_cached_wikimedia(cache_dir, key)
+                if existing_wm is not None:
+                    slot_path = existing_wm
+                else:
+                    slot_path = cache_dir / f"wm_{key}{ext}"
+                    _write_bytes_atomic(slot_path, img_bytes)
+                    write_asset_provenance(
+                        slot_path,
+                        provider="wikimedia_commons",
+                        license_name=lic_short or "CC-BY",
+                        query_en=query_en,
+                        source_url=img_url,
+                        similarity=0.5,
+                    )
+        else:
+            slot_path = cand_root / f"wm_{key}_cand_{len(found)}{ext}"
+            _write_bytes_atomic(slot_path, img_bytes)
+            write_asset_provenance(
+                slot_path,
+                provider="wikimedia_commons",
+                license_name=lic_short or "CC-BY",
+                query_en=query_en,
+                source_url=img_url,
+                similarity=0.5,
+            )
+        found.append(
+            BRollAsset(
+                path=slot_path,
+                provider="wikimedia_commons",
+                license_name=lic_short or "CC-BY",
+                query_en=query_en,
+                similarity=0.5,
+                is_video=False,
+            )
+        )
+    return found
+
+
+def search_wikimedia_broll(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_pip",
+    transport: Transport | None = None,
+) -> BRollAsset | None:
+    """Fetch a commercial-safe (CC0 / Public Domain / CC-BY) photo from Wikimedia Commons."""
+    cands = _search_wikimedia_candidates(
+        query_en,
+        cache_dir,
+        layout=layout,
+        max_candidates=1,
+        promote_first=True,
+        transport=transport,
+    )
+    return cands[0] if cands else None
+
+
+def _safe_nonneg_int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return 0
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            parsed = int(value)
+        except ValueError:
+            return 0
+        return max(0, parsed)
+    return 0
+
+
+def _promote_verified_pexels_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    """Atomically promote a verified Pexels MP4 into permanent ``cache_dir`` under a lock."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                source_url = str(doc.get("source_url") or "")
+        except (OSError, ValueError):
+            pass
+    promoted = cache_dir / f"px_{key}.mp4"
+    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
+    if asset.path == promoted and promoted_prov.is_file():
+        return asset
+    with exclusive_file_lock(
+        cache_dir / f".px_{key}.lock",
+        label="pexels broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        if not (promoted.is_file() and promoted_prov.is_file()):
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                source_url=source_url,
+                similarity=asset.similarity,
+            )
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=True,
+    )
+
+
+def search_pexels_broll(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_fullscreen",
+    api_key: str | None = None,
+    staging_dir: Path | None = None,
+    transport: Transport | None = None,
+) -> BRollAsset | None:
+    """Fetch a commercial-safe HD vertical MP4 clip from Pexels when ``PEXELS_API_KEY`` is set."""
+    resolved = api_key if api_key is not None else read_credential(PEXELS_API_KEY)
+    key = (resolved or "").strip()
+    if not key:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ck = _cache_key("pexels", query_en, layout)
+    cached_mp4 = cache_dir / f"px_{ck}.mp4"
+    if (
+        cached_mp4.is_file()
+        and cached_mp4.with_name(f"{cached_mp4.name}.provenance.json").is_file()
+    ):
+        return BRollAsset(
+            path=cached_mp4,
+            provider="pexels",
+            license_name="Pexels Commercial License",
+            query_en=query_en,
+            similarity=0.6,
+            is_video=True,
+        )
+
+    tx = transport or _default_binary_transport(25.0)
+    orientation = "portrait" if layout == "broll_fullscreen" else "landscape"
+    params = urllib.parse.urlencode(
+        {"query": query_en, "per_page": "4", "orientation": orientation}
+    )
+    status, raw = tx(f"https://api.pexels.com/videos/search?{params}", None, {"Authorization": key})
+    if status != 200:
+        return None
+    try:
+        videos = json.loads(raw.decode("utf-8")).get("videos", [])
+    except (ValueError, AttributeError):
+        return None
+    for vid in videos:
+        files = vid.get("video_files", []) if isinstance(vid, Mapping) else []
+        hd = sorted(
+            (
+                f
+                for f in files
+                if isinstance(f, Mapping)
+                and str(f.get("file_type", "")).lower() == "video/mp4"
+                and 720 <= _safe_nonneg_int(f.get("width")) <= 1920
+            ),
+            key=lambda f: (_safe_nonneg_int(f.get("width")), _safe_nonneg_int(f.get("size"))),
+        )
+        if not hd:
+            continue
+        for candidate_file in hd:
+            link = str(candidate_file.get("link", "")).strip()
+            if not _is_allowed_https_url(link, suffixes=_PEXELS_ALLOWED_HOST_SUFFIXES):
+                continue
+            try:
+                v_status, v_bytes = tx(link, None, {})
+            except _BRollSizeLimitError:
+                continue
+            if v_status != 200 or len(v_bytes) < 16_384:
+                continue
+            if staging_dir is not None:
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                target_mp4 = staging_dir / f"px_{ck}.mp4"
+                _write_bytes_atomic(target_mp4, v_bytes)
+                write_asset_provenance(
+                    target_mp4,
+                    provider="pexels",
+                    license_name="Pexels Commercial License",
+                    query_en=query_en,
+                    source_url=link,
+                    similarity=0.6,
+                )
+            else:
+                target_mp4 = cached_mp4
+                with exclusive_file_lock(
+                    cache_dir / f".px_{ck}.lock",
+                    label="pexels broll cache lock",
+                    create_parent=True,
+                    timeout_s=30.0,
+                ):
+                    if not (
+                        target_mp4.is_file()
+                        and target_mp4.with_name(f"{target_mp4.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(target_mp4, v_bytes)
+                        write_asset_provenance(
+                            target_mp4,
+                            provider="pexels",
+                            license_name="Pexels Commercial License",
+                            query_en=query_en,
+                            source_url=link,
+                            similarity=0.6,
+                        )
+            return BRollAsset(
+                path=target_mp4,
+                provider="pexels",
+                license_name="Pexels Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
+    return None
+
+
+def _promote_verified_pixabay_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    """Atomically promote a verified Pixabay MP4 into permanent ``cache_dir`` under a lock."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    source_url = ""
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                source_url = str(doc.get("source_url") or "")
+        except (OSError, ValueError):
+            pass
+    promoted = cache_dir / f"pb_{key}.mp4"
+    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
+    if asset.path == promoted and promoted_prov.is_file():
+        return asset
+    with exclusive_file_lock(
+        cache_dir / f".pb_{key}.lock",
+        label="pixabay broll cache lock",
+        create_parent=True,
+        timeout_s=30.0,
+    ):
+        if not (promoted.is_file() and promoted_prov.is_file()):
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                source_url=source_url,
+                similarity=asset.similarity,
+            )
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=True,
+    )
+
+
+def search_pixabay_broll(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_fullscreen",
+    api_key: str | None = None,
+    staging_dir: Path | None = None,
+    transport: Transport | None = None,
+) -> BRollAsset | None:
+    """Fetch a commercial-safe HD MP4 clip from Pixabay when ``PIXABAY_API_KEY`` is set."""
+    resolved = api_key if api_key is not None else read_credential(PIXABAY_API_KEY)
+    key = (resolved or "").strip()
+    if not key:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ck = _cache_key("pixabay", query_en, layout)
+    cached_mp4 = cache_dir / f"pb_{ck}.mp4"
+    if (
+        cached_mp4.is_file()
+        and cached_mp4.with_name(f"{cached_mp4.name}.provenance.json").is_file()
+    ):
+        return BRollAsset(
+            path=cached_mp4,
+            provider="pixabay",
+            license_name="Pixabay Commercial License",
+            query_en=query_en,
+            similarity=0.6,
+            is_video=True,
+        )
+
+    tx = transport or _default_binary_transport(25.0)
+    params = urllib.parse.urlencode(
+        {"key": key, "q": query_en, "video_type": "film", "per_page": "4", "safesearch": "true"}
+    )
+    status, raw = tx(f"https://pixabay.com/api/videos/?{params}", None, {})
+    if status != 200:
+        return None
+    try:
+        hits = json.loads(raw.decode("utf-8")).get("hits", [])
+    except (ValueError, AttributeError):
+        return None
+    for hit in hits:
+        vids = hit.get("videos", {}) if isinstance(hit, Mapping) else {}
+        if not isinstance(vids, Mapping):
+            continue
+        for tier in ("medium", "large", "small"):
+            entry = vids.get(tier)
+            if not isinstance(entry, Mapping):
+                continue
+            link = str(entry.get("url", "")).strip()
+            width = _safe_nonneg_int(entry.get("width"))
+            if width < 640 or not _is_allowed_https_url(
+                link, suffixes=_PIXABAY_ALLOWED_HOST_SUFFIXES
+            ):
+                continue
+            try:
+                v_status, v_bytes = tx(link, None, {})
+            except _BRollSizeLimitError:
+                continue
+            if v_status != 200 or len(v_bytes) < 16_384:
+                continue
+            if staging_dir is not None:
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                target_mp4 = staging_dir / f"pb_{ck}.mp4"
+                _write_bytes_atomic(target_mp4, v_bytes)
+                write_asset_provenance(
+                    target_mp4,
+                    provider="pixabay",
+                    license_name="Pixabay Commercial License",
+                    query_en=query_en,
+                    source_url=link,
+                    similarity=0.6,
+                )
+            else:
+                target_mp4 = cached_mp4
+                with exclusive_file_lock(
+                    cache_dir / f".pb_{ck}.lock",
+                    label="pixabay broll cache lock",
+                    create_parent=True,
+                    timeout_s=30.0,
+                ):
+                    if not (
+                        target_mp4.is_file()
+                        and target_mp4.with_name(f"{target_mp4.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(target_mp4, v_bytes)
+                        write_asset_provenance(
+                            target_mp4,
+                            provider="pixabay",
+                            license_name="Pixabay Commercial License",
+                            query_en=query_en,
+                            source_url=link,
+                            similarity=0.6,
+                        )
+            return BRollAsset(
+                path=target_mp4,
+                provider="pixabay",
+                license_name="Pixabay Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
+    return None
+
+
+def generate_bespoke_broll_image(
+    query_en: str,
+    cache_dir: Path,
+    *,
+    layout: str = "broll_fullscreen",
+    studio_mood: str = "",
+    api_key: str | None = None,
+    model_id: str = DEFAULT_IMAGE_GEN_MODEL,
+    transport: Transport | None = None,
+) -> BRollAsset | None:
+    """Generate a studio-palette-matched editorial still via ``gemini-nano-banana-2.1``."""
+    key = api_key.strip() if api_key and api_key.strip() else read_credential(GEMINI_API_KEY)
+    if not key:
+        return None
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    clean_mood = " ".join(studio_mood.split()).strip()
+    ck = _cache_key(model_id, query_en, layout, mood=clean_mood)
+    cached_png = cache_dir / f"nb_{ck}.png"
+    if (
+        cached_png.is_file()
+        and cached_png.with_name(f"{cached_png.name}.provenance.json").is_file()
+    ):
+        return BRollAsset(
+            path=cached_png,
+            provider=model_id,
+            license_name="Google Gemini Generated Commercial",
+            query_en=query_en,
+            similarity=0.95,
+            is_video=False,
+        )
+
+    tx = transport or _default_binary_transport(45.0)
+    aspect = "vertical 9:16" if layout == "broll_fullscreen" else "clean 16:9 card"
+    mood_clause = f" Color & lighting harmony: {clean_mood}." if clean_mood else ""
+    prompt = (
+        f"Ultra-crisp cinematic dark-studio editorial photography/illustration ({aspect}): "
+        f"{query_en}.{mood_clause} Dramatic lighting, high contrast, rich depth of field, "
+        "documentary broadcast quality, ZERO text, ZERO watermarks, ZERO logos."
+    )
+    payload = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseModalities": ["IMAGE"]},
+        }
+    ).encode("utf-8")
+    url = f"{API_ROOT}/models/{model_id}:generateContent"
+    status, raw = tx(url, payload, {"x-goog-api-key": key})
+    if status != 200:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        parts = data["candidates"][0]["content"]["parts"]
+        for part in parts:
+            inline = part.get("inlineData") if isinstance(part, Mapping) else None
+            if isinstance(inline, Mapping) and inline.get("data"):
+                img_bytes = base64.b64decode(str(inline["data"]))
+                with exclusive_file_lock(
+                    cache_dir / f".nb_{ck}.lock",
+                    label="gemini broll cache lock",
+                    create_parent=True,
+                    timeout_s=60.0,
+                ):
+                    if not (
+                        cached_png.is_file()
+                        and cached_png.with_name(f"{cached_png.name}.provenance.json").is_file()
+                    ):
+                        _write_bytes_atomic(cached_png, img_bytes)
+                        write_asset_provenance(
+                            cached_png,
+                            provider=model_id,
+                            license_name="Google Gemini Generated Commercial",
+                            query_en=query_en,
+                            similarity=0.95,
+                        )
+                return BRollAsset(
+                    path=cached_png,
+                    provider=model_id,
+                    license_name="Google Gemini Generated Commercial",
+                    query_en=query_en,
+                    similarity=0.95,
+                    is_video=False,
+                )
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+    return None
+
+
+def resolve_visual_cues_to_broll(
+    cues: Sequence[VisualCue],
+    word_idx_to_output_ms: Mapping[int, int],
+    *,
+    duration_ms: int,
+    cache_dir: Path = DEFAULT_BROLL_CACHE_DIR,
+    broll_dir: Path | None = None,
+    enable_web_stock: bool = True,
+    enable_ai_images: bool = True,
+    max_ai_images: int = 3,
+    verify_with_gemini: bool = True,
+    verify_with_local_vision: bool = False,
+    verify_with_mirage: bool = False,
+    mirage_runner: Any = None,
+    mirage_stats: dict[str, int] | None = None,
+    local_vision_url: str | None = None,
+    local_vision_model: str | None = None,
+    min_local_vision_score: float = DEFAULT_LOCAL_VISION_MIN_SCORE,
+    max_broll_items: int | None = None,
+    min_similarity: float = DEFAULT_BROLL_MIN_SIMILARITY,
+    studio_mood: str = "",
+    max_workers: int = 3,
+    api_key: str | None = None,
+    pixabay_api_key: str | None = None,
+    ffmpeg: Path | None = None,
+    transport: Transport | None = None,
+) -> tuple[tuple[BRollItem, ...], tuple[VisualInterrupt, ...]]:
+    """Resolve ``VisualCue`` entries into verified ``BRollItem``s and fallback Stat Cards."""
+    broll_items: list[BRollItem] = []
+    stat_interrupts: list[VisualInterrupt] = []
+    ai_generated = 0
+    state_lock = threading.Lock()
+    kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
+
+    def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
+        if not verify_with_mirage:
+            return True
+        from hawedit.v8.cactus_mirage import audit_broll_frame_with_mirage
+
+        verdict = audit_broll_frame_with_mirage(cand.path, query_en, runner=mirage_runner)
+        with state_lock:
+            if not verdict.passed:
+                if mirage_stats is not None:
+                    mirage_stats["rejected"] = mirage_stats.get("rejected", 0) + 1
+                return False
+            if mirage_stats is not None:
+                mirage_stats["approved"] = mirage_stats.get("approved", 0) + 1
+            prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
+            if prov_p.is_file() and verdict.detected_tags:
+                try:
+                    pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+                    if isinstance(pdoc, dict) and not pdoc.get("mirage_tags"):
+                        pdoc["mirage_tags"] = list(verdict.detected_tags)
+                        write_text_atomic(
+                            prov_p, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                        )
+                except (OSError, ValueError):
+                    pass
+        return True
+
+    def _verify_candidate(cand: BRollAsset, query_en: str) -> BRollAsset | None:
+        if not _mirage_check(cand, query_en):
+            return None
+        if verify_with_gemini:
+            passed, sim = verify_broll_relevance(
+                cand.path,
+                query_en,
+                api_key=api_key,
+                min_similarity=min_similarity,
+                ffmpeg=ffmpeg,
+                transport=transport,
+            )
+            return (
+                BRollAsset(
+                    path=cand.path,
+                    provider=cand.provider,
+                    license_name=cand.license_name,
+                    query_en=cand.query_en,
+                    similarity=sim,
+                    is_video=cand.is_video,
+                )
+                if passed
+                else None
+            )
+        if verify_with_local_vision:
+            passed, score = verify_broll_relevance_local(
+                cand.path,
+                query_en,
+                base_url=local_vision_url,
+                model_id=local_vision_model,
+                min_score=min_local_vision_score,
+                ffmpeg=ffmpeg,
+                transport=transport,
+            )
+            return (
+                BRollAsset(
+                    path=cand.path,
+                    provider=cand.provider,
+                    license_name=cand.license_name,
+                    query_en=cand.query_en,
+                    similarity=score,
+                    is_video=cand.is_video,
+                )
+                if passed
+                else None
+            )
+        return cand
+
+    # 1. Pre-filter stat cards vs candidate B-roll cues sequentially (never pre-burn
+    #    max_broll_items or overlap windows on candidates that fail verification).
+    broll_jobs: list[tuple[int, VisualCue, int, int]] = []
+    for cue_idx, cue in enumerate(cues):
+        anchor_ms = word_idx_to_output_ms.get(cue.anchor_word_idx)
+        if anchor_ms is None:
+            continue
+        min_start = 2_800 if cue.layout in ("stat_card", "quote_card") else 4_000
+        start_ms = max(min_start, min(duration_ms - 2_400, anchor_ms))
+        end_ms = min(duration_ms - 1_200, start_ms + cue.duration_ms)
+        if end_ms - start_ms < 1_200:
+            continue
+
+        if cue.layout in ("stat_card", "quote_card"):
+            text_ckb = (
+                f"{cue.stat_hero} | {cue.label_ckb}"
+                if cue.stat_hero and cue.label_ckb
+                else (cue.label_ckb or cue.stat_hero)
+            )
+            if text_ckb.strip():
+                stat_interrupts.append(
+                    VisualInterrupt(
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        text_ckb=text_ckb.strip(),
+                        position="top",
+                    )
+                )
+            continue
+
+        if max_broll_items is not None and max_broll_items <= 0:
+            continue
+        broll_jobs.append((cue_idx, cue, start_ms, end_ms))
+
+    def _resolve_stock_or_local(
+        job: tuple[int, VisualCue, int, int],
+    ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
+        cue_idx, cue, start_ms, end_ms = job
+        asset: BRollAsset | None = None
+        if broll_dir is not None:
+            local_cand = search_local_broll(
+                broll_dir,
+                cue.query_en,
+                cache_dir=cache_dir,
+                tag_with_mirage=verify_with_mirage,
+                mirage_runner=mirage_runner,
+            )
+            if local_cand is not None:
+                asset = _verify_candidate(local_cand, cue.query_en)
+        if asset is None and enable_web_stock:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            px_key = _cache_key("pexels", cue.query_en, cue.layout)
+            with tempfile.TemporaryDirectory(dir=cache_dir, prefix=f".px-{px_key}-") as px_tmp_str:
+                px = search_pexels_broll(
+                    cue.query_en,
+                    cache_dir,
+                    layout=cue.layout,
+                    staging_dir=Path(px_tmp_str),
+                    transport=transport,
+                )
+                if px is not None:
+                    verified_px = _verify_candidate(px, cue.query_en)
+                    if verified_px is not None:
+                        asset = _promote_verified_pexels_candidate(
+                            verified_px, cache_dir=cache_dir, key=px_key
+                        )
+            if asset is None:
+                pb_key = _cache_key("pixabay", cue.query_en, cue.layout)
+                with tempfile.TemporaryDirectory(
+                    dir=cache_dir, prefix=f".pb-{pb_key}-"
+                ) as pb_tmp_str:
+                    pb = search_pixabay_broll(
+                        cue.query_en,
+                        cache_dir,
+                        layout=cue.layout,
+                        api_key=pixabay_api_key,
+                        staging_dir=Path(pb_tmp_str),
+                        transport=transport,
+                    )
+                    if pb is not None:
+                        verified_pb = _verify_candidate(pb, cue.query_en)
+                        if verified_pb is not None:
+                            asset = _promote_verified_pixabay_candidate(
+                                verified_pb, cache_dir=cache_dir, key=pb_key
+                            )
+            if asset is None and (
+                verify_with_gemini or verify_with_local_vision or verify_with_mirage
+            ):
+                cache_dir.mkdir(parents=True, exist_ok=True)
+                wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
+                with tempfile.TemporaryDirectory(
+                    dir=cache_dir, prefix=f".wm-{wm_key}-"
+                ) as wm_tmp_str:
+                    wm_cands = _search_wikimedia_candidates(
+                        cue.query_en,
+                        cache_dir,
+                        layout=cue.layout,
+                        max_candidates=3,
+                        promote_first=False,
+                        staging_dir=Path(wm_tmp_str),
+                        transport=transport,
+                    )
+                    for wm in wm_cands:
+                        verified = _verify_candidate(wm, cue.query_en)
+                        if verified is not None:
+                            asset = _promote_verified_wikimedia_candidate(
+                                verified, cache_dir=cache_dir, key=wm_key
+                            )
+                            break
+        return cue_idx, cue, start_ms, end_ms, asset
+
+    def _resolve_ai_only(
+        job: tuple[int, VisualCue, int, int, BRollAsset | None],
+    ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
+        cue_idx, cue, start_ms, end_ms, _ = job
+        asset: BRollAsset | None = None
+        ai_cand = generate_bespoke_broll_image(
+            cue.query_en,
+            cache_dir,
+            layout=cue.layout,
+            studio_mood=studio_mood,
+            api_key=api_key,
+            transport=transport,
+        )
+        if ai_cand is not None:
+            if _mirage_check(ai_cand, cue.query_en):
+                asset = ai_cand
+            else:
+                ai_retry = generate_bespoke_broll_image(
+                    f"{cue.query_en}, pure cinematic photograph without text or letters",
+                    cache_dir,
+                    layout=cue.layout,
+                    studio_mood=studio_mood,
+                    api_key=api_key,
+                    transport=transport,
+                )
+                if ai_retry is not None and _mirage_check(ai_retry, cue.query_en):
+                    asset = ai_retry
+        return cue_idx, cue, start_ms, end_ms, asset
+
+    # 2a. Phase 1: resolve local/stock cues concurrently in bounded worker pool.
+    eff_workers = max(1, min(int(max_workers), len(broll_jobs)))
+    if eff_workers > 1 and len(broll_jobs) > 1:
+        with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+            resolved_jobs = list(pool.map(_resolve_stock_or_local, broll_jobs))
+    else:
+        resolved_jobs = [_resolve_stock_or_local(job) for job in broll_jobs]
+    resolved_jobs.sort(key=lambda row: row[0])
+
+    # Reserve non-overlapping Phase 1 winners first so Phase 2 never spends AI tokens on filled
+    # slots or windows already covered by verified stock/local assets.
+    occupied_windows: list[tuple[int, int]] = []
+    phase1_kept: set[int] = set()
+    for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+        if asset is None:
+            continue
+        if max_broll_items is not None and len(phase1_kept) >= max_broll_items:
+            break
+        if any(
+            not (e_ms + 1_500 <= os_ms or s_ms >= oe_ms + 1_500)
+            for os_ms, oe_ms in occupied_windows
+        ):
+            continue
+        occupied_windows.append((s_ms, e_ms))
+        phase1_kept.add(pos_i)
+
+    # 2b. Phase 2: deterministic AI fallback up to remaining quota in cue order (no quota races).
+    remaining_broll = (
+        max(0, max_broll_items - len(phase1_kept)) if max_broll_items is not None else None
+    )
+    ai_cap = min(max_ai_images, remaining_broll) if remaining_broll is not None else max_ai_images
+    if enable_ai_images and ai_cap > 0:
+        cand_ai_pos: list[int] = []
+        provisional_win = list(occupied_windows)
+        for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+            if asset is not None:
+                continue
+            if any(
+                not (e_ms + 1_500 <= os_ms or s_ms >= oe_ms + 1_500)
+                for os_ms, oe_ms in provisional_win
+            ):
+                continue
+            provisional_win.append((s_ms, e_ms))
+            cand_ai_pos.append(pos_i)
+        first_batch_pos = cand_ai_pos[:ai_cap]
+        overflow_pos = cand_ai_pos[ai_cap:]
+        if first_batch_pos:
+            ai_workers = max(1, min(int(max_workers), len(first_batch_pos)))
+            batch_inputs = [resolved_jobs[pos] for pos in first_batch_pos]
+            if ai_workers > 1 and len(batch_inputs) > 1:
+                with ThreadPoolExecutor(max_workers=ai_workers) as ai_pool:
+                    batch_out = list(ai_pool.map(_resolve_ai_only, batch_inputs))
+            else:
+                batch_out = [_resolve_ai_only(row) for row in batch_inputs]
+            for slot_pos, row_out in zip(first_batch_pos, batch_out, strict=True):
+                resolved_jobs[slot_pos] = row_out
+                if row_out[4] is not None:
+                    ai_generated += 1
+        for slot_pos in overflow_pos:
+            if ai_generated >= ai_cap:
+                break
+            row_out = _resolve_ai_only(resolved_jobs[slot_pos])
+            resolved_jobs[slot_pos] = row_out
+            if row_out[4] is not None:
+                ai_generated += 1
+
+    final_windows: list[tuple[int, int]] = []
+    for _cue_idx, cue, start_ms, end_ms, asset in resolved_jobs:
+        if asset is not None:
+            if max_broll_items is not None and len(broll_items) >= max_broll_items:
+                continue
+            if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in final_windows):
+                continue
+            final_windows.append((start_ms, end_ms))
+            pos = "fullscreen" if cue.layout == "broll_fullscreen" else "top_pip"
+            width = 1080 if pos == "fullscreen" else 860
+            kb_style = kb_styles[len(broll_items) % len(kb_styles)]
+            broll_items.append(
+                BRollItem(
+                    path=asset.path,
+                    start_ms=start_ms,
+                    duration_ms=end_ms - start_ms,
+                    position=pos,
+                    width=width,
+                    ken_burns=not asset.is_video,
+                    ken_burns_style=kb_style,
+                )
+            )
+        elif cue.stat_hero or cue.label_ckb:
+            text_ckb = (
+                f"{cue.stat_hero} | {cue.label_ckb}"
+                if cue.stat_hero and cue.label_ckb
+                else (cue.label_ckb or cue.stat_hero)
+            )
+            stat_interrupts.append(
+                VisualInterrupt(
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    text_ckb=text_ckb.strip(),
+                    position="top",
+                )
+            )
+
+    return tuple(broll_items), tuple(stat_interrupts)

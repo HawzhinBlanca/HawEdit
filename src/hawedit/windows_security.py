@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+from contextlib import suppress
 from ctypes import wintypes
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +32,7 @@ _PROTECTED_DACL_SECURITY_INFORMATION: Final = 0x80000000
 _SE_DACL_PROTECTED: Final = 0x1000
 _TOKEN_QUERY: Final = 0x0008
 _TOKEN_USER: Final = 1
+_TOKEN_OWNER: Final = 4
 _ACL_SIZE_INFORMATION_CLASS: Final = 2
 _ACCESS_ALLOWED_ACE_TYPE: Final = 0
 _FILE_ALL_ACCESS: Final = 0x001F01FF
@@ -56,6 +58,12 @@ class _SidAndAttributes(ctypes.Structure):
 class _TokenUser(ctypes.Structure):
     _fields_: ClassVar[list[tuple[str, object]]] = [  # type: ignore[assignment]
         ("User", _SidAndAttributes)
+    ]
+
+
+class _TokenOwner(ctypes.Structure):
+    _fields_: ClassVar[list[tuple[str, object]]] = [  # type: ignore[assignment]
+        ("Owner", wintypes.LPVOID)
     ]
 
 
@@ -188,7 +196,7 @@ def _sid_string(sid: wintypes.LPVOID) -> str:
         kernel32.LocalFree(converted)
 
 
-def _current_user_sid() -> str:
+def _query_token_sid(info_class: int) -> str:
     advapi32, kernel32 = _windows_libraries()
     token = wintypes.HANDLE()
     if not advapi32.OpenProcessToken(
@@ -197,25 +205,45 @@ def _current_user_sid() -> str:
         raise _win_error("OpenProcessToken")
     try:
         needed = wintypes.DWORD()
-        advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        advapi32.GetTokenInformation(token, info_class, None, 0, ctypes.byref(needed))
         if _last_error() != _ERROR_INSUFFICIENT_BUFFER or needed.value == 0:
             raise _win_error("GetTokenInformation(size)")
         buffer = ctypes.create_string_buffer(needed.value)
         if not advapi32.GetTokenInformation(
-            token, _TOKEN_USER, buffer, needed, ctypes.byref(needed)
+            token, info_class, buffer, needed, ctypes.byref(needed)
         ):
             raise _win_error("GetTokenInformation")
+        if info_class == _TOKEN_OWNER:
+            token_owner = ctypes.cast(buffer, ctypes.POINTER(_TokenOwner)).contents
+            return _sid_string(token_owner.Owner)
         token_user = ctypes.cast(buffer, ctypes.POINTER(_TokenUser)).contents
         return _sid_string(token_user.User.Sid)
     finally:
         kernel32.CloseHandle(token)
 
 
+@lru_cache(maxsize=8)
+def _query_token_sid_cached(info_class: int, pid: int) -> str:
+    _ = pid
+    return _query_token_sid(info_class)
+
+
+def _current_user_sid() -> str:
+    return _query_token_sid_cached(_TOKEN_USER, os.getpid())
+
+
+def _current_token_owner_sid() -> str:
+    return _query_token_sid_cached(_TOKEN_OWNER, os.getpid())
+
+
 def create_private_directory(path: Path) -> None:
     """Create ``path`` once with an atomically applied protected owner-only DACL."""
     advapi32, kernel32 = _windows_libraries()
     current_sid = _current_user_sid()
+    # Set O:{current_sid} explicitly so elevated Administrator tokens do not default ownership
+    # to BUILTIN\Administrators and immediately trip assert_private_windows_path.
     sddl = (
+        f"O:{current_sid}"
         "D:P"
         f"(A;OICI;FA;;;{current_sid})"
         f"(A;OICI;FA;;;{_SYSTEM_SID})"
@@ -233,7 +261,12 @@ def create_private_directory(path: Path) -> None:
             raise _win_error(f"CreateDirectoryW({path})")
     finally:
         kernel32.LocalFree(descriptor)
-    assert_private_windows_path(path, require_protected=True)
+    try:
+        assert_private_windows_path(path, require_protected=True)
+    except BaseException:
+        with suppress(OSError):
+            path.rmdir()
+        raise
 
 
 def assert_private_windows_path(path: Path, *, require_protected: bool) -> None:
@@ -256,7 +289,12 @@ def assert_private_windows_path(path: Path, *, require_protected: bool) -> None:
         raise _win_error(f"GetNamedSecurityInfoW({path})", int(result))
     try:
         current_sid = _current_user_sid()
-        if _sid_string(owner) != current_sid:
+        owner_sid = _sid_string(owner)
+        # Elevated Administrator tokens default newly created files (os.open/SQLite)
+        # to BUILTIN\Administrators as TokenOwner; accept that only when this token owns it.
+        if owner_sid != current_sid and not (
+            owner_sid == _ADMINISTRATORS_SID and _current_token_owner_sid() == _ADMINISTRATORS_SID
+        ):
             raise WindowsSecurityError(f"private staging path belongs to another principal: {path}")
         if not dacl:
             raise WindowsSecurityError(f"private staging path has a null DACL: {path}")
@@ -286,11 +324,11 @@ def assert_private_windows_path(path: Path, *, require_protected: bool) -> None:
             ace_pointer = wintypes.LPVOID()
             if not advapi32.GetAce(dacl, index, ctypes.byref(ace_pointer)):
                 raise _win_error(f"GetAce({path}, {index})")
+            if ace_pointer.value is None:
+                raise WindowsSecurityError(f"private staging path has a null ACE: {path}")
             ace = ctypes.cast(ace_pointer, ctypes.POINTER(_AccessAllowedAce)).contents
             if ace.Header.AceType != _ACCESS_ALLOWED_ACE_TYPE:
                 raise WindowsSecurityError(f"private staging path has a non-allow ACE: {path}")
-            if ace_pointer.value is None:
-                raise WindowsSecurityError(f"private staging path has a null ACE: {path}")
             sid_pointer = wintypes.LPVOID(ace_pointer.value + _AccessAllowedAce.SidStart.offset)
             principal = _sid_string(sid_pointer)
             if principal not in allowed:

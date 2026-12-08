@@ -19,6 +19,7 @@ reach the terminal fallback.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,7 @@ from hawedit.credentials import (
     ENV_FILE,
     GEMINI_API_KEY,
     HF_TOKEN,
+    CredentialError,
     KeyCheck,
     Transport,
     _https_get,
@@ -39,6 +41,7 @@ from hawedit.credentials import (
     validate_hf_token,
     write_credential,
 )
+from hawedit.judge import KURDISH_EDITORIAL_JUDGE
 
 __all__ = [
     "CredentialSlot",
@@ -78,11 +81,11 @@ _SLOTS: Final = (
         blocker=3,
         where="https://aistudio.google.com/apikey",
         validate=validate_gemini_key,
-        # §4 pins gemini-2.5-pro and its free tier is exactly zero. A panel that said "key
-        # accepted" and stopped would send the operator away believing Stage 4 works.
+        # §4 / D-339 pins KURDISH_EDITORIAL_JUDGE (Pro tier with zero free quota). A panel that
+        # said "key accepted" and stopped would send the operator away believing Stage 4 works.
         caveat=(
-            "A valid key is not enough on its own: §4 pins gemini-2.5-pro, whose free-tier "
-            "limit is exactly zero, so the key's Google Cloud project also needs billing "
+            f"A valid key is not enough on its own: Stage 4 pins {KURDISH_EDITORIAL_JUDGE}, whose "
+            "free-tier limit is zero, so the key's Google Cloud project also needs billing "
             "enabled (BLOCKED.md #3)."
         ),
     ),
@@ -127,7 +130,7 @@ def save(
     check = slot.validate(value.strip(), transport)
     if not check.valid:
         return check
-    write_credential(slot.name, value.strip(), env_file=env_file, check_ignored=False)
+    write_credential(slot.name, value.strip(), env_file=env_file, check_ignored=True)
     return check
 
 
@@ -212,15 +215,38 @@ def _open_window() -> int:  # pragma: no cover - requires a display
 
 
 def _terminal_fallback() -> int:  # pragma: no cover - exercised through main()
-    """The audited terminal panel, for a machine with no display."""
-    from hawedit.credentials import main as credentials_main
+    """Prompt for every configured credential slot in the terminal when no display is available."""
+    from getpass import getpass
 
     print("No graphical display available — falling back to the terminal panel.\n")
+    exit_code = 0
     for slot in slots():
         print(f"{slot.label} — unlocks {slot.unlocks} (BLOCKED.md #{slot.blocker})")
         print(f"  get one at {slot.where}")
-    print()
-    return credentials_main([])
+        print(f"  {status_line(slot)}")
+        try:
+            entered = getpass(f"  {slot.name} (hidden; blank keeps current): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nno change")
+            return 1
+        if not entered:
+            print("  no change\n")
+            continue
+        try:
+            check = save(slot, entered)
+        except CredentialError as exc:
+            print(f"✗ {exc}", file=sys.stderr)
+            return 2
+        if not check.valid:
+            print(f"✗ {check.detail}\nnothing was written.\n", file=sys.stderr)
+            exit_code = 1
+            continue
+        print(f"✓ {check.detail}")
+        print(f"✓ stored {mask(entered)} in {ENV_FILE}")
+        if slot.caveat:
+            print(f"⚠ {slot.caveat}")
+        print()
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:

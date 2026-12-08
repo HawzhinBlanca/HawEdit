@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import os
 import platform
 import sys
@@ -136,8 +137,10 @@ def import_to_resolve(
     if not edl_path:
         raise FileNotFoundError(f"No .edl timeline file found in bundle {path}")
 
-    json_path = _find_bundle_file(path, "json")
-    srt_path = _find_bundle_file(path, "srt")
+    sibling_json = edl_path.with_suffix(".json")
+    json_path = sibling_json if sibling_json.is_file() else _find_bundle_file(path, "json")
+    sibling_srt = edl_path.with_suffix(".srt")
+    srt_path = sibling_srt if sibling_srt.is_file() else _find_bundle_file(path, "srt")
 
     resolve = resolve_app if resolve_app is not None else get_resolve()
     pm = resolve.GetProjectManager()
@@ -172,9 +175,12 @@ def import_to_resolve(
     if json_path and json_path.exists():
         try:
             raw_data = json.loads(json_path.read_text(encoding="utf-8"))
+            clip_in_frame = 0
             try:
                 clip = Clip.from_dict(raw_data)
                 markers = build_clip_markers(clip, fps=fps)
+                # OTIO clip markers are in source-media coordinates; convert to 0-based timeline.
+                clip_in_frame = int(round((clip.in_ms / 1000.0) * fps))
             except Exception:
                 markers = []
                 in_ms = int(raw_data.get("in_ms", 0))
@@ -212,16 +218,16 @@ def import_to_resolve(
                 marked_range = marker.get("marked_range", {})
                 start_time = marked_range.get("start_time", {})
                 duration = marked_range.get("duration", {})
-                start_frame = int(round(float(start_time.get("value", 0))))
+                start_frame = max(0, int(round(float(start_time.get("value", 0)))) - clip_in_frame)
                 dur_frames = max(1, int(round(float(duration.get("value", 1)))))
                 name = str(marker.get("name", "Marker"))
                 color = str(marker.get("color", "Blue")).title()
                 note = f"HawEdit editorial marker ({marker.get('metadata', {}).get('type', '')})"
                 if timeline.AddMarker(start_frame, color, name, note, dur_frames):
                     markers_count += 1
-        except Exception:
+        except (OSError, ValueError, KeyError, TypeError) as exc:
             # Metadata read failures do not abort timeline creation
-            pass
+            logging.getLogger(__name__).warning("Skipping Resolve editorial markers: %s", exc)
 
     # Import subtitle into media pool if present
     subtitle_imported = False

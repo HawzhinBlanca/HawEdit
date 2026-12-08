@@ -10,6 +10,7 @@ does not duplicate the multi-gigabyte environment.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib
 import json
@@ -26,8 +27,15 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Final, cast
+from typing import Final, cast
 
+from hawedit.atomic_fs import (
+    canonical_json_bytes,
+    exclusive_file_lock,
+    read_bound_file,
+    rmtree_readonly_safe,
+    write_bytes_atomic,
+)
 from hawedit.cli import program_name, use_utf8_streams
 from hawedit.wsl_asr_locks import (
     BUILD_LOCK_SHA256,
@@ -178,87 +186,13 @@ def _package_files(package_dir: Path, *, reject_bytecode_cache: bool) -> list[Pa
 
 def _read_bound_regular_file(path: Path, label: str, *, require_single_link: bool) -> bytes:
     """Read one immutable input without following a link or accepting a raced pathname."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise RuntimeError(f"cannot safely open {label} {path}: {exc}") from exc
-    try:
-        opened = os.fstat(descriptor)
-        named = os.lstat(path)
-        if (
-            not stat.S_ISREG(opened.st_mode)
-            or not stat.S_ISREG(named.st_mode)
-            or (require_single_link and opened.st_nlink != 1)
-            or (require_single_link and named.st_nlink != 1)
-            or _is_reparse_or_symlink(path)
-            or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
-        ):
-            raise RuntimeError(f"{label} must be one unlinked regular file: {path}")
-        with os.fdopen(descriptor, "rb") as stream:
-            descriptor = -1
-            payload = stream.read()
-            after = os.fstat(stream.fileno())
-        current = os.lstat(path)
-        descriptor_before = (
-            opened.st_dev,
-            opened.st_ino,
-            opened.st_size,
-            opened.st_mtime_ns,
-            opened.st_ctime_ns,
-            opened.st_nlink,
-        )
-        descriptor_after = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_ctime_ns,
-            after.st_nlink,
-        )
-        path_before = (
-            named.st_dev,
-            named.st_ino,
-            named.st_size,
-            named.st_mtime_ns,
-            named.st_ctime_ns,
-            named.st_nlink,
-        )
-        path_after = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_ctime_ns,
-            current.st_nlink,
-        )
-        # Windows' CRT descriptor stat reports ``ctime`` as mtime while pathname stat reports
-        # the filesystem creation/change time. Compare ctime only within the same API; the
-        # cross-API binding deliberately uses fields whose meaning is consistent on Windows.
-        descriptor_binding = (
-            after.st_dev,
-            after.st_ino,
-            after.st_size,
-            after.st_mtime_ns,
-            after.st_nlink,
-        )
-        path_binding = (
-            current.st_dev,
-            current.st_ino,
-            current.st_size,
-            current.st_mtime_ns,
-            current.st_nlink,
-        )
-        if (
-            descriptor_before != descriptor_after
-            or path_before != path_after
-            or descriptor_binding != path_binding
-        ):
-            raise RuntimeError(f"{label} changed while it was read: {path}")
-        return payload
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
+    return read_bound_file(
+        path,
+        label,
+        max_bytes=None,
+        error_cls=RuntimeError,
+        require_single_link=require_single_link,
+    )
 
 
 def _trusted_model_metadata_root(package_dir: Path) -> tuple[Path, bool]:
@@ -412,7 +346,7 @@ def _publish_source_snapshot(source: Path, source_root: Path) -> Path:
         return snapshot
     finally:
         if staged is not None:
-            shutil.rmtree(staged, ignore_errors=True)
+            rmtree_readonly_safe(staged, ignore_errors=True)
 
 
 def package_fingerprint(package_dir: Path | None = None) -> str:
@@ -496,7 +430,7 @@ def wsl_native_path(path: Path) -> str | None:
     through `\\wsl.localhost\Ubuntu` is already talking about that distribution's filesystem,
     and the worker runs inside it.
     """
-    text = path.as_posix()
+    text = path.as_posix().replace("\\", "/")
     for prefix in _WSL_UNC_PREFIXES:
         if text.lower().startswith(prefix):
             remainder = text[len(prefix) :]
@@ -545,43 +479,11 @@ def _integer(document: Mapping[str, object], key: str, label: str) -> int:
 
 
 def _atomic_json(path: Path, document: Mapping[str, object]) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-            prefix=f".{path.name}-",
-            dir=path.parent,
-            delete=False,
-        ) as stream:
-            temporary = Path(stream.name)
-            json.dump(document, stream, ensure_ascii=False, sort_keys=True, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_bytes_atomic(path, canonical_json_bytes(document))
 
 
 def _atomic_bytes(path: Path, payload: bytes) -> None:
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w+b", prefix=f".{path.name}-", dir=path.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-        temporary = None
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+    write_bytes_atomic(path, payload)
 
 
 def _generation_lock_directory(generation_root: Path) -> Path:
@@ -781,115 +683,6 @@ def _unlink_owned_runtime_candidate(path: Path, identity: tuple[int, int]) -> No
             path.unlink()
 
 
-def _validate_lock_file(stream: BinaryIO, lock_path: Path) -> None:
-    descriptor = stream.fileno()
-    opened = os.fstat(descriptor)
-    try:
-        named = os.lstat(lock_path)
-    except OSError as exc:
-        raise WslRuntimeError(f"OmniASR setup lock path disappeared: {lock_path}") from exc
-    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
-    attributes = getattr(named, "st_file_attributes", 0)
-    if (
-        not stat.S_ISREG(opened.st_mode)
-        or not stat.S_ISREG(named.st_mode)
-        or opened.st_nlink != 1
-        or named.st_nlink != 1
-        or attributes & reparse_flag
-        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
-    ):
-        raise WslRuntimeError(
-            f"OmniASR setup lock must be one unlinked regular file without reparse points: "
-            f"{lock_path}"
-        )
-
-
-@contextmanager
-def _open_lock_file(lock_path: Path) -> Iterator[BinaryIO]:
-    flags = os.O_RDWR | os.O_CREAT
-    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise WslRuntimeError(f"cannot safely open OmniASR setup lock {lock_path}: {exc}") from exc
-    try:
-        with os.fdopen(descriptor, "r+b") as stream:
-            descriptor = -1
-            _validate_lock_file(stream, lock_path)
-            try:
-                if stream.seek(0, os.SEEK_END) == 0:
-                    stream.write(b"\0")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                    _validate_lock_file(stream, lock_path)
-                stream.seek(0)
-            except OSError as exc:
-                raise WslRuntimeError(
-                    f"cannot initialize OmniASR setup lock {lock_path}: {exc}"
-                ) from exc
-            yield stream
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-
-
-def _unlock_windows_file(stream: BinaryIO, msvcrt: object) -> None:
-    stream.seek(0)
-    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
-
-
-@contextmanager
-def _windows_file_lock(stream: BinaryIO, lock_path: Path, msvcrt: object) -> Iterator[None]:
-    deadline = time.monotonic() + _WINDOWS_LOCK_TIMEOUT_SECONDS
-    while True:
-        try:
-            stream.seek(0)
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot position OmniASR setup lock {lock_path}: {exc}") from exc
-        try:
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
-            break
-        except OSError as exc:
-            if time.monotonic() >= deadline:
-                raise WslRuntimeError(
-                    f"timed out waiting for OmniASR setup lock {lock_path}"
-                ) from exc
-            time.sleep(0.25)
-    try:
-        _validate_lock_file(stream, lock_path)
-        yield
-    except BaseException:
-        with suppress(OSError):
-            _unlock_windows_file(stream, msvcrt)
-        raise
-    else:
-        try:
-            _unlock_windows_file(stream, msvcrt)
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot release OmniASR setup lock {lock_path}: {exc}") from exc
-
-
-@contextmanager
-def _posix_file_lock(stream: BinaryIO, lock_path: Path, fcntl: object) -> Iterator[None]:
-    try:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
-    except OSError as exc:
-        raise WslRuntimeError(f"cannot acquire OmniASR setup lock {lock_path}: {exc}") from exc
-    try:
-        _validate_lock_file(stream, lock_path)
-        yield
-    except BaseException:
-        with suppress(OSError):
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
-        raise
-    else:
-        try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
-        except OSError as exc:
-            raise WslRuntimeError(f"cannot release OmniASR setup lock {lock_path}: {exc}") from exc
-
-
 @contextmanager
 def _runtime_transaction_lock(runtime: Path) -> Iterator[None]:
     """Serialize every source, venv and receipt mutation across threads and processes."""
@@ -897,17 +690,21 @@ def _runtime_transaction_lock(runtime: Path) -> Iterator[None]:
     resolved.mkdir(parents=True, exist_ok=True)
     with _LOCKS_GUARD:
         local_lock = _PROCESS_LOCKS.setdefault(resolved, threading.Lock())
-    with local_lock:
-        lock_path = resolved / ".setup.lock"
-        with _open_lock_file(lock_path) as stream:
-            if _WINDOWS_HOST:
-                msvcrt = importlib.import_module("msvcrt")
-                with _windows_file_lock(stream, lock_path, msvcrt):
-                    yield
-            else:
-                fcntl = importlib.import_module("fcntl")
-                with _posix_file_lock(stream, lock_path, fcntl):
-                    yield
+    with (
+        local_lock,
+        exclusive_file_lock(
+            resolved / ".setup.lock",
+            label="OmniASR setup lock",
+            error_cls=WslRuntimeError,
+            timeout_s=_WINDOWS_LOCK_TIMEOUT_SECONDS,
+            retry_s=0.25,
+            windows_host=_WINDOWS_HOST,
+            retry_errnos=(errno.EACCES, 36),
+            import_module=importlib.import_module,
+            sleep=time.sleep,
+        ),
+    ):
+        yield
 
 
 def _environment_digest() -> str:
@@ -1058,7 +855,9 @@ del run_request, ASRInferencePipeline, Qwen3ASRModel, provision_omni_assets, tor
 if not torch.cuda.is_available():
     raise SystemExit("OmniASR installed, but CUDA is not visible inside WSL2")
 if torch.cuda.device_count() < 2:
-    raise SystemExit("HawEdit OmniASR needs two visible GPUs (LLM cuda:0, CTC cuda:1)")
+    raise SystemExit(
+        "HawEdit OmniASR needs two visible GPUs (Stage 1 runs on cuda:1; cuda:0 stays visible)"
+    )
 packages = {}
 for distribution in importlib.metadata.distributions():
     raw_name = distribution.metadata.get("Name")
@@ -1366,8 +1165,11 @@ def probe_wsl_runtime(
     runtime_root: Path | None = None,
     package_source: Path | None = None,
     executable: str = "wsl.exe",
+    timeout_seconds: int = 300,
 ) -> WslRuntimeProbe:
     """Re-hash the live WSL assets; a setup-time receipt alone cannot prove mutable bytes."""
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 1_800:
+        raise WslRuntimeError("timeout_seconds must be an integer between 1 and 1800")
     receipt = load_wsl_runtime_receipt(
         distro=distro,
         runtime_root=runtime_root,
@@ -1376,20 +1178,31 @@ def probe_wsl_runtime(
     )
     runtime_python = wsl_path(receipt.generation_root, receipt.distro, executable) + "/bin/python"
     runtime_source = wsl_path(receipt.source_root, receipt.distro, executable)
-    result = subprocess.run(
-        [
-            *wsl_prefix(receipt.distro, executable),
-            "env",
-            "PYTHONDONTWRITEBYTECODE=1",
-            f"PYTHONPATH={runtime_source}",
-            runtime_python,
-            "-c",
-            _PROBE_SCRIPT,
-        ],
-        capture_output=True,
-        check=False,
-        timeout=120.0,
-    )
+    try:
+        result = subprocess.run(
+            [
+                *wsl_prefix(receipt.distro, executable),
+                "env",
+                "PYTHONDONTWRITEBYTECODE=1",
+                f"PYTHONPATH={runtime_source}",
+                runtime_python,
+                "-c",
+                _PROBE_SCRIPT,
+            ],
+            capture_output=True,
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WslRuntimeError(
+            f"OmniASR WSL integrity check exceeded {timeout_seconds} seconds; "
+            "no verified readiness. Confirm the previous WSL check exited before "
+            "retrying with a larger bounded timeout_seconds."
+        ) from exc
+    except OSError as exc:
+        raise WslRuntimeError(
+            f"OmniASR WSL integrity check unavailable; no verified readiness: {exc}"
+        ) from exc
     if result.returncode != 0:
         error = result.stderr.decode("utf-8", "replace")[-1_200:]
         raise WslRuntimeError(f"OmniASR WSL live verification failed: {error or 'no detail'}")
@@ -1513,7 +1326,7 @@ def provision_wsl_runtime(
             if candidate is not None and candidate_identity is not None:
                 _unlink_owned_runtime_candidate(candidate, candidate_identity)
             if source_snapshot is not None and not receipt_published:
-                shutil.rmtree(source_snapshot, ignore_errors=True)
+                rmtree_readonly_safe(source_snapshot, ignore_errors=True)
 
 
 def main(argv: list[str] | None = None) -> int:

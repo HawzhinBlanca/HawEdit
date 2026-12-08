@@ -89,13 +89,16 @@ def _bundle(tmp_path: Path, revision: str) -> Path:
                 "gate": {
                     "branch": "main",
                     "completed_at": "2026-08-17T01:02:03Z",
+                    "conclusion": "success",
                     "event": "push",
+                    "job": "gate",
                     "job_id": 991,
                     "job_url": f"https://github.com/{OFFICIAL_REPOSITORY}/actions/runs/441/job/991",
                     "repository": OFFICIAL_REPOSITORY,
                     "revision": revision,
                     "run_attempt": 1,
                     "run_id": 441,
+                    "status": "completed",
                     "url": f"https://github.com/{OFFICIAL_REPOSITORY}/actions/runs/441",
                     "workflow": ".github/workflows/gate.yml",
                 },
@@ -462,7 +465,10 @@ def test_verify_requires_complete_signed_approval_and_revalidates_everything(
     assert authorization["tag"] == "v0.1.0"
     commands = authorization["commands"]
     assert isinstance(commands, list)
-    assert commands[-1] == "git push origin refs/tags/v0.1.0"
+    assert commands[-2:] == [
+        "git push origin refs/tags/v0.1.0",
+        f"gh run rerun {RELEASE_RUN_ID}",
+    ]
     assert _git(project, "tag", "--list") == ""
 
     incomplete, incomplete_signature, incomplete_allowed = _signed_approval(

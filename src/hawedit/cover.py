@@ -10,6 +10,9 @@ Generates Kurdish Sorani title variants to support social media A/B testing.
 from __future__ import annotations
 
 import math
+import os
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -129,11 +132,20 @@ def score_cover_frame(
     eyes_count = min(2, len(eyes))
 
     # Weightings:
-    # 2 eyes open: full multiplier (1.0)
+    # 2 eyes open: full multiplier (1.0) + eye-openness/gaze contrast bonus (1.0..1.25) so open
+    # forward-looking eyes beat downcast laptop-gaze frames with flatter eyelid luminance.
     # 1 eye open (profile or wink): moderate multiplier (0.6)
     # 0 eyes (mid-blink): severe penalty (0.1)
     if eyes_count >= 2:
-        eye_multiplier = 1.0
+        top_eyes = sorted(eyes, key=lambda b: int(b[2]) * int(b[3]), reverse=True)[:2]
+        eye_contrasts: list[float] = []
+        for ex, ey, ew, eh in top_eyes:
+            patch = eye_roi[ey : ey + eh, ex : ex + ew]
+            if patch.size > 0:
+                eye_contrasts.append(float(patch.astype(np.float32).std()))
+        avg_eye_std = sum(eye_contrasts) / len(eye_contrasts) if eye_contrasts else 0.0
+        gaze_bonus = 1.0 + min(0.25, max(0.0, (avg_eye_std - 18.0) / 100.0))
+        eye_multiplier = 1.0 * gaze_bonus
     elif eyes_count == 1:
         eye_multiplier = 0.6
     else:
@@ -190,8 +202,8 @@ def select_cover_frame(
         if effective_out_ms <= in_ms:
             effective_out_ms = max(in_ms + 1000, video_duration_ms)
 
-        candidates: list[CoverCandidate] = []
-        frames_by_time: dict[int, np.ndarray[Any, Any]] = {}
+        best_candidate: CoverCandidate | None = None
+        best_frame: np.ndarray[Any, Any] | None = None
         samples_evaluated = 0
 
         current_ms = in_ms
@@ -203,13 +215,15 @@ def select_cover_frame(
             samples_evaluated += 1
 
             candidate = score_cover_frame(frame, current_ms, frontal_cascade, eye_cascade)
-            if candidate is not None:
-                candidates.append(candidate)
-                frames_by_time[current_ms] = frame
+            if candidate is not None and (
+                best_candidate is None or candidate.score > best_candidate.score
+            ):
+                best_candidate = candidate
+                best_frame = frame
 
             current_ms += sample_interval_ms
 
-        if not candidates:
+        if best_candidate is None or best_frame is None:
             # Fallback if no face was detected: capture midpoint frame
             mid_ms = (in_ms + effective_out_ms) // 2
             cap.set(cv2.CAP_PROP_POS_MSEC, float(mid_ms))
@@ -222,9 +236,8 @@ def select_cover_frame(
                     raise CoverSelectionError(f"Failed to read any video frames from {video_path}")
                 mid_ms = in_ms
 
-            chosen_time = mid_ms
             best_candidate = CoverCandidate(
-                time_ms=chosen_time,
+                time_ms=mid_ms,
                 face_share=0.0,
                 sharpness=0.0,
                 eyes_count=0,
@@ -232,13 +245,36 @@ def select_cover_frame(
             )
             winning_frame = frame
         else:
-            best_candidate = max(candidates, key=lambda c: c.score)
-            chosen_time = best_candidate.time_ms
-            winning_frame = frames_by_time[chosen_time]
+            winning_frame = best_frame
 
         output_png_path.parent.mkdir(parents=True, exist_ok=True)
-        success = cv2.imwrite(str(output_png_path), winning_frame)
-        if not success or not output_png_path.is_file() or output_png_path.stat().st_size == 0:
+        ok, encoded = cv2.imencode(".png", winning_frame)
+        png_bytes = encoded.tobytes() if ok else b""
+        if not ok or not png_bytes:
+            raise CoverSelectionError(f"Failed to encode cover image for {output_png_path}")
+
+        # Write via cv2.imencode + atomic sibling replace so Windows UTF-8 paths work safely.
+        staging = output_png_path.with_name(f".{output_png_path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            with staging.open("wb") as stream:
+                stream.write(png_bytes)
+                stream.flush()
+                os.fsync(stream.fileno())
+            for attempt in range(8):
+                try:
+                    staging.replace(output_png_path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or attempt == 7:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        except OSError as exc:
+            staging.unlink(missing_ok=True)
+            raise CoverSelectionError(
+                f"Failed to write cover image to {output_png_path}: {exc}"
+            ) from exc
+
+        if not output_png_path.is_file() or output_png_path.stat().st_size == 0:
             raise CoverSelectionError(f"Failed to write cover image to {output_png_path}")
 
         return CoverSelectionResult(
@@ -250,6 +286,75 @@ def select_cover_frame(
             candidates_evaluated=samples_evaluated,
             cover_path=output_png_path,
         )
+    finally:
+        cap.release()
+
+
+def sample_cover_candidates(
+    video_path: Path,
+    *,
+    in_ms: int = 200,
+    out_ms: int | None = None,
+    max_candidates: int = 5,
+    sample_interval_ms: int = 350,
+    min_separation_ms: int = 500,
+) -> tuple[CoverCandidate, ...]:
+    """Return up to ``max_candidates`` well-spaced, highest-scoring cover frame candidates."""
+    if not video_path.is_file():
+        raise FileNotFoundError(f"Video file not found: {video_path}")
+    if sample_interval_ms <= 0:
+        raise ValueError(f"sample_interval_ms must be positive, got {sample_interval_ms}")
+    if max_candidates <= 0:
+        raise ValueError(f"max_candidates must be positive, got {max_candidates}")
+
+    frontal_cascade, eye_cascade = _load_cascades()
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise CoverSelectionError(f"Could not open video {video_path}")
+
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        video_duration_ms = int((total_frames / fps) * 1000.0) if fps > 0 else 0
+        effective_out_ms = out_ms if out_ms is not None else video_duration_ms
+        if effective_out_ms <= in_ms:
+            effective_out_ms = max(in_ms + 1_000, video_duration_ms)
+
+        scored: list[CoverCandidate] = []
+        fallback_times: list[int] = []
+        current_ms = max(0, in_ms)
+        while current_ms <= effective_out_ms:
+            cap.set(cv2.CAP_PROP_POS_MSEC, float(current_ms))
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                break
+            fallback_times.append(current_ms)
+            cand = score_cover_frame(frame, current_ms, frontal_cascade, eye_cascade)
+            if cand is not None:
+                scored.append(cand)
+            current_ms += sample_interval_ms
+
+        scored.sort(key=lambda c: (-c.score, c.time_ms))
+        chosen: list[CoverCandidate] = []
+        for cand in scored:
+            if all(abs(cand.time_ms - prev.time_ms) >= min_separation_ms for prev in chosen):
+                chosen.append(cand)
+                if len(chosen) >= max_candidates:
+                    break
+
+        if not chosen and fallback_times:
+            step = max(1, len(fallback_times) // max_candidates)
+            for t_ms in fallback_times[::step][:max_candidates]:
+                chosen.append(
+                    CoverCandidate(
+                        time_ms=t_ms,
+                        face_share=0.0,
+                        sharpness=0.0,
+                        eyes_count=0,
+                        score=0.0,
+                    )
+                )
+        return tuple(chosen)
     finally:
         cap.release()
 

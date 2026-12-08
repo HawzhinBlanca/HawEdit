@@ -1,0 +1,1246 @@
+"""Zero-VRAM CPU vision sidekick powered by Cactus Compute Mirage (D-424, Apache-2.0).
+
+Provides four strictly fenced, zero-telemetry CPU vision capabilities for HawEdit:
+1. **B-Roll Watermark, Clutter & Framing Gate** (``audit_broll_frame_with_mirage``): runs
+   Mirage (~21.6 MB, 0 MB GPU VRAM) on stock and AI-generated B-roll frames to hard-reject
+   Latin stock watermarks, slide/UI clutter, and blurry frames before spending cloud tokens.
+2. **Object-Box Safe-Zone Obstacles** (``analyze_video_keyframes_with_mirage``): projects
+   salient foreground objects (props, held items, studio graphics, Latin on-screen text) inside
+   the 9:16 vertical crop into ``ProtectedContentRegion``s for ``placement_optimizer``.
+3. **Local B-Roll Visual Tagging** (``tag_local_broll_asset_with_mirage``): caches Mirage
+   visual object/event tags into ``.provenance.json`` so ``search_local_broll`` matches clips
+   by visual content rather than filename keywords alone.
+4. **CPU-Only VLM Awareness Tier**: populates ``VisualGroundings``
+   (``models_used=("cactus/mirage",)``) for laptops or confidential hosts without a 24 GB CUDA GPU.
+
+Hard security invariants (D-424):
+- Telemetry kill-switch: sets ``CACTUS_TELEMETRY=0`` and ``DO_NOT_TRACK=1`` BEFORE importing
+  ``cactus``, and refuses to execute if ``cactus._telemetry._enabled()`` reports ``True``.
+- Supply-chain pinning: verifies ``mirage.cact`` SHA-256 via ``atomic_fs.sha256_file`` before
+  loading weights, and sets ``HF_HUB_OFFLINE=1`` so renders never auto-download unpinned files.
+- Strict fail-stop: raises ``CactusMirageError`` on missing weights, SHA mismatch, telemetry
+  violations, or engine failures (zero silent fallbacks).
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import hashlib
+import hmac
+import importlib
+import json
+import math
+import os
+import re
+import stat
+import subprocess
+import threading
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Literal, Protocol
+
+import cv2
+import numpy as np
+from numpy.typing import NDArray
+
+from hawedit.atomic_fs import cached_file_sha256, is_reparse_point, sha256_file, write_text_atomic
+from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
+
+__all__ = [
+    "DEFAULT_CACTUS_PYTHON",
+    "DEFAULT_MIRAGE_LIB_PATH",
+    "DEFAULT_MIRAGE_WEIGHTS_PATH",
+    "MIRAGE_EXPECTED_SHA256",
+    "MIRAGE_MODEL_REVISION",
+    "CactusMirageError",
+    "MirageBRollVerdict",
+    "MirageFrameAnalysis",
+    "MirageObjectBox",
+    "MirageRunnerProtocol",
+    "MirageStripEntry",
+    "MirageVideoScanResult",
+    "analyze_video_keyframes_with_mirage",
+    "audit_broll_frame_with_mirage",
+    "preflight_cactus_mirage",
+    "resolve_mirage_paths",
+    "scan_episode_strip_with_mirage",
+    "tag_local_broll_asset_with_mirage",
+    "verify_mirage_weights",
+]
+
+MIRAGE_MODEL_REVISION: Final[str] = "76c1e9e53381aca8fc3843c636216c96ff220122"
+MIRAGE_EXPECTED_SHA256: Final[str] = (
+    "4249a0f7515272ff76b9414bec17d7e7daf84b15b66c7fb4f17fce1e66f9f237"
+)
+DEFAULT_MIRAGE_WEIGHTS_PATH: Final[Path] = Path(
+    (os.environ.get("HAWEDIT_MIRAGE_WEIGHTS") or "").strip()
+    or r"D:\HawEdit-media\models\cactus\mirage.cact"
+)
+DEFAULT_MIRAGE_LIB_PATH: Final[Path] = Path(
+    (os.environ.get("HAWEDIT_CACTUS_LIB") or "").strip()
+    or (
+        r"D:\HawEdit-media\models\cactus\libcactus.dll"
+        if os.name == "nt"
+        else "/opt/hawedit/models/cactus/libcactus.so"
+    )
+)
+DEFAULT_CACTUS_PYTHON: Final[Path] = Path(
+    (os.environ.get("HAWEDIT_CACTUS_PYTHON") or "").strip()
+    or (
+        r"D:\HawEdit-media\.cactus-venv\Scripts\python.exe"
+        if os.name == "nt"
+        else "/opt/hawedit/.cactus-venv/bin/python"
+    )
+)
+
+_IMAGE_EXTS: Final[frozenset[str]] = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+_WATERMARK_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:shutterstock|getty\s*images|istock|adobe\s*stock|dreamstime|alamy|123rf|"
+    r"depositphotos|vecteezy|watermark|preview\s*only|www\.[a-z0-9-]+|\.[a-z]{2,4}/)",
+    re.IGNORECASE,
+)
+_WORD_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]{2,}")
+_IGNORED_BG_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "wall",
+        "floor",
+        "ceiling",
+        "background",
+        "sky",
+        "room",
+        "studio",
+        "person",
+        "man",
+        "woman",
+        "face",
+        "head",
+        "hair",
+        "clothing",
+        "shirt",
+        "jacket",
+    }
+)
+_GRAPHIC_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "screen",
+        "monitor",
+        "tv",
+        "television",
+        "slide",
+        "chart",
+        "graph",
+        "sign",
+        "poster",
+        "board",
+        "whiteboard",
+        "diagram",
+    }
+)
+_DEMO_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "phone",
+        "smartphone",
+        "laptop",
+        "tablet",
+        "book",
+        "document",
+        "product",
+        "bottle",
+        "tool",
+        "camera",
+        "syringe",
+        "medicine",
+        "microscope",
+        "telescope",
+        "instrument",
+    }
+)
+_FOREGROUND_TABLE_LABELS: Final[frozenset[str]] = frozenset(
+    {
+        "dish",
+        "plate",
+        "bowl",
+        "pot",
+        "pan",
+        "food",
+        "meal",
+        "cake",
+        "pizza",
+        "knife",
+        "cutting",
+        "ingredient",
+        "bread",
+        "salad",
+        "soup",
+        "steak",
+    }
+)
+
+_BROLL_QA_FORM: Final[dict[str, Any]] = {
+    "framing_quality": {"enum": ["clean_cinematic", "cluttered", "blurry_or_bad"]},
+    "has_watermark_or_ui_clutter": {"enum": ["no", "yes"]},
+    "dominant_subject_region": {"enum": ["center", "top", "bottom", "left", "right", "full_frame"]},
+}
+
+_RUNTIME_LOCK = threading.Lock()
+_CACHED_MIRAGE: dict[str, Any] = {}
+
+
+class CactusMirageError(RuntimeError):
+    """Raised on any strict fail-stop violation in Cactus Mirage provisioning or inference."""
+
+
+class MirageRunnerProtocol(Protocol):
+    """Minimal duck-typed protocol satisfied by ``cactus.Mirage`` and test doubles."""
+
+    def describe(
+        self, image: NDArray[np.uint8], **settings: Any
+    ) -> Mapping[str, Any]: ...  # pragma: no cover
+
+    def extract(
+        self, image: NDArray[np.uint8], form: Mapping[str, Any], **settings: Any
+    ) -> Mapping[str, Any]: ...  # pragma: no cover
+
+
+@dataclass(frozen=True, slots=True)
+class MirageObjectBox:
+    """One normalized object/entity detection emitted by Cactus Mirage."""
+
+    label: str
+    box: tuple[float, float, float, float]
+    confidence: float
+    polygon: tuple[tuple[float, float], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.label.strip():
+            raise ValueError("MirageObjectBox.label must be non-empty")
+        x0, y0, x1, y1 = self.box
+        if not all(math.isfinite(c) for c in (x0, y0, x1, y1)):
+            raise ValueError(f"Non-finite MirageObjectBox coordinates: {self.box!r}")
+        if not (0.0 <= x0 < x1 <= 1.0 and 0.0 <= y0 < y1 <= 1.0):
+            raise ValueError(f"Invalid normalized MirageObjectBox: {self.box!r}")
+        if not math.isfinite(self.confidence) or not (0.0 <= self.confidence <= 1.0):
+            raise ValueError(f"Invalid confidence: {self.confidence!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class MirageFrameAnalysis:
+    """Structured single-frame perception output from Mirage."""
+
+    objects: tuple[MirageObjectBox, ...]
+    latin_text_lines: tuple[str, ...]
+    events: tuple[str, ...]
+    relations: tuple[str, ...]
+    summary: str
+
+    @property
+    def tags(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for raw in (*(o.label for o in self.objects), *self.events):
+            clean = " ".join(raw.lower().split())
+            if clean and clean not in seen:
+                seen.append(clean)
+        return tuple(seen)
+
+
+@dataclass(frozen=True, slots=True)
+class MirageBRollVerdict:
+    """Zero-VRAM CPU B-roll visual quality, watermark, and tag verdict."""
+
+    passed: bool
+    has_text_clutter: bool
+    framing_quality: Literal["clean_cinematic", "cluttered", "blurry_or_bad"]
+    subject_match: Literal["yes", "partial", "no"]
+    dominant_region: str
+    detected_tags: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class MirageVideoScanResult:
+    """Keyframe-level Mirage scan output feeding saliency obstacles and CPU VLM grounding."""
+
+    sv6d_lines: tuple[str, ...]
+    protected_regions: tuple[ProtectedContentRegion, ...]
+    tags: tuple[str, ...]
+    frames_scanned: int
+
+
+def resolve_mirage_paths(
+    *,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Locate pre-staged ``mirage.cact`` and optional ``libcactus`` native library."""
+    w_cand = weights_path
+    if w_cand is None:
+        env_w = (os.environ.get("HAWEDIT_MIRAGE_WEIGHTS") or "").strip()
+        w_cand = Path(env_w) if env_w else DEFAULT_MIRAGE_WEIGHTS_PATH
+        if not w_cand.is_file():
+            cache_cand = (
+                Path.home()
+                / ".cache"
+                / "cactus"
+                / "models"
+                / "mirage"
+                / MIRAGE_MODEL_REVISION
+                / "mirage.cact"
+            )
+            if cache_cand.is_file():
+                w_cand = cache_cand
+    resolved_w = w_cand if (w_cand is not None and w_cand.is_file()) else None
+
+    l_cand = lib_path
+    if l_cand is None:
+        env_l = (
+            os.environ.get("HAWEDIT_CACTUS_LIB") or os.environ.get("CACTUS_LIB_PATH") or ""
+        ).strip()
+        l_cand = Path(env_l) if env_l else DEFAULT_MIRAGE_LIB_PATH
+    resolved_l = l_cand if (l_cand is not None and l_cand.is_file()) else None
+    return resolved_w, resolved_l
+
+
+def verify_mirage_weights(
+    weights_path: Path,
+    *,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+) -> str:
+    """Verify ``mirage.cact`` exists, is a plain file, and matches its pinned SHA-256."""
+    try:
+        st = weights_path.lstat()
+    except OSError as exc:
+        raise CactusMirageError(f"Cactus Mirage weights not found: {weights_path}") from exc
+    if not stat.S_ISREG(st.st_mode) or is_reparse_point(st):
+        raise CactusMirageError(f"Cactus Mirage weights missing or unsafe symlink: {weights_path}")
+    digest = sha256_file(weights_path)
+    if expected_sha256 is not None:
+        want = expected_sha256.strip().lower()
+        if not hmac.compare_digest(digest.lower(), want):
+            raise CactusMirageError(
+                f"Cactus Mirage weights SHA-256 mismatch for {weights_path}: "
+                f"got {digest}, expected {want}"
+            )
+    return digest
+
+
+def _enforce_zero_telemetry_env(*, lib_path: Path | None = None, offline: bool = True) -> None:
+    """Force Cactus telemetry OFF and pin offline/library env BEFORE importing ``cactus``."""
+    os.environ["CACTUS_TELEMETRY"] = "0"
+    os.environ["DO_NOT_TRACK"] = "1"
+    if offline:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    if lib_path is not None:
+        os.environ["CACTUS_LIB_PATH"] = str(lib_path)
+
+
+def _load_cactus_module(*, lib_path: Path | None = None, offline: bool = True) -> Any:
+    """Lazy-import ``cactus`` after enforcing zero telemetry and verifying the kill-switch."""
+    _enforce_zero_telemetry_env(lib_path=lib_path, offline=offline)
+    try:
+        mod = importlib.import_module("cactus")
+    except ImportError as exc:
+        raise CactusMirageError(
+            "cactus-compute is not installed; install optional extra `pip install -e '.[cactus]'`"
+        ) from exc
+    try:
+        telemetry = importlib.import_module("cactus._telemetry")
+    except ImportError:
+        telemetry = None
+    if telemetry is not None:
+        enabled_fn = getattr(telemetry, "_enabled", None)
+        if callable(enabled_fn) and bool(enabled_fn()):
+            raise CactusMirageError(
+                "Refusing to run Cactus Mirage: cactus._telemetry._enabled() remained True "
+                "after enforcing CACTUS_TELEMETRY=0 and DO_NOT_TRACK=1"
+            )
+    return mod
+
+
+_MIRAGE_WORKER_CODE: Final[str] = r"""
+import base64, json, os, sys
+os.environ["CACTUS_TELEMETRY"] = "0"
+os.environ["DO_NOT_TRACK"] = "1"
+os.environ["HF_HUB_OFFLINE"] = "1"
+import cactus
+import cactus._telemetry as _tel
+if _tel._enabled():
+    raise RuntimeError("Cactus telemetry remained enabled in worker")
+weights = sys.argv[1]
+model = cactus.Mirage(weights=weights)
+print(json.dumps({"ready": True}), flush=True)
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    rgb = base64.b64decode(req["rgb_b64"])
+    w = int(req["width"])
+    h = int(req["height"])
+    op = req["op"]
+    if op == "describe":
+        res = model.describe(rgb, width=w, height=h, **req.get("settings", {}))
+    elif op == "extract":
+        res = model.extract(rgb, req["form"], width=w, height=h, **req.get("settings", {}))
+    else:
+        raise ValueError(f"Unsupported op: {op!r}")
+    print(json.dumps(res, ensure_ascii=False), flush=True)
+"""
+
+
+def _resolve_cactus_python(cactus_python: Path | None = None) -> Path | None:
+    if cactus_python is not None:
+        return cactus_python if cactus_python.is_file() else None
+    env_py = (os.environ.get("HAWEDIT_CACTUS_PYTHON") or "").strip()
+    cand = Path(env_py) if env_py else DEFAULT_CACTUS_PYTHON
+    return cand if cand.is_file() else None
+
+
+class _SubprocessMirageRunner:
+    """Persistent zero-telemetry CPU worker running Mirage in an isolated venv (D-424)."""
+
+    def __init__(self, python_exe: Path, weights_path: Path, lib_path: Path | None) -> None:
+        env = {
+            **os.environ,
+            "CACTUS_TELEMETRY": "0",
+            "DO_NOT_TRACK": "1",
+            "HF_HUB_OFFLINE": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        if lib_path is not None:
+            env["CACTUS_LIB_PATH"] = str(lib_path)
+        self._proc: subprocess.Popen[str] = subprocess.Popen(
+            [str(python_exe), "-u", "-c", _MIRAGE_WORKER_CODE, str(weights_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+        )
+        atexit.register(self.close)
+        ready_line = self._proc.stdout.readline() if self._proc.stdout is not None else ""
+        if not ready_line:
+            err = self._proc.stderr.read()[:400] if self._proc.stderr is not None else ""
+            self.close()
+            raise CactusMirageError(f"Cactus Mirage worker failed to start: {err.strip()}")
+        try:
+            ready_doc = json.loads(ready_line)
+        except ValueError as exc:
+            self.close()
+            raise CactusMirageError(
+                f"Malformed Mirage worker handshake: {ready_line[:200]}"
+            ) from exc
+        if not isinstance(ready_doc, Mapping) or not ready_doc.get("ready"):
+            self.close()
+            raise CactusMirageError(f"Unexpected Mirage worker handshake: {ready_doc!r}")
+
+    def close(self) -> None:
+        proc = self._proc
+        if proc.poll() is None:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def _call(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
+        if self._proc.poll() is not None or self._proc.stdin is None or self._proc.stdout is None:
+            raise CactusMirageError("Cactus Mirage worker exited unexpectedly")
+        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        self._proc.stdin.flush()
+        resp = self._proc.stdout.readline()
+        if not resp:
+            err = self._proc.stderr.read()[:400] if self._proc.stderr is not None else ""
+            raise CactusMirageError(f"Cactus Mirage worker returned empty output: {err.strip()}")
+        parsed = json.loads(resp)
+        if not isinstance(parsed, Mapping):
+            raise CactusMirageError(f"Expected JSON object from Mirage worker, got {type(parsed)}")
+        return parsed
+
+    def describe(self, image: NDArray[np.uint8], **settings: Any) -> Mapping[str, Any]:
+        h, w = int(image.shape[0]), int(image.shape[1])
+        return self._call(
+            {
+                "op": "describe",
+                "width": w,
+                "height": h,
+                "rgb_b64": base64.b64encode(image.tobytes()).decode("ascii"),
+                "settings": settings,
+            }
+        )
+
+    def extract(
+        self, image: NDArray[np.uint8], form: Mapping[str, Any], **settings: Any
+    ) -> Mapping[str, Any]:
+        h, w = int(image.shape[0]), int(image.shape[1])
+        return self._call(
+            {
+                "op": "extract",
+                "width": w,
+                "height": h,
+                "rgb_b64": base64.b64encode(image.tobytes()).decode("ascii"),
+                "form": dict(form),
+                "settings": settings,
+            }
+        )
+
+
+def _probe_worker_cactus(python_exe: Path, *, lib_path: Path | None) -> None:
+    env = {
+        **os.environ,
+        "CACTUS_TELEMETRY": "0",
+        "DO_NOT_TRACK": "1",
+        "HF_HUB_OFFLINE": "1",
+    }
+    if lib_path is not None:
+        env["CACTUS_LIB_PATH"] = str(lib_path)
+    code = (
+        "import cactus, cactus._telemetry as t; "
+        "assert not t._enabled(), 'telemetry enabled'; "
+        "assert hasattr(cactus, 'Mirage')"
+    )
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-c", code],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+            timeout=15.0,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CactusMirageError(f"Cactus worker preflight failed ({python_exe}): {exc}") from exc
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:300]
+        raise CactusMirageError(f"Cactus worker preflight failed ({python_exe}): {detail}")
+
+
+def preflight_cactus_mirage(
+    *,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    cactus_python: Path | None = None,
+) -> tuple[Path, Path | None, str]:
+    """Verify Cactus Mirage runtime, telemetry kill-switch, and pinned weights SHA-256."""
+    resolved_w, resolved_l = resolve_mirage_paths(weights_path=weights_path, lib_path=lib_path)
+    if resolved_w is None:
+        raise CactusMirageError(
+            f"Cactus Mirage weights not found (checked HAWEDIT_MIRAGE_WEIGHTS, "
+            f"{DEFAULT_MIRAGE_WEIGHTS_PATH}, and local cactus cache)"
+        )
+    digest = verify_mirage_weights(resolved_w, expected_sha256=expected_sha256)
+    try:
+        _load_cactus_module(lib_path=resolved_l, offline=True)
+    except CactusMirageError as inproc_exc:
+        if "is not installed" not in str(inproc_exc):
+            raise
+        worker_py = _resolve_cactus_python(cactus_python)
+        if worker_py is None:
+            raise
+        _probe_worker_cactus(worker_py, lib_path=resolved_l)
+    return resolved_w, resolved_l, digest
+
+
+def _get_mirage_runner(
+    *,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+    cactus_python: Path | None = None,
+) -> MirageRunnerProtocol:
+    _enforce_zero_telemetry_env(lib_path=lib_path)
+    if runner is not None:
+        return runner
+    resolved_w, resolved_l, _ = preflight_cactus_mirage(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        cactus_python=cactus_python,
+    )
+    key = f"{resolved_w.resolve()}|{resolved_l.resolve() if resolved_l else ''}"
+    with _RUNTIME_LOCK:
+        cached = _CACHED_MIRAGE.get(key)
+        if cached is not None:
+            return cached  # type: ignore[no-any-return]
+        try:
+            cactus_mod = _load_cactus_module(lib_path=resolved_l, offline=True)
+            mirage_cls = getattr(cactus_mod, "Mirage", None)
+            if mirage_cls is None:
+                raise CactusMirageError("Installed cactus package does not expose cactus.Mirage")
+            inst: Any = mirage_cls(weights=str(resolved_w))
+        except CactusMirageError as inproc_exc:
+            if "is not installed" not in str(inproc_exc):
+                raise
+            worker_py = _resolve_cactus_python(cactus_python)
+            if worker_py is None:
+                raise
+            inst = _SubprocessMirageRunner(worker_py, resolved_w, resolved_l)
+        except Exception as exc:
+            raise CactusMirageError(f"Failed to initialize Cactus Mirage: {exc}") from exc
+        _CACHED_MIRAGE[key] = inst
+        return inst  # type: ignore[no-any-return]
+
+
+def _normalize_box(
+    raw_box: Any, width: int, height: int
+) -> tuple[float, float, float, float] | None:
+    if isinstance(raw_box, Mapping):
+        if all(k in raw_box for k in ("x0", "y0", "x1", "y1")):
+            coords = [raw_box["x0"], raw_box["y0"], raw_box["x1"], raw_box["y1"]]
+        elif all(k in raw_box for k in ("xmin", "ymin", "xmax", "ymax")):
+            coords = [raw_box["xmin"], raw_box["ymin"], raw_box["xmax"], raw_box["ymax"]]
+        elif all(k in raw_box for k in ("x", "y", "w", "h")):
+            x_v, y_v = float(raw_box["x"]), float(raw_box["y"])
+            coords = [x_v, y_v, x_v + float(raw_box["w"]), y_v + float(raw_box["h"])]
+        else:
+            return None
+    elif (
+        isinstance(raw_box, Sequence) and not isinstance(raw_box, str | bytes) and len(raw_box) == 4
+    ):
+        coords = list(raw_box)
+    else:
+        return None
+    try:
+        vals = [float(c) for c in coords]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in vals):
+        return None
+    x0, y0, x1, y1 = vals
+    # Mirage natively emits [0..1000] milli-normalized boxes; larger values fall back to pixels.
+    max_coord = max(abs(x0), abs(y0), abs(x1), abs(y1))
+    if max_coord > 1.001:
+        if max_coord <= 1000.5:
+            x0, y0, x1, y1 = x0 / 1000.0, y0 / 1000.0, x1 / 1000.0, y1 / 1000.0
+        else:
+            w_f = max(1.0, float(width))
+            h_f = max(1.0, float(height))
+            x0, y0, x1, y1 = x0 / w_f, y0 / h_f, x1 / w_f, y1 / h_f
+    x0 = max(0.0, min(1.0, x0))
+    y0 = max(0.0, min(1.0, y0))
+    x1 = max(0.0, min(1.0, x1))
+    y1 = max(0.0, min(1.0, y1))
+    if x1 <= x0 + 1e-4 or y1 <= y0 + 1e-4:
+        return None
+    return (round(x0, 5), round(y0, 5), round(x1, 5), round(y1, 5))
+
+
+def _parse_mirage_describe(raw: Mapping[str, Any], width: int, height: int) -> MirageFrameAnalysis:
+    objects: list[MirageObjectBox] = []
+    raw_objs = raw.get("objects")
+    if isinstance(raw_objs, Sequence) and not isinstance(raw_objs, str | bytes):
+        for item in raw_objs:
+            if not isinstance(item, Mapping):
+                continue
+            label = str(item.get("label") or item.get("name") or item.get("class") or "").strip()
+            if not label:
+                continue
+            box = _normalize_box(
+                item.get("bbox") or item.get("box") or item.get("rect"), width, height
+            )
+            if box is None:
+                continue
+            conf_raw = item.get("confidence", item.get("conf", item.get("score", 0.75)))
+            try:
+                conf = max(0.0, min(1.0, float(conf_raw)))
+            except (TypeError, ValueError):
+                conf = 0.75
+            if not math.isfinite(conf):
+                conf = 0.75
+            objects.append(MirageObjectBox(label=label, box=box, confidence=conf))
+
+    text_lines: list[str] = []
+    raw_text = raw.get("text")
+    if isinstance(raw_text, str) and raw_text.strip():
+        text_lines.append(" ".join(raw_text.split()))
+    elif isinstance(raw_text, Sequence) and not isinstance(raw_text, bytes):
+        for t_item in raw_text:
+            if isinstance(t_item, str) and t_item.strip():
+                text_lines.append(" ".join(t_item.split()))
+            elif isinstance(t_item, Mapping):
+                txt = str(
+                    t_item.get("string") or t_item.get("text") or t_item.get("content") or ""
+                ).strip()
+                if txt:
+                    text_lines.append(" ".join(txt.split()))
+
+    events: list[str] = []
+    raw_events = raw.get("events")
+    if isinstance(raw_events, Sequence) and not isinstance(raw_events, str | bytes):
+        for ev in raw_events:
+            if isinstance(ev, str) and ev.strip():
+                events.append(" ".join(ev.split()))
+            elif isinstance(ev, Mapping):
+                ev_txt = str(
+                    ev.get("label") or ev.get("description") or ev.get("event") or ""
+                ).strip()
+                if ev_txt:
+                    events.append(" ".join(ev_txt.split()))
+
+    relations: list[str] = []
+    raw_rels = raw.get("relations")
+    if isinstance(raw_rels, Sequence) and not isinstance(raw_rels, str | bytes):
+        for rel in raw_rels:
+            if isinstance(rel, str) and rel.strip():
+                relations.append(" ".join(rel.split()))
+            elif isinstance(rel, Mapping):
+                rel_txt = str(
+                    rel.get("relation") or rel.get("predicate") or rel.get("description") or ""
+                ).strip()
+                if rel_txt:
+                    relations.append(" ".join(rel_txt.split()))
+
+    summary = str(raw.get("summary") or raw.get("caption") or raw.get("description") or "").strip()
+    if not summary:
+        parts: list[str] = []
+        if objects:
+            parts.append(", ".join(dict.fromkeys(o.label for o in objects[:6])))
+        if events:
+            parts.append("; ".join(events[:3]))
+        summary = " | ".join(parts)
+    return MirageFrameAnalysis(
+        objects=tuple(objects),
+        latin_text_lines=tuple(text_lines),
+        events=tuple(events),
+        relations=tuple(relations),
+        summary=summary,
+    )
+
+
+def _decode_media_middle_rgb(media_path: Path) -> NDArray[np.uint8]:
+    """Decode an image or middle video frame as a contiguous uint8 RGB array via OpenCV."""
+    if not media_path.is_file():
+        raise CactusMirageError(f"Media file not found for Mirage inspection: {media_path}")
+    if media_path.suffix.lower() in _IMAGE_EXTS:
+        bgr = cv2.imread(str(media_path), cv2.IMREAD_COLOR)
+        if bgr is None or bgr.size == 0:
+            raise CactusMirageError(f"Failed to decode image for Mirage: {media_path}")
+        return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+    cap = cv2.VideoCapture(str(media_path))
+    try:
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(total // 2))
+        ok, bgr = cap.read()
+        if (not ok or bgr is None) and total > 1:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0.0)
+            ok, bgr = cap.read()
+    finally:
+        cap.release()
+    if not ok or bgr is None or bgr.size == 0:
+        raise CactusMirageError(f"Failed to decode video frame for Mirage: {media_path}")
+    return np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+
+
+def _extract_form_map(raw: Mapping[str, Any]) -> Mapping[str, Any]:
+    for key in ("form", "fields", "extracted"):
+        nested = raw.get(key)
+        if isinstance(nested, Mapping):
+            return nested
+    return raw
+
+
+def _extract_form_value(
+    form_vals: Mapping[str, Any], key: str, *, min_prob: float = 0.78
+) -> str | None:
+    """Unwrap Mirage's ``{"value": ..., "probabilities": {...}}`` or plain string field."""
+    entry = form_vals.get(key)
+    if isinstance(entry, str) and entry.strip():
+        return entry.strip().lower()
+    if isinstance(entry, Mapping):
+        val = entry.get("value")
+        if not isinstance(val, str) or not val.strip():
+            return None
+        probs = entry.get("probabilities")
+        if isinstance(probs, Mapping):
+            raw_p = probs.get(val)
+            try:
+                if raw_p is not None and float(raw_p) < min_prob:
+                    return None
+            except (TypeError, ValueError):
+                return None
+        return val.strip().lower()
+    return None
+
+
+def _dominant_region_from_objects(objects: Sequence[MirageObjectBox]) -> str:
+    if not objects:
+        return "center"
+    top = max(objects, key=lambda o: (o.box[2] - o.box[0]) * (o.box[3] - o.box[1]))
+    cx = (top.box[0] + top.box[2]) * 0.5
+    cy = (top.box[1] + top.box[3]) * 0.5
+    if (top.box[2] - top.box[0]) * (top.box[3] - top.box[1]) >= 0.65:
+        return "full_frame"
+    if cy < 0.35:
+        return "top"
+    if cy > 0.68:
+        return "bottom"
+    if cx < 0.35:
+        return "left"
+    if cx > 0.65:
+        return "right"
+    return "center"
+
+
+def audit_broll_frame_with_mirage(
+    media_path: Path,
+    query_en: str,
+    *,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+    max_latin_text_tokens: int = 4,
+    use_form_extract: bool = False,
+) -> MirageBRollVerdict:
+    """Audit a B-roll image or video middle frame on CPU for watermarks, clutter, and tags."""
+    rgb = _decode_media_middle_rgb(media_path)
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    model = _get_mirage_runner(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        runner=runner,
+    )
+    with _RUNTIME_LOCK:
+        try:
+            desc_raw = model.describe(
+                rgb,
+                sections=["objects", "text", "events"],
+                fields=["bbox"],
+            )
+            form_raw: Mapping[str, Any] = (
+                model.extract(rgb, _BROLL_QA_FORM) if use_form_extract else {}
+            )
+        except Exception as exc:
+            raise CactusMirageError(f"Mirage B-roll audit failed on {media_path}: {exc}") from exc
+
+    analysis = _parse_mirage_describe(desc_raw if isinstance(desc_raw, Mapping) else {}, w, h)
+    form_vals = _extract_form_map(form_raw if isinstance(form_raw, Mapping) else {})
+
+    raw_quality = _extract_form_value(form_vals, "framing_quality") or "clean_cinematic"
+    # Deterministic Laplacian variance catches dead-blurry/blank frames cleanly in ~1 ms.
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    framing_quality: Literal["clean_cinematic", "cluttered", "blurry_or_bad"]
+    if raw_quality == "blurry_or_bad" or (lap_var < 6.0 and not analysis.objects):
+        framing_quality = "blurry_or_bad"
+    elif raw_quality == "cluttered":
+        framing_quality = "cluttered"
+    else:
+        framing_quality = "clean_cinematic"
+    form_clutter = _extract_form_value(form_vals, "has_watermark_or_ui_clutter") == "yes"
+    dominant_region = _extract_form_value(
+        form_vals, "dominant_subject_region"
+    ) or _dominant_region_from_objects(analysis.objects)
+
+    joined_text = " ".join(analysis.latin_text_lines)
+    has_watermark = bool(joined_text and _WATERMARK_RE.search(joined_text) is not None)
+    latin_tokens = _WORD_TOKEN_RE.findall(joined_text.lower())
+    excessive_text = len(latin_tokens) >= max_latin_text_tokens
+    has_text_clutter = has_watermark or excessive_text or form_clutter
+
+    q_tokens = set(_WORD_TOKEN_RE.findall(query_en.lower()))
+    tag_tokens = set(_WORD_TOKEN_RE.findall(" ".join((*analysis.tags, analysis.summary)).lower()))
+    overlap = len(q_tokens & tag_tokens)
+    subject_match: Literal["yes", "partial", "no"]
+    if not q_tokens or overlap >= min(2, len(q_tokens)):
+        subject_match = "yes"
+    elif overlap >= 1:
+        subject_match = "partial"
+    else:
+        subject_match = "no"
+
+    reasons: list[str] = []
+    if has_watermark:
+        reasons.append(f"watermark detected ({joined_text[:60]!r})")
+    elif excessive_text:
+        reasons.append(f"heavy Latin text clutter ({len(latin_tokens)} tokens)")
+    elif form_clutter:
+        reasons.append("UI/watermark clutter flagged by Mirage form")
+    if framing_quality == "blurry_or_bad":
+        reasons.append("blurry or low-quality framing")
+
+    passed = not reasons
+    return MirageBRollVerdict(
+        passed=passed,
+        has_text_clutter=has_text_clutter,
+        framing_quality=framing_quality,
+        subject_match=subject_match,
+        dominant_region=dominant_region,
+        detected_tags=analysis.tags,
+        reason="; ".join(reasons) if reasons else "clean visual frame verified by Mirage CPU",
+    )
+
+
+def tag_local_broll_asset_with_mirage(
+    asset_path: Path,
+    *,
+    persist_provenance: bool = True,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+) -> tuple[str, ...]:
+    """Extract Mirage object/event tags for a local B-roll asset and cache in provenance."""
+    prov_path = asset_path.with_name(f"{asset_path.name}.provenance.json")
+    existing_doc: dict[str, Any] | None = None
+    if prov_path.is_file():
+        try:
+            loaded = json.loads(prov_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_doc = loaded
+                cached_tags = loaded.get("mirage_tags")
+                if isinstance(cached_tags, list) and cached_tags:
+                    return tuple(str(t).strip().lower() for t in cached_tags if str(t).strip())
+        except (OSError, ValueError):
+            existing_doc = None
+
+    rgb = _decode_media_middle_rgb(asset_path)
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    model = _get_mirage_runner(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        runner=runner,
+    )
+    with _RUNTIME_LOCK:
+        try:
+            desc_raw = model.describe(rgb, sections=["objects", "events"], fields=["bbox"])
+        except Exception as exc:
+            raise CactusMirageError(f"Mirage local tagging failed on {asset_path}: {exc}") from exc
+    analysis = _parse_mirage_describe(desc_raw if isinstance(desc_raw, Mapping) else {}, w, h)
+    tags = analysis.tags
+    if persist_provenance and existing_doc is not None and tags:
+        updated = dict(existing_doc)
+        updated["mirage_tags"] = list(tags)
+        write_text_atomic(prov_path, json.dumps(updated, ensure_ascii=False, indent=2) + "\n")
+    return tags
+
+
+def _classify_obstacle_kind(label: str) -> ProtectedRegionKind | None:
+    low = label.strip().lower()
+    if not low or low in _IGNORED_BG_LABELS:
+        return None
+    toks = set(_WORD_TOKEN_RE.findall(low))
+    if toks & _GRAPHIC_LABELS:
+        return ProtectedRegionKind.GRAPHIC_OR_CHART
+    if toks & _DEMO_LABELS:
+        return ProtectedRegionKind.DEMONSTRATION
+    if toks & _FOREGROUND_TABLE_LABELS:
+        return ProtectedRegionKind.TABLE_OBJECT
+    return None
+
+
+def analyze_video_keyframes_with_mirage(
+    video_mp4: Path,
+    duration_ms: int,
+    *,
+    sample_step_ms: int = 2_000,
+    max_samples: int = 24,
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+) -> MirageVideoScanResult:
+    """Sample clip keyframes on CPU with Mirage to emit safe-zone obstacles and VLM context."""
+    if not video_mp4.is_file() or duration_ms <= 0:
+        raise CactusMirageError(f"Invalid video input for Mirage keyframe scan: {video_mp4}")
+    if sample_step_ms <= 0 or max_samples <= 0:
+        raise CactusMirageError("sample_step_ms and max_samples must be positive")
+
+    model = _get_mirage_runner(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        runner=runner,
+    )
+    eff_step = max(sample_step_ms, int(math.ceil(duration_ms / float(max_samples))))
+    sample_times = list(range(eff_step // 2, duration_ms, eff_step))[:max_samples]
+    if not sample_times:
+        sample_times = [duration_ms // 2]
+
+    cap = cv2.VideoCapture(str(video_mp4))
+    obstacles: list[ProtectedContentRegion] = []
+    sv6d_lines: list[str] = []
+    all_tags: list[str] = []
+    frames_scanned = 0
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
+        for idx_s, t_ms in enumerate(sample_times):
+            frame_no = (
+                min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
+                if fps > 0.0
+                else min(
+                    total_frames - 1, int(round((t_ms / float(duration_ms)) * (total_frames - 1)))
+                )
+            )
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+            active_crop = next(
+                (cw for cw in crop_windows if cw[0] <= t_ms < cw[1]),
+                None,
+            )
+            if active_crop is not None:
+                _, _, cx, cy, cw_px, ch_px = active_crop
+                x0 = max(0, min(fw - 1, cx))
+                y0 = max(0, min(fh - 1, cy))
+                x1 = max(x0 + 1, min(fw, cx + cw_px))
+                y1 = max(y0 + 1, min(fh, cy + ch_px))
+                bgr = bgr[y0:y1, x0:x1]
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+            ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+            with _RUNTIME_LOCK:
+                try:
+                    raw = model.describe(
+                        rgb,
+                        sections=["objects", "text", "events"],
+                        fields=["bbox"],
+                    )
+                except Exception as exc:
+                    raise CactusMirageError(
+                        f"Mirage keyframe scan failed at {t_ms} ms: {exc}"
+                    ) from exc
+            frames_scanned += 1
+            analysis = _parse_mirage_describe(raw if isinstance(raw, Mapping) else {}, cw, ch)
+            for tag in analysis.tags:
+                if tag not in all_tags:
+                    all_tags.append(tag)
+            win_s = max(0, t_ms - eff_step // 2)
+            win_e = min(duration_ms, t_ms + eff_step // 2)
+            if win_e <= win_s:
+                win_e = min(duration_ms, win_s + 1)
+            for oi, obj in enumerate(analysis.objects):
+                if obj.confidence < 0.45:
+                    continue
+                kind = _classify_obstacle_kind(obj.label)
+                if kind is None:
+                    continue
+                area = (obj.box[2] - obj.box[0]) * (obj.box[3] - obj.box[1])
+                if not (0.01 <= area <= 0.28):
+                    continue
+                slug = re.sub(r"[^a-z0-9]+", "_", obj.label.lower()).strip("_")[:16] or "obj"
+                obstacles.append(
+                    ProtectedContentRegion(
+                        region_id=f"mirage_{idx_s}_{oi}_{slug}",
+                        kind=kind,
+                        box=obj.box,
+                        importance=min(1.0, max(0.5, obj.confidence)),
+                        description=f"Mirage detected {obj.label}",
+                        start_ms=win_s,
+                        end_ms=win_e,
+                    )
+                )
+            if analysis.summary and len(sv6d_lines) < 6:
+                sv6d_lines.append(f"subject | {t_ms / 1000.0:.1f} | {analysis.summary[:160]}")
+    finally:
+        cap.release()
+
+    if frames_scanned == 0:
+        raise CactusMirageError(f"Mirage scanned 0 keyframes from {video_mp4}")
+    return MirageVideoScanResult(
+        sv6d_lines=tuple(sv6d_lines),
+        protected_regions=tuple(obstacles),
+        tags=tuple(all_tags),
+        frames_scanned=frames_scanned,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MirageStripEntry:
+    """One coarse episode-level visual pulse sample returned by Cactus Mirage (D-425)."""
+
+    t_ms: int
+    objects: tuple[str, ...]
+    events: tuple[str, ...]
+    summary: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "t_ms": self.t_ms,
+            "objects": list(self.objects),
+            "events": list(self.events),
+            "summary": self.summary,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MirageStripEntry:
+        raw_objs = data.get("objects")
+        raw_evs = data.get("events")
+        return cls(
+            t_ms=int(data["t_ms"]),
+            objects=(
+                tuple(str(x) for x in raw_objs if str(x).strip())
+                if isinstance(raw_objs, list)
+                else ()
+            ),
+            events=(
+                tuple(str(x) for x in raw_evs if str(x).strip())
+                if isinstance(raw_evs, list)
+                else ()
+            ),
+            summary=str(data.get("summary", "")).strip(),
+        )
+
+
+def scan_episode_strip_with_mirage(
+    video_mp4: Path,
+    duration_ms: int,
+    *,
+    step_ms: int = 15_000,
+    max_width: int = 480,
+    max_samples: int = 160,
+    cache_dir: Path | None = None,
+    weights_path: Path | None = None,
+    lib_path: Path | None = None,
+    expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+    runner: MirageRunnerProtocol | None = None,
+) -> tuple[MirageStripEntry, ...]:
+    """Scan a coarse 480p visual strip across an entire episode on CPU with atomic disk cache.
+
+    Downscales keyframes to ``<= max_width`` (``INTER_AREA``) before IPC and queries only
+    ``sections=["objects", "events"]`` (skipping ``bbox`` and ``extract()``) under
+    ``_RUNTIME_LOCK`` with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425).
+    """
+    if not video_mp4.is_file() or duration_ms <= 0:
+        raise CactusMirageError(f"Invalid video input for Mirage episode strip: {video_mp4}")
+    if step_ms <= 0 or max_samples <= 0:
+        raise CactusMirageError("step_ms and max_samples must be positive")
+    if max_width < 64:
+        raise CactusMirageError(f"max_width must be >= 64, got {max_width}")
+
+    cache_file: Path | None = None
+    source_sha: str | None = None
+    if cache_dir is not None:
+        if os.path.lexists(cache_dir):
+            dir_st = os.lstat(cache_dir)
+            if stat.S_ISLNK(dir_st.st_mode) or is_reparse_point(dir_st):
+                raise CactusMirageError(
+                    f"Refusing symlink/reparse Mirage strip cache_dir: {cache_dir}"
+                )
+        source_sha = cached_file_sha256(video_mp4)
+        key_raw = (
+            f"v1|{source_sha}|{MIRAGE_MODEL_REVISION}|"
+            f"{duration_ms}|{step_ms}|{max_width}|{max_samples}"
+        ).encode()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = cache_dir / f"mirage-strip-{hashlib.sha256(key_raw).hexdigest()[:24]}.json"
+        if os.path.lexists(cache_file):
+            cf_st = os.lstat(cache_file)
+            if stat.S_ISLNK(cf_st.st_mode) or is_reparse_point(cf_st):
+                raise CactusMirageError(
+                    f"Refusing symlink/reparse Mirage strip cache file: {cache_file}"
+                )
+            if stat.S_ISREG(cf_st.st_mode) and cf_st.st_size <= 2_000_000:
+                try:
+                    saved = json.loads(cache_file.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(saved, Mapping)
+                        and saved.get("version") == 1
+                        and saved.get("source_sha256") == source_sha
+                        and saved.get("model_revision") == MIRAGE_MODEL_REVISION
+                        and saved.get("duration_ms") == duration_ms
+                        and isinstance(saved.get("entries"), list)
+                    ):
+                        return tuple(
+                            MirageStripEntry.from_dict(row)
+                            for row in saved["entries"]
+                            if isinstance(row, Mapping) and "t_ms" in row
+                        )
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
+
+    model = _get_mirage_runner(
+        weights_path=weights_path,
+        lib_path=lib_path,
+        expected_sha256=expected_sha256,
+        runner=runner,
+    )
+    eff_step = max(step_ms, int(math.ceil(duration_ms / float(max_samples))))
+    sample_times = list(range(eff_step // 2, duration_ms, eff_step))[:max_samples]
+    if not sample_times:
+        sample_times = [duration_ms // 2]
+
+    cap = cv2.VideoCapture(str(video_mp4))
+    entries: list[MirageStripEntry] = []
+    frames_scanned = 0
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total_frames <= 0:
+            raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
+        for t_ms in sample_times:
+            frame_no = (
+                min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
+                if fps > 0.0
+                else min(
+                    total_frames - 1,
+                    int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
+                )
+            )
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+            ok, bgr = cap.read()
+            if not ok or bgr is None or bgr.size == 0:
+                continue
+            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+            if fw > max_width and fh > 0:
+                new_h = max(2, int(round(fh * (max_width / float(fw)))))
+                bgr = cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA)
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+            ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+            with _RUNTIME_LOCK:
+                try:
+                    raw = model.describe(rgb, sections=["objects", "events"])
+                except Exception as exc:
+                    raise CactusMirageError(
+                        f"Mirage episode strip scan failed at {t_ms} ms: {exc}"
+                    ) from exc
+            frames_scanned += 1
+            analysis = _parse_mirage_describe(raw if isinstance(raw, Mapping) else {}, cw, ch)
+            obj_labels = tuple(dict.fromkeys(o.label for o in analysis.objects if o.label))[:6]
+            entries.append(
+                MirageStripEntry(
+                    t_ms=int(t_ms),
+                    objects=obj_labels,
+                    events=analysis.events[:4],
+                    summary=analysis.summary[:120],
+                )
+            )
+    finally:
+        cap.release()
+
+    if frames_scanned == 0:
+        raise CactusMirageError(f"Mirage scanned 0 frames from {video_mp4}")
+
+    result = tuple(entries)
+    if cache_file is not None:
+        payload = {
+            "version": 1,
+            "source_sha256": source_sha or cached_file_sha256(video_mp4),
+            "model_revision": MIRAGE_MODEL_REVISION,
+            "duration_ms": duration_ms,
+            "step_ms": step_ms,
+            "max_width": max_width,
+            "entries": [e.to_dict() for e in result],
+        }
+        write_text_atomic(cache_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return result

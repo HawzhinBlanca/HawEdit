@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import array
+import math
+import wave
+from pathlib import Path
+
 import pytest
 
 from hawedit.boundary import Boundary
 from hawedit.clip import Clip, ClipTranscript, DiscoveryPath, Editorial, Output, Qc
+from hawedit.judge import KURDISH_EDITORIAL_JUDGE
 from hawedit.sentences import Sentence
 from hawedit.silence import (
+    CUT_AUDIO_FADE_MS,
     KURDISH_FILLER_TOKENS,
     SilencePlan,
     SilencePolicy,
+    audio_cut_fade_filters,
     plan_silence_tightening,
     remap_timestamp,
     silence_trim_filter,
@@ -60,7 +68,7 @@ def _make_dummy_clip(words: tuple[Word, ...], silence_removed_ms: int = 0) -> Cl
             misleading_edit_risk=0.08,
             cultural_landing=0.90,
             narrative_role="test",
-            judge="gemini-2.5-pro",
+            judge=KURDISH_EDITORIAL_JUDGE,
         ),
         output=Output(
             title_ckb="تێست",
@@ -225,12 +233,12 @@ def test_plan_silence_tightening_identifies_dead_air_and_retained_intervals() ->
     assert plan.total_removed_ms == 1350
     assert plan.effective_duration_ms == 5500 - 1350  # 4150 ms
     assert len(plan.removed_intervals_ms) == 1
-    # Relative to clip_in_ms (500):
-    # Cut in source is [2150, 3500] -> [1650, 3000] in clip time
-    assert plan.removed_intervals_ms[0] == (1650, 3000)
+    # Relative to clip_in_ms (500), 150 ms target_gap splits 75/75 across both edges:
+    # Cut in source is [2075, 3425] -> [1575, 2925] in clip time.
+    assert plan.removed_intervals_ms[0] == (1575, 2925)
     assert len(plan.retained_intervals_ms) == 2
-    assert plan.retained_intervals_ms[0] == (0, 1650)
-    assert plan.retained_intervals_ms[1] == (3000, 5500)
+    assert plan.retained_intervals_ms[0] == (0, 1575)
+    assert plan.retained_intervals_ms[1] == (2925, 5500)
 
 
 def test_plan_silence_tightening_no_excess_pause_returns_single_interval() -> None:
@@ -268,7 +276,7 @@ def test_plan_silence_tightening_input_validation() -> None:
 def test_remap_timestamp_shifts_events_accurately() -> None:
     words = (
         _make_word("یەک", 1000, 2000),
-        # Pause: 2000 to 4000 = 2000 ms. Keep 150 -> Remove 2150 to 4000 (1850 ms).
+        # Pause: 2000 to 4000 = 2000 ms. Keep 75+75 -> Remove 2075 to 3925 (1850 ms).
         _make_word("دوو", 4000, 5000),
     )
     plan = plan_silence_tightening(
@@ -282,14 +290,15 @@ def test_remap_timestamp_shifts_events_accurately() -> None:
     # Before the excised interval:
     assert remap_timestamp(0, plan) == 0
     assert remap_timestamp(1500, plan) == 1500
-    assert remap_timestamp(2150, plan) == 2150
+    assert remap_timestamp(2075, plan) == 2075
 
-    # Inside the excised interval (clamped to start of gap):
-    assert remap_timestamp(2500, plan) == 2150
-    assert remap_timestamp(3500, plan) == 2150
+    # Inside the excised interval (clamped to splice point 2075):
+    assert remap_timestamp(2500, plan) == 2075
+    assert remap_timestamp(3500, plan) == 2075
 
-    # At boundary of resume:
-    assert remap_timestamp(4000, plan) == 2150  # 4000 - 1850 = 2150
+    # At boundary of resume (3925) and word onset (4000):
+    assert remap_timestamp(3925, plan) == 2075
+    assert remap_timestamp(4000, plan) == 2150  # 4000 - 1850 = 2150 (150 ms total gap preserved)
 
     # After the excised interval (shifted by 1850 ms):
     assert remap_timestamp(4500, plan) == 4500 - 1850  # 2650
@@ -301,13 +310,35 @@ def test_silence_trim_filter_generates_valid_ffmpeg_filtergraph() -> None:
     assert silence_trim_filter(((0, 5000),)) == ""
     assert silence_trim_filter(()) == ""
 
-    # Two intervals
+    # Two intervals with 30 ms qsin audio fades at cut boundary
     filt = silence_trim_filter(((0, 1500), (3000, 5000)))
     assert "[0:v]trim=start=0.000:end=1.500,setpts=PTS-STARTPTS[v0]" in filt
-    assert "[0:a]atrim=start=0.000:end=1.500,asetpts=PTS-STARTPTS[a0]" in filt
+    assert (
+        "[0:a]atrim=start=0.000:end=1.500,asetpts=PTS-STARTPTS,"
+        "afade=t=out:st=1.470:d=0.030:curve=qsin[a0]"
+    ) in filt
     assert "[0:v]trim=start=3.000:end=5.000,setpts=PTS-STARTPTS[v1]" in filt
-    assert "[0:a]atrim=start=3.000:end=5.000,asetpts=PTS-STARTPTS[a1]" in filt
+    assert (
+        "[0:a]atrim=start=3.000:end=5.000,asetpts=PTS-STARTPTS,"
+        "afade=t=in:st=0:d=0.030:curve=qsin[a1]"
+    ) in filt
     assert "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v_tightened][a_tightened]" in filt
+
+
+def test_cut_audio_fade_clamps_safely_on_short_segments() -> None:
+    """D8 AC1. Short segments (< 60 ms) clamp fade duration to half segment length cleanly."""
+    assert CUT_AUDIO_FADE_MS == 30
+    assert audio_cut_fade_filters(0, fade_in=True, fade_out=True) == ()
+    assert audio_cut_fade_filters(500, fade_in=False, fade_out=False) == ()
+
+    short_both = audio_cut_fade_filters(40, fade_in=True, fade_out=True)
+    assert short_both == (
+        "afade=t=in:st=0:d=0.020:curve=qsin",
+        "afade=t=out:st=0.020:d=0.020:curve=qsin",
+    )
+    filt = silence_trim_filter(((0, 40), (100, 120)))
+    assert "afade=t=out:st=0.020:d=0.020:curve=qsin[a0]" in filt
+    assert "afade=t=in:st=0:d=0.010:curve=qsin[a1]" in filt
 
 
 def test_plan_silence_tightening_excises_kurdish_filler_tokens() -> None:
@@ -513,7 +544,7 @@ def test_false_start_restart_detection_excises_truncated_prefix_token() -> None:
     Truncated prefix followed by full token within 1.5s is detected and cut.
     """
     words = (
-        _make_word("کورد", 100, 400),
+        _make_word("کورد-", 100, 400),
         _make_word("کوردستان", 550, 1100),
         _make_word("ئازادە", 1200, 1700),
     )
@@ -522,11 +553,12 @@ def test_false_start_restart_detection_excises_truncated_prefix_token() -> None:
         clip_in_ms=0,
         clip_out_ms=1800,
         filler_tokens=KURDISH_FILLER_TOKENS,
+        detect_restarts=True,
     )
     assert plan.excised_word_count >= 1
-    tightened, _ = tighten_silence(words, filler_tokens=KURDISH_FILLER_TOKENS)
+    tightened, _ = tighten_silence(words, filler_tokens=KURDISH_FILLER_TOKENS, detect_restarts=True)
     surviving_words = [w.w for w in tightened]
-    assert "کورد" not in surviving_words
+    assert "کورد-" not in surviving_words
     assert "کوردستان" in surviving_words
     assert "ئازادە" in surviving_words
 
@@ -545,9 +577,10 @@ def test_repeated_phrase_stutter_is_excised() -> None:
         clip_in_ms=0,
         clip_out_ms=2300,
         filler_tokens=KURDISH_FILLER_TOKENS,
+        detect_restarts=True,
     )
     assert plan.excised_word_count >= 2
-    tightened, _ = tighten_silence(words, filler_tokens=KURDISH_FILLER_TOKENS)
+    tightened, _ = tighten_silence(words, filler_tokens=KURDISH_FILLER_TOKENS, detect_restarts=True)
     surviving_words = [w.w for w in tightened]
     assert surviving_words == ["لە", "بەغدا", "تەقینەوە"]
 
@@ -638,16 +671,16 @@ def test_silence_policy_preserves_quiet_speech_and_protected_beats() -> None:
         target_gap_ms=150,
         speech_intervals=((3000, 4500),),
     )
-    # The candidate removal (2150..6000 ms on source = 1150..5000 ms relative)
+    # The candidate removal (2075..5925 ms on source = 1075..4925 ms relative, 75 ms both edges)
     # intersects the quiet speech (3000..4500 ms on source = 2000..3500 ms relative).
     # The quiet speech MUST be retained!
-    # Expected removed intervals: 1150..2000 ms (source 2150..3000 ms) and
-    # 3500..5000 ms (source 4500..6000 ms)
-    assert (1150, 2000) in plan_speech.removed_intervals_ms
-    assert (3500, 5000) in plan_speech.removed_intervals_ms
+    # Expected removed intervals: 1075..2000 ms (source 2075..3000 ms) and
+    # 3500..4925 ms (source 4500..5925 ms)
+    assert (1075, 2000) in plan_speech.removed_intervals_ms
+    assert (3500, 4925) in plan_speech.removed_intervals_ms
     # The quiet speech interval 2000..3500 relative (3000..4500 source) is strictly retained:
     assert (2000, 3500) in plan_speech.retained_intervals_ms
-    # And total removed ms reflects only the true dead air (850 + 1500 = 2350 ms):
+    # And total removed ms reflects only the true dead air (925 + 1425 = 2350 ms):
     assert plan_speech.total_removed_ms == 2350
     # Quiet speech is in protected_intervals_ms:
     assert (3000, 4500) in plan_speech.protected_intervals_ms
@@ -677,9 +710,9 @@ def test_silence_policy_preserves_quiet_speech_and_protected_beats() -> None:
     assert (3000, 5500) in plan_beat.protected_intervals_ms
     # Relative retained intervals include 2000..4500 (3000..5500 source):
     assert (2000, 4500) in plan_beat.retained_intervals_ms
-    # Dead air before the beat (1150..2000) and after (4500..6000) are excised:
-    assert (1150, 2000) in plan_beat.removed_intervals_ms
-    assert (4500, 6000) in plan_beat.removed_intervals_ms
+    # Dead air before the beat (1075..2000) and after (4500..5925) are excised:
+    assert (1075, 2000) in plan_beat.removed_intervals_ms
+    assert (4500, 5925) in plan_beat.removed_intervals_ms
 
     # 3. Uncertain Alignment Handling & Review Requirement:
     # Word with uncertain alignment confidence (0.42 < 0.70) or explicit uncertain region
@@ -725,3 +758,114 @@ def test_silence_policy_preserves_quiet_speech_and_protected_beats() -> None:
         source_r_e = r_e + 1000
         # No removal slices into the uncertain span 3200..4800
         assert not (max(source_r_s, 3200) < min(source_r_e, 4800))
+
+
+@pytest.mark.parametrize("tokens", [None, KURDISH_FILLER_TOKENS])
+@pytest.mark.parametrize("text", ["we went home", "من منداڵم.", "زۆر زۆر گرنگە."])
+def test_silence_only_and_filler_mode_preserve_meaningful_prefixes_and_repeats(
+    tokens: frozenset[str] | None, text: str
+) -> None:
+    words = tuple(_make_word(word, i * 400, i * 400 + 300) for i, word in enumerate(text.split()))
+    plan = plan_silence_tightening(words, 0, 1500, filler_tokens=tokens)
+    tightened, removed = tighten_silence(words, filler_tokens=tokens)
+    assert plan.excised_word_count == 0
+    assert plan.removed_intervals_ms == ()
+    assert tightened == words
+    assert removed == 0
+
+
+def test_restart_opt_in_does_not_treat_unmarked_morphology_as_a_partial_word() -> None:
+    words = (_make_word("من", 0, 300), _make_word("منداڵم.", 400, 700))
+    tightened, removed = tighten_silence(words, detect_restarts=True)
+    assert tightened == words
+    assert removed == 0
+
+
+def test_extra_remove_intervals_and_c1_c2_audio_guards(tmp_path: Path) -> None:
+    """C1/C2: edge-bleed/silence-chasm/unvoiced-breath rejected; hesitation yields to protected."""
+    from hawedit.audio_signals import (
+        detect_laughter_and_reaction_spans,
+        detect_voiced_hesitation_spans,
+    )
+
+    sr = 16_000
+
+    # 1. C1: dead air (-50 dB) with 30 ms speech bleed at word edges, 550 ms silence hole
+    # between trailing vowel and steady drone (Cosmos s33-47 pattern), AND high-freq unvoiced
+    # intake breath (4 kHz) must NOT trigger laughter or reaction_burst.
+    n = sr * 5
+    samples = [0.0005] * n
+    # Word 0 [0..400], Word 1 [1200..1500]: 30ms bleed at 400..430 and 1170..1200 around dead air
+    for i in range(int(0.40 * sr), int(0.43 * sr)):
+        samples[i] = 0.25 * math.sin(2.0 * math.pi * 220.0 * (i / sr))
+    for i in range(int(1.17 * sr), int(1.20 * sr)):
+        samples[i] = 0.25 * math.sin(2.0 * math.pi * 220.0 * (i / sr))
+    # Word 1 [1200..1500], Word 2 [2900..3200]: trailing vowel [1500..1700], 550ms silence,
+    # then steady -22 dB 150 Hz voiced drone [2250..2800].
+    for i in range(int(1.50 * sr), int(1.70 * sr)):
+        samples[i] = 0.14 * math.sin(2.0 * math.pi * 160.0 * (i / sr))
+    for i in range(int(2.25 * sr), int(2.80 * sr)):
+        samples[i] = 0.11 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+    # Word 2 [2900..3200], Word 3 [4300..4600]: loud unvoiced 4 kHz breath burst [3500..3760].
+    for i in range(int(3.50 * sr), int(3.76 * sr)):
+        env = math.sin(math.pi * (i - 3.50 * sr) / (0.26 * sr))
+        samples[i] = 0.35 * env * math.sin(2.0 * math.pi * 4000.0 * (i / sr))
+    wav_c1 = tmp_path / "c1_bleed.wav"
+    with wave.open(str(wav_c1), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(
+            array.array("h", (int(max(-1.0, min(1.0, s)) * 32767.0) for s in samples)).tobytes()
+        )
+    w_c1 = (
+        _make_word("ئەها", 0, 400),
+        _make_word("کە", 1_200, 1_500),
+        _make_word("باگراوندێکی", 2_900, 3_200),
+        _make_word("باشی", 4_300, 4_600),
+    )
+    assert detect_laughter_and_reaction_spans(wav_c1, w_c1) == ()
+
+    # 2. C2: steady periodic 150 Hz vowel hesitation in 550 ms gap is detected and excised via
+    # extra_remove_intervals, unless shielded by protected_intervals / protected_spans.
+    n2 = sr * 2
+    s2 = [0.0005] * n2
+    for i in range(int(0.40 * sr), int(0.95 * sr)):
+        s2[i] = 0.15 * math.sin(2.0 * math.pi * 150.0 * (i / sr))
+    wav_c2 = tmp_path / "c2_hes.wav"
+    with wave.open(str(wav_c2), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(
+            array.array("h", (int(max(-1.0, min(1.0, s)) * 32767.0) for s in s2)).tobytes()
+        )
+    w_c2 = (_make_word("ئێ", 100, 400), _make_word("باشە", 950, 1_300))
+    hes = detect_voiced_hesitation_spans(wav_c2, w_c2)
+    assert len(hes) == 1
+    assert (hes[0].start_ms, hes[0].end_ms) == (445, 905)
+    assert detect_voiced_hesitation_spans(wav_c2, w_c2, protected_spans=((400, 950),)) == ()
+
+    # plan_silence_tightening excises extra_remove_intervals, while protected_intervals wins.
+    plan_cut = plan_silence_tightening(
+        w_c2,
+        clip_in_ms=100,
+        clip_out_ms=1_400,
+        threshold_ms=700,
+        target_gap_ms=150,
+        extra_remove_intervals=((445, 905),),
+    )
+    assert plan_cut.removed_intervals_ms == ((345, 805),)
+    assert plan_cut.total_removed_ms == 460
+
+    plan_prot = plan_silence_tightening(
+        w_c2,
+        clip_in_ms=100,
+        clip_out_ms=1_400,
+        threshold_ms=700,
+        target_gap_ms=150,
+        protected_intervals=((445, 905),),
+        extra_remove_intervals=((445, 905),),
+    )
+    assert plan_prot.removed_intervals_ms == ()
+    assert plan_prot.total_removed_ms == 0

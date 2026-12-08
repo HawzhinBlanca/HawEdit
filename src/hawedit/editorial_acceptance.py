@@ -1,9 +1,10 @@
-"""Content-bound, blinded human acceptance studies for BLUEPRINT §8.2.
+"""Content-bound signed judge-label study machinery for BLUEPRINT §8.2.
 
-The existing :mod:`hawedit.editorial_bench` is the 20-item judge-regression gate.  This module
-owns the larger 200–500-item study: deterministic sampling, concealed A/B order, a frozen
-training/holdout split, signed independent reviews, exact disagreement adjudication, and the
-complete per-split metric report.  It prepares human work; it never fabricates human labels.
+The existing :mod:`hawedit.editorial_bench` is the 20-item judge-regression gate. This module
+prepares deterministic 200–500-item packets and verifies signed reviews/adjudication against
+exact bytes. Its current sampler/distribution do not establish sealed disjoint release
+holdouts or a professional-cut comparison. Aggregate scoped/sustained helpers are descriptive
+claim intake, not acceptance authority. No human labels or accepted releases are fabricated.
 """
 
 from __future__ import annotations
@@ -14,9 +15,7 @@ import json
 import math
 import os
 import re
-import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
@@ -25,7 +24,58 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
+from hawedit._acceptance_common import (
+    RFC3339_UTC_RE as _RFC3339_UTC,
+)
+from hawedit._acceptance_common import (
+    assert_directory as _shared_assert_directory,
+)
+from hawedit._acceptance_common import (
+    bound_directory as _shared_bound_directory,
+)
+from hawedit._acceptance_common import (
+    load_strict_json_file as _shared_load_json,
+)
+from hawedit._acceptance_common import (
+    validate_exact_bool as _shared_exact_bool,
+)
+from hawedit._acceptance_common import (
+    validate_exact_fields as _shared_exact_fields,
+)
+from hawedit._acceptance_common import (
+    validate_exact_int as _shared_exact_int,
+)
+from hawedit._acceptance_common import (
+    validate_one_line as _shared_one_line,
+)
+from hawedit._acceptance_common import (
+    validate_relative_path as _shared_relative_path,
+)
+from hawedit._acceptance_common import (
+    validate_sha256_digest as _shared_sha256_digest,
+)
+from hawedit._acceptance_common import (
+    verify_openssh_signature as _shared_verify_openssh_signature,
+)
+from hawedit.atomic_fs import (
+    canonical_json_bytes as _canonical_json,
+)
+from hawedit.atomic_fs import (
+    is_reparse_point as _is_reparse,
+)
+from hawedit.atomic_fs import (
+    read_bound_file as _shared_read_bound_file,
+)
+from hawedit.atomic_fs import (
+    reject_duplicate_json_keys as _shared_reject_duplicate_keys,
+)
 from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import (
+    sha256_bound_file as _shared_sha256_bound_file,
+)
+from hawedit.atomic_fs import (
+    strict_json_object as _shared_strict_object,
+)
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 from hawedit.clip import DiscoveryPath
 from hawedit.corpus import Dialect
@@ -74,12 +124,6 @@ MAX_STUDY_ITEMS: Final = 500
 SIGNATURE_NAMESPACE: Final = "hawedit-editorial-study-v1"
 _SCHEMA: Final = 1
 _MAX_JSON_BYTES: Final = 64 * 1024 * 1024
-_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_RFC3339_UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_SIGNER_FINGERPRINT = re.compile(rb"\bkey (SHA256:[A-Za-z0-9+/=]{20,})\b")
-_PLACEHOLDERS: Final = frozenset(
-    {"", "unknown", "tbd", "todo", "none", "n/a", "unrecorded", "placeholder"}
-)
 _VERDICT_FIELDS: Final = {
     "candidate_id",
     "clip_in_ms",
@@ -122,32 +166,15 @@ class EditorialAcceptanceError(ValueError):
 
 
 def _one_line(value: object, field: str) -> str:
-    if not isinstance(value, str):
-        raise EditorialAcceptanceError(f"{field} must be a string")
-    if (
-        not value
-        or value.strip() != value
-        or not value.isprintable()
-        or value.splitlines() != [value]
-    ):
-        raise EditorialAcceptanceError(
-            f"{field} must be non-empty, trimmed, printable, and one line"
-        )
-    if value.casefold() in _PLACEHOLDERS:
-        raise EditorialAcceptanceError(f"{field} is placeholder text, not acceptance evidence")
-    return value
+    return _shared_one_line(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _exact_bool(value: object, field: str) -> bool:
-    if type(value) is not bool:
-        raise EditorialAcceptanceError(f"{field} must be a JSON boolean")
-    return value
+    return _shared_exact_bool(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _exact_int(value: object, field: str, *, minimum: int = 0) -> int:
-    if type(value) is not int or value < minimum:
-        raise EditorialAcceptanceError(f"{field} must be an integer >= {minimum}")
-    return value
+    return _shared_exact_int(value, field, error_cls=EditorialAcceptanceError, minimum=minimum)
 
 
 def _finite_number(value: object, field: str, *, positive: bool = False) -> float:
@@ -165,102 +192,29 @@ def _finite_number(value: object, field: str, *, positive: bool = False) -> floa
 
 
 def _digest(value: object, field: str) -> str:
-    if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
-        raise EditorialAcceptanceError(f"{field} must be a lowercase SHA-256 digest")
-    return value
+    return _shared_sha256_digest(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _strict_object(value: object, field: str) -> dict[str, Any]:
-    if not isinstance(value, dict) or not all(isinstance(key, str) for key in value):
-        raise EditorialAcceptanceError(f"{field} must be a JSON object")
-    return value
+    return _shared_strict_object(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _exact_fields(value: Mapping[str, Any], expected: set[str], field: str) -> None:
-    actual = set(value)
-    if actual != expected:
-        raise EditorialAcceptanceError(
-            f"{field} fields do not match schema; "
-            f"missing={sorted(expected - actual)}, extra={sorted(actual - expected)}"
-        )
+    _shared_exact_fields(value, expected, field, error_cls=EditorialAcceptanceError)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise EditorialAcceptanceError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _canonical_json(document: Mapping[str, Any]) -> bytes:
-    return (json.dumps(document, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
-        "utf-8"
-    )
-
-
-def _is_reparse(info: os.stat_result) -> bool:
-    flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return bool(getattr(info, "st_file_attributes", 0) & flag)
-
-
-def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+    return _shared_reject_duplicate_keys(pairs, error_cls=EditorialAcceptanceError)
 
 
 def _read_bound_file(path: Path, label: str, *, maximum: int | None) -> bytes:
-    try:
-        before_path = os.lstat(path)
-    except OSError as exc:
-        raise EditorialAcceptanceError(f"cannot inspect {label} {path}: {exc}") from exc
-    if stat.S_ISLNK(before_path.st_mode) or _is_reparse(before_path):
-        raise EditorialAcceptanceError(f"{label} must not be a link or reparse point: {path}")
-    if not stat.S_ISREG(before_path.st_mode) or before_path.st_nlink != 1:
-        raise EditorialAcceptanceError(f"{label} must be one regular, non-hardlinked file: {path}")
-    if maximum is not None and before_path.st_size > maximum:
-        raise EditorialAcceptanceError(f"{label} exceeds its {maximum}-byte limit: {path}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise EditorialAcceptanceError(f"cannot open {label} {path}: {exc}") from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if _file_identity(before_fd) != _file_identity(before_path):
-            raise EditorialAcceptanceError(f"{label} changed while it was being opened: {path}")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(descriptor, 1024 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if maximum is not None and total > maximum:
-                raise EditorialAcceptanceError(f"{label} exceeds its {maximum}-byte limit: {path}")
-            chunks.append(chunk)
-        after_fd = os.fstat(descriptor)
-        if (
-            _file_identity(after_fd) != _file_identity(before_fd)
-            or after_fd.st_ctime_ns != before_fd.st_ctime_ns
-        ):
-            raise EditorialAcceptanceError(f"{label} changed while it was being read: {path}")
-    finally:
-        os.close(descriptor)
-    try:
-        after_path = os.lstat(path)
-    except OSError as exc:
-        raise EditorialAcceptanceError(f"cannot re-inspect {label} {path}: {exc}") from exc
-    if (
-        _file_identity(after_path) != _file_identity(before_path)
-        or after_path.st_ctime_ns != before_path.st_ctime_ns
-    ):
-        raise EditorialAcceptanceError(f"{label} path changed while it was being read: {path}")
-    return b"".join(chunks)
+    return _shared_read_bound_file(
+        path, label, max_bytes=maximum, error_cls=EditorialAcceptanceError
+    )
 
 
 def _stable_digest(path: Path, label: str) -> str:
-    return hashlib.sha256(_read_bound_file(path, label, maximum=None)).hexdigest()
+    return _shared_sha256_bound_file(path, label, error_cls=EditorialAcceptanceError)
 
 
 def _verified_video_identity(path: Path, label: str, expected_duration_ms: int) -> str:
@@ -283,41 +237,25 @@ def _verified_video_identity(path: Path, label: str, expected_duration_ms: int) 
 
 
 def _load_json(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
-    payload = _read_bound_file(path, label, maximum=_MAX_JSON_BYTES)
-    try:
-        value = json.loads(payload.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise EditorialAcceptanceError(f"{label} is not strict UTF-8 JSON: {exc}") from exc
-    return _strict_object(value, label), payload
+    return _shared_load_json(
+        path,
+        label,
+        max_bytes=_MAX_JSON_BYTES,
+        error_cls=EditorialAcceptanceError,
+        read_file=lambda target, lbl, maximum: _read_bound_file(target, lbl, maximum=maximum),
+    )
 
 
 def _relative_path(value: object, field: str) -> str:
-    text = _one_line(value, field)
-    if "\\" in text:
-        raise EditorialAcceptanceError(f"{field} must use forward slashes")
-    relative = PurePosixPath(text)
-    if relative.is_absolute() or any(
-        part in {"", ".", ".."} or ":" in part for part in relative.parts
-    ):
-        raise EditorialAcceptanceError(f"{field} must be one contained relative path")
-    return text
+    return _shared_relative_path(value, field, error_cls=EditorialAcceptanceError)
 
 
 def _bound_directory(path: Path, label: str) -> tuple[Path, tuple[int, int]]:
-    absolute = Path(os.path.abspath(path))
-    try:
-        info = os.lstat(absolute)
-    except OSError as exc:
-        raise EditorialAcceptanceError(f"cannot inspect {label} {absolute}: {exc}") from exc
-    if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        raise EditorialAcceptanceError(f"{label} must be one real directory: {absolute}")
-    return absolute, (info.st_dev, info.st_ino)
+    return _shared_bound_directory(path, label, error_cls=EditorialAcceptanceError)
 
 
 def _assert_directory(path: Path, identity: tuple[int, int], label: str) -> None:
-    _, actual = _bound_directory(path, label)
-    if actual != identity:
-        raise EditorialAcceptanceError(f"{label} identity changed: {path}")
+    _shared_assert_directory(path, identity, label, error_cls=EditorialAcceptanceError)
 
 
 def _contained_media(root: Path, relative: str) -> Path:
@@ -1039,55 +977,23 @@ def _verify_signature(
     ssh_keygen: str,
 ) -> _SignatureEvidence:
     signature = _read_bound_file(signature_path, "editorial signature", maximum=1024 * 1024)
-    executable = shutil.which(ssh_keygen)
-    if executable is None:
-        raise EditorialAcceptanceError(f"OpenSSH verifier {ssh_keygen!r} is unavailable")
-    with tempfile.TemporaryDirectory(prefix="hawedit-editorial-signature-") as temporary:
-        directory = Path(temporary)
-        signature_snapshot = directory / "document.sig"
-        signers_snapshot = directory / "allowed_signers"
-        signature_snapshot.write_bytes(signature)
-        signers_snapshot.write_bytes(allowed_signers_bytes)
-        try:
-            result = subprocess.run(
-                [
-                    executable,
-                    "-Y",
-                    "verify",
-                    "-f",
-                    str(signers_snapshot),
-                    "-I",
-                    identity,
-                    "-n",
-                    SIGNATURE_NAMESPACE,
-                    "-s",
-                    str(signature_snapshot),
-                ],
-                input=document_bytes,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise EditorialAcceptanceError(
-                f"editorial signature verification failed: {exc}"
-            ) from exc
-    if result.returncode != 0:
-        raise EditorialAcceptanceError("editorial signature verification failed")
-    verifier_output = result.stdout + b"\n" + result.stderr
-    if len(verifier_output) > 8192:
-        raise EditorialAcceptanceError("OpenSSH signature-verifier output exceeded 8192 bytes")
-    fingerprints = {
-        match.group(1).decode("ascii") for match in _SIGNER_FINGERPRINT.finditer(verifier_output)
-    }
-    if len(fingerprints) != 1:
-        raise EditorialAcceptanceError(
-            "OpenSSH signature verification did not identify exactly one signing key"
-        )
+    verified = _shared_verify_openssh_signature(
+        document_bytes=document_bytes,
+        signature_bytes=signature,
+        allowed_signers_bytes=allowed_signers_bytes,
+        identity=identity,
+        namespace=SIGNATURE_NAMESPACE,
+        ssh_keygen=ssh_keygen,
+        temp_prefix="hawedit-editorial-signature-",
+        error_cls=EditorialAcceptanceError,
+        label="editorial signature",
+        signature_filename="document.sig",
+    )
+    assert verified.key_fingerprint is not None
     return _SignatureEvidence(
-        hashlib.sha256(document_bytes).hexdigest(),
-        hashlib.sha256(signature).hexdigest(),
-        fingerprints.pop(),
+        verified.document_sha256,
+        verified.signature_sha256,
+        verified.key_fingerprint,
     )
 
 
@@ -1857,6 +1763,8 @@ def partition_episode_disjoint(
 
 @dataclass(frozen=True, slots=True)
 class AcceptanceScorecard:
+    """Unverified aggregate observations, not independent study or release evidence."""
+
     total_proposed_clips: int
     refusal_count: int
     accepted_count: int
@@ -1866,13 +1774,50 @@ class AcceptanceScorecard:
     episodes_with_no_clips: int
     margin_of_error: float
 
+    def __post_init__(self) -> None:
+        for name in (
+            "total_proposed_clips",
+            "refusal_count",
+            "accepted_count",
+            "episodes_evaluated",
+            "episodes_with_no_clips",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise EditorialAcceptanceError(f"{name} must be a non-negative integer")
+        if self.total_proposed_clips != self.refusal_count + self.accepted_count:
+            raise EditorialAcceptanceError("Scorecard counts must account for all proposed clips")
+        if self.episodes_with_no_clips > self.episodes_evaluated:
+            raise EditorialAcceptanceError("No-clip episodes cannot exceed evaluated episodes")
+        if self.total_proposed_clips and not self.episodes_evaluated:
+            raise EditorialAcceptanceError("Proposed clips require evaluated episodes")
+        if self.accepted_count and self.episodes_with_no_clips == self.episodes_evaluated:
+            raise EditorialAcceptanceError(
+                "Accepted clips cannot coexist with all episodes having no clips"
+            )
+        for name in ("refusal_rate", "first_pass_publishable_rate", "margin_of_error"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise EditorialAcceptanceError(f"{name} must be a finite proportion")
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise EditorialAcceptanceError(f"{name} must be a finite proportion")
+        for actual, count in (
+            (self.refusal_rate, self.refusal_count),
+            (self.first_pass_publishable_rate, self.accepted_count),
+        ):
+            expected = count / self.total_proposed_clips if self.total_proposed_clips else 0.0
+            if not math.isclose(actual, expected, rel_tol=0.0, abs_tol=1e-12):
+                raise EditorialAcceptanceError("Scorecard rates must match counts")
+
     def to_dict(self) -> dict[str, object]:
         return {
+            "evidence_status": "descriptive-unverified",
             "accepted_count": self.accepted_count,
             "episodes_evaluated": self.episodes_evaluated,
             "episodes_with_no_clips": self.episodes_with_no_clips,
             "first_pass_publishable_rate": self.first_pass_publishable_rate,
             "margin_of_error": self.margin_of_error,
+            "margin_of_error_method": "unclustered-wald-reference-only",
             "refusal_count": self.refusal_count,
             "refusal_rate": self.refusal_rate,
             "total_proposed_clips": self.total_proposed_clips,
@@ -1932,7 +1877,7 @@ def compute_acceptance_scorecard(
 
 @dataclass(frozen=True, slots=True)
 class ScopedAcceptanceReport:
-    """Scoped acceptance report documenting holdout results and gate evidence (AC-24)."""
+    """Descriptive claim intake; no gate, CI or signed study is verified here."""
 
     commit_sha: str
     scorecard: AcceptanceScorecard
@@ -1943,9 +1888,24 @@ class ScopedAcceptanceReport:
     acceptance_status: str
     evidence_intact: bool
     deficiencies: tuple[str, ...]
+    reported_checks: tuple[tuple[str, bool], ...] = ()
+
+    def __post_init__(self) -> None:
+        if (
+            self.acceptance_status
+            not in {"refused_insufficient_sample", "refused_unverified_evidence"}
+            or self.gate_verified is not False
+            or self.human_review_verified is not False
+            or self.ci_verified is not False
+            or self.evidence_intact is not False
+        ):
+            raise EditorialAcceptanceError(
+                "Scoped reports are descriptive, not acceptance authority"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "evidence_status": "descriptive-unverified",
             "acceptance_status": self.acceptance_status,
             "ci_verified": self.ci_verified,
             "commit_sha": self.commit_sha,
@@ -1954,16 +1914,18 @@ class ScopedAcceptanceReport:
             "gate_verified": self.gate_verified,
             "human_review_verified": self.human_review_verified,
             "is_sample_sufficient": self.is_sample_sufficient,
+            "sample_sufficiency_basis": "proposal-count-only-not-verified-independent-episodes",
+            "reported_checks": dict(self.reported_checks),
             "scorecard": self.scorecard.to_dict(),
         }
 
     def assert_accepted(self) -> None:
-        """Raises EditorialAcceptanceError if the report did not achieve accepted status."""
-        if self.acceptance_status != "accepted":
-            reasons = "; ".join(self.deficiencies)
-            raise EditorialAcceptanceError(
-                f"Acceptance refused ({self.acceptance_status}): {reasons}"
-            )
+        """Descriptive records cannot authorize acceptance, including direct constructions."""
+        reasons = "; ".join(self.deficiencies)
+        raise EditorialAcceptanceError(
+            f"Acceptance refused ({self.acceptance_status}): "
+            f"descriptive report is not authorization; {reasons}"
+        )
 
 
 def evaluate_scoped_acceptance(
@@ -1975,10 +1937,25 @@ def evaluate_scoped_acceptance(
     ci_verified: bool,
     min_sample_size: int = MIN_STUDY_ITEMS,
 ) -> ScopedAcceptanceReport:
-    """Evaluates acceptance evidence and reports sample sufficiency and evidence status (AC-24)."""
+    """Report aggregate sufficiency and unverified caller claims; never authorize acceptance.
+
+    The compatibility flags are self-reported, not evidence. A future admission path must
+    reopen actual canonical gate/CI, signed independent study and frozen policy evidence.
+    """
     deficiencies: list[str] = []
 
-    if not commit_sha or len(commit_sha) < 7:
+    if type(min_sample_size) is not int or min_sample_size < MIN_STUDY_ITEMS:
+        raise EditorialAcceptanceError(f"min_sample_size must be an integer >= {MIN_STUDY_ITEMS}")
+    reported_checks = (
+        ("gate_verified", gate_verified),
+        ("human_review_verified", human_review_verified),
+        ("ci_verified", ci_verified),
+    )
+    for name, value in reported_checks:
+        if type(value) is not bool:
+            raise EditorialAcceptanceError(f"{name} must be a boolean caller claim")
+
+    if not isinstance(commit_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", commit_sha):
         deficiencies.append("Missing or invalid committed commit SHA")
 
     is_sample_sufficient = scorecard.total_proposed_clips >= min_sample_size
@@ -1999,29 +1976,33 @@ def evaluate_scoped_acceptance(
     if not ci_verified:
         deficiencies.append("Required hosted CI checks are not green at the exact committed SHA")
 
+    deficiencies.append(
+        "Boolean caller assertions do not verify canonical gate, exact-SHA hosted CI, "
+        "independent signed study, frozen quality thresholds or artifact/source binding"
+    )
+
     if not is_sample_sufficient:
         status = "refused_insufficient_sample"
-    elif not (gate_verified and human_review_verified and ci_verified and commit_sha):
-        status = "refused_unverified_evidence"
     else:
-        status = "accepted"
+        status = "refused_unverified_evidence"
 
     return ScopedAcceptanceReport(
         commit_sha=commit_sha,
         scorecard=scorecard,
-        gate_verified=gate_verified,
-        human_review_verified=human_review_verified,
-        ci_verified=ci_verified,
+        gate_verified=False,
+        human_review_verified=False,
+        ci_verified=False,
         is_sample_sufficient=is_sample_sufficient,
         acceptance_status=status,
-        evidence_intact=len(deficiencies) == 0,
+        evidence_intact=False,
         deficiencies=tuple(deficiencies),
+        reported_checks=reported_checks,
     )
 
 
 @dataclass(frozen=True, slots=True)
 class SustainedAcceptanceReport:
-    """Sustained acceptance report documenting fresh holdout and use window evidence (AC-24)."""
+    """Descriptive sustained-use claims, not observed use or authenticated sign-off."""
 
     scoped_report: ScopedAcceptanceReport
     fresh_holdout_scorecard: AcceptanceScorecard
@@ -2033,9 +2014,26 @@ class SustainedAcceptanceReport:
     is_sustained: bool
     deficiencies: tuple[str, ...]
     rating_claim: str | None = None
+    reported_checks: tuple[tuple[str, bool], ...] = ()
+    requested_rating_claim: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.sustained_status
+            not in {"refused_insufficient_sample", "refused_unverified_evidence"}
+            or self.is_sustained is not False
+            or self.fresh_holdout_verified is not False
+            or self.kurdish_editor_signoff is not False
+            or self.owner_signoff is not False
+            or self.rating_claim is not None
+        ):
+            raise EditorialAcceptanceError(
+                "Sustained reports are descriptive, not acceptance authority"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "evidence_status": "descriptive-unverified",
             "deficiencies": list(self.deficiencies),
             "fresh_holdout_scorecard": self.fresh_holdout_scorecard.to_dict(),
             "fresh_holdout_verified": self.fresh_holdout_verified,
@@ -2043,18 +2041,21 @@ class SustainedAcceptanceReport:
             "kurdish_editor_signoff": self.kurdish_editor_signoff,
             "owner_signoff": self.owner_signoff,
             "rating_claim": self.rating_claim,
+            "reported_checks": dict(self.reported_checks),
+            "requested_rating_claim": self.requested_rating_claim,
             "scoped_report": self.scoped_report.to_dict(),
             "sustained_status": self.sustained_status,
             "use_window_days": self.use_window_days,
+            "use_window_days_basis": "caller-reported-not-observed",
         }
 
     def assert_sustained(self) -> None:
-        """Raises EditorialAcceptanceError if sustained acceptance is not established."""
-        if not self.is_sustained:
-            reasons = "; ".join(self.deficiencies)
-            raise EditorialAcceptanceError(
-                f"Sustained acceptance refused ({self.sustained_status}): {reasons}"
-            )
+        """Descriptive day counts and flags cannot authorize sustained acceptance."""
+        reasons = "; ".join(self.deficiencies)
+        raise EditorialAcceptanceError(
+            f"Sustained acceptance refused ({self.sustained_status}): "
+            f"descriptive report is not authorization; {reasons}"
+        )
 
 
 def evaluate_sustained_acceptance(
@@ -2070,8 +2071,25 @@ def evaluate_sustained_acceptance(
     automatic_rating_claimed: bool = False,
     rating_claim: str | None = None,
 ) -> SustainedAcceptanceReport:
-    """Evaluates sustained acceptance over fresh holdout and representative use window (AC-24)."""
+    """Report unverified sustained-use claims without authorizing release or a rating."""
     deficiencies: list[str] = []
+
+    if type(min_sample_size) is not int or min_sample_size < MIN_STUDY_ITEMS:
+        raise EditorialAcceptanceError(f"min_sample_size must be an integer >= {MIN_STUDY_ITEMS}")
+    if type(min_use_window_days) is not int or min_use_window_days < 30:
+        raise EditorialAcceptanceError("min_use_window_days must be an integer >= 30")
+    if type(use_window_days) is not int or use_window_days < 0:
+        raise EditorialAcceptanceError("use_window_days must be a non-negative integer claim")
+    reported_checks = (
+        ("fresh_holdout_verified", fresh_holdout_verified),
+        ("kurdish_editor_signoff", kurdish_editor_signoff),
+        ("owner_signoff", owner_signoff),
+    )
+    for name, value in (*reported_checks, ("automatic_rating_claimed", automatic_rating_claimed)):
+        if type(value) is not bool:
+            raise EditorialAcceptanceError(f"{name} must be a boolean caller claim")
+    if rating_claim is not None and not isinstance(rating_claim, str):
+        raise EditorialAcceptanceError("rating_claim must be text or None")
 
     if scoped_report.acceptance_status != "accepted":
         deficiencies.append(
@@ -2112,24 +2130,29 @@ def evaluate_sustained_acceptance(
             "external human evidence and explicit owner/editor sign-off"
         )
 
+    deficiencies.append(
+        "Boolean caller assertions and claimed day counts do not verify a fresh independent "
+        "holdout, real representative-use journal or authenticated owner/editor sign-off"
+    )
+
     if not is_fresh_sample_sufficient:
         status = "refused_insufficient_sample"
-    elif deficiencies:
-        status = "refused_unverified_evidence"
     else:
-        status = "sustained"
+        status = "refused_unverified_evidence"
 
     return SustainedAcceptanceReport(
         scoped_report=scoped_report,
         fresh_holdout_scorecard=fresh_holdout_scorecard,
-        fresh_holdout_verified=fresh_holdout_verified,
+        fresh_holdout_verified=False,
         use_window_days=use_window_days,
-        kurdish_editor_signoff=kurdish_editor_signoff,
-        owner_signoff=owner_signoff,
+        kurdish_editor_signoff=False,
+        owner_signoff=False,
         sustained_status=status,
-        is_sustained=len(deficiencies) == 0,
+        is_sustained=False,
         deficiencies=tuple(deficiencies),
-        rating_claim=rating_claim,
+        rating_claim=None,
+        reported_checks=reported_checks,
+        requested_rating_claim=rating_claim,
     )
 
 

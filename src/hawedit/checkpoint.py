@@ -13,6 +13,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from hawedit.atomic_fs import write_text_atomic
+
 
 def hash_file(path: Path) -> str:
     """Compute SHA-256 hex digest of a file."""
@@ -42,13 +44,19 @@ class StageCheckpoint:
         return json.dumps(asdict(self), indent=2, sort_keys=True)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> StageCheckpoint:
+    def from_dict(cls, data: object) -> StageCheckpoint:
+        if not isinstance(data, dict):
+            raise ValueError("StageCheckpoint payload must be a JSON object")
+        raw_hashes = data.get("input_hashes", {})
+        raw_meta = data.get("metadata", {})
+        if not isinstance(raw_hashes, dict) or not isinstance(raw_meta, dict):
+            raise ValueError("StageCheckpoint hashes and metadata must be JSON objects")
         return cls(
             schema=int(data.get("schema", 1)),
             stage_name=str(data.get("stage_name", "")),
             completed_at=str(data.get("completed_at", "")),
-            input_hashes=dict(data.get("input_hashes", {})),
-            metadata=dict(data.get("metadata", {})),
+            input_hashes={str(k): str(v) for k, v in raw_hashes.items()},
+            metadata={str(k): v for k, v in raw_meta.items()},
         )
 
 
@@ -66,15 +74,13 @@ def save_stage_checkpoint(
     """Atomically record a stage completion marker."""
     work_dir.mkdir(parents=True, exist_ok=True)
     target = checkpoint_path_for(work_dir, stage_name)
-    staging = work_dir / f".{stage_name}.done.tmp"
 
     checkpoint = StageCheckpoint(
         stage_name=stage_name,
         input_hashes=input_hashes,
         metadata=metadata or {},
     )
-    staging.write_text(checkpoint.to_json(), encoding="utf-8")
-    staging.replace(target)
+    write_text_atomic(target, checkpoint.to_json())
     return target
 
 
@@ -92,17 +98,15 @@ def is_stage_complete(
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         saved = StageCheckpoint.from_dict(data)
-    except (json.JSONDecodeError, OSError, ValueError):
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
         return False
 
     if saved.stage_name != stage_name:
         return False
 
-    # All expected input hashes must match the recorded checkpoint
+    # All expected input hashes must be non-empty and match the recorded checkpoint.
     for key, expected_hash in input_hashes.items():
-        if not expected_hash:
-            continue
-        if saved.input_hashes.get(key) != expected_hash:
+        if not expected_hash or saved.input_hashes.get(key) != expected_hash:
             return False
 
     # Check that expected metadata (e.g. producer revision or config) matches
@@ -123,7 +127,7 @@ def load_stage_checkpoint(work_dir: Path, stage_name: str) -> StageCheckpoint | 
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         return StageCheckpoint.from_dict(data)
-    except (json.JSONDecodeError, OSError, ValueError):
+    except (json.JSONDecodeError, OSError, TypeError, ValueError):
         return None
 
 

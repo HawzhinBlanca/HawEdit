@@ -38,6 +38,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
+from hawedit.atomic_fs import exclusive_file_lock
+from hawedit.events import _heal_incomplete_jsonl_tail
+
 __all__ = [
     "DecisionDelta",
     "DecisionOutcome",
@@ -175,6 +178,7 @@ class JsonlDecisionSink:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        _heal_incomplete_jsonl_tail(path)
         self._handle = path.open("a", encoding="utf-8")
 
     def __call__(self, delta: DecisionDelta) -> None:
@@ -198,7 +202,7 @@ def read_decision_deltas(path: Path) -> tuple[DecisionDelta, ...]:
                 continue
             try:
                 deltas.append(DecisionDelta.from_dict(json.loads(line)))
-            except (json.JSONDecodeError, KeyError, ValueError):
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
                 # A torn last line, the same tolerance `events.py`'s read_events applies: every
                 # earlier line already parsed and is kept.
                 break
@@ -222,19 +226,26 @@ def record_decision_delta(
     `commit_*_revision` call is its own independent invocation.
     """
     path = work_dir / "decisions.jsonl"
-    existing = read_decision_deltas(path) if path.is_file() else ()
-    delta = DecisionDelta(
-        media_id=media_id,
-        kind=kind,
-        outcome=outcome,
-        proposal=proposal,
-        sequence=len(existing) + 1,
-        reason_code=reason_code,
-        approved_by=approved_by,
-    )
-    sink = JsonlDecisionSink(path)
-    try:
-        sink(delta)
-    finally:
-        sink.close()
+    lock_path = work_dir / ".decisions.jsonl.lock"
+    with exclusive_file_lock(
+        lock_path,
+        label="decision ledger lock",
+        create_parent=True,
+        retry_s=0.01,
+    ):
+        existing = read_decision_deltas(path) if path.is_file() else ()
+        delta = DecisionDelta(
+            media_id=media_id,
+            kind=kind,
+            outcome=outcome,
+            proposal=proposal,
+            sequence=len(existing) + 1,
+            reason_code=reason_code,
+            approved_by=approved_by,
+        )
+        sink = JsonlDecisionSink(path)
+        try:
+            sink(delta)
+        finally:
+            sink.close()
     return delta

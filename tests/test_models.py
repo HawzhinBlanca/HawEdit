@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 from hawedit import models
+from hawedit.judge import KURDISH_EDITORIAL_JUDGE
 from hawedit.models import (
     CheckpointIntegrityError,
     ModelNotProvisioned,
@@ -163,7 +164,7 @@ def test_silero_and_klpt_come_from_pip_not_a_download() -> None:
 
 
 def test_the_judge_needs_credentials_not_disk() -> None:
-    assert REGISTRY["gemini-2.5-pro"].provisioning is Provisioning.CLOUD
+    assert REGISTRY[KURDISH_EDITORIAL_JUDGE].provisioning is Provisioning.CLOUD
 
 
 def test_forced_alignment_is_our_own_code() -> None:
@@ -445,7 +446,7 @@ def test_missing_weights_lists_only_downloadable_components(tmp_path: Path) -> N
     missing = {e.model_id for e in store(tmp_path).missing_weights()}
     assert "Qwen3-VL-Embedding-2B" in missing
     assert "KLPT" not in missing, "pip components are not downloads"
-    assert "gemini-2.5-pro" not in missing, "a cloud API is not a download"
+    assert KURDISH_EDITORIAL_JUDGE not in missing, "a cloud API is not a download"
 
 
 # --- refusing to start without what a stage needs -----------------------------------------
@@ -892,11 +893,84 @@ def test_gated_checkpoint_with_redacted_digests_is_refused_not_approximated(
     tmp_path: Path,
 ) -> None:
     entry = REGISTRY["pyannote/speaker-diarization-community-1"]
+    trusted = ModelStore()
+    metadata = tmp_path / "metadata"
+    metadata.mkdir()
+    for filename in ("sources.json", "revisions.json"):
+        (metadata / filename).write_bytes((trusted.metadata_root / filename).read_bytes())
+    historical = json.loads((trusted.metadata_root / "integrity.json").read_text("utf-8"))
+    row = historical["models"][entry.model_id]
+    row["status"] = "blocked"
+    row["reason"] = (
+        "The gated Hub API redacts all five LFS SHA-256 values without accepted repository "
+        "access; refusing to invent or trust those digests."
+    )
+    for relative in (
+        "diarization.gif",
+        "embedding/pytorch_model.bin",
+        "plda/plda.npz",
+        "plda/xvec_transform.npz",
+        "segmentation/pytorch_model.bin",
+    ):
+        row["files"][relative] = {
+            "hub_digest_redacted": True,
+            "size_bytes": row["files"][relative]["size_bytes"],
+        }
+    (metadata / "integrity.json").write_text(json.dumps(historical), encoding="utf-8")
     checkpoint = tmp_path / entry.model_id.replace("/", "__")
     checkpoint.mkdir()
     (checkpoint / "placeholder").write_text("not trusted", encoding="utf-8")
     with pytest.raises(CheckpointIntegrityError, match="verification is blocked.*redacts"):
-        ModelStore().verify_checkpoint(entry.model_id, checkpoint)
+        ModelStore(metadata_root=metadata).verify_checkpoint(entry.model_id, checkpoint)
+
+
+def test_community1_manifest_matches_authenticated_pinned_byte_identities() -> None:
+    model_id = "pyannote/speaker-diarization-community-1"
+    store = ModelStore()
+    row = store.integrity()[model_id]
+    assert isinstance(row, dict)
+    assert row["status"] == "verified"
+    assert "reason" not in row
+    assert row["repository"] == model_id
+    revision = "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee"
+    assert row["revision"] == revision == store.revision_for(model_id)
+    measured = {
+        ".gitattributes": ("git-sha1", "7c39301dc01fe65e09b2432a27a18b4ee3e74a37", 1571),
+        "README.md": ("git-sha1", "8356d6634d7b1074581dd36e2225887ec809326e", 9978),
+        "config.yaml": ("git-sha1", "4022db43960736338378fdb6b5a85cfdae198910", 444),
+        "diarization.gif": (
+            "sha256",
+            "0d925ad38995d89009260e493b0ae2e684c3e1397f495265ed841c45c4f73a35",
+            861445,
+        ),
+        "embedding/README.md": ("git-sha1", "d71f943e00016652680bef1e6c49fbc842e0d4c4", 938),
+        "embedding/pytorch_model.bin": (
+            "sha256",
+            "6f10ff60898a1d185fa22e1d11e0bfa8a92efec811f11bca48cb8cafebefd929",
+            26646242,
+        ),
+        "plda/README.md": ("git-sha1", "5c01ad2e673203fe32a82d7a140eb817db9930b7", 220),
+        "plda/plda.npz": (
+            "sha256",
+            "9b77bcd840692710dd3496f62ecfeed8d8e5f002fd991b785079b244eab7d255",
+            133852,
+        ),
+        "plda/xvec_transform.npz": (
+            "sha256",
+            "325f1ce8e48f7e55e9c8aa47e05d2766b7c48c4b25b8de8dd751e7a4cc5fbe8f",
+            134376,
+        ),
+        "segmentation/pytorch_model.bin": (
+            "sha256",
+            "7ad24338d844fb95985486eb1a464e32d229f6d7a03c9abe60f978bacf3f816e",
+            5906507,
+        ),
+    }
+    assert row["files"] == {
+        path: {"algorithm": algorithm, "digest": digest, "size_bytes": size}
+        for path, (algorithm, digest, size) in measured.items()
+    }
+    store.assert_checkpoint_provisionable(model_id, model_id, revision)
 
 
 def test_installed_integrity_manifest_location_is_stable() -> None:
@@ -1126,11 +1200,9 @@ def test_the_fetcher_passes_the_pinned_revision_to_snapshot_download(
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/repo", str(destination)],
     )
 
-    import importlib
-
     import hawedit.models
 
-    importlib.reload(hawedit.models)  # pick up HAWEDIT_MODELS_DIR
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
     monkeypatch.setattr(
         hawedit.models.ModelStore,
         "revision_for",
@@ -1144,19 +1216,15 @@ def test_the_fetcher_passes_the_pinned_revision_to_snapshot_download(
         return SimpleNamespace(files_verified=1, size_bytes=8)
 
     monkeypatch.setattr(hawedit.models.ModelStore, "verify_checkpoint", verify)
-    try:
-        exec(compile(source_code, "hawedit.model_fetch:harness", "exec"), {"__name__": "__main__"})
-        assert len(calls) == 1
-        assert calls[0]["repo_id"] == "Qwen/repo"
-        assert calls[0]["revision"] == "b" * 40
-        staging = Path(str(calls[0]["local_dir"]))
-        assert staging.parent == tmp_path
-        assert staging.name == ".dest.resume-" + "b" * 40
-        assert verified == [staging, destination]
-        assert (destination / "downloaded.bin").read_bytes() == b"verified"
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    exec(compile(source_code, "hawedit.model_fetch:harness", "exec"), {"__name__": "__main__"})
+    assert len(calls) == 1
+    assert calls[0]["repo_id"] == "Qwen/repo"
+    assert calls[0]["revision"] == "b" * 40
+    staging = Path(str(calls[0]["local_dir"]))
+    assert staging.parent == tmp_path
+    assert staging.name == ".dest.resume-" + "b" * 40
+    assert verified == [staging, destination]
+    assert (destination / "downloaded.bin").read_bytes() == b"verified"
 
 
 def test_the_fetcher_refuses_a_repository_that_is_not_pinned(
@@ -1181,28 +1249,21 @@ def test_the_fetcher_refuses_a_repository_that_is_not_pinned(
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/unpinned", str(tmp_path / "dest")],
     )
 
-    import importlib
-
     import hawedit.models
 
-    importlib.reload(hawedit.models)
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(
-                compile(source_code, "hawedit.model_fetch:harness", "exec"),
-                {"__name__": "__main__"},
-            )
-        assert exited.value.code == 1
-        assert calls == [], f"downloaded despite no pin: {calls}"
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
+    with pytest.raises(SystemExit) as exited:
+        exec(
+            compile(source_code, "hawedit.model_fetch:harness", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exited.value.code == 1
+    assert calls == [], f"downloaded despite no pin: {calls}"
 
 
 def test_fetcher_preserves_and_refuses_invalid_existing_final(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import importlib
     import sys as _sys
     import types
 
@@ -1223,7 +1284,7 @@ def test_fetcher_preserves_and_refuses_invalid_existing_final(
         "argv",
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/repo", str(destination)],
     )
-    importlib.reload(hawedit.models)
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
     monkeypatch.setattr(
         hawedit.models.ModelStore,
         "revision_for",
@@ -1234,25 +1295,20 @@ def test_fetcher_preserves_and_refuses_invalid_existing_final(
         raise hawedit.models.CheckpointIntegrityError("invalid existing bytes")
 
     monkeypatch.setattr(hawedit.models.ModelStore, "verify_checkpoint", invalid)
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(
-                compile(source_code, "hawedit.model_fetch:harness", "exec"),
-                {"__name__": "__main__"},
-            )
-        assert exited.value.code == 1
-        assert calls == []
-        assert sentinel.read_bytes() == b"preserve-me"
-        assert not tuple(tmp_path.glob(".dest.download-*"))
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    with pytest.raises(SystemExit) as exited:
+        exec(
+            compile(source_code, "hawedit.model_fetch:harness", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exited.value.code == 1
+    assert calls == []
+    assert sentinel.read_bytes() == b"preserve-me"
+    assert not tuple(tmp_path.glob(".dest.download-*"))
 
 
 def test_fetcher_preserves_private_stage_when_manifest_verification_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import importlib
     import sys as _sys
     import types
 
@@ -1273,7 +1329,7 @@ def test_fetcher_preserves_private_stage_when_manifest_verification_fails(
         "argv",
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/repo", str(destination)],
     )
-    importlib.reload(hawedit.models)
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
     monkeypatch.setattr(
         hawedit.models.ModelStore,
         "revision_for",
@@ -1284,26 +1340,21 @@ def test_fetcher_preserves_private_stage_when_manifest_verification_fails(
         raise hawedit.models.CheckpointIntegrityError("downloaded bytes do not match manifest")
 
     monkeypatch.setattr(hawedit.models.ModelStore, "verify_checkpoint", invalid)
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(
-                compile(source_code, "hawedit.model_fetch:harness", "exec"),
-                {"__name__": "__main__"},
-            )
-        assert exited.value.code == 1
-        assert not destination.exists()
-        staging = tuple(tmp_path.glob(".dest.resume-*"))
-        assert len(staging) == 1
-        assert (staging[0] / "partial.bin").read_bytes() == b"diagnose-me"
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    with pytest.raises(SystemExit) as exited:
+        exec(
+            compile(source_code, "hawedit.model_fetch:harness", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exited.value.code == 1
+    assert not destination.exists()
+    staging = tuple(tmp_path.glob(".dest.resume-*"))
+    assert len(staging) == 1
+    assert (staging[0] / "partial.bin").read_bytes() == b"diagnose-me"
 
 
 def test_fetcher_refuses_preplanted_staging_hardlink_before_downloader_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import importlib
     import sys as _sys
     import types
 
@@ -1326,7 +1377,7 @@ def test_fetcher_refuses_preplanted_staging_hardlink_before_downloader_write(
         "argv",
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/repo", str(destination)],
     )
-    importlib.reload(hawedit.models)
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
     revision = "e" * 40
     monkeypatch.setattr(
         hawedit.models.ModelStore,
@@ -1339,26 +1390,21 @@ def test_fetcher_refuses_preplanted_staging_hardlink_before_downloader_write(
     victim.write_bytes(b"ORIGINAL")
     os.link(victim, resume / "config.json")
 
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(
-                compile(source_code, "hawedit.model_fetch:harness", "exec"),
-                {"__name__": "__main__"},
-            )
-        assert exited.value.code == 1
-        assert calls == []
-        assert victim.read_bytes() == b"ORIGINAL"
-        assert (resume / "config.json").stat().st_nlink == 2
-        assert not destination.exists()
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    with pytest.raises(SystemExit) as exited:
+        exec(
+            compile(source_code, "hawedit.model_fetch:harness", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exited.value.code == 1
+    assert calls == []
+    assert victim.read_bytes() == b"ORIGINAL"
+    assert (resume / "config.json").stat().st_nlink == 2
+    assert not destination.exists()
 
 
 def test_fetcher_refuses_nonprivate_posix_resume_mode_before_download(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import importlib
     import sys as _sys
     import types
 
@@ -1376,7 +1422,7 @@ def test_fetcher_refuses_nonprivate_posix_resume_mode_before_download(
         "argv",
         ["fetch", "Qwen3-VL-Embedding-2B", "Qwen/repo", str(destination)],
     )
-    importlib.reload(hawedit.models)
+    monkeypatch.setattr(hawedit.models, "DEFAULT_MODELS_ROOT", tmp_path)
     revision = "f" * 40
     monkeypatch.setattr(
         hawedit.models.ModelStore,
@@ -1404,19 +1450,15 @@ def test_fetcher_refuses_nonprivate_posix_resume_mode_before_download(
 
     monkeypatch.setattr(os, "getuid", lambda: 1000, raising=False)
     monkeypatch.setattr(os, "lstat", public_resume_lstat)
-    try:
-        with pytest.raises(SystemExit) as exited:
-            exec(
-                compile(source_code, "hawedit.model_fetch:harness", "exec"),
-                {"__name__": "__main__"},
-            )
-        assert exited.value.code == 1
-        assert calls == []
-        assert resume.is_dir()
-        assert not destination.exists()
-    finally:
-        monkeypatch.undo()
-        importlib.reload(hawedit.models)
+    with pytest.raises(SystemExit) as exited:
+        exec(
+            compile(source_code, "hawedit.model_fetch:harness", "exec"),
+            {"__name__": "__main__"},
+        )
+    assert exited.value.code == 1
+    assert calls == []
+    assert resume.is_dir()
+    assert not destination.exists()
 
 
 # --- D-131: downloaded is not runnable ------------------------------------------------------

@@ -57,7 +57,7 @@ jobs:
       - name: Transfer the unprivileged build to a fresh runner
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}
+          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/hawedit-release/*.whl
             ${{ runner.temp }}/hawedit-release/*.whl.spdx.json
@@ -87,7 +87,7 @@ jobs:
       - name: Download the exact unprivileged build
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}
+          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/hawedit-release
 
       - name: Install and execute the wheel outside a checkout
@@ -119,6 +119,7 @@ jobs:
           required = (
               FONTS_DIR / "NotoNaskhArabic-Regular.ttf",
               FONTS_DIR / "OFL.txt",
+              FONTS_DIR / "Vazirmatn.ttf",
               INSTALLED_SOURCES,
               INSTALLED_REVISIONS,
               INSTALLED_INTEGRITY,
@@ -131,15 +132,19 @@ jobs:
           for command in \
             hawedit \
             hawedit-asr-bench \
-            hawedit-editorial-bench \
             hawedit-asr-setup \
             hawedit-credentials \
+            hawedit-durable \
+            hawedit-editorial-bench \
             hawedit-fetch-models \
             hawedit-ffmpeg-setup \
             hawedit-owner-decisions \
             hawedit-release \
             hawedit-release-approval \
+            hawedit-revise \
+            hawedit-setup \
             hawedit-vertex-acceptance \
+            hawedit-workflow \
             hawedit-wsl-vex
           do
             "$SMOKE_ROOT/bin/$command" --help >/dev/null
@@ -165,7 +170,7 @@ jobs:
       - name: Download the immutable build-job transport
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}
+          name: hawedit-release-build-${{ github.event.workflow_run.head_sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/hawedit-release
 
       - name: Independently validate the exact release set
@@ -297,7 +302,7 @@ jobs:
       - name: Upload the exact attested release bundle
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: hawedit-release-${{ github.event.workflow_run.head_sha }}
+          name: hawedit-release-${{ github.event.workflow_run.head_sha }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/hawedit-release/*.whl
             ${{ runner.temp }}/hawedit-release/*.whl.spdx.json
@@ -328,7 +333,7 @@ jobs:
       - name: Download the independently checked and attested bundle
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: hawedit-release-${{ github.event.workflow_run.head_sha }}
+          name: hawedit-release-${{ github.event.workflow_run.head_sha }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/hawedit-release
 
       - name: Publish only an exact pre-tagged immutable release

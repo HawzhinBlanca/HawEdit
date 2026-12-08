@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 import tempfile
@@ -20,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
-from hawedit.atomic_fs import rename_directory_noreplace
+from hawedit.atomic_fs import rename_directory_noreplace, rmtree_readonly_safe
 from hawedit.cli import machine_readable_stdout, program_name, use_utf8_streams
 
 __all__ = [
@@ -576,7 +575,7 @@ def _publish(output_dir: Path, payloads: Mapping[str, bytes]) -> Path:
     except BaseException as primary:
         if os.path.lexists(staging):
             try:
-                shutil.rmtree(staging)
+                rmtree_readonly_safe(staging)
             except OSError as cleanup:
                 primary.add_note(f"decision packet staging cleanup also failed: {cleanup}")
         if isinstance(primary, FileExistsError):

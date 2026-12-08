@@ -14,7 +14,6 @@ import json
 import math
 import os
 import re
-import stat
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
@@ -23,6 +22,7 @@ from pathlib import Path
 from typing import Protocol
 
 from hawedit import video_input
+from hawedit.atomic_fs import read_bound_file, replace_atomic, sha256_bound_file
 from hawedit.discovery import Candidate
 from hawedit.path_b import PathBError, UnreadableScene, VideoUnderstanding, discover_visual
 from hawedit.qwen_visual import EmbedderUnavailable
@@ -57,106 +57,28 @@ _CACHE_READ_LIMIT = 8 * 1024 * 1024
 _REVISION = re.compile(r"[0-9a-f]{40}")
 
 
-def _is_reparse(metadata: os.stat_result) -> bool:
-    return bool(getattr(metadata, "st_file_attributes", 0) & 0x400)
-
-
-def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
-    return (
-        left.st_dev,
-        left.st_ino,
-        left.st_size,
-        left.st_mtime_ns,
-        left.st_nlink,
-    ) == (
-        right.st_dev,
-        right.st_ino,
-        right.st_size,
-        right.st_mtime_ns,
-        right.st_nlink,
-    )
-
-
 def _bound_regular_bytes(path: Path, *, limit: int) -> bytes | None:
     """Read one optional cache record without following a link or accepting an unstable file."""
     try:
-        before_path = os.lstat(path)
-    except FileNotFoundError:
-        return None
+        return read_bound_file(
+            path,
+            "visual cache record",
+            max_bytes=limit,
+            error_cls=OSError,
+            require_single_link=True,
+        )
     except OSError:
         return None
-    if (
-        not stat.S_ISREG(before_path.st_mode)
-        or _is_reparse(before_path)
-        or before_path.st_nlink != 1
-        or before_path.st_size > limit
-    ):
-        return None
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        before_fd = os.fstat(descriptor)
-        if not _same_file(before_path, before_fd):
-            return None
-        chunks: list[bytes] = []
-        remaining = limit + 1
-        while remaining:
-            chunk = os.read(descriptor, min(1 << 20, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-        after_fd = os.fstat(descriptor)
-        try:
-            after_path = os.lstat(path)
-        except OSError:
-            return None
-        if len(payload) > limit or not _same_file(before_fd, after_fd):
-            return None
-        if not _same_file(after_fd, after_path):
-            return None
-        return payload
-    finally:
-        os.close(descriptor)
 
 
 def _source_digest(path: Path) -> str:
     """Hash the exact stable source bytes that cached scene vectors describe."""
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        before_path = os.lstat(path)
-        descriptor = os.open(path, flags)
-    except OSError as exc:
-        raise VisualPipelineError(
-            f"visual source could not be opened for cache identity: {exc}"
-        ) from exc
-    try:
-        before_fd = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(before_fd.st_mode)
-            or _is_reparse(before_path)
-            or not _same_file(before_path, before_fd)
-        ):
-            raise VisualPipelineError("visual source changed or is not one stable regular file")
-        digest = hashlib.sha256()
-        while chunk := os.read(descriptor, 1 << 20):
-            digest.update(chunk)
-        after_fd = os.fstat(descriptor)
-        try:
-            after_path = os.lstat(path)
-        except OSError as exc:
-            raise VisualPipelineError(
-                "visual source disappeared while its identity was read"
-            ) from exc
-        if not _same_file(before_fd, after_fd) or not _same_file(after_fd, after_path):
-            raise VisualPipelineError("visual source changed while its cache identity was read")
-        return digest.hexdigest()
-    finally:
-        os.close(descriptor)
+    return sha256_bound_file(
+        path,
+        "visual source",
+        error_cls=VisualPipelineError,
+        require_single_link=False,
+    )
 
 
 def _canonical_json(document: object) -> bytes:
@@ -266,7 +188,7 @@ class _EmbeddingCache:
                     stream.write(document)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, self._path(embedding.window))
+                replace_atomic(temporary, self._path(embedding.window))
                 temporary = None
             finally:
                 if temporary is not None:
@@ -436,6 +358,7 @@ class VisualComposer:
         *,
         media_id: str,
         ffmpeg: Path | None = None,
+        source_sha256: str | None = None,
     ) -> VisualDiscoveryResult:
         try:
             return self._discover(
@@ -445,6 +368,7 @@ class VisualComposer:
                 work_dir,
                 media_id=media_id,
                 ffmpeg=ffmpeg,
+                source_sha256=source_sha256,
             )
         except VisualPipelineError:
             raise
@@ -462,6 +386,7 @@ class VisualComposer:
         *,
         media_id: str,
         ffmpeg: Path | None = None,
+        source_sha256: str | None = None,
     ) -> VisualDiscoveryResult:
         if not query.strip():
             raise VisualPipelineError("visual retrieval query must not be empty")
@@ -478,7 +403,7 @@ class VisualComposer:
                 work_dir / "embeddings",
                 self.embedder.model_id,
                 self.embedding_revision,
-                _source_digest(source),
+                source_sha256 if source_sha256 else _source_digest(source),
             )
             if self.embedding_revision is not None
             else None

@@ -9,16 +9,25 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   python-312-compat:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+
+      - name: install system EGL/GL runtime libraries for skia-python
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1
 
       - name: install the complete gate environment on Python 3.12
         run: |
@@ -27,6 +36,12 @@ jobs:
 
       - name: fetch the pinned ffmpeg for Python 3.12 coverage
         run: bash scripts/fetch-ffmpeg.sh
+
+      - name: allow unprivileged user namespaces for Linux containment tests
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
 
       - name: the full gate must pass on Python 3.12
         run: bash scripts/verify.sh
@@ -78,11 +93,14 @@ jobs:
       (needs.wsl-asr-security.result == 'success' ||
        needs.wsl-asr-security.result == 'skipped')
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       # Full commits, not moving major-version tags. The tag-to-commit evidence is recorded in
       # evidence/ci-actions.md and the test suite refuses any unpinned remote action.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
@@ -109,6 +127,9 @@ jobs:
       - name: the CODYSTEM guard must hold its boundary
         run: bash scripts/guard-test.sh
 
+      - name: install system EGL/GL runtime libraries for skia-python
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libegl1 libgl1
+
       - name: install
         run: |
           python -m venv .venv
@@ -127,8 +148,28 @@ jobs:
       - name: fetch the pinned ffmpeg (libass + HarfBuzz + FriBidi)
         run: bash scripts/fetch-ffmpeg.sh
 
+      - name: allow unprivileged user namespaces for Linux containment tests
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
       - name: gate
         run: bash scripts/verify.sh
+
+      # Grade the exact evidence files left by `verify.sh` BEFORE the standalone smoke steps below
+      # run partial `pytest` commands (whose `conftest.py` session hook overwrites
+      # `.gate/coverage-report.json` with single-file coverage).
+      - name: the gate must have left fresh test evidence
+        run: .venv/bin/python -m hawedit.gate .gate/last-test-run.xml scripts/test-count.floor --require-no-skips --coverage-floor scripts/coverage.floor --coverage-report .gate/coverage-report.json
+
+      # The floor is committed. If the gate raised it here, the suite grew without the floor
+      # being updated in the same commit — the evidence and the claim are out of step.
+      - name: the test-count floor must not have been ratcheted by this run
+        run: git diff --exit-code -- scripts/test-count.floor
+
+      - name: the coverage floor must not have been ratcheted by this run
+        run: git diff --exit-code -- scripts/coverage.floor
 
       - name: the golden render must have run, not skipped
         run: |
@@ -168,15 +209,4 @@ jobs:
           fi
           grep -q "run is INCOMPLETE" "$RUNNER_TEMP/pipeline.txt"
           grep -q "BLOCKED.md #3" "$RUNNER_TEMP/pipeline.txt"
-
-      - name: the gate must have left fresh test evidence
-        run: .venv/bin/python -m hawedit.gate .gate/last-test-run.xml scripts/test-count.floor --require-no-skips --coverage-floor scripts/coverage.floor --coverage-report .gate/coverage-report.json
-
-      # The floor is committed. If the gate raised it here, the suite grew without the floor
-      # being updated in the same commit — the evidence and the claim are out of step.
-      - name: the test-count floor must not have been ratcheted by this run
-        run: git diff --exit-code -- scripts/test-count.floor
-
-      - name: the coverage floor must not have been ratcheted by this run
-        run: git diff --exit-code -- scripts/coverage.floor
 

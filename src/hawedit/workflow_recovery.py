@@ -12,14 +12,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
+import stat
+import tempfile
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import (
+    is_reparse_point,
+    reject_duplicate_json_keys,
+    rename_directory_noreplace,
+    rmtree_readonly_safe,
+    write_text_atomic,
+)
+from hawedit.transcripts import validate_media_id
 
 __all__ = [
     "STEP_DIRECT_DEPENDENCIES",
@@ -35,6 +46,7 @@ __all__ = [
     "StructuredPipelineFault",
     "VisualWorkflowCheckpoint",
     "VisualWorkflowRecoveryManager",
+    "WorkflowRecoveryError",
     "WorkflowResumePlan",
     "WorkflowStepStatus",
     "classify_and_contain_fault",
@@ -85,6 +97,41 @@ class ExternalCallStatus(str, Enum):
     UNCERTAIN_DISCONNECTED = "uncertain_disconnected"
 
 
+def _validate_evidence_key(raw_key: object, *, label: str) -> tuple[str, ...]:
+    """Validate one relative POSIX evidence path, refusing absolute or traversal paths."""
+    if not isinstance(raw_key, str) or not raw_key:
+        raise ValueError(f"{label} must be a non-empty string")
+    if any(ord(ch) < 32 for ch in raw_key) or "\\" in raw_key or ":" in raw_key:
+        raise ValueError(f"{label} {raw_key!r} contains forbidden path or control characters")
+    if raw_key.startswith("/") or raw_key.endswith("/"):
+        raise ValueError(
+            f"{label} {raw_key!r} must be a relative path without leading/trailing '/'"
+        )
+    parts = raw_key.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"{label} {raw_key!r} contains empty or traversal path segments")
+    return tuple(parts)
+
+
+def _validate_artifact_key(raw_key: object) -> tuple[str, ...]:
+    """Validate one package artifact key against traversal, reserved names, and manifest clash."""
+    if not isinstance(raw_key, str) or not raw_key:
+        raise ValueError("artifact name must be a non-empty string")
+    if "\\" in raw_key or ":" in raw_key or raw_key.startswith("/") or raw_key.endswith("/"):
+        raise ValueError(
+            f"artifact name {raw_key!r} must be a safe relative POSIX path "
+            "without drive or backslash"
+        )
+    parts = raw_key.split("/")
+    if any(not part for part in parts):
+        raise ValueError(f"artifact name {raw_key!r} contains empty path segments")
+    for part in parts:
+        validate_media_id(part)
+    if raw_key.lower() == "manifest.json":
+        raise ValueError("artifact name 'manifest.json' is reserved for package metadata")
+    return tuple(parts)
+
+
 @dataclass(frozen=True, slots=True)
 class VisualWorkflowCheckpoint:
     """Persistent audit checkpoint of a completed visual workflow step."""
@@ -106,12 +153,40 @@ class VisualWorkflowCheckpoint:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> VisualWorkflowCheckpoint:
+        if not isinstance(data, Mapping):
+            raise ValueError("checkpoint record must be a JSON object")
+        step_name = data["step_name"]
+        if not isinstance(step_name, str) or not step_name.strip():
+            raise ValueError(f"checkpoint step_name must be a non-empty string, got {step_name!r}")
+        raw_status = data["status"]
+        if not isinstance(raw_status, str):
+            raise ValueError(f"checkpoint status must be a string, got {raw_status!r}")
+        status = WorkflowStepStatus(raw_status)
+        raw_payload = data.get("state_payload", {})
+        if not isinstance(raw_payload, dict) or not all(isinstance(k, str) for k in raw_payload):
+            raise ValueError("checkpoint state_payload must be a JSON object with string keys")
+        raw_hashes = data.get("evidence_hashes", {})
+        if not isinstance(raw_hashes, dict):
+            raise ValueError("checkpoint evidence_hashes must be a JSON object")
+        evidence_hashes: dict[str, str] = {}
+        for fname, digest in raw_hashes.items():
+            _validate_evidence_key(fname, label="checkpoint evidence path")
+            if not isinstance(digest, str) or not digest.strip():
+                raise ValueError(
+                    f"checkpoint evidence hash for {fname!r} must be a non-empty string"
+                )
+            evidence_hashes[fname] = digest
+        timestamp_iso = data["timestamp_iso"]
+        if not isinstance(timestamp_iso, str) or not timestamp_iso.strip():
+            raise ValueError(
+                f"checkpoint timestamp_iso must be a non-empty string, got {timestamp_iso!r}"
+            )
         return cls(
-            step_name=str(data["step_name"]),
-            status=WorkflowStepStatus(str(data["status"])),
-            state_payload=dict(data.get("state_payload", {})),
-            evidence_hashes=dict(data.get("evidence_hashes", {})),
-            timestamp_iso=str(data["timestamp_iso"]),
+            step_name=step_name,
+            status=status,
+            state_payload=dict(raw_payload),
+            evidence_hashes=evidence_hashes,
+            timestamp_iso=timestamp_iso,
         )
 
 
@@ -123,6 +198,20 @@ class PersistentRetryBudget:
     max_retries: int
     used_retries: int = 0
     exhausted: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.budget_id, str) or not self.budget_id.strip():
+            raise ValueError(f"budget_id must be a non-empty string, got {self.budget_id!r}")
+        if type(self.max_retries) is not int or self.max_retries < 0:
+            raise ValueError(
+                f"max_retries must be a non-negative integer, got {self.max_retries!r}"
+            )
+        if type(self.used_retries) is not int or self.used_retries < 0:
+            raise ValueError(
+                f"used_retries must be a non-negative integer, got {self.used_retries!r}"
+            )
+        if type(self.exhausted) is not bool:
+            raise ValueError(f"exhausted must be a bool, got {self.exhausted!r}")
 
     def can_retry(self) -> bool:
         return not self.exhausted and self.used_retries < self.max_retries
@@ -152,11 +241,25 @@ class PersistentRetryBudget:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PersistentRetryBudget:
+        if not isinstance(data, Mapping):
+            raise ValueError("retry budget record must be a JSON object")
+        budget_id = data["budget_id"]
+        max_retries = data["max_retries"]
+        used_retries = data["used_retries"]
+        exhausted = data.get("exhausted", False)
+        if not isinstance(budget_id, str) or not budget_id.strip():
+            raise ValueError(f"budget_id must be a non-empty string, got {budget_id!r}")
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
+        if type(used_retries) is not int or used_retries < 0:
+            raise ValueError(f"used_retries must be a non-negative integer, got {used_retries!r}")
+        if type(exhausted) is not bool:
+            raise ValueError(f"exhausted must be a bool, got {exhausted!r}")
         return cls(
-            budget_id=str(data["budget_id"]),
-            max_retries=int(data["max_retries"]),
-            used_retries=int(data["used_retries"]),
-            exhausted=bool(data.get("exhausted", False)),
+            budget_id=budget_id,
+            max_retries=max_retries,
+            used_retries=used_retries,
+            exhausted=exhausted,
         )
 
 
@@ -188,11 +291,9 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+    from hawedit.atomic_fs import sha256_file
+
+    return sha256_file(path, chunk_size=65536)
 
 
 def validate_preflight_resources(
@@ -202,26 +303,34 @@ def validate_preflight_resources(
     """Verifies preflight resource availability and disk write capacity.
 
     Raises:
-        ResourceCapacityError: If disk capacity is lower than requested minimum.
+        ResourceCapacityError: Invalid budget, insufficient capacity or storage failure.
     """
-    work_dir.mkdir(parents=True, exist_ok=True)
-    total, _used, free = shutil.disk_usage(work_dir)
-    free_mb = free // (1024 * 1024)
-    if free_mb < min_disk_free_mb:
-        raise ResourceCapacityError(
-            f"Insufficient disk space in {work_dir}: {free_mb} MB free, "
-            f"minimum {min_disk_free_mb} MB required"
-        )
-
-    # Test probe write to ensure directory is writable
-    probe = work_dir / ".probe_write.tmp"
+    if type(min_disk_free_mb) is not int or min_disk_free_mb < 0:
+        raise ResourceCapacityError("min_disk_free_mb must be a non-negative integer")
     try:
-        probe.write_text("probe", encoding="utf-8")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        free_mb = shutil.disk_usage(work_dir).free // (1024 * 1024)
+        if free_mb < min_disk_free_mb:
+            raise ResourceCapacityError(
+                f"Insufficient disk space in {work_dir}: {free_mb} MB free, "
+                f"minimum {min_disk_free_mb} MB required"
+            )
+        # Exclusive temporary allocation owns cleanup; never unlink a shared probe name.
+        with tempfile.TemporaryFile(
+            mode="w+b", buffering=0, dir=work_dir, prefix=".hawedit-preflight-"
+        ) as probe:
+            data = b"probe"
+            if probe.write(data) != len(data):
+                raise ResourceCapacityError(f"Incomplete resource probe write in {work_dir}")
+            probe.flush()
+            os.fsync(probe.fileno())
+            probe.seek(0)
+            if probe.read(len(data) + 1) != data:
+                raise ResourceCapacityError(f"Resource probe roundtrip failed in {work_dir}")
     except OSError as exc:
-        raise ResourceCapacityError(f"Cannot write to work_dir {work_dir}: {exc}") from exc
-    finally:
-        if probe.exists():
-            probe.unlink(missing_ok=True)
+        raise ResourceCapacityError(
+            f"Cannot prepare or write to work_dir {work_dir}: {exc}"
+        ) from exc
 
 
 class ScopedResourceOwnership:
@@ -251,7 +360,7 @@ class ScopedResourceOwnership:
                 if f.is_file():
                     f.unlink(missing_ok=True)
                 elif f.is_dir():
-                    shutil.rmtree(f, ignore_errors=True)
+                    rmtree_readonly_safe(f, ignore_errors=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,7 +412,7 @@ def classify_and_contain_fault(
                 if item.is_file():
                     item.unlink(missing_ok=True)
                 elif item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
+                    rmtree_readonly_safe(item, ignore_errors=True)
         except Exception:
             resources_released = False
 
@@ -351,6 +460,155 @@ def reconcile_external_billed_call(
     )
 
 
+def _write_bytes_fsync(path: Path, data: bytes) -> None:
+    with path.open("wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _verify_existing_publication(
+    dest_dir: Path,
+    package_id: str,
+    artifact_hashes: dict[str, str],
+) -> PublishedVisualPackage:
+    """Verify an existing published package matches manifest and disk bytes identically."""
+    try:
+        dest_stat = os.lstat(dest_dir)
+    except OSError as exc:
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} is unreadable: {exc}"
+        ) from exc
+    if (
+        stat.S_ISLNK(dest_stat.st_mode)
+        or is_reparse_point(dest_stat)
+        or not stat.S_ISDIR(dest_stat.st_mode)
+    ):
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            "and is not a valid package directory."
+        )
+
+    manifest_path = dest_dir / "manifest.json"
+    try:
+        manifest_stat = os.lstat(manifest_path)
+    except OSError as exc:
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            "without a valid manifest.json."
+        ) from exc
+    if (
+        stat.S_ISLNK(manifest_stat.st_mode)
+        or is_reparse_point(manifest_stat)
+        or not stat.S_ISREG(manifest_stat.st_mode)
+    ):
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            "with an invalid manifest.json."
+        )
+
+    try:
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8"),
+            object_pairs_hook=reject_duplicate_json_keys,
+        )
+    except (OSError, ValueError) as exc:
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            f"with a corrupt manifest.json: {exc}"
+        ) from exc
+
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("package_id") != package_id
+        or not isinstance(manifest.get("artifacts"), dict)
+        or manifest["artifacts"] != artifact_hashes
+    ):
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            "with different artifact bytes."
+        )
+
+    expected_dirs: set[str] = set()
+    for name in artifact_hashes:
+        parts = name.split("/")
+        for depth in range(1, len(parts)):
+            expected_dirs.add("/".join(parts[:depth]))
+
+    actual_files: set[str] = set()
+    for root_str, dirnames, filenames in os.walk(dest_dir, followlinks=False):
+        root_path = Path(root_str)
+        rel_root = root_path.relative_to(dest_dir)
+        for dirname in dirnames:
+            dpath = root_path / dirname
+            try:
+                dstat = os.lstat(dpath)
+            except OSError as exc:
+                raise PublicationConflictError(
+                    f"Cannot publish package '{package_id}': cannot inspect {dpath}: {exc}"
+                ) from exc
+            if stat.S_ISLNK(dstat.st_mode) or is_reparse_point(dstat):
+                raise PublicationConflictError(
+                    f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+                    "with unexpected symlink directory."
+                )
+            rel_dir = (rel_root / dirname).as_posix()
+            if rel_dir not in expected_dirs:
+                raise PublicationConflictError(
+                    f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+                    "with different artifact files."
+                )
+        for filename in filenames:
+            fpath = root_path / filename
+            try:
+                fstat = os.lstat(fpath)
+            except OSError as exc:
+                raise PublicationConflictError(
+                    f"Cannot publish package '{package_id}': cannot inspect {fpath}: {exc}"
+                ) from exc
+            if (
+                stat.S_ISLNK(fstat.st_mode)
+                or is_reparse_point(fstat)
+                or not stat.S_ISREG(fstat.st_mode)
+            ):
+                raise PublicationConflictError(
+                    f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+                    "with non-regular artifact entry."
+                )
+            rel_file = (rel_root / filename).as_posix()
+            if rel_file == "manifest.json":
+                continue
+            actual_files.add(rel_file)
+
+    if actual_files != set(artifact_hashes):
+        raise PublicationConflictError(
+            f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+            "with different artifact bytes."
+        )
+
+    for name, expected_hash in artifact_hashes.items():
+        f_path = dest_dir / name
+        try:
+            actual_hash = _sha256_file(f_path)
+        except OSError as exc:
+            raise PublicationConflictError(
+                f"Cannot publish package '{package_id}': cannot read existing artifact {name!r}: "
+                f"{exc}"
+            ) from exc
+        if actual_hash != expected_hash:
+            raise PublicationConflictError(
+                f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
+                "with different artifact bytes."
+            )
+
+    return PublishedVisualPackage(
+        package_id=package_id,
+        destination_dir=str(dest_dir),
+        published_files=dict(artifact_hashes),
+        already_existed=True,
+    )
+
+
 def publish_visual_package_idempotent(
     delivery_dir: Path,
     package_id: str,
@@ -363,63 +621,87 @@ def publish_visual_package_idempotent(
     2. If destination exists with conflicting contents: raises PublicationConflictError.
     3. Writes to a private staging directory and renames atomically to prevent partial writes.
     """
-    dest_dir = delivery_dir / package_id
+    safe_package_id = validate_media_id(package_id)
+
+    validated_parts: dict[str, tuple[str, ...]] = {}
     artifact_hashes: dict[str, str] = {}
+    seen_folded: set[str] = set()
+    dir_prefixes: set[str] = set()
     for name, content in sorted(artifacts.items()):
+        parts = _validate_artifact_key(name)
+        if not isinstance(content, bytes):
+            raise ValueError(f"artifact {name!r} content must be bytes")
+        folded = name.lower()
+        if folded in seen_folded:
+            raise ValueError(f"artifact name collision (case-insensitive): {name!r}")
+        seen_folded.add(folded)
+        for depth in range(1, len(parts)):
+            dir_prefixes.add("/".join(parts[:depth]).lower())
+        validated_parts[name] = parts
         artifact_hashes[name] = _sha256_bytes(content)
 
+    for folded in seen_folded:
+        if folded in dir_prefixes:
+            raise ValueError(f"artifact path conflicts with directory prefix: {folded!r}")
+
+    resolved_delivery = delivery_dir.resolve()
+    dest_dir = delivery_dir / safe_package_id
+    resolved_dest = dest_dir.resolve()
+    if not resolved_dest.is_relative_to(resolved_delivery) or resolved_dest == resolved_delivery:
+        raise ValueError(f"package_id {package_id!r} escapes delivery_dir {delivery_dir}")
+
     # Check if already published
-    if dest_dir.exists():
-        manifest_path = dest_dir / "manifest.json"
-        if manifest_path.exists():
-            existing_hashes: dict[str, str] = {}
-            for name in artifacts:
-                f_path = dest_dir / name
-                if f_path.exists():
-                    existing_hashes[name] = _sha256_file(f_path)
+    if os.path.lexists(dest_dir):
+        return _verify_existing_publication(dest_dir, safe_package_id, artifact_hashes)
 
-            if existing_hashes == artifact_hashes:
-                return PublishedVisualPackage(
-                    package_id=package_id,
-                    destination_dir=str(dest_dir),
-                    published_files=artifact_hashes,
-                    already_existed=True,
-                )
-            raise PublicationConflictError(
-                f"Cannot publish package '{package_id}': destination {dest_dir} already exists "
-                "with different artifact bytes."
-            )
-
-    # Stage privately
-    pkg_hash = hashlib.sha256(package_id.encode()).hexdigest()[:8]
-    staging_dir = delivery_dir / f".staging_{package_id}_{pkg_hash}"
-    if staging_dir.exists():
-        shutil.rmtree(staging_dir, ignore_errors=True)
-    staging_dir.mkdir(parents=True, exist_ok=True)
+    # Stage privately in a unique directory so concurrent publishers never collide.
+    delivery_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = delivery_dir / f".{safe_package_id}.staging.{uuid.uuid4().hex}"
+    staging_dir.mkdir(parents=False, exist_ok=False)
 
     try:
-        for name, content in artifacts.items():
-            out_file = staging_dir / name
+        resolved_staging = staging_dir.resolve()
+        for name, content in sorted(artifacts.items()):
+            out_file = staging_dir.joinpath(*validated_parts[name])
+            resolved_out = out_file.resolve()
+            if (
+                not resolved_out.is_relative_to(resolved_staging)
+                or resolved_out == resolved_staging
+            ):
+                raise ValueError(f"artifact {name!r} escapes staging directory")
             out_file.parent.mkdir(parents=True, exist_ok=True)
-            out_file.write_bytes(content)
+            _write_bytes_fsync(out_file, content)
 
         manifest = {
-            "package_id": package_id,
+            "package_id": safe_package_id,
             "artifacts": artifact_hashes,
         }
-        (staging_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        _write_bytes_fsync(
+            staging_dir / "manifest.json",
+            json.dumps(manifest, indent=2).encode("utf-8"),
+        )
 
-        # Atomic publication: rename staging to dest
-        staging_dir.rename(dest_dir)
+        # Atomic no-replace publication: rename staging to dest.
+        try:
+            rename_directory_noreplace(staging_dir, dest_dir)
+        except (FileExistsError, PermissionError):
+            if os.path.lexists(dest_dir):
+                return _verify_existing_publication(dest_dir, safe_package_id, artifact_hashes)
+            raise
+    except PublicationConflictError:
+        raise
+    except WorkflowRecoveryError:
+        raise
     except Exception as exc:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
         raise WorkflowRecoveryError(
             f"Failed to publish visual package '{package_id}': {exc}"
         ) from exc
+    finally:
+        if staging_dir.exists():
+            rmtree_readonly_safe(staging_dir, ignore_errors=True)
 
     return PublishedVisualPackage(
-        package_id=package_id,
+        package_id=safe_package_id,
         destination_dir=str(dest_dir),
         published_files=artifact_hashes,
         already_existed=False,
@@ -451,24 +733,98 @@ class VisualWorkflowRecoveryManager:
         self._load_retry_budgets()
 
     def _load_checkpoints(self) -> None:
-        if self.checkpoint_path.exists():
+        try:
+            text = self.checkpoint_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise WorkflowRecoveryError(
+                f"Cannot read checkpoint file {self.checkpoint_path}: {exc}"
+            ) from exc
+
+        try:
+            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+        except ValueError as exc:
+            raise WorkflowRecoveryError(
+                f"Corrupt checkpoint JSON in {self.checkpoint_path}: {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict):
+            raise WorkflowRecoveryError(
+                f"Checkpoint file {self.checkpoint_path} must contain a JSON object"
+            )
+
+        if "checkpoints" in raw:
+            items = raw["checkpoints"]
+            if not isinstance(items, dict):
+                raise WorkflowRecoveryError(
+                    f"Checkpoint file {self.checkpoint_path} 'checkpoints' field must be an object"
+                )
+        else:
+            items = raw
+
+        loaded: dict[str, VisualWorkflowCheckpoint] = {}
+        for step_name, data in items.items():
+            if not isinstance(step_name, str) or not isinstance(data, dict):
+                raise WorkflowRecoveryError(
+                    f"Invalid checkpoint entry for step {step_name!r} in {self.checkpoint_path}"
+                )
             try:
-                raw = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
-                items = raw.get("checkpoints", raw) if isinstance(raw, dict) else {}
-                for step_name, data in items.items():
-                    if isinstance(data, dict):
-                        self._checkpoints[step_name] = VisualWorkflowCheckpoint.from_dict(data)
-            except Exception:
-                self._checkpoints = {}
+                cp = VisualWorkflowCheckpoint.from_dict(data)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WorkflowRecoveryError(
+                    f"Invalid checkpoint record for step {step_name!r} "
+                    f"in {self.checkpoint_path}: {exc}"
+                ) from exc
+            if cp.step_name != step_name:
+                raise WorkflowRecoveryError(
+                    f"Checkpoint key {step_name!r} does not match step_name {cp.step_name!r} "
+                    f"in {self.checkpoint_path}"
+                )
+            loaded[step_name] = cp
+        self._checkpoints = loaded
 
     def _load_retry_budgets(self) -> None:
-        if self.retry_budget_path.exists():
+        try:
+            text = self.retry_budget_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise WorkflowRecoveryError(
+                f"Cannot read retry budget file {self.retry_budget_path}: {exc}"
+            ) from exc
+
+        try:
+            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+        except ValueError as exc:
+            raise WorkflowRecoveryError(
+                f"Corrupt retry budget JSON in {self.retry_budget_path}: {exc}"
+            ) from exc
+
+        if not isinstance(raw, dict):
+            raise WorkflowRecoveryError(
+                f"Retry budget file {self.retry_budget_path} must contain a JSON object"
+            )
+
+        loaded: dict[str, PersistentRetryBudget] = {}
+        for b_id, b_data in raw.items():
+            if not isinstance(b_id, str) or not isinstance(b_data, dict):
+                raise WorkflowRecoveryError(
+                    f"Invalid retry budget entry {b_id!r} in {self.retry_budget_path}"
+                )
             try:
-                raw = json.loads(self.retry_budget_path.read_text(encoding="utf-8"))
-                for b_id, b_data in raw.items():
-                    self._retry_budgets[b_id] = PersistentRetryBudget.from_dict(b_data)
-            except Exception:
-                self._retry_budgets = {}
+                budget = PersistentRetryBudget.from_dict(b_data)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WorkflowRecoveryError(
+                    f"Invalid retry budget record {b_id!r} in {self.retry_budget_path}: {exc}"
+                ) from exc
+            if budget.budget_id != b_id:
+                raise WorkflowRecoveryError(
+                    f"Retry budget key {b_id!r} does not match budget_id {budget.budget_id!r} "
+                    f"in {self.retry_budget_path}"
+                )
+            loaded[b_id] = budget
+        self._retry_budgets = loaded
 
     def get_retry_budget(
         self, budget_id: str, default_max_retries: int = 3
@@ -502,10 +858,34 @@ class VisualWorkflowRecoveryManager:
         evidence_files: Sequence[Path] = (),
     ) -> None:
         """Persists a verified checkpoint for a workflow step."""
+        work_root = self.work_dir.resolve()
         hashes: dict[str, str] = {}
         for f in evidence_files:
-            if f.exists() and f.is_file():
-                hashes[f.name] = _sha256_file(f)
+            try:
+                st = os.lstat(f)
+            except OSError as exc:
+                raise WorkflowRecoveryError(
+                    f"Evidence file for step '{step_name}' does not exist or is unreadable: {f}"
+                ) from exc
+            if stat.S_ISLNK(st.st_mode) or is_reparse_point(st):
+                raise WorkflowRecoveryError(
+                    f"Evidence file for step '{step_name}' must not be a symlink: {f}"
+                )
+            if not stat.S_ISREG(st.st_mode):
+                raise WorkflowRecoveryError(
+                    f"Evidence file for step '{step_name}' must be a regular file: {f}"
+                )
+            resolved = f.resolve()
+            if not resolved.is_relative_to(work_root) or resolved == work_root:
+                raise WorkflowRecoveryError(
+                    f"Evidence file for step '{step_name}' escapes work_dir {self.work_dir}: {f}"
+                )
+            rel_key = resolved.relative_to(work_root).as_posix()
+            if rel_key in hashes:
+                raise WorkflowRecoveryError(
+                    f"Duplicate evidence file {rel_key!r} for step '{step_name}'"
+                )
+            hashes[rel_key] = _sha256_file(resolved)
 
         checkpoint = VisualWorkflowCheckpoint(
             step_name=step_name,
@@ -521,8 +901,9 @@ class VisualWorkflowRecoveryManager:
 
     def plan_resumption(self) -> WorkflowResumePlan:
         """Inspects verified checkpoints and evidence on disk to form a recovery plan."""
-        completed: list[str] = []
-        pending: list[str] = []
+        work_root = self.work_dir.resolve()
+        completed_candidates: set[str] = set()
+        raw_pending: list[str] = []
         requires_reconciliation = False
         reconciliation_msg: str | None = None
 
@@ -531,24 +912,60 @@ class VisualWorkflowRecoveryManager:
             if cp is not None:
                 if cp.status == WorkflowStepStatus.UNCERTAIN_EXTERNAL:
                     requires_reconciliation = True
-                    reconciliation_msg = f"Step '{step}' halted with uncertain external billing"
-                    pending.append(step)
+                    if reconciliation_msg is None:
+                        reconciliation_msg = f"Step '{step}' halted with uncertain external billing"
+                    raw_pending.append(step)
                 elif cp.status == WorkflowStepStatus.COMPLETED:
-                    # Verify evidence hashes still match files on disk
+                    # Verify evidence hashes still match regular files strictly inside work_dir.
                     evidence_intact = True
                     for fname, expected_hash in cp.evidence_hashes.items():
-                        fpath = self.work_dir / fname
-                        if not fpath.exists() or _sha256_file(fpath) != expected_hash:
+                        try:
+                            parts = _validate_evidence_key(
+                                fname, label=f"evidence path for step '{step}'"
+                            )
+                        except ValueError as exc:
+                            raise WorkflowRecoveryError(str(exc)) from exc
+                        fpath = self.work_dir.joinpath(*parts)
+                        try:
+                            st = os.lstat(fpath)
+                        except FileNotFoundError:
+                            evidence_intact = False
+                            break
+                        except OSError as exc:
+                            raise WorkflowRecoveryError(
+                                f"Cannot inspect evidence file {fname!r} for step '{step}': {exc}"
+                            ) from exc
+                        if stat.S_ISLNK(st.st_mode) or is_reparse_point(st):
+                            raise WorkflowRecoveryError(
+                                f"Evidence file {fname!r} for step '{step}' must not be a symlink"
+                            )
+                        if not stat.S_ISREG(st.st_mode):
+                            evidence_intact = False
+                            break
+                        resolved = fpath.resolve()
+                        if not resolved.is_relative_to(work_root) or resolved == work_root:
+                            raise WorkflowRecoveryError(
+                                f"Evidence file {fname!r} for step '{step}' escapes work_dir"
+                            )
+                        if _sha256_file(resolved) != expected_hash:
                             evidence_intact = False
                             break
                     if evidence_intact:
-                        completed.append(step)
+                        completed_candidates.add(step)
                     else:
-                        pending.append(step)
+                        raw_pending.append(step)
                 else:
-                    pending.append(step)
+                    raw_pending.append(step)
             else:
-                pending.append(step)
+                raw_pending.append(step)
+
+        invalidated = get_affected_steps(raw_pending)
+        completed = [
+            step
+            for step in self.ALL_STEPS
+            if step in completed_candidates and step not in invalidated
+        ]
+        pending = [step for step in self.ALL_STEPS if step not in completed]
 
         last_comp = completed[-1] if completed else None
         return WorkflowResumePlan(

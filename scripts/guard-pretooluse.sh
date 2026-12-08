@@ -118,6 +118,7 @@ is_enforcement_path() {
     |*/scripts/claude-stop-verify.sh|scripts/claude-stop-verify.sh \
     |*/scripts/update-ledger.sh|scripts/update-ledger.sh \
     |*/scripts/test-count.floor|scripts/test-count.floor \
+    |*/scripts/coverage.floor|scripts/coverage.floor \
     |*/src/hawedit/gate.py|src/hawedit/gate.py \
     |*/.claude/settings.json|.claude/settings.json \
     |*/.github/*|.github/* \
@@ -131,6 +132,7 @@ is_enforcement_path() {
 # 0 = block, 1 = allow. Emits the reason on the way out either way.
 should_block() {
   local p="$1"
+  p="${p//\\//}"
   if is_protected_path "$p"; then
     echo "BLOCKED: $p is a protected path (AGENTS.md hard boundary)." >&2
     return 0

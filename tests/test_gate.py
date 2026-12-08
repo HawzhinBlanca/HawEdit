@@ -495,7 +495,7 @@ def test_every_gate_step_program_is_covered_by_the_provenance_rule() -> None:
     steps = (ROOT / "scripts" / "verify.sh").read_text(encoding="utf-8")
     for tool in GATE_TOOLS:
         assert f"-m {tool}" in steps, f"{tool} is checked but is not a gate step"
-    for invoked in re.findall(r"\$PY -m ([a-z_]+)", steps):
+    for invoked in re.findall(r'"?\$PY"? -m ([a-z_]+)', steps):
         if invoked.startswith("hawedit"):
             continue  # editable install: its file lives in the checkout by design
         assert invoked in GATE_TOOLS, (
@@ -548,8 +548,8 @@ def test_the_gates_three_python_steps_read_the_same_paths() -> None:
     """
     import tomllib
 
-    lint = _gate_scope(r"LINT_CMD=\"\$\{LINT_CMD-\$PY -m ruff check ([^}]+)\}\"")
-    fmt = _gate_scope(r"FORMAT_CMD=\"\$\{FORMAT_CMD-\$PY -m ruff format --check ([^}]+)\}\"")
+    lint = _gate_scope(r'run_step "lint"\s+"\$PY" -m ruff check ([^\n]+)')
+    fmt = _gate_scope(r'run_step "format"\s+"\$PY" -m ruff format --check ([^\n]+)')
     mypy_files = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     typecheck = tuple(mypy_files["tool"]["mypy"]["files"])
 
@@ -571,7 +571,7 @@ def test_the_gate_reads_every_python_file_in_the_repository() -> None:
     repository actually tracks, so the next directory of Python fails here until `verify.sh`
     and `pyproject.toml` both name it.
     """
-    roots = _gate_scope(r"LINT_CMD=\"\$\{LINT_CMD-\$PY -m ruff check ([^}]+)\}\"")
+    roots = _gate_scope(r'run_step "lint"\s+"\$PY" -m ruff check ([^\n]+)')
     tracked = _tracked_python_files()
 
     # The control: an enumeration that finds nothing satisfies the assertion below vacuously,
