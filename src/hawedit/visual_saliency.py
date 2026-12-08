@@ -2106,6 +2106,7 @@ def solve_overlay_card_placements(
     canvas_width: int = 1080,
     canvas_height: int = 1920,
     split_windows_ms: Sequence[tuple[int, int]] = (),
+    fullscreen_broll_windows_ms: Sequence[tuple[int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
     platform_profile: PlatformProfile = "reels",
@@ -2135,6 +2136,8 @@ def solve_overlay_card_placements(
         from hawedit.render import vertical_crop_size, vertical_framing
 
         crop_wh = vertical_crop_size(source_width, source_height, canvas_width, canvas_height)
+
+    from hawedit.v8._card_wire import parse_card_wire
 
     for vi in interrupts:
         if any(s < vi.end_ms and e > vi.start_ms for s, e in split_windows_ms):
@@ -2188,87 +2191,99 @@ def solve_overlay_card_placements(
             top_hazards.append("hook_title_banner")
             upper_left_hazards.append("hook_title_banner")
 
-        for reg in protected_regions:
-            if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
-                continue
-            if reg.end_ms is not None and reg.end_ms <= vi.start_ms:
-                continue
-            if _boxes_intersect(top_card_box, reg.box):
-                top_hazards.append(reg.region_id)
-            if _boxes_intersect(chest_card_box, reg.box):
-                chest_hazards.append(reg.region_id)
-            if _boxes_intersect(lower_chest_box, reg.box):
-                lower_chest_hazards.append(reg.region_id)
-            if _boxes_intersect(upper_left_box, reg.box):
-                upper_left_hazards.append(reg.region_id)
+        if parse_card_wire(vi.text_ckb).kind in ("timeline", "vs"):
+            # Compact 25.5% upper_left corner badge is too narrow for Timeline rails / 2-col VS.
+            upper_left_hazards.append("wide_structured_card_exceeds_corner_badge")
 
-        overlapping_profs = [
-            p for p in shot_profiles if p.start_ms < vi.end_ms and p.end_ms > vi.start_ms
-        ]
-        overlapping_crops = [
-            c for c in locked_crops if c.start_ms < vi.end_ms and c.end_ms > vi.start_ms
-        ]
-        for c_idx, crop in enumerate(overlapping_crops):
-            if crop.face_height_px <= 0:
-                continue
-            if crop_wh is not None and source_width is not None:
-                fw_v, fh_v, top_v = vertical_framing(
-                    source_height,
-                    crop_wh[0],
-                    crop_wh[1],
-                    crop.face_center_y_px,
-                    crop.face_height_px,
-                )
-                denom_h = float(fh_v) if fh_v > 0 else src_h_f
-                y_off = float(top_v) if fh_v > 0 else 0.0
-                eff_fw = float(fw_v) if fw_v > 0 else float(crop_wh[0])
-                focus_x_raw = getattr(crop, "focus_x_px", None)
-                if isinstance(focus_x_raw, int | float) and not isinstance(focus_x_raw, bool):
-                    left_v = max(
-                        0.0,
-                        min(float(focus_x_raw) - eff_fw * 0.5, float(source_width) - eff_fw),
+        fully_covered_by_broll = any(
+            s <= vi.start_ms and e >= vi.end_ms for s, e in fullscreen_broll_windows_ms
+        )
+        if not fully_covered_by_broll:
+            for reg in protected_regions:
+                if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
+                    continue
+                if reg.end_ms is not None and reg.end_ms <= vi.start_ms:
+                    continue
+                if _boxes_intersect(top_card_box, reg.box):
+                    top_hazards.append(reg.region_id)
+                if _boxes_intersect(chest_card_box, reg.box):
+                    chest_hazards.append(reg.region_id)
+                if _boxes_intersect(lower_chest_box, reg.box):
+                    lower_chest_hazards.append(reg.region_id)
+                if _boxes_intersect(upper_left_box, reg.box):
+                    upper_left_hazards.append(reg.region_id)
+
+            overlapping_profs = [
+                p for p in shot_profiles if p.start_ms < vi.end_ms and p.end_ms > vi.start_ms
+            ]
+            overlapping_crops = [
+                c for c in locked_crops if c.start_ms < vi.end_ms and c.end_ms > vi.start_ms
+            ]
+            for c_idx, crop in enumerate(overlapping_crops):
+                if crop.face_height_px <= 0:
+                    continue
+                if crop_wh is not None and source_width is not None:
+                    fw_v, fh_v, top_v = vertical_framing(
+                        source_height,
+                        crop_wh[0],
+                        crop_wh[1],
+                        crop.face_center_y_px,
+                        crop.face_height_px,
                     )
-                    fcx_norm = max(0.0, min(1.0, (float(focus_x_raw) - left_v) / eff_fw))
+                    denom_h = float(fh_v) if fh_v > 0 else src_h_f
+                    y_off = float(top_v) if fh_v > 0 else 0.0
+                    eff_fw = float(fw_v) if fw_v > 0 else float(crop_wh[0])
+                    focus_x_raw = getattr(crop, "focus_x_px", None)
+                    if isinstance(focus_x_raw, int | float) and not isinstance(focus_x_raw, bool):
+                        left_v = max(
+                            0.0,
+                            min(float(focus_x_raw) - eff_fw * 0.5, float(source_width) - eff_fw),
+                        )
+                        fcx_norm = max(0.0, min(1.0, (float(focus_x_raw) - left_v) / eff_fw))
+                    else:
+                        fcx_norm = 0.50
+                    fw_norm = min(0.76, max(0.22, (0.72 * float(crop.face_height_px)) / eff_fw))
+                    fx0 = max(0.0, fcx_norm - fw_norm * 0.5)
+                    fx1 = min(1.0, fcx_norm + fw_norm * 0.5)
+                    if fx1 <= fx0:
+                        fx0, fx1 = 0.20, 0.80
                 else:
-                    fcx_norm = 0.50
-                fw_norm = min(0.76, max(0.22, (0.72 * float(crop.face_height_px)) / eff_fw))
-                fx0 = max(0.0, fcx_norm - fw_norm * 0.5)
-                fx1 = min(1.0, fcx_norm + fw_norm * 0.5)
-                if fx1 <= fx0:
+                    denom_h = src_h_f
+                    y_off = 0.0
                     fx0, fx1 = 0.20, 0.80
-            else:
-                denom_h = src_h_f
-                y_off = 0.0
-                fx0, fx1 = 0.20, 0.80
-            fy0 = max(0.0, (crop.face_center_y_px - crop.face_height_px * 0.50 - y_off) / denom_h)
-            fy1 = min(1.0, (crop.face_center_y_px + crop.face_height_px * 0.50 - y_off) / denom_h)
-            if fy1 > fy0:
-                fbox = (fx0, fy0, fx1, fy1)
-                face_tag = f"tracked_face_{c_idx:02d}"
-                if _boxes_intersect(top_card_box, fbox):
-                    top_hazards.append(face_tag)
-                elif crop_wh is not None and platform_profile != "generic" and fy0 < 0.31:
-                    top_hazards.append("top_hair_clearance")
-                if _boxes_intersect(chest_card_box, fbox):
-                    chest_hazards.append(face_tag)
-                if _boxes_intersect(lower_chest_box, fbox):
-                    lower_chest_hazards.append(face_tag)
-                if _boxes_intersect(upper_left_box, fbox):
-                    upper_left_hazards.append(face_tag)
+                fy0 = max(
+                    0.0, (crop.face_center_y_px - crop.face_height_px * 0.50 - y_off) / denom_h
+                )
+                fy1 = min(
+                    1.0, (crop.face_center_y_px + crop.face_height_px * 0.50 - y_off) / denom_h
+                )
+                if fy1 > fy0:
+                    fbox = (fx0, fy0, fx1, fy1)
+                    face_tag = f"tracked_face_{c_idx:02d}"
+                    if _boxes_intersect(top_card_box, fbox):
+                        top_hazards.append(face_tag)
+                    elif crop_wh is not None and platform_profile != "generic" and fy0 < 0.31:
+                        top_hazards.append("top_hair_clearance")
+                    if _boxes_intersect(chest_card_box, fbox):
+                        chest_hazards.append(face_tag)
+                    if _boxes_intersect(lower_chest_box, fbox):
+                        lower_chest_hazards.append(face_tag)
+                    if _boxes_intersect(upper_left_box, fbox):
+                        upper_left_hazards.append(face_tag)
 
-        is_closeup = any(
-            c.face_height_px > 0 and (c.face_height_px / src_h_f) >= _CLOSEUP_FACE_SHARE
-            for c in overlapping_crops
-        ) or any(p.shot_scale == "closeup" for p in overlapping_profs)
+            is_closeup = any(
+                c.face_height_px > 0 and (c.face_height_px / src_h_f) >= _CLOSEUP_FACE_SHARE
+                for c in overlapping_crops
+            ) or any(p.shot_scale == "closeup" for p in overlapping_profs)
 
-        if is_closeup:
-            top_hazards.append("closeup_face_zone")
-            if any(p.safe_overlay_zone != "chest" for p in overlapping_profs):
-                chest_hazards.append("closeup_active_hand_gesture")
-                lower_chest_hazards.append("closeup_active_hand_gesture")
-        elif any(p.safe_overlay_zone == "top" for p in overlapping_profs):
-            chest_hazards.append("active_hand_gesture_chest")
-            lower_chest_hazards.append("active_hand_gesture_chest")
+            if is_closeup:
+                top_hazards.append("closeup_face_zone")
+                if any(p.safe_overlay_zone != "chest" for p in overlapping_profs):
+                    chest_hazards.append("closeup_active_hand_gesture")
+                    lower_chest_hazards.append("closeup_active_hand_gesture")
+            elif any(p.safe_overlay_zone == "top" for p in overlapping_profs):
+                chest_hazards.append("active_hand_gesture_chest")
+                lower_chest_hazards.append("active_hand_gesture_chest")
 
         hazards_by_zone: dict[VisualInterruptPosition, list[str]] = {
             "top": top_hazards,

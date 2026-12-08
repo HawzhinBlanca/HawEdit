@@ -7,12 +7,17 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from hawedit.atomic_fs import write_text_atomic
 from hawedit.delivery import ms_to_srt_time, parse_srt_times
 from hawedit.http_transport import validate_local_endpoint_url
-from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
+from hawedit.v8.director import (
+    DEFAULT_GEMINI_FAST_MODEL,
+    DEFAULT_GEMINI_TEXT_TIMEOUT_S,
+    DEFAULT_OMNI_URL,
+    OMNI_URL_ENV,
+)
 from hawedit.v8.story_editor import _call_structured_llm, _ContextLimit
 
 
@@ -65,10 +70,18 @@ def assemble_translation(phrases: list[Phrase], lines: object) -> str:
 _SORANI_ONLY_RE = re.compile(r"[پچژڤگڵڕێۆە]")
 
 
-def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
+def translate_sidecar(
+    srt: Path,
+    language: str,
+    model: str | None,
+    *,
+    backend: Literal["local-omni", "gemini"] = "local-omni",
+) -> Path:
     targets = {"ar": "Modern Standard Arabic", "en": "English"}
     if language not in targets:
         raise ValueError("Choose ar or en")
+    if backend not in ("local-omni", "gemini"):
+        raise ValueError(f"Unsupported localization backend: {backend!r}")
     phrases = read_phrases(srt)
     schema = {
         "type": "object",
@@ -84,10 +97,12 @@ def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
         },
         "required": ["cues"],
     }
-    raw_base_url = os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL
-    base_url = validate_local_endpoint_url(
-        raw_base_url, label="localization.omni_url", require_loopback=True
-    )
+    base_url: str | None = None
+    if backend == "local-omni":
+        raw_base_url = os.environ.get(OMNI_URL_ENV, "").strip() or DEFAULT_OMNI_URL
+        base_url = validate_local_endpoint_url(
+            raw_base_url, label="localization.omni_url", require_loopback=True
+        )
     arabic_guard = (
         " Write ONLY Modern Standard Arabic (العربية الفصحى). Translate EVERY Sorani Kurdish word "
         "into Arabic—never copy Sorani Kurdish words or Kurdish-only letters "
@@ -106,15 +121,17 @@ def translate_sidecar(srt: Path, language: str, model: str | None) -> Path:
         for _attempt in range(2):
             try:
                 response, _ = _call_structured_llm(
-                    backend="local-omni",
+                    backend=backend,
                     model_id=model,
                     base_url=base_url,
-                    default_gemini_model="",
+                    default_gemini_model=DEFAULT_GEMINI_FAST_MODEL if backend == "gemini" else "",
                     api_key=None,
                     transport=None,
                     schema=schema,
                     schema_name="subtitle_translation",
                     local_max_tokens=1600,
+                    gemini_thinking_budget=0,
+                    gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
                     system_prompt=(
                         f"You are a professional subtitle translator converting spoken Central "
                         f"Kurdish (Sorani) podcast transcripts into natural, idiomatic "

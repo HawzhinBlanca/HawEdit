@@ -17,6 +17,11 @@ class ParsedCardWire:
     items: tuple[str, ...]
 
 
+_VS_GENERIC_TITLES: frozenset[str] = frozenset(
+    {"بەراورد", "بەراوردکردن", "موقارەنە", "vs", "compare", "comparison"}
+)
+
+
 def parse_card_wire(text_ckb: str) -> ParsedCardWire:
     """Parse ``LIST:``, ``VS:``, ``TIMELINE:``, ``HERO | LABEL``, or plain interrupt text once."""
     stripped = text_ckb.strip()
@@ -30,12 +35,23 @@ def parse_card_wire(text_ckb: str) -> ParsedCardWire:
         return ParsedCardWire(kind="plain", title=title, items=())
     if stripped.startswith("VS:"):
         rest = stripped[3:]
-        head, body = rest.split("|", 1) if "|" in rest else ("", rest)
-        title = " ".join(head.replace(";;", " ").split()) or "بەراورد"
-        items = tuple(it.strip() for it in body.split(";;") if it.strip())[:2]
-        if items:
-            return ParsedCardWire(kind="vs", title=title, items=items)
-        return ParsedCardWire(kind="plain", title=title, items=())
+        if ";;" in rest:
+            head, body = rest.split("|", 1) if "|" in rest else ("", rest)
+            title = " ".join(head.replace(";;", " ").split()) or "بەراورد"
+            items = tuple(it.strip() for it in body.split(";;") if it.strip())[:2]
+            if items:
+                return ParsedCardWire(kind="vs", title=title, items=items)
+            return ParsedCardWire(kind="plain", title=title, items=())
+        if "|" in rest:
+            left_s, right_s = (p.strip() for p in rest.split("|", 1))
+            if left_s and right_s:
+                if left_s.casefold() in _VS_GENERIC_TITLES:
+                    return ParsedCardWire(kind="vs", title=left_s, items=(right_s,))
+                return ParsedCardWire(kind="vs", title="بەراورد", items=(left_s, right_s))
+            sole = left_s or right_s
+            return ParsedCardWire(kind="plain", title=sole or "بەراورد", items=())
+        sole = rest.strip()
+        return ParsedCardWire(kind="plain", title=sole or "بەراورد", items=())
     if stripped.startswith("TIMELINE:"):
         rest = stripped[9:]
         head, body = rest.split("|", 1) if "|" in rest else ("", rest)

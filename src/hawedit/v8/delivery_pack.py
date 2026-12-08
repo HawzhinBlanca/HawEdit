@@ -22,7 +22,7 @@ import zipfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from hawedit.atomic_fs import write_text_atomic
@@ -480,8 +480,10 @@ def _sentences_for_v8_srt(
             words=tuple(
                 Word(
                     w.text,
-                    w.start_ms,
-                    chunk.end_ms if index == len(chunk.words) - 1 else w.end_ms,
+                    chunk.start_ms if index == 0 else w.start_ms,
+                    chunk.end_ms
+                    if index == len(chunk.words) - 1
+                    else max((chunk.start_ms if index == 0 else w.start_ms) + 1, w.end_ms),
                     result.repaired_words[w.index].conf,
                 )
                 for index, w in enumerate(chunk.words)
@@ -532,6 +534,7 @@ def write_client_delivery_pack(
     subtitle_languages: Sequence[str] = (),
     dub_languages: Sequence[str] = (),
     translation_model: str | None = None,
+    translation_backend: Literal["local-omni", "gemini"] = "local-omni",
     sentences: Sequence[Sentence] | None = None,
     retained_intervals_ms: Sequence[tuple[int, int]] | None = None,
     cover_at_seconds: float | None = None,
@@ -798,8 +801,17 @@ def write_client_delivery_pack(
     variants = []
     for lang in dict.fromkeys((*subtitle_languages, *dub_languages)):
         try:
-            subtitle = translate_sidecar(
-                srt_path, lang, translation_model or media_setting("translation_model")
+            subtitle = (
+                translate_sidecar(
+                    srt_path,
+                    lang,
+                    translation_model or media_setting("translation_model"),
+                    backend=translation_backend,
+                )
+                if translation_backend != "local-omni"
+                else translate_sidecar(
+                    srt_path, lang, translation_model or media_setting("translation_model")
+                )
             )
             variants.append((subtitle, f"captions.{lang}.draft.srt"))
             if lang in dub_languages:

@@ -6891,6 +6891,11 @@ def compile_v8_clip(
                     canvas_width=sub_canvas_w,
                     canvas_height=sub_canvas_h,
                     split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
+                    fullscreen_broll_windows_ms=tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms)
+                        for bi in resolved_broll
+                        if bi.position == "fullscreen"
+                    ),
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
                     platform_profile=active_cfg.platform_profile,
@@ -7041,6 +7046,11 @@ def compile_v8_clip(
                         canvas_width=sub_canvas_w,
                         canvas_height=sub_canvas_h,
                         split_windows_ms=tuple((s, e) for s, e, _, _ in split_windows),
+                        fullscreen_broll_windows_ms=tuple(
+                            (bi.start_ms, bi.start_ms + bi.duration_ms)
+                            for bi in resolved_broll
+                            if bi.position == "fullscreen"
+                        ),
                         hook_window_ms=hook_win_fb,
                         end_card_start_ms=ec_start_fb,
                         platform_profile=active_cfg.platform_profile,
@@ -7566,6 +7576,7 @@ def compile_v8_clip(
                 effective_words, script.word_repairs
             )
             coh_idx_map_final: dict[int, tuple[int, ...]] | None = None
+            pass2_orig_by_ni: dict[int, str] = {}
             if applied_pass2:
                 _, coh_idx_map_final = apply_word_repairs_with_index_map(mid_words, applied_pass2)
                 final_idx_map = {
@@ -7574,6 +7585,10 @@ def compile_v8_clip(
                     )
                     for orig_i, mids in final_idx_map.items()
                 }
+                for cr in applied_pass2:
+                    for ni in coh_idx_map_final.get(cr.word_index, ()):
+                        if 0 <= ni < len(repaired_words) and ni not in pass2_orig_by_ni:
+                            pass2_orig_by_ni[ni] = cr.original
             if script.word_repairs:
                 post_repairs: list[dict[str, Any]] = []
                 seen_post_idx: set[int] = set()
@@ -7592,7 +7607,8 @@ def compile_v8_clip(
                             {
                                 "word_index": ni,
                                 "original": san_r.original,
-                                "repaired": repaired_words[ni].w,
+                                # Chain cleanly into Pass-2 original when both passes edit ni.
+                                "repaired": pass2_orig_by_ni.get(ni, repaired_words[ni].w),
                                 "reason": san_r.reason,
                             }
                         )
@@ -8597,8 +8613,10 @@ def remux_v8_clip_subtitles(
                     words=tuple(
                         Word(
                             w.text,
-                            w.start_ms,
-                            chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                            chunk.start_ms if i == 0 else w.start_ms,
+                            chunk.end_ms
+                            if i == len(chunk.words) - 1
+                            else max((chunk.start_ms if i == 0 else w.start_ms) + 1, w.end_ms),
                             new_words[w.index].conf,
                         )
                         for i, w in enumerate(chunk.words)
@@ -9538,8 +9556,10 @@ def export_v8_clip_master(
                         words=tuple(
                             Word(
                                 w.text,
-                                w.start_ms,
-                                chunk.end_ms if i == len(chunk.words) - 1 else w.end_ms,
+                                chunk.start_ms if i == 0 else w.start_ms,
+                                chunk.end_ms
+                                if i == len(chunk.words) - 1
+                                else max((chunk.start_ms if i == 0 else w.start_ms) + 1, w.end_ms),
                                 words[w.index].conf if 0 <= w.index < len(words) else 1.0,
                             )
                             for i, w in enumerate(chunk.words)

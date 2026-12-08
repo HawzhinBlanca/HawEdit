@@ -334,8 +334,34 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
             dangling.append(f"cue[{idx}] ends on dangling 'کە لە' ('{' '.join(toks)}')")
     if cue_tokens_list:
         last_idx, last_toks = cue_tokens_list[-1]
-        if last_toks[-1] in _DANGLING_TRAILING_PREPOSITIONS_CKB and not (
-            len(last_toks) >= 2 and last_toks[-2:] == ["کە", "لە"]
+        # In Sorani Kurdish, clause-final 'بێ' after an interrogative/predicate (e.g. 'چی بێ',
+        # 'باش بێ', 'ساڵ بێ') is the colloquial subjunctive verb 'بێت' ("would be"), not the
+        # preposition 'بێ' ("without").
+        sorani_bi_verb_precedents = {
+            "چی",
+            "چۆن",
+            "کێ",
+            "کەی",
+            "کوێ",
+            "وا",
+            "تیا",
+            "باش",
+            "خۆش",
+            "ڕاست",
+            "ساڵ",
+            "ڕۆژ",
+            "کات",
+            "مەشغوڵ",
+        }
+        is_sorani_bi_verb = (
+            last_toks[-1] == "بێ"
+            and len(last_toks) >= 2
+            and last_toks[-2] in sorani_bi_verb_precedents
+        )
+        if (
+            last_toks[-1] in _DANGLING_TRAILING_PREPOSITIONS_CKB
+            and not is_sorani_bi_verb
+            and not (len(last_toks) >= 2 and last_toks[-2:] == ["کە", "لە"])
         ):
             dangling.append(
                 f"final cue[{last_idx}] ends on dangling trailing preposition "

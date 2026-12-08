@@ -52,6 +52,7 @@ DANGLING_CONJUNCTIONS_CKB: Final[frozenset[str]] = frozenset(
         "چونکە",
         "چونكە",
         "وە",
+        "و",
         "یان",
         "بەڵام",
         "کە",
@@ -62,6 +63,15 @@ DANGLING_CONJUNCTIONS_CKB: Final[frozenset[str]] = frozenset(
         "چونکێ",
         "ئەگەر",
         "بۆیە",
+        "لە",
+        "بۆ",
+        "بە",
+        "تا",
+        "لەسەر",
+        "لەگەڵ",
+        "بەبێ",
+        "لەناو",
+        "دەربارەی",
     }
 )
 
