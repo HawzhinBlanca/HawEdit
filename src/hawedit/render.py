@@ -2711,35 +2711,41 @@ def render_clip(
                     if (len(assembly_spans) > 1 and assembly_crossfade_ms > 0)
                     else assembly_crossfade_ms
                 )
+                # Keep v=1:a=1 in concat even when seamless_audio_wav replaces the audible track:
+                # FFmpeg concat anchors each segment end to max(video_dur, audio_dur), so v=1:a=0
+                # accumulates per-span frame truncation drift ahead of the proxy camera_plan.
+                concat_fade_ms = (
+                    0 if seamless_audio_input_idx is not None else effective_crossfade_ms
+                )
                 if use_per_span_assembly:
                     assembly_input_args, span_offsets = _per_span_input_args(assembly_spans, source)
                     splice_str = assembled_splice_filter(
                         assembly_spans,
-                        crossfade_ms=effective_crossfade_ms,
+                        crossfade_ms=concat_fade_ms,
                         input_offsets_ms=span_offsets,
                         fps=clip_fps,
-                        video_only=seamless_audio_input_idx is not None,
                     )
                 else:
                     assembly_input_args, assembly_offset_ms = assembly_seek_args(assembly_spans)
                     splice_str = assembled_splice_filter(
                         assembly_spans,
-                        crossfade_ms=effective_crossfade_ms,
+                        crossfade_ms=concat_fade_ms,
                         input_offset_ms=assembly_offset_ms,
                         fps=clip_fps,
-                        video_only=seamless_audio_input_idx is not None,
                     )
                 # Resample concatenated (or pre-spliced seamless) audio to DELIVERY_AUDIO_RATE
                 # before loudnorm so FFmpeg's loudnorm does not truncate spliced streams.
-                audio_src_pad = (
-                    f"[{seamless_audio_input_idx}:a]"
-                    if seamless_audio_input_idx is not None
-                    else "[a_concat]"
-                )
-                trim_prefix = (
-                    f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
-                    f"{audio_src_pad}aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
-                )
+                if seamless_audio_input_idx is not None:
+                    trim_prefix = (
+                        f"{splice_str};[a_concat]anullsink;"
+                        f"[v_concat]fps={clip_fps}[v_cfr];"
+                        f"[{seamless_audio_input_idx}:a]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                    )
+                else:
+                    trim_prefix = (
+                        f"{splice_str};[v_concat]fps={clip_fps}[v_cfr];"
+                        f"[a_concat]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                    )
                 v_in = "[v_cfr]"
                 a_in = "[a_cfr]"
             elif has_silence and silence_plan is not None:

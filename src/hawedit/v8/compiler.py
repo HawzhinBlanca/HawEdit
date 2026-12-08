@@ -6787,7 +6787,7 @@ def compile_v8_clip(
                 script = replace(script, camera_moves=earned_moves)
 
         tracked_overlays: set[Path] = set()
-        already_remapped_beats: list[tuple[CaptionBeat, ...]] = []
+        orig_beats_by_remapped: dict[tuple[CaptionBeat, ...], tuple[CaptionBeat, ...]] = {}
         coherence_cache_by_pass1: dict[tuple[WordRepair, ...], tuple[WordRepair, ...]] = {}
         last_coherence_repairs: list[tuple[WordRepair, ...]] = [()]
 
@@ -6796,6 +6796,11 @@ def compile_v8_clip(
             *,
             reuse_subs: SubtitleArtifact | None = None,
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
+            # Restore pre-remap beats before validating against effective_words on critique/grill
+            # retries; split repairs expand len(repaired) > len(effective_words).
+            orig_beats = orig_beats_by_remapped.get(cur.caption_beats)
+            if orig_beats is not None:
+                cur = replace(cur, caption_beats=orig_beats)
             validate_director_script(cur, duration_ms=effective_duration_ms, words=effective_words)
             if use_real_media:
                 if cur.cuts:
@@ -6955,19 +6960,16 @@ def compile_v8_clip(
                     coherence_applied = True
             if (
                 (
-                    (
-                        effective_script.word_repairs
-                        and any(r.op != "replace" for r in effective_script.word_repairs)
-                    )
-                    or coherence_applied
+                    effective_script.word_repairs
+                    and any(r.op != "replace" for r in effective_script.word_repairs)
                 )
-                and effective_script.caption_beats
-                and effective_script.caption_beats not in already_remapped_beats
-            ):
+                or coherence_applied
+            ) and effective_script.caption_beats:
+                pre_remap_beats = effective_script.caption_beats
                 remapped_beats = remap_caption_beats_after_repairs(
-                    effective_script.caption_beats, repair_idx_map, len(repaired)
+                    pre_remap_beats, repair_idx_map, len(repaired)
                 )
-                already_remapped_beats.append(remapped_beats)
+                orig_beats_by_remapped[remapped_beats] = pre_remap_beats
                 effective_script = replace(effective_script, caption_beats=remapped_beats)
             if active_cfg.show_cards and effective_script.visual_interrupts:
                 grounded_vis = _validate_grounded_cards(

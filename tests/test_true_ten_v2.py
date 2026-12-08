@@ -1518,3 +1518,229 @@ def test_studio_keep_clean_base_default_card_toggle_broll_swap_and_export_master
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_render_clip_seamless_audio_keeps_av_concat_frame_locked_across_fractional_spans(
+    tmp_path: Path,
+) -> None:
+    """Live 4K regression: seamless_audio_wav must keep v=1:a=1 concat clock (no 40-88 ms drift)."""
+    ffmpeg = find_ffmpeg()
+    assert ffmpeg is not None
+    ffprobe = ffmpeg.with_name("ffprobe.exe" if ffmpeg.suffix.lower() == ".exe" else "ffprobe")
+    src = _make_synthetic_av_mp4(tmp_path / "src_frac.mp4", duration_s=5.2)
+
+    # 6 fractional spans (623 ms = 15.575 frames -> 138 ms cumulative drift if concat uses v=1:a=0).
+    spans = tuple(
+        AssemblySpan(
+            span_index=idx,
+            source_in_ms=100 + idx * 780,
+            source_out_ms=100 + idx * 780 + 623,
+            duration_ms=623,
+            sentences=(
+                Sentence(
+                    words=(
+                        Word(
+                            w="تاقی",
+                            start_ms=100 + idx * 780,
+                            end_ms=723 + idx * 780,
+                            conf=0.95,
+                        ),
+                    ),
+                    complete=True,
+                ),
+            ),
+        )
+        for idx in range(6)
+    )
+    total_ms = sum(sp.duration_ms for sp in spans)
+    seamless_wav = assemble_seamless_dialogue_wav(
+        src, spans, tmp_path / "seamless.wav", ffmpeg=ffmpeg
+    )
+    dummy_ass = tmp_path / "dummy.ass"
+    dummy_ass.write_text("", encoding="utf-8")
+    out_mp4 = tmp_path / "rendered_frac.mp4"
+    clip_obj = Clip(
+        clip_id="frac-sync",
+        media_id="src_frac",
+        media_sha256=hashlib.sha256(src.read_bytes()).hexdigest(),
+        in_ms=spans[0].source_in_ms,
+        out_ms=spans[0].source_in_ms + total_ms,
+        discovery_path=DiscoveryPath.VERBAL,
+        boundary=Boundary(
+            anchor_in_ms=spans[0].source_in_ms,
+            anchor_out_ms=spans[0].source_in_ms + total_ms,
+            final_in_ms=spans[0].source_in_ms,
+            final_out_ms=spans[0].source_in_ms + total_ms,
+            in_extended_by=None,
+            out_extended_by=None,
+            sentence_complete=True,
+        ),
+        transcript=ClipTranscript(
+            raw_ckb="تاقی",
+            norm_ckb="تاقی",
+            en_aux=None,
+            words=_make_words(["تاقی"]),
+            asr=AsrProvenance(canonical="omniASR_LLM_7B_v2"),
+        ),
+        editorial=Editorial(
+            hook_score=0.8,
+            self_contained=True,
+            meaning_fidelity=0.9,
+            misleading_edit_risk=0.05,
+            cultural_landing=0.7,
+            narrative_role="payoff",
+            judge=KURDISH_EDITORIAL_JUDGE,
+        ),
+        output=Output(
+            title_ckb="تاقی",
+            description_ckb="تاقی",
+            crop_target="9:16",
+            caption_style="kinetic_pop",
+            durations=(total_ms,),
+        ),
+        provenance=Provenance.current(),
+    )
+    render_clip(
+        clip_obj,
+        src,
+        dummy_ass,
+        _FONTS_DIR,
+        out_mp4,
+        source_width=640,
+        source_height=360,
+        assembly_spans=spans,
+        seamless_audio_wav=seamless_wav,
+        burn_subtitles=False,
+        encoder=Encoder.X264,
+        ffmpeg=ffmpeg,
+        fps=25.0,
+        for_review=True,
+        target_width=480,
+        target_height=854,
+    )
+    assert out_mp4.is_file()
+    probe_raw = subprocess.check_output(
+        [
+            str(ffprobe),
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,duration",
+            "-of",
+            "json",
+            str(out_mp4),
+        ],
+        text=True,
+    )
+    streams = {
+        s["codec_type"]: float(s["duration"]) * 1000.0 for s in json.loads(probe_raw)["streams"]
+    }
+    assert "video" in streams and "audio" in streams
+    assert abs(streams["video"] - streams["audio"]) <= 45.0, streams
+    assert abs(streams["video"] - total_ms) <= 60.0, (streams["video"], total_ms)
+
+
+def test_critique_retry_after_split_repair_does_not_fail_caption_beat_bounds(
+    tmp_path: Path,
+) -> None:
+    """Live 4K regression: split repairs grow word count; critique retries must restore beats."""
+    from hawedit.v8.schema import CaptionBeat, CritiqueVerdict, DirectorScript, WordRepair
+
+    words = _make_words(["سڵاو", "ئەمڕۆ", "کەسیباش", "زۆر", "خۆشە"], step_ms=300, gap_ms=40)
+    src = tmp_path / "dummy.mp4"
+    src.write_bytes(b"fake-mp4")
+
+    class _SplitCritiqueDirector:
+        def __init__(self) -> None:
+            self.critique_calls = 0
+
+        def direct_clip(
+            self,
+            *,
+            words: Sequence[Word],
+            clip_id: str,
+            **_kw: Any,
+        ) -> DirectorScript:
+            # Split word[2] into 3 tokens -> 5 words become 7 words; beat hits last word (4 -> 6).
+            return DirectorScript(
+                clip_id=clip_id,
+                hook_title_ckb="تاقیکردنەوە",
+                word_repairs=(
+                    WordRepair(
+                        word_index=2,
+                        original=words[2].w,
+                        repaired="کەسی زۆر باش",
+                        op="split",
+                        reason="split merged token",
+                    ),
+                ),
+                caption_beats=(CaptionBeat(word_indices=(4,), power_word_index=4),),
+            )
+
+        def critique_clip(
+            self,
+            *,
+            rendered_mp4: Path,
+            script: DirectorScript,
+            words: Sequence[Word],
+        ) -> CritiqueVerdict:
+            _ = (rendered_mp4, script, words)
+            self.critique_calls += 1
+            if self.critique_calls == 1:
+                return CritiqueVerdict(
+                    approved=False,
+                    score=6.0,
+                    issues=("adjust moves",),
+                    patch={"camera_moves": []},
+                )
+            return CritiqueVerdict(approved=True, score=9.5, issues=(), patch=None)
+
+    class _StubSub:
+        def render_subtitles(
+            self,
+            *,
+            words: Sequence[Word],
+            script: DirectorScript,
+            clip_duration_ms: int,
+            out_dir: Path,
+            engine: str,
+        ) -> SubtitleArtifact:
+            _ = (words, clip_duration_ms, engine)
+            p = out_dir / f"{script.clip_id}.ass"
+            p.write_text("", encoding="utf-8")
+            return SubtitleArtifact(engine="libass", ass_path=p)
+
+    class _StubRnd:
+        def render_clip_media(
+            self,
+            *,
+            output_mp4: Path,
+            **_kw: Any,
+        ) -> Path:
+            output_mp4.write_bytes(b"fake-out")
+            return output_mp4
+
+    director = _SplitCritiqueDirector()
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="split-critique",
+        clip_in_ms=0,
+        clip_out_ms=words[-1].end_ms,
+        words=words,
+        out_dir=tmp_path / "out",
+        config=V8CompileConfig(
+            director_backend="offline",
+            enable_critique=True,
+            max_critique_revisions=1,
+            enable_grill=False,
+            enable_coherence_pass=False,
+            deliverable=False,
+            sub_engine="libass",
+        ),
+        director=director,
+        subtitle_renderer=_StubSub(),
+        clip_renderer=_StubRnd(),
+    )
+    assert director.critique_calls == 2
+    assert len(res.repaired_words) == 7
+    assert res.script.caption_beats == (CaptionBeat(word_indices=(6,), power_word_index=6),)
