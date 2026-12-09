@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import pytest
 
 from hawedit.transcripts import Word
 from hawedit.v8.story_editor import (
@@ -565,3 +569,215 @@ def test_d415_hook_relevant_cold_open_selection_and_beat0_subject_guard() -> Non
         viral_score=0.9,
     )
     assert synthesize_cold_open_span(broken_b0_words, broken_b0_rec) is None
+
+
+def test_cold_open_subordinator_laughter_qa_tail_broll_and_pcm_frame_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify cold-open subordinator/laughter guards, Q&A tail trim, B-roll provenance, & WAV."""
+    import json
+    import wave
+
+    from hawedit.v8.broll import (
+        BRollAsset,
+        _extract_clean_ckb_phrase,
+        _promote_verified_ai_candidate,
+        write_asset_provenance,
+    )
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _load_pcm16_mono_slice,
+        _snap_keep_spans_to_clause_bounds,
+        _source_quote_hook,
+        compute_block_visual_motion,
+        synthesize_cold_open_span,
+    )
+
+    # 1. Subordinator ('ئەوە'/'کە') before bare subjunctive ('بێ'/'بزانی'), laughter ('هاهاها'),
+    #    and 1st-person meta-clarification ('من مەبەستم') never open a cold-open or quote hook.
+    bad_co_words = [
+        Word("ژیری", 0, 400, 0.95),
+        Word("دەستکرد", 420, 900, 0.95),
+        Word("زۆر", 920, 1_200, 0.95),
+        Word("گرنگە.", 1_220, 1_700, 0.95),
+        # Beat 1: '...بەهۆی ئەوە بێ کە باوەڕی بە ژیری دەستکرد نییە' (subordinator + 'بێ')
+        Word("لەوانەیە", 5_000, 5_400, 0.95),
+        Word("بەهۆی", 5_420, 5_800, 0.95),
+        Word("ئەوە", 5_820, 6_100, 0.95),
+        Word("بێ", 6_120, 6_350, 0.95),
+        Word("کە", 6_370, 6_520, 0.95),
+        Word("باوەڕی", 6_540, 7_000, 0.95),
+        Word("بە", 7_020, 7_180, 0.95),
+        Word("ژیری", 7_200, 7_600, 0.95),
+        Word("نییە", 7_620, 8_050, 0.95),
+        # Beat 2: laughter token inside candidate ('لەوانەیە 400 ساڵ بێ هاهاها ژیری باسی دەکات')
+        Word("ژیری", 12_000, 12_400, 0.95),
+        Word("400", 12_420, 12_800, 0.95),
+        Word("ساڵ", 12_820, 13_200, 0.95),
+        Word("هاهاها", 13_220, 13_700, 0.95),
+        Word("دەڕوات.", 13_720, 14_300, 0.95),
+    ]
+    bad_rec = MultiCutStoryRecipe(
+        story_id="co-guards",
+        hook_title_ckb="ژیری دەستکرد",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 12, "setup"), WordSpan(13, 17, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert synthesize_cold_open_span(bad_co_words, bad_rec) is None
+
+    # Conditional clause starting with 'ئەگەر' after causal 'چونکە' IS a valid cold-open.
+    cond_toks = [
+        "کۆمەڵگەی",
+        "کوردی",
+        "دابەش",
+        "دەبێت",
+        "چونکە",
+        "ئەگەر",
+        "قبووڵی",
+        "نەکەین",
+        "کارەساتە",
+        "بۆ",
+        "کۆمەڵگاکەمان",
+    ]
+    cond_words = [Word(t, i * 490, i * 490 + 450, 0.95) for i, t in enumerate(cond_toks)]
+    cond_rec = MultiCutStoryRecipe(
+        story_id="co-chwnka-agar",
+        hook_title_ckb="کارەساتە بۆ کۆمەڵگاکەمان",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 10, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.95,
+    )
+    cond_co = synthesize_cold_open_span(cond_words, cond_rec)
+    assert cond_co is not None
+    assert cond_words[cond_co.start_word_idx].w == "ئەگەر"
+
+    meta_quote_words = [
+        Word("من", 0, 200, 0.95),
+        Word("مەبەستم", 220, 600, 0.95),
+        Word("دەنگەکەی", 620, 1_100, 0.95),
+        Word("بوو.", 1_120, 1_450, 0.95),
+        Word("گۆرانییەکان", 2_000, 2_600, 0.95),
+        Word("بە", 2_620, 2_800, 0.95),
+        Word("سیدی", 2_820, 3_250, 0.95),
+        Word("زۆر", 3_270, 3_550, 0.95),
+        Word("گران", 3_570, 3_900, 0.95),
+        Word("بوون.", 3_920, 4_400, 0.95),
+    ]
+    assert _source_quote_hook("گۆرانی سیدی", meta_quote_words) != "من مەبەستم دەنگەکەی بوو."
+
+    # 2. Short 1-word trailing predicate ('کەم') before fresh host Q&A ('ئێستا ... چین [pause]')
+    qa_words = [
+        Word("کەم", 0, 300, 0.95),
+        Word("ئێستا", 350, 700, 0.95),
+        Word("لە", 720, 900, 0.95),
+        Word("دنیایا", 920, 1_300, 0.95),
+        Word("ئەو", 1_320, 1_550, 0.95),
+        Word("ئیشانەی", 1_570, 2_050, 0.95),
+        Word("ژیری", 2_070, 2_450, 0.95),
+        Word("دەیگرێتەوە", 2_470, 3_100, 0.95),
+        Word("چین", 3_120, 3_500, 0.95),
+        *[Word(f"وەڵام{i}", 4_500 + i * 800, 5_100 + i * 800, 0.95) for i in range(45)],
+    ]
+    snapped = _snap_keep_spans_to_clause_bounds(qa_words, (WordSpan(0, len(qa_words) - 1, "hook"),))
+    assert snapped[0].start_word_idx == 1
+
+    # 3. _extract_clean_ckb_phrase rejects bare 1sg/2sg verbal starters & incomplete 'پرنت' tails.
+    frag_card_words = [
+        Word("نەمەزانی", 12_000, 12_400, 0.95),
+        Word("ئەکرێ", 12_420, 12_700, 0.95),
+        Word("ئەمانە", 12_720, 13_050, 0.95),
+        Word("پرنت", 13_070, 13_450, 0.95),
+    ]
+    assert _extract_clean_ckb_phrase(frag_card_words, 2) == []
+
+    # 4. B-roll promotion writes verified_broll + mirage_tags once & upgrades legacy cache hits.
+    cache_dir = tmp_path / "broll_cache"
+    cache_dir.mkdir()
+    legacy_png = cache_dir / "nb_deadbeef.png"
+    legacy_png.write_bytes(b"\x89PNG\r\n\x1a\nlegacy")
+    write_asset_provenance(
+        legacy_png,
+        provider="gemini_nano_banana",
+        license_name="Generated Editorial Asset",
+        query_en="server room",
+    )
+    legacy_asset = BRollAsset(
+        path=legacy_png,
+        provider="gemini_nano_banana",
+        license_name="Generated Editorial Asset",
+        query_en="server room",
+        similarity=0.85,
+        is_video=False,
+    )
+    _promote_verified_ai_candidate(legacy_asset, cache_dir=cache_dir, key="deadbeef")
+    upgraded = json.loads(
+        legacy_png.with_name(f"{legacy_png.name}.provenance.json").read_text(encoding="utf-8")
+    )
+    assert upgraded["verified_broll"] is True
+
+    # 5. _load_pcm16_mono_slice returns None past EOF on valid WAV and raises on corrupt/missing.
+    valid_wav = tmp_path / "ok.wav"
+    with wave.open(str(valid_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16_000)
+        wf.writeframes(b"\x00\x00" * 16_000)  # 1.0 s
+    assert _load_pcm16_mono_slice(valid_wav, 0, 500) is not None
+    assert _load_pcm16_mono_slice(valid_wav, 5_000, 6_000) is None
+
+    # 6. compute_block_visual_motion advances delta + 1 grabs (zero 1-frame lag).
+    import numpy as np
+
+    class _FakeCap:
+        def __init__(self) -> None:
+            self.pos = 0
+            self.retrieved: list[int] = []
+
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, prop: int) -> float:
+            import cv2
+
+            if prop == cv2.CAP_PROP_FPS:
+                return 10.0
+            if prop == cv2.CAP_PROP_FRAME_COUNT:
+                return 50.0
+            return 0.0
+
+        def set(self, _prop: int, val: float) -> bool:
+            self.pos = int(val)
+            return True
+
+        def read(self) -> tuple[bool, Any]:
+            idx = self.pos
+            self.pos += 1
+            self.retrieved.append(idx)
+            return True, np.full((90, 160, 3), min(255, idx * 5), dtype=np.uint8)
+
+        def grab(self) -> bool:
+            self.pos += 1
+            return True
+
+        def retrieve(self) -> tuple[bool, Any]:
+            idx = self.pos - 1
+            self.retrieved.append(idx)
+            return True, np.full((90, 160, 3), min(255, idx * 5), dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    fake_cap = _FakeCap()
+    dummy_mp4 = tmp_path / "vid.mp4"
+    dummy_mp4.write_bytes(b"mp4")
+    monkeypatch.setattr("cv2.VideoCapture", lambda _p: fake_cap)
+    mot_words = [Word("سڵاو", 0, 1_000, 0.99)]
+    compute_block_visual_motion(dummy_mp4, mot_words)
+    # At 10 fps over 0..1000ms, 20%/50%/80% sample exact frames [2, 5, 8] — not [2, 4, 7]!
+    assert fake_cap.retrieved == [2, 5, 8]

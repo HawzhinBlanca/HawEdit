@@ -247,6 +247,40 @@ _SUFFIX_DEDUP_STOPWORDS: Final[frozenset[str]] = frozenset(
         "ئەگەر",
     )
 )
+_STEM_ECHO_EXCLUDED_PARTICLES: Final[frozenset[str]] = frozenset(
+    _norm_phonological_dedup(tok)
+    for tok in (
+        "نا",
+        "با",
+        "چی",
+        "تا",
+        "ما",
+        "دا",
+        "جا",
+        "یا",
+        "دە",
+        "خۆ",
+        "بێ",
+        "لێ",
+        "پێ",
+        "تێ",
+    )
+)
+_STEM_ECHO_DEFINITE_SUFFIXES: Final[tuple[str, ...]] = (
+    "یەکە",
+    "یەکی",
+    "یەکان",
+    "یەکەم",
+    "یەکەت",
+    "یەکەی",
+    "ەکە",
+    "ەکی",
+    "ەکان",
+    "ەکەم",
+    "ەکەت",
+    "ەکەی",
+    "انە",
+)
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ASS_BRACE_RE: Final = re.compile(r"[{}]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
@@ -406,14 +440,22 @@ _ATOMIC_SORANI_ACRONYM_BIGRAMS: Final[frozenset[tuple[str, str]]] = frozenset(
 
 
 def _is_bound_display_pair(left_text: str, right_text: str) -> bool:
-    """Return True for atomic numeral+unit pairs or indivisible Sorani acronym bigrams."""
+    """Return True for atomic numeral+unit pairs, inflected Sorani acronyms, or 'وای لێ*'."""
     if _is_numeral_unit_pair(left_text, right_text):
         return True
     if _ends_sentence(left_text) or any(p in left_text for p in ("،", "؛", ";", ":")):
         return False
     if left_text.rstrip("«»\"'“”‘’()[] ").endswith(","):
         return False
-    return (_clean(left_text), _clean(right_text)) in _ATOMIC_SORANI_ACRONYM_BIGRAMS
+    left_c = _clean(left_text)
+    right_c = _clean(right_text)
+    if (left_c, right_c) in _ATOMIC_SORANI_ACRONYM_BIGRAMS:
+        return True
+    if left_c == "ئەی" and right_c.startswith("ئای"):
+        return True
+    if left_c == "وای" and right_c.startswith(("دی", "فای", "لێ")):
+        return True
+    return left_c == "پی" and right_c.startswith("تی")
 
 
 def chunk_viral_kurdish_words(
@@ -514,6 +556,33 @@ def chunk_viral_kurdish_words(
                     continue
                 norm_prev = _norm_phonological_dedup(prev_clean)
                 norm_next = _norm_phonological_dedup(cur_clean)
+                # Display-only dedup of exact proclitic stutters created by 1:1 repairs ('لە لە').
+                if norm_prev and norm_prev == norm_next and prev_clean in KURDISH_PROCLITICS:
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        prev.text,
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
+                # Display-only dedup of bare-stem + inflected echo ('دی' + 'دییەکە' -> 'دییەکە').
+                if (
+                    len(norm_prev) >= 2
+                    and prev_clean not in KURDISH_PROCLITICS
+                    and norm_prev not in _SUFFIX_DEDUP_STOPWORDS
+                    and norm_prev not in _STEM_ECHO_EXCLUDED_PARTICLES
+                    and norm_next.startswith(norm_prev)
+                    and norm_next[len(norm_prev) :].startswith(_STEM_ECHO_DEFINITE_SUFFIXES)
+                ):
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        raw,
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
                 if (
                     len(norm_next) >= 3
                     and len(norm_prev) >= len(norm_next) + 3
@@ -3305,17 +3374,29 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    if protected_boxes_ms:
+    hook_box: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+        if h_end > 0:
+            h_top = max(0, int(round(hook_y_top_px)))
+            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            hook_box = (0, h_end, h_top, h_bot)
+    cap_half = int(round(115 * (height / 1920.0)))
+    hook_collides_default = (
+        hook_box is not None
+        and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
+    )
+    if protected_boxes_ms or hook_collides_default:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        eff_protected = (
+            (*protected_boxes_ms, hook_box)
+            if (hook_collides_default and hook_box is not None)
+            else protected_boxes_ms
+        )
         avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end = (
-                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
-            )
-            if h_end > 0:
-                h_top = max(0, int(round(hook_y_top_px)))
-                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
+        if hook_box is not None and not hook_collides_default:
+            avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -3323,7 +3404,7 @@ def _render_single_surface(
             duration_ms=duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_protected,
             avoid_boxes_ms=avoid_boxes,
             platform_profile=platform_profile,
         )
@@ -3563,17 +3644,29 @@ def render_tiktok_overlay_video(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    if protected_boxes_ms:
+    hook_box: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+        if h_end > 0:
+            h_top = max(0, int(round(hook_y_top_px)))
+            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            hook_box = (0, h_end, h_top, h_bot)
+    cap_half = int(round(115 * (height / 1920.0)))
+    hook_collides_default = (
+        hook_box is not None
+        and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
+    )
+    if protected_boxes_ms or hook_collides_default:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        eff_protected = (
+            (*protected_boxes_ms, hook_box)
+            if (hook_collides_default and hook_box is not None)
+            else protected_boxes_ms
+        )
         avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end = (
-                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
-            )
-            if h_end > 0:
-                h_top = max(0, int(round(hook_y_top_px)))
-                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
+        if hook_box is not None and not hook_collides_default:
+            avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -3581,7 +3674,7 @@ def render_tiktok_overlay_video(
             duration_ms=duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_protected,
             avoid_boxes_ms=avoid_boxes,
             platform_profile=platform_profile,
         )
@@ -3778,8 +3871,12 @@ def render_tiktok_overlay_video(
                         last_key = key
                     try:
                         proc.stdin.write(last_payload)
-                    except BrokenPipeError as exc:
-                        proc.wait(timeout=10.0)
+                    except (BrokenPipeError, OSError) as exc:
+                        try:
+                            proc.wait(timeout=10.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
                         stderr_file.seek(0)
                         err_text = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
                         raise TikTokSubtitleError(
@@ -4047,23 +4144,39 @@ def build_viral_tiktok_ass(
         for chunk in chunks
         if (c_end := clamp(chunk.end_ms)) > (c_start := clamp(chunk.start_ms))
     ]
+    hook_box_ass: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end_ass = (
+            min(HOOK_DURATION_MS, clip_duration_ms)
+            if clip_duration_ms is not None
+            else HOOK_DURATION_MS
+        )
+        if h_end_ass > 0:
+            h_top_ass = max(0, int(effective_hook_margin))
+            h_bot_ass = min(play_res_y, h_top_ass + int(round(180 * (play_res_y / 1920.0))))
+            hook_box_ass = (0, h_end_ass, h_top_ass, h_bot_ass)
+    ass_cap_half = int(round(115 * (play_res_y / 1920.0)))
+    hook_collides_ass = (
+        hook_box_ass is not None
+        and min(default_ass_y + ass_cap_half, hook_box_ass[3])
+        - max(default_ass_y - ass_cap_half, hook_box_ass[2])
+        > 0
+    )
     chunk_safe_ys: tuple[int, ...] = ()
-    if protected_boxes_ms and active_chunks:
+    if (protected_boxes_ms or hook_collides_ass) and active_chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         clamped_spans = tuple(
             _ClampedChunkSpan(start_ms=c_start, end_ms=c_end) for _, c_start, c_end in active_chunks
         )
+        eff_ass_protected = (
+            (*protected_boxes_ms, hook_box_ass)
+            if (hook_collides_ass and hook_box_ass is not None)
+            else protected_boxes_ms
+        )
         ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end_ass = (
-                min(HOOK_DURATION_MS, clip_duration_ms)
-                if clip_duration_ms is not None
-                else HOOK_DURATION_MS
-            )
-            if h_end_ass > 0:
-                h_top_ass = max(0, int(round(hook_y_top_px)))
-                ass_avoid.append((0, h_end_ass, h_top_ass, min(play_res_y, h_top_ass + 180)))
+        if hook_box_ass is not None and not hook_collides_ass:
+            ass_avoid.append(hook_box_ass)
         chunk_safe_ys = resolve_chunk_safe_y_centers(
             clamped_spans,
             y_center_px=default_ass_y,
@@ -4071,7 +4184,7 @@ def build_viral_tiktok_ass(
             duration_ms=clip_duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_ass_protected,
             avoid_boxes_ms=ass_avoid,
             platform_profile=platform_profile,
         )

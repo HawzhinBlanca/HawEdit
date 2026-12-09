@@ -115,9 +115,11 @@ def test_export_premiere_fcp7_xml_and_fcpxml_1_10(tmp_path: Path) -> None:
     fcpxml_txt = all_res[2].output_path.read_text(encoding="utf-8")
     root_f = ET.fromstring(fcpxml_txt)
     assert root_f.tag == "fcpxml" and root_f.attrib["version"] == "1.10"
+    fmt_f = root_f.find(".//resources/format")
+    assert fmt_f is not None and fmt_f.attrib["frameDuration"] == "1001/30000s"
     spine_clips = root_f.findall(".//spine/asset-clip")
     assert len(spine_clips) == 3
-    assert spine_clips[0].attrib["duration"] == "72/30s"
+    assert spine_clips[0].attrib["duration"] == "72072/30000s"
     fcp_markers = root_f.findall(".//spine/asset-clip/marker")
     assert len(fcp_markers) == 2
     assert fcp_markers[0].attrib["value"] == "ژیریی دەستکرد"

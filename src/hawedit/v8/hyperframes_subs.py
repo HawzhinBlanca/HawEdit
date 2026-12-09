@@ -71,10 +71,39 @@ def _optimal_hyperframes_workers() -> int:
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _DEFAULT_HYPERFRAMES_DIR: Final[Path] = _REPO_ROOT / "tools" / "hyperframes"
 _NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?)")
+_RTL_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 # Transient Windows headless Chromium native-crash codes (0xC0000409 / 0xC0000005).
 _TRANSIENT_CRASH_CODES: Final[frozenset[int]] = frozenset(
     {3221226505, -1073740791, 3221225477, -1073741819}
 )
+
+
+def _hyperframes_lock_path() -> Path:
+    """Return a user-private runtime lockfile path (never a predictable shared /tmp path)."""
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = (
+            Path(local_app) / "hawedit" / "locks"
+            if local_app
+            else Path.home() / ".cache" / "hawedit" / "locks"
+        )
+        base.mkdir(parents=True, exist_ok=True)
+        return base / "hawedit-hyperframes.lock"
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    getuid_fn = getattr(os, "getuid", None)
+    if xdg and callable(getuid_fn):
+        xdg_p = Path(xdg)
+        try:
+            st = xdg_p.lstat()
+            if xdg_p.is_dir() and not xdg_p.is_symlink() and st.st_uid == int(getuid_fn()):
+                base = xdg_p / "hawedit"
+                base.mkdir(mode=0o700, parents=True, exist_ok=True)
+                return base / "hawedit-hyperframes.lock"
+        except OSError:
+            pass
+    base = Path.home() / ".cache" / "hawedit" / "locks"
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return base / "hawedit-hyperframes.lock"
 
 
 def find_hyperframes_cli() -> Path | None:
@@ -232,6 +261,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         card_kind = "insight"
     return {
         "hero": hero,
+        "hero_is_rtl": _RTL_SCRIPT_RE.search(hero) is not None,
         "label": label,
         "is_stat": bool(label),
         "is_pct": is_pct,
@@ -359,10 +389,12 @@ def _build_overlay_payload(
         ) - int(round(150 * scale_y))
         max_non_overlap_y = max(76, cap_top_est - hook_card_h - int(round(24 * scale_y)))
         non_split_end = min(
-            (s for s, e in split_screen_windows_ms if s > 0 and s < hook_end_ms and e > 0),
+            (s for s, e in split_screen_windows_ms if 0 <= s < hook_end_ms and e > s),
             default=hook_end_ms,
         )
-        hook_env = _face_envelope_in_window(face_boxes_ms, 0, max(1, non_split_end))
+        hook_env = (
+            _face_envelope_in_window(face_boxes_ms, 0, non_split_end) if non_split_end > 0 else None
+        )
         if hook_env is not None:
             resolved_hook_y = _compute_face_safe_card_y(
                 face_envelope=hook_env,
@@ -377,22 +409,57 @@ def _build_overlay_payload(
             resolved_hook_y = (
                 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y)))
             )
+        top_norm = max(
+            (
+                float(e.box[3])
+                for e in PLATFORM_UI_EXCLUSIONS.get(platform_profile, ())
+                if float(e.box[1]) <= 0.05 and float(e.box[3]) < 0.5
+            ),
+            default=0.06,
+        )
+        split_hook_y = (
+            int(round(hook_y_top_px))
+            if hook_y_top_px >= float(height) * 0.45
+            else max(68, int(round((top_norm * float(height)) + 8.0 * scale_y)))
+        )
         hook_data = {
             "text": hook_text,
             "start_ms": 0,
             "end_ms": hook_end_ms,
             "y_top_px": resolved_hook_y,
+            "split_y_top_px": split_hook_y,
             "icon_kind": _detect_content_icon(hook_text),
         }
 
+    hf_hook_box = (
+        (
+            0,
+            hook_end_ms,
+            max(0, int(hook_data["y_top_px"])),
+            min(height, int(hook_data["y_top_px"]) + int(round(200 * scale_y))),
+        )
+        if hook_data is not None and hook_end_ms > 0
+        else None
+    )
+    hf_cap_half = int(round(115 * scale_y))
+    hf_hook_collides = (
+        hf_hook_box is not None
+        and min(y_center_px + hf_cap_half, hf_hook_box[3])
+        - max(y_center_px - hf_cap_half, hf_hook_box[2])
+        > 0
+    )
     chunk_safe_ys: tuple[int, ...] = ()
-    if protected_boxes_ms and chunks:
+    if (protected_boxes_ms or hf_hook_collides) and chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        eff_hf_protected = (
+            (*protected_boxes_ms, hf_hook_box)
+            if (hf_hook_collides and hf_hook_box is not None)
+            else protected_boxes_ms
+        )
         hf_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_data is not None and hook_end_ms > 0:
-            h_top_tmp = max(0, int(hook_data["y_top_px"]))
-            hf_avoid.append((0, hook_end_ms, h_top_tmp, min(height, h_top_tmp + 200)))
+        if hf_hook_box is not None and not hf_hook_collides:
+            hf_avoid.append(hf_hook_box)
         # Pass split_screen_windows_ms=() here because HyperFrames JS handles split-screen
         # frame-accurately via resolveCaptionY(tMs, isSplit); passing split windows would leak
         # safe_y_px=height//2 onto non-split frames of partially overlapping chunks.
@@ -403,7 +470,7 @@ def _build_overlay_payload(
             duration_ms=duration_ms,
             has_end_card=end_card is not None,
             split_screen_windows_ms=(),
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_hf_protected,
             avoid_boxes_ms=hf_avoid,
             platform_profile=platform_profile,
         )
@@ -619,8 +686,14 @@ def build_hyperframes_overlay_html(
         platform_profile=platform_profile,
     )
     duration_s = f"{duration_ms / 1000.0:.3f}"
-    # Escape closing script tag sequence inside embedded JSON safely.
-    data_json = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/")
+    # Escape HTML-significant & JS line-terminator sequences inside embedded <script> JSON.
+    data_json = (
+        json.dumps(payload, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     safe_font = html.escape(font_filename, quote=True)
     safe_gsap = html.escape(gsap_filename, quote=True)
     pill_bg = html.escape(payload["pill_bg_hex"], quote=True)
@@ -983,14 +1056,22 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         filter: drop-shadow(0 0 14px rgba(var(--accent-rgb), 0.65));
       }}
       #stat-hero {{
-        direction: ltr;
+        direction: rtl;
         unicode-bidi: isolate;
         font-size: 92px;
         font-weight: 900;
         line-height: 1.05;
-        letter-spacing: -0.02em;
+        letter-spacing: 0;
         color: var(--accent);
         text-shadow: 0 4px 24px rgba(var(--accent-rgb), 0.38), 0 4px 10px rgba(0, 0, 0, 0.7);
+      }}
+      #stat-hero.hero-ltr {{
+        direction: ltr;
+        letter-spacing: -0.02em;
+      }}
+      #stat-hero.hero-rtl {{
+        direction: rtl;
+        letter-spacing: 0;
       }}
       #stat-card.mode-insight {{
         min-width: 0;
@@ -1033,7 +1114,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         font-size: 28px;
         font-weight: 800;
         color: var(--accent);
-        letter-spacing: 0.02em;
+        letter-spacing: 0;
       }}
       #stat-insight-text {{
         font-size: 46px;
@@ -1071,7 +1152,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         font-size: 28px;
         font-weight: 800;
         color: var(--accent);
-        letter-spacing: 0.02em;
+        letter-spacing: 0;
         margin-bottom: 2px;
       }}
       .chk-row {{
@@ -1780,7 +1861,9 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const outP = clamp01((DATA.hook.end_ms - tMs) / 260);
           const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
           const dy = (1 - easeOutBack(inP)) * -28;
-          hookWrap.style.top = (isSplit ? 68 : DATA.hook.y_top_px) + "px";
+          const splitHookTop =
+            typeof DATA.hook.split_y_top_px === "number" ? DATA.hook.split_y_top_px : 68;
+          hookWrap.style.top = (isSplit ? splitHookTop : DATA.hook.y_top_px) + "px";
           hookWrap.style.opacity = alpha.toFixed(4);
           hookWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";
           const sheenP = clamp01((tMs - DATA.hook.start_ms - 80) / 620);
@@ -1922,6 +2005,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statInsightText.textContent = activeIv.label || activeIv.hero;
           }} else {{
             statCard.className = "";
+            statHero.className = activeIv.hero_is_rtl ? "hero-rtl" : "hero-ltr";
             statHero.textContent = formatAnimatedHero(activeIv, countP);
             statLabel.textContent = activeIv.label || "";
             statLabel.style.display = activeIv.label ? "block" : "none";
@@ -2252,7 +2336,7 @@ def render_hyperframes_overlay_video(
             env = os.environ.copy()
             env.setdefault("HYPERFRAMES_TELEMETRY", "0")
             env.setdefault("DO_NOT_TRACK", "1")
-            hf_lock = Path(tempfile.gettempdir()) / "hawedit-hyperframes.lock"
+            hf_lock = _hyperframes_lock_path()
             with exclusive_file_lock(
                 hf_lock,
                 label="HyperFrames Chromium render lock",

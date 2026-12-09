@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import wave
 from argparse import ArgumentParser
+from contextlib import suppress
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 
-from hawedit.atomic_fs import exclusive_file_lock, sha256_file
+from hawedit.atomic_fs import exclusive_file_lock, replace_atomic, sha256_file
 from hawedit.captions import find_ffmpeg
 from hawedit.delivery import parse_srt_times
 from hawedit.ingest import probe_duration_ms
@@ -64,6 +67,27 @@ def _atempo_chain(factor: float) -> str:
         remaining /= 2.0
     parts.append(f"atempo={remaining:.6f}")
     return ",".join(parts)
+
+
+def _user_private_gpu_lock_path() -> Path:
+    """Return a user-private GPU worker lock path (avoids shared /tmp CWE-377 squatting)."""
+    if sys.platform == "win32":
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+    else:
+        xdg_runtime = (os.environ.get("XDG_RUNTIME_DIR") or "").strip()
+        xdg_state = (os.environ.get("XDG_STATE_HOME") or "").strip()
+        base = (
+            Path(xdg_runtime)
+            if xdg_runtime
+            else (Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state"))
+        )
+    lock_dir = base / "hawedit" / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        with suppress(OSError):
+            os.chmod(lock_dir, 0o700)
+    return lock_dir / "gpu-worker.lock"
 
 
 def dub_reel(
@@ -119,7 +143,7 @@ def dub_reel(
             encoding="utf-8",
         )
         dub_timeout = 300 + 180 * len(phrases)
-        gpu_lock = Path(tempfile.gettempdir()) / "hawedit-gpu-locks" / "gpu-worker.lock"
+        gpu_lock = _user_private_gpu_lock_path()
         with exclusive_file_lock(
             gpu_lock,
             label="local GPU worker lock (worker)",
@@ -127,11 +151,25 @@ def dub_reel(
             timeout_s=float(dub_timeout),
             create_parent=True,
         ):
-            subprocess.run(
-                [str(worker), "-I", str(Path(__file__).with_name("voice_worker.py")), str(request)],
-                check=True,
-                timeout=dub_timeout,
-            )
+            try:
+                subprocess.run(
+                    [
+                        str(worker),
+                        "-I",
+                        str(Path(__file__).with_name("voice_worker.py")),
+                        str(request),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=True,
+                    timeout=dub_timeout,
+                )
+            except subprocess.CalledProcessError as exc:
+                err = (exc.stderr or "").strip()[:400]
+                raise ValueError(f"Voice worker failed (rc={exc.returncode}): {err}") from exc
         cmd = [str(binary), "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(movie)]
         filters = []
         labels = []
@@ -153,11 +191,13 @@ def dub_reel(
             labels.append(f"[{label}]")
         filters.append("".join(labels) + f"amix=inputs={len(times)}:normalize=0,apad[dub]")
         staged = stage / "dub.mp4"
+        filter_script = stage / "dub_filter.txt"
+        filter_script.write_text(";".join(filters), encoding="utf-8")
         lang = "eng" if language == "en" else "ara"
         cmd.extend(
             [
-                "-filter_complex",
-                ";".join(filters),
+                "-filter_complex_script",
+                str(filter_script),
                 "-map",
                 "0:v:0",
                 "-map",
@@ -187,8 +227,21 @@ def dub_reel(
                 str(staged),
             ]
         )
-        subprocess.run(cmd, check=True, timeout=600)
-        staged.replace(output)
+        try:
+            subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+                timeout=600,
+            )
+        except subprocess.CalledProcessError as exc:
+            err = (exc.stderr or "").strip()[:400]
+            raise ValueError(f"FFmpeg dubbing mux failed (rc={exc.returncode}): {err}") from exc
+        replace_atomic(staged, output)
     return output
 
 

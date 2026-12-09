@@ -7,6 +7,7 @@ import json
 import subprocess
 from itertools import pairwise
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -34,6 +35,7 @@ from hawedit.v8.tiktok_subs import (
     _split_directional_runs,
     build_viral_tiktok_ass,
     chunk_viral_kurdish_words,
+    pace_viral_captions,
     pill_glide_progress,
     render_tiktok_frame_rgba,
     render_tiktok_overlay_video,
@@ -1142,3 +1144,139 @@ def test_ocr_upper_left_and_chest_cards_never_overflow_box_bounds() -> None:
     )
     assert lay_ch.box_left >= 36.0 - 1e-3
     assert lay_ch.box_right <= 0.84 * 1080 - 50.0 + 1e-3
+
+
+def test_inflected_sorani_acronyms_idiom_and_proclitic_stutter_dedup() -> None:
+    """Inflected acronyms ('ئەی ئایەکە', 'بی وای دییەکە'), 'وای لێدێت', and 'لە لە' dedup."""
+    words = (
+        Word("ئەوەی", 0, 220, 0.95),
+        Word("کە", 240, 380, 0.95),
+        Word("ئەی", 400, 580, 0.95),
+        Word("ئایەکە", 600, 920, 0.95),
+        Word("بەکار", 950, 1_220, 0.95),
+        Word("ئەهێنێ", 1_240, 1_650, 0.95),
+    )
+    chunks = pace_viral_captions(words, duration_ms=1_900)
+    texts = [" ".join(w.text for w in c.words) for c in chunks]
+    assert any("ئەی ئایەکە" in t for t in texts), texts
+
+    byd_words = (
+        Word("بی", 0, 180, 0.95),
+        Word("وای", 200, 380, 0.95),
+        Word("دی", 400, 560, 0.95),
+        Word("دییەکە", 580, 900, 0.95),
+        Word("تۆ", 1_400, 1_600, 0.95),
+        Word("لە", 1_620, 1_760, 0.95),
+        Word("لە", 1_780, 1_920, 0.95),
+        Word("چاوایە", 1_940, 2_300, 0.95),
+        Word("لە", 2_800, 2_950, 0.95),
+        Word("لەندەن", 2_970, 3_350, 0.95),
+        Word("تا", 3_800, 3_950, 0.95),
+        Word("وای", 3_970, 4_150, 0.95),
+        Word("لێدێت.", 4_170, 4_550, 0.95),
+    )
+    b_chunks = pace_viral_captions(byd_words, duration_ms=4_800)
+    b_texts = [" ".join(w.text for w in c.words) for c in b_chunks]
+    joined = " | ".join(b_texts)
+    assert "بی وای دییەکە" in joined, b_texts
+    assert "دی دییەکە" not in joined, b_texts
+    assert "تۆ لە چاوایە" in joined, b_texts
+    assert "لە لە " not in joined, b_texts
+    assert "لە لەندەن" in joined, b_texts
+    assert any("وای لێدێت." in t for t in b_texts), b_texts
+
+    # Everyday 2-letter Sorani particle + verb/noun pairs must NEVER lose their first word.
+    for w1, w2 in (
+        ("نا", "نایەت"),
+        ("نا", "نایەم"),
+        ("با", "بایەخ"),
+        ("چی", "چییە"),
+        ("دە", "دەیەوێت"),
+        ("ما", "مایەوە"),
+    ):
+        pair_chunks = pace_viral_captions(
+            (Word(w1, 0, 220, 0.95), Word(w2, 240, 620, 0.95)),
+            duration_ms=900,
+        )
+        flat = [w.text for c in pair_chunks for w in c.words]
+        assert flat == [w1, w2], (w1, w2, flat)
+
+
+def test_render_tiktok_overlay_video_handles_windows_oserror_and_wait_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows pipe OSError(EINVAL) + wait timeout kills FFmpeg and surfaces stderr."""
+    import errno
+    from types import SimpleNamespace
+
+    from hawedit.v8 import tiktok_subs as ts
+
+    killed: list[bool] = []
+
+    class _BadStdin:
+        def write(self, _data: Any) -> int:
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        def __init__(self, stderr_f: Any) -> None:
+            self.stdin = _BadStdin()
+            self._wait_calls = 0
+            stderr_f.write(b"ffmpeg-pipe-crash-detail\n")
+            stderr_f.flush()
+
+        def poll(self) -> int | None:
+            return None if not killed else -9
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._wait_calls += 1
+            if self._wait_calls == 1:
+                raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout or 10.0)
+            return 1
+
+        def kill(self) -> None:
+            killed.append(True)
+
+    fake_skia = SimpleNamespace(
+        ImageInfo=SimpleNamespace(Make=lambda *a: ("info", a)),
+        ColorType=SimpleNamespace(kRGBA_8888_ColorType=0),
+        AlphaType=SimpleNamespace(kUnpremul_AlphaType=0, kPremul_AlphaType=1),
+        Surface=SimpleNamespace(
+            MakeRaster=lambda _i: SimpleNamespace(
+                getCanvas=lambda: SimpleNamespace(clear=lambda _c: None),
+                readPixels=lambda *a: True,
+            )
+        ),
+    )
+
+    class _StubShaper:
+        def __init__(self, _font: Path) -> None:
+            self.skia = fake_skia
+
+        def layout_chunk(self, *_a: Any, **_k: Any) -> Any:
+            return None
+
+    fake_ffmpeg = tmp_path / "ffmpeg.exe"
+    fake_ffmpeg.write_bytes(b"")
+    monkeypatch.setattr(ts, "_SkiaHarfBuzzShaper", _StubShaper)
+    monkeypatch.setattr(ts, "assert_font_covers_kurdish", lambda _p: None)
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        lambda _cmd, **kw: _FakeProc(kw["stderr"]),
+    )
+
+    with pytest.raises(TikTokSubtitleError, match="ffmpeg-pipe-crash-detail"):
+        render_tiktok_overlay_video(
+            (),
+            duration_ms=200,
+            output_mov_or_mkv=tmp_path / "out.mov",
+            fps=5.0,
+            width=64,
+            height=64,
+            font_path=VAZIRMATN_FONT,
+            ffmpeg=fake_ffmpeg,
+        )
+    assert killed == [True]

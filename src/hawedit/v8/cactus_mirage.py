@@ -35,11 +35,13 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal, Protocol
+from typing import IO, Any, Final, Literal, Protocol
 
 import cv2
 import numpy as np
@@ -400,7 +402,88 @@ def _resolve_cactus_python(cactus_python: Path | None = None) -> Path | None:
 class _SubprocessMirageRunner:
     """Persistent zero-telemetry CPU worker running Mirage in an isolated venv (D-424)."""
 
-    def __init__(self, python_exe: Path, weights_path: Path, lib_path: Path | None) -> None:
+    def __init__(
+        self,
+        python_exe: Path,
+        weights_path: Path,
+        lib_path: Path | None,
+        *,
+        call_timeout_s: float = 120.0,
+    ) -> None:
+        self._python_exe = python_exe
+        self._weights_path = weights_path
+        self._lib_path = lib_path
+        self._call_timeout_s = max(0.05, float(call_timeout_s))
+        self._call_lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._stderr_file: IO[bytes] | None = None
+        self._stderr_stack: ExitStack | None = None
+        with self._call_lock:
+            self._start_proc_locked()
+        atexit.register(self.close)
+
+    def _read_stderr_tail_locked(self) -> str:
+        fh = self._stderr_file
+        if fh is None:
+            return ""
+        try:
+            fh.flush()
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - 4096), os.SEEK_SET)
+            return fh.read(4096).decode("utf-8", errors="replace").strip()[:400]
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _readline_with_timeout(stream: IO[str], timeout_s: float) -> tuple[bool, str]:
+        result: list[str] = []
+        err_box: list[BaseException] = []
+
+        def _reader() -> None:
+            try:
+                result.append(stream.readline())
+            except BaseException as exc:  # pragma: no cover - defensive pipe read guard
+                err_box.append(exc)
+
+        thread = threading.Thread(target=_reader, daemon=True)
+        thread.start()
+        thread.join(timeout=timeout_s)
+        if thread.is_alive():
+            return False, ""
+        if err_box:
+            raise CactusMirageError(
+                f"Cactus Mirage worker stdout read failed: {err_box[0]}"
+            ) from err_box[0]
+        return True, (result[0] if result else "")
+
+    def _close_locked(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
+            if proc.poll() is None:
+                with suppress(OSError, RuntimeError, ValueError):
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    with suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=3.0)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    with suppress(OSError, RuntimeError, ValueError):
+                        pipe.close()
+        self._stderr_file = None
+        stderr_stack = self._stderr_stack
+        self._stderr_stack = None
+        if stderr_stack is not None:
+            with suppress(OSError):
+                stderr_stack.close()
+
+    def _start_proc_locked(self) -> None:
+        self._close_locked()
         env = {
             **os.environ,
             "CACTUS_TELEMETRY": "0",
@@ -409,61 +492,116 @@ class _SubprocessMirageRunner:
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
         }
-        if lib_path is not None:
-            env["CACTUS_LIB_PATH"] = str(lib_path)
-        self._proc: subprocess.Popen[str] = subprocess.Popen(
-            [str(python_exe), "-u", "-c", _MIRAGE_WORKER_CODE, str(weights_path)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
+        if self._lib_path is not None:
+            env["CACTUS_LIB_PATH"] = str(self._lib_path)
+        # File-backed stderr cannot fill a 4 KiB/64 KiB OS pipe buffer and deadlock the worker.
+        stderr_stack = ExitStack()
+        stderr_fh: IO[bytes] = stderr_stack.enter_context(
+            tempfile.TemporaryFile(mode="w+b")  # noqa: SIM115 - owned by stderr_stack
         )
-        atexit.register(self.close)
-        ready_line = self._proc.stdout.readline() if self._proc.stdout is not None else ""
+        try:
+            proc: subprocess.Popen[str] = subprocess.Popen(
+                [
+                    str(self._python_exe),
+                    "-u",
+                    "-c",
+                    _MIRAGE_WORKER_CODE,
+                    str(self._weights_path),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+            )
+        except OSError as exc:
+            stderr_stack.close()
+            raise CactusMirageError(f"Failed to spawn Cactus Mirage worker: {exc}") from exc
+        self._proc = proc
+        self._stderr_file = stderr_fh
+        self._stderr_stack = stderr_stack
+        if proc.stdout is None:
+            self._close_locked()
+            raise CactusMirageError("Cactus Mirage worker started without stdout pipe")
+        ok, ready_line = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
+        if not ok:
+            err = self._read_stderr_tail_locked()
+            self._close_locked()
+            raise CactusMirageError(
+                f"Cactus Mirage worker handshake timed out after {self._call_timeout_s:.1f}s: {err}"
+            )
         if not ready_line:
-            err = self._proc.stderr.read()[:400] if self._proc.stderr is not None else ""
-            self.close()
-            raise CactusMirageError(f"Cactus Mirage worker failed to start: {err.strip()}")
+            err = self._read_stderr_tail_locked()
+            self._close_locked()
+            raise CactusMirageError(f"Cactus Mirage worker failed to start: {err}")
         try:
             ready_doc = json.loads(ready_line)
         except ValueError as exc:
-            self.close()
+            self._close_locked()
             raise CactusMirageError(
                 f"Malformed Mirage worker handshake: {ready_line[:200]}"
             ) from exc
         if not isinstance(ready_doc, Mapping) or not ready_doc.get("ready"):
-            self.close()
+            self._close_locked()
             raise CactusMirageError(f"Unexpected Mirage worker handshake: {ready_doc!r}")
 
     def close(self) -> None:
-        proc = self._proc
-        if proc.poll() is None:
-            try:
-                if proc.stdin is not None:
-                    proc.stdin.close()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        with self._call_lock:
+            self._close_locked()
 
     def _call(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
-        if self._proc.poll() is not None or self._proc.stdin is None or self._proc.stdout is None:
-            raise CactusMirageError("Cactus Mirage worker exited unexpectedly")
-        self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-        self._proc.stdin.flush()
-        resp = self._proc.stdout.readline()
-        if not resp:
-            err = self._proc.stderr.read()[:400] if self._proc.stderr is not None else ""
-            raise CactusMirageError(f"Cactus Mirage worker returned empty output: {err.strip()}")
-        parsed = json.loads(resp)
-        if not isinstance(parsed, Mapping):
-            raise CactusMirageError(f"Expected JSON object from Mirage worker, got {type(parsed)}")
-        return parsed
+        wire = json.dumps(payload, ensure_ascii=False) + "\n"
+        with self._call_lock:
+            for attempt in range(2):
+                if (
+                    self._proc is None
+                    or self._proc.poll() is not None
+                    or self._proc.stdin is None
+                    or self._proc.stdout is None
+                ):
+                    self._start_proc_locked()
+                proc = self._proc
+                assert proc is not None and proc.stdin is not None and proc.stdout is not None
+                try:
+                    proc.stdin.write(wire)
+                    proc.stdin.flush()
+                except OSError as exc:
+                    err = self._read_stderr_tail_locked()
+                    self._close_locked()
+                    if attempt == 0:
+                        continue
+                    raise CactusMirageError(
+                        f"Cactus Mirage worker write failed: {err or exc}"
+                    ) from exc
+                ok, resp = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
+                if not ok:
+                    err = self._read_stderr_tail_locked()
+                    self._close_locked()
+                    raise CactusMirageError(
+                        f"Cactus Mirage worker timed out after {self._call_timeout_s:.1f}s: {err}"
+                    )
+                if not resp:
+                    err = self._read_stderr_tail_locked()
+                    self._close_locked()
+                    if attempt == 0:
+                        continue
+                    raise CactusMirageError(f"Cactus Mirage worker returned empty output: {err}")
+                try:
+                    parsed = json.loads(resp)
+                except ValueError as exc:
+                    self._close_locked()
+                    raise CactusMirageError(
+                        f"Malformed JSON from Mirage worker: {resp[:200]}"
+                    ) from exc
+                if not isinstance(parsed, Mapping):
+                    self._close_locked()
+                    raise CactusMirageError(
+                        f"Expected JSON object from Mirage worker, got {type(parsed)}"
+                    )
+                return parsed
+            raise CactusMirageError("Cactus Mirage worker failed after restart")
 
     def describe(self, image: NDArray[np.uint8], **settings: Any) -> Mapping[str, Any]:
         h, w = int(image.shape[0]), int(image.shape[1])

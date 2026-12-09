@@ -136,6 +136,20 @@ _CODE_FENCE_RE: Final[re.Pattern[str]] = re.compile(
     flags=re.DOTALL | re.IGNORECASE,
 )
 _BARE_HEX6_RE: Final[re.Pattern[str]] = re.compile(r"[0-9A-Fa-f]{6}")
+_DIRECTOR_DIGIT_MAP: Final[dict[int, int]] = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
+)
+_ASCII_DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]")
+_EASTERN_DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
+
+
+def _normalize_mixed_digits(text: str) -> str:
+    """Normalize Eastern/Persian digits -> ASCII only when both numeral scripts are mixed."""
+    if _ASCII_DIGIT_RE.search(text) is not None and _EASTERN_DIGIT_RE.search(text) is not None:
+        return text.translate(_DIRECTOR_DIGIT_MAP).replace("٪", "%")
+    return text
+
+
 _PUNCT_STRIP: Final[str] = " \t\n\r.,!?:;،؛؟۔…\"'«»()[]"
 _KURDISH_STOP_WORDS: Final[frozenset[str]] = frozenset(
     {
@@ -750,10 +764,36 @@ def _parse_director_script_json(
         )
     merged = {str(k): v for k, v in parsed.items()}
     merged["clip_id"] = clip_id
+    if isinstance(merged.get("hook_title_ckb"), str):
+        merged["hook_title_ckb"] = _normalize_mixed_digits(merged["hook_title_ckb"])
     if sanitize_visual_interrupts and "visual_interrupts" in merged:
         merged["visual_interrupts"] = _sanitize_local_visual_interrupts(
             merged["visual_interrupts"], duration_ms=duration_ms
         )
+    raw_vis = merged.get("visual_interrupts")
+    if isinstance(raw_vis, list):
+        merged["visual_interrupts"] = [
+            (
+                {**vi, "text_ckb": _normalize_mixed_digits(vi["text_ckb"])}
+                if isinstance(vi, Mapping) and isinstance(vi.get("text_ckb"), str)
+                else vi
+            )
+            for vi in raw_vis
+        ]
+    raw_repairs = merged.get("word_repairs")
+    if isinstance(raw_repairs, list):
+        # Drop no-op LLM replace entries (original == repaired) so director.json stays clean.
+        merged["word_repairs"] = [
+            rep
+            for rep in raw_repairs
+            if not (
+                isinstance(rep, Mapping)
+                and str(rep.get("op") or "replace").strip().lower() == "replace"
+                and isinstance(rep.get("original"), str)
+                and isinstance(rep.get("repaired"), str)
+                and rep["original"].strip() == rep["repaired"].strip()
+            )
+        ]
     raw_beats = merged.get("caption_beats")
     if isinstance(raw_beats, list):
         norm_beats: list[Any] = []

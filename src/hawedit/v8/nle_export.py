@@ -17,6 +17,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -28,7 +29,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 from urllib.parse import quote
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import is_reparse_point, replace_atomic, write_text_atomic
 
 __all__ = [
     "NLEExportError",
@@ -45,6 +46,37 @@ _SRT_TC_RE: Final[re.Pattern[str]] = re.compile(
     r"^(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
 _SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
+_XML10_INVALID_RE: Final[re.Pattern[str]] = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
+)
+
+
+def _xml_safe(text: str) -> str:
+    """Strip XML 1.0 forbidden control characters before ElementTree serialization."""
+    return _XML10_INVALID_RE.sub("", text)
+
+
+def _fcpxml_timebase(fps: float) -> tuple[int, int, float, str]:
+    """Return exact FCPXML ``(frame_num, frame_den, exact_fps, format_rate_tag)``."""
+    if abs(fps - 23.976) < 0.05:
+        return (1001, 24_000, 24_000.0 / 1001.0, "2398")
+    if abs(fps - 29.97) < 0.05:
+        return (1001, 30_000, 30_000.0 / 1001.0, "2997")
+    if abs(fps - 59.94) < 0.05:
+        return (1001, 60_000, 60_000.0 / 1001.0, "5994")
+    tb = max(1, round(fps))
+    return (1, tb, float(tb), str(tb))
+
+
+def _reject_symlink_or_reparse(path: Path, label: str) -> None:
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise NLEExportError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or is_reparse_point(st):
+        raise NLEExportError(f"Refusing symlink/reparse point for {label}: {path}")
 
 
 class NLEExportError(RuntimeError):
@@ -209,7 +241,23 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         raise NLEExportError(f"Word manifest {words_path} contains no words")
 
     try:
-        max_word_end = max(int(w["end_ms"]) for w in raw_words if isinstance(w, Mapping))
+        max_word_end = 0
+        has_word_mapping = False
+        for w in raw_words:
+            if not isinstance(w, Mapping):
+                continue
+            has_word_mapping = True
+            ws_raw = w["start_ms"]
+            we_raw = w["end_ms"]
+            if isinstance(ws_raw, bool) or isinstance(we_raw, bool):
+                raise TypeError("word timestamps must be integers, not bool")
+            ws_i = int(ws_raw)
+            we_i = int(we_raw)
+            if ws_i < 0 or we_i < ws_i:
+                raise ValueError(f"invalid word span [{ws_i}, {we_i}]")
+            max_word_end = max(max_word_end, we_i)
+        if not has_word_mapping:
+            raise ValueError("words list contains no mapping entries")
     except (KeyError, TypeError, ValueError) as exc:
         raise NLEExportError(f"Malformed word timing in {words_path}: {exc}") from exc
 
@@ -287,12 +335,6 @@ def _file_uri(path: Path, *, fcp7_localhost: bool = False) -> str:
 
 def _ms_to_frames(ms: int, fps: float) -> int:
     return max(0, round((ms / 1000.0) * fps))
-
-
-def _rational_time_str(ms: int, fps: float) -> str:
-    tb = max(1, round(fps))
-    frames = _ms_to_frames(ms, float(tb))
-    return f"{frames}/{tb}s"
 
 
 def detect_local_capcut_drafts_root() -> Path | None:
@@ -456,7 +498,7 @@ def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[
 def _quantize_segments_to_frames(
     segments_ms: Sequence[tuple[int, int]],
     duration_ms: int,
-    tb: int,
+    tb: int | float,
 ) -> tuple[int, tuple[tuple[int, int, int, int], ...]]:
     """Quantize millisecond segments onto contiguous integer frames with zero gaps or overlaps."""
     total_frames = max(1, _ms_to_frames(duration_ms, float(tb)))
@@ -500,8 +542,11 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
     media_url = _file_uri(model.media_path, fcp7_localhost=True)
 
     root = ET.Element("xmeml", {"version": "5"})
-    seq = ET.SubElement(root, "sequence", {"id": f"seq-{model.clip_id}"})
-    ET.SubElement(seq, "name").text = model.hook_title_ckb
+    safe_clip_id = _xml_safe(model.clip_id)
+    safe_hook = _xml_safe(model.hook_title_ckb)
+    safe_media_name = _xml_safe(model.media_path.name)
+    seq = ET.SubElement(root, "sequence", {"id": f"seq-{safe_clip_id}"})
+    ET.SubElement(seq, "name").text = safe_hook
     ET.SubElement(seq, "duration").text = str(total_frames)
     rate = ET.SubElement(seq, "rate")
     ET.SubElement(rate, "timebase").text = str(tb)
@@ -521,7 +566,7 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
 
     for idx, (_seg_s, _seg_e, f_in, f_out) in enumerate(q_segments, start=1):
         v_item = ET.SubElement(v_track, "clipitem", {"id": f"vclip-{idx}"})
-        ET.SubElement(v_item, "name").text = f"{model.clip_id}_seg{idx}"
+        ET.SubElement(v_item, "name").text = f"{safe_clip_id}_seg{idx}"
         ET.SubElement(v_item, "duration").text = str(total_frames)
         vr = ET.SubElement(v_item, "rate")
         ET.SubElement(vr, "timebase").text = str(tb)
@@ -532,7 +577,7 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
         ET.SubElement(v_item, "out").text = str(f_out)
         if idx == 1:
             f_el = ET.SubElement(v_item, "file", {"id": file_id})
-            ET.SubElement(f_el, "name").text = model.media_path.name
+            ET.SubElement(f_el, "name").text = safe_media_name
             ET.SubElement(f_el, "pathurl").text = media_url
             ET.SubElement(f_el, "duration").text = str(total_frames)
             fr = ET.SubElement(f_el, "rate")
@@ -553,7 +598,7 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
             ET.SubElement(v_item, "file", {"id": file_id})
 
         a_item = ET.SubElement(a_track, "clipitem", {"id": f"aclip-{idx}"})
-        ET.SubElement(a_item, "name").text = f"{model.clip_id}_audio{idx}"
+        ET.SubElement(a_item, "name").text = f"{safe_clip_id}_audio{idx}"
         ET.SubElement(a_item, "duration").text = str(total_frames)
         ar = ET.SubElement(a_item, "rate")
         ET.SubElement(ar, "timebase").text = str(tb)
@@ -566,7 +611,7 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
 
     for cue in model.cues:
         marker = ET.SubElement(seq, "marker")
-        ET.SubElement(marker, "name").text = cue.text
+        ET.SubElement(marker, "name").text = _xml_safe(cue.text)
         ET.SubElement(marker, "comment").text = "ckb_subtitle"
         m_in = _ms_to_frames(cue.start_ms, float(tb))
         m_out = max(m_in + 1, _ms_to_frames(cue.end_ms, float(tb)))
@@ -579,11 +624,18 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
 
 
 def _build_fcpxml(model: _ClipNLEModel) -> str:
-    tb = max(1, round(model.fps))
+    f_num, f_den, exact_fps, rate_tag = _fcpxml_timebase(model.fps)
     total_frames, q_segments = _quantize_segments_to_frames(
-        model.segments_ms, model.duration_ms, tb
+        model.segments_ms, model.duration_ms, exact_fps
     )
-    total_rt = f"{total_frames}/{tb}s"
+
+    def _rt(frames: int) -> str:
+        return f"{frames * f_num}/{f_den}s"
+
+    total_rt = _rt(total_frames)
+    safe_clip_id = _xml_safe(model.clip_id)
+    safe_hook = _xml_safe(model.hook_title_ckb)
+    safe_media_name = _xml_safe(model.media_path.name)
     root = ET.Element("fcpxml", {"version": "1.10"})
     res = ET.SubElement(root, "resources")
     ET.SubElement(
@@ -591,8 +643,8 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
         "format",
         {
             "id": "r1",
-            "name": f"FFVideoFormat{model.width}x{model.height}p{tb}",
-            "frameDuration": f"1/{tb}s",
+            "name": f"FFVideoFormat{model.width}x{model.height}p{rate_tag}",
+            "frameDuration": f"{f_num}/{f_den}s",
             "width": str(model.width),
             "height": str(model.height),
         },
@@ -602,7 +654,7 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
         "asset",
         {
             "id": "r2",
-            "name": model.media_path.name,
+            "name": safe_media_name,
             "start": "0s",
             "duration": total_rt,
             "hasVideo": "1",
@@ -621,7 +673,7 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
 
     lib = ET.SubElement(root, "library")
     ev = ET.SubElement(lib, "event", {"name": "HawEdit"})
-    proj = ET.SubElement(ev, "project", {"name": model.hook_title_ckb})
+    proj = ET.SubElement(ev, "project", {"name": safe_hook})
     seq = ET.SubElement(
         proj,
         "sequence",
@@ -635,10 +687,10 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
             "asset-clip",
             {
                 "ref": "r2",
-                "name": f"{model.clip_id}_seg{idx}",
-                "offset": f"{f_in}/{tb}s",
-                "start": f"{f_in}/{tb}s",
-                "duration": f"{f_out - f_in}/{tb}s",
+                "name": f"{safe_clip_id}_seg{idx}",
+                "offset": _rt(f_in),
+                "start": _rt(f_in),
+                "duration": _rt(f_out - f_in),
                 "format": "r1",
             },
         )
@@ -647,15 +699,16 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
                 seg_s <= cue.start_ms <= seg_e if idx == last_idx else seg_s <= cue.start_ms < seg_e
             )
             if in_seg:
-                c_in = _ms_to_frames(cue.start_ms, float(tb))
-                c_dur = max(1, _ms_to_frames(cue.end_ms, float(tb)) - c_in)
+                c_in = max(f_in, min(f_out - 1, _ms_to_frames(cue.start_ms, exact_fps)))
+                c_end = max(c_in + 1, _ms_to_frames(cue.end_ms, exact_fps))
+                c_dur = max(1, min(f_out - c_in, c_end - c_in))
                 ET.SubElement(
                     clip_el,
                     "marker",
                     {
-                        "start": f"{c_in}/{tb}s",
-                        "duration": f"{c_dur}/{tb}s",
-                        "value": cue.text,
+                        "start": _rt(c_in),
+                        "duration": _rt(c_dur),
+                        "value": _xml_safe(cue.text),
                     },
                 )
 
@@ -691,7 +744,7 @@ def export_nle_project(
             with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr("draft_content.json", content_txt.encode("utf-8"))
                 zf.writestr("draft_meta_info.json", meta_txt.encode("utf-8"))
-            staged.replace(target_zip)
+            replace_atomic(staged, target_zip)
         finally:
             staged.unlink(missing_ok=True)
 
@@ -706,13 +759,23 @@ def export_nle_project(
                 raise NLEExportError(
                     "CapCut drafts directory not found; pass --capcut-drafts-root explicitly"
                 )
+            _reject_symlink_or_reparse(root, "CapCut drafts root")
             safe_id = _SAFE_NAME_RE.sub("_", model.clip_id).strip("_")[:48] or "clip"
             digest = hashlib.sha256(model.clip_id.encode("utf-8")).hexdigest()[:8]
             root_resolved = root.resolve()
-            candidate_dir = (root_resolved / f"HawEdit_{safe_id}_{digest}").resolve()
+            candidate_raw = root_resolved / f"HawEdit_{safe_id}_{digest}"
+            _reject_symlink_or_reparse(candidate_raw, "CapCut draft directory")
+            candidate_dir = candidate_raw.resolve()
             if not candidate_dir.is_relative_to(root_resolved):
                 raise NLEExportError(f"Refusing CapCut draft path outside root: {candidate_dir}")
             candidate_dir.mkdir(parents=True, exist_ok=True)
+            _reject_symlink_or_reparse(candidate_dir, "CapCut draft directory")
+            _reject_symlink_or_reparse(
+                candidate_dir / "draft_content.json", "CapCut draft_content.json"
+            )
+            _reject_symlink_or_reparse(
+                candidate_dir / "draft_meta_info.json", "CapCut draft_meta_info.json"
+            )
             draft_meta["draft_fold_path"] = str(candidate_dir)
             draft_meta["draft_root_path"] = str(root_resolved)
             write_text_atomic(candidate_dir / "draft_content.json", content_txt)

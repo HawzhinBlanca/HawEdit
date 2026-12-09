@@ -488,6 +488,125 @@ def _resolve_remux_paths(clip_target: Path) -> tuple[str, Path, Path, Path, Path
     )
 
 
+def _preserve_social_zip_variants(
+    social_zip: Path,
+    *,
+    default_post_text: str,
+    variant_root: Path,
+) -> tuple[str, list[tuple[Path, str]]]:
+    """Extract bounded non-core variants + ``post.txt`` from an existing ``.v8.social.zip``."""
+    post_text = default_post_text
+    preserved_variants: list[tuple[Path, str]] = []
+    if not social_zip.is_file():
+        return post_text, preserved_variants
+    resolved_root = variant_root.resolve()
+    resolved_root.mkdir(parents=True, exist_ok=True)
+    try:
+        with zipfile.ZipFile(social_zip, "r") as zf:
+            if "post.txt" in zf.namelist():
+                post_info = zf.getinfo("post.txt")
+                if post_info.file_size > _c()._MAX_SOCIAL_POST_BYTES:
+                    raise _c().V8CompileError(
+                        f"post.txt in {social_zip.name} exceeds {_c()._MAX_SOCIAL_POST_BYTES} bytes"
+                    )
+                with zf.open(post_info, "r") as pf:
+                    raw_post = pf.read(_c()._MAX_SOCIAL_POST_BYTES + 1)
+                if len(raw_post) > _c()._MAX_SOCIAL_POST_BYTES:
+                    raise _c().V8CompileError(
+                        f"post.txt in {social_zip.name} exceeds {_c()._MAX_SOCIAL_POST_BYTES} bytes"
+                    )
+                post_text = raw_post.decode("utf-8", errors="replace").strip()
+            seen_variants: set[str] = set()
+            variant_bytes = 0
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+                name = info.filename
+                if name in _SOCIAL_ZIP_CORE_ENTRIES:
+                    continue
+                rel = _safe_social_zip_member(name)
+                if rel is None:
+                    continue
+                arcname = rel.as_posix()
+                if arcname in _SOCIAL_ZIP_CORE_ENTRIES or arcname in seen_variants:
+                    continue
+                if (
+                    info.file_size > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES
+                    or variant_bytes + info.file_size > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES
+                ):
+                    raise _c().V8CompileError(
+                        f"Preserved social zip variants exceed "
+                        f"{_c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
+                    )
+                dest = (resolved_root / Path(*rel.parts)).resolve()
+                if not dest.is_relative_to(resolved_root):
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, dest.open("wb") as out:
+                    while chunk := src.read(1024 * 1024):
+                        variant_bytes += len(chunk)
+                        if variant_bytes > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES:
+                            raise _c().V8CompileError(
+                                f"Preserved social zip variants exceed "
+                                f"{_c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
+                            )
+                        out.write(chunk)
+                seen_variants.add(arcname)
+                preserved_variants.append((dest, arcname))
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise _c().V8CompileError(
+            f"Failed to read existing social handoff zip {social_zip}: {exc}"
+        ) from exc
+    return post_text, preserved_variants
+
+
+def _refresh_editorial_sidecars(
+    *,
+    out_dir: Path,
+    clip_id: str,
+    mp4_path: Path,
+    script_path: Path,
+    words_json_path: Path,
+    platform_profile: PlatformProfile,
+    confidential: bool,
+) -> tuple[Path | None, Path | None]:
+    """Atomically refresh & re-sign ``.editorial_plan.json`` and ``.v8.otio`` when present."""
+    plan_sidecar = out_dir / f"{clip_id}.editorial_plan.json"
+    otio_sidecar = out_dir / f"{clip_id}.v8.otio"
+    if not (plan_sidecar.is_file() or otio_sidecar.is_file()):
+        return None, None
+    resolved_ed_source = mp4_path
+    if plan_sidecar.is_file():
+        try:
+            old_plan = json.loads(plan_sidecar.read_text(encoding="utf-8"))
+            old_sources = old_plan.get("sources") if isinstance(old_plan, Mapping) else None
+            if isinstance(old_sources, list) and old_sources:
+                uri_val = old_sources[0].get("uri") if isinstance(old_sources[0], Mapping) else None
+                if isinstance(uri_val, str) and uri_val.strip():
+                    cand_src = Path(uri_val)
+                    if cand_src.is_file():
+                        resolved_ed_source = cand_src
+        except (OSError, ValueError, TypeError):
+            pass
+    saliency_sidecar = out_dir / f"{clip_id}.saliency.json"
+    camera_plan_sidecar = out_dir / f"{clip_id}.camera_plan.json"
+    refresh_otio = otio_sidecar if otio_sidecar.is_file() else None
+    export_v8_editorial_artifacts(
+        director_json_path=script_path,
+        words_json_path=words_json_path,
+        source_mp4=resolved_ed_source,
+        out_plan_path=plan_sidecar,
+        out_otio_path=refresh_otio,
+        saliency_json_path=saliency_sidecar if saliency_sidecar.is_file() else None,
+        camera_plan_json_path=camera_plan_sidecar if camera_plan_sidecar.is_file() else None,
+        platform_profile=platform_profile,
+        confidential=confidential,
+    )
+    return plan_sidecar, refresh_otio
+
+
 def remux_v8_clip_subtitles(
     clip_target: Path,
     repairs: Sequence[WordRepair],
@@ -1021,72 +1140,12 @@ def remux_v8_clip_subtitles(
                 ffmpeg=ffmpeg,
             )
 
-            post_text = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
-            variant_root = (sub_stage_dir / "v").resolve()
-            variant_root.mkdir(parents=True, exist_ok=True)
-            preserved_variants: list[tuple[Path, str]] = []
-            if social_zip.is_file():
-                try:
-                    with zipfile.ZipFile(social_zip, "r") as zf:
-                        if "post.txt" in zf.namelist():
-                            post_info = zf.getinfo("post.txt")
-                            if post_info.file_size > _c()._MAX_SOCIAL_POST_BYTES:
-                                raise _c().V8CompileError(
-                                    f"post.txt in {social_zip.name} exceeds "
-                                    f"{_c()._MAX_SOCIAL_POST_BYTES} bytes"
-                                )
-                            with zf.open(post_info, "r") as pf:
-                                raw_post = pf.read(_c()._MAX_SOCIAL_POST_BYTES + 1)
-                            if len(raw_post) > _c()._MAX_SOCIAL_POST_BYTES:
-                                raise _c().V8CompileError(
-                                    f"post.txt in {social_zip.name} exceeds "
-                                    f"{_c()._MAX_SOCIAL_POST_BYTES} bytes"
-                                )
-                            post_text = raw_post.decode("utf-8", errors="replace").strip()
-                        seen_variants: set[str] = set()
-                        variant_bytes = 0
-                        for info in zf.infolist():
-                            if info.is_dir():
-                                continue
-                            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                                continue
-                            name = info.filename
-                            if name in _SOCIAL_ZIP_CORE_ENTRIES:
-                                continue
-                            rel = _safe_social_zip_member(name)
-                            if rel is None:
-                                continue
-                            arcname = rel.as_posix()
-                            if arcname in _SOCIAL_ZIP_CORE_ENTRIES or arcname in seen_variants:
-                                continue
-                            if (
-                                info.file_size > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES
-                                or variant_bytes + info.file_size
-                                > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES
-                            ):
-                                raise _c().V8CompileError(
-                                    f"Preserved social zip variants exceed "
-                                    f"{_c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
-                                )
-                            dest = (variant_root / Path(*rel.parts)).resolve()
-                            if not dest.is_relative_to(variant_root):
-                                continue
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            with zf.open(info, "r") as src, dest.open("wb") as out:
-                                while chunk := src.read(1024 * 1024):
-                                    variant_bytes += len(chunk)
-                                    if variant_bytes > _c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES:
-                                        raise _c().V8CompileError(
-                                            f"Preserved social zip variants exceed "
-                                            f"{_c()._MAX_SOCIAL_VARIANT_TOTAL_BYTES} bytes"
-                                        )
-                                    out.write(chunk)
-                            seen_variants.add(arcname)
-                            preserved_variants.append((dest, arcname))
-                except (OSError, zipfile.BadZipFile) as exc:
-                    raise _c().V8CompileError(
-                        f"Failed to read existing social handoff zip {social_zip}: {exc}"
-                    ) from exc
+            default_post = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
+            post_text, preserved_variants = _preserve_social_zip_variants(
+                social_zip,
+                default_post_text=default_post,
+                variant_root=sub_stage_dir / "v",
+            )
             staged_social_zip = write_social_handoff(
                 staged_mp4, staged_srt, staged_cover, post_text, variants=preserved_variants
             )
@@ -1172,43 +1231,15 @@ def remux_v8_clip_subtitles(
     ]
     write_text_atomic(words_json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
 
-    # Atomically refresh & re-sign .editorial_plan.json and .v8.otio if present alongside clip.
-    plan_sidecar = out_dir / f"{clip_id}.editorial_plan.json"
-    otio_sidecar = out_dir / f"{clip_id}.v8.otio"
-    refreshed_plan_path: Path | None = None
-    refreshed_otio_path: Path | None = None
-    if plan_sidecar.is_file() or otio_sidecar.is_file():
-        resolved_ed_source = mp4_path
-        if plan_sidecar.is_file():
-            try:
-                old_plan = json.loads(plan_sidecar.read_text(encoding="utf-8"))
-                old_sources = old_plan.get("sources") if isinstance(old_plan, Mapping) else None
-                if isinstance(old_sources, list) and old_sources:
-                    uri_val = (
-                        old_sources[0].get("uri") if isinstance(old_sources[0], Mapping) else None
-                    )
-                    if isinstance(uri_val, str) and uri_val.strip():
-                        cand_src = Path(uri_val)
-                        if cand_src.is_file():
-                            resolved_ed_source = cand_src
-            except (OSError, ValueError, TypeError):
-                pass
-        saliency_sidecar = out_dir / f"{clip_id}.saliency.json"
-        camera_plan_sidecar = out_dir / f"{clip_id}.camera_plan.json"
-        refresh_otio = otio_sidecar if otio_sidecar.is_file() else None
-        export_v8_editorial_artifacts(
-            director_json_path=script_path,
-            words_json_path=words_json_path,
-            source_mp4=resolved_ed_source,
-            out_plan_path=plan_sidecar,
-            out_otio_path=refresh_otio,
-            saliency_json_path=saliency_sidecar if saliency_sidecar.is_file() else None,
-            camera_plan_json_path=camera_plan_sidecar if camera_plan_sidecar.is_file() else None,
-            platform_profile=platform_profile,
-            confidential=bool(meta.get("confidential", False)),
-        )
-        refreshed_plan_path = plan_sidecar
-        refreshed_otio_path = refresh_otio
+    refreshed_plan_path, refreshed_otio_path = _refresh_editorial_sidecars(
+        out_dir=out_dir,
+        clip_id=clip_id,
+        mp4_path=mp4_path,
+        script_path=script_path,
+        words_json_path=words_json_path,
+        platform_profile=platform_profile,
+        confidential=bool(meta.get("confidential", False)),
+    )
 
     return RemuxSubsResult(
         clip_id=clip_id,
@@ -1385,37 +1416,85 @@ def export_v8_clip_master(
         for item in raw_words
         if isinstance(item, Mapping)
     )
+    prev_speakers: dict[int, str] = {}
+    for idx_w, raw_item in enumerate(raw_words):
+        if isinstance(raw_item, Mapping):
+            spk_val = raw_item.get("speaker")
+            if isinstance(spk_val, str) and spk_val.strip():
+                prev_speakers[idx_w] = spk_val.strip()
+
     revision_history_entries: list[dict[str, Any]] = (
         [dict(item) for item in meta["revision_history"] if isinstance(item, Mapping)]
         if isinstance(meta.get("revision_history"), list)
         else []
     )
+    sanitized_master_repairs: list[WordRepair] = []
     if repairs:
-        words, master_idx_map = _c().apply_word_repairs_with_index_map(words, repairs)
-        if script.caption_beats and any(r.op != "replace" for r in repairs):
-            script = replace(
-                script,
-                caption_beats=_c().remap_caption_beats_after_repairs(
-                    script.caption_beats, master_idx_map, len(words)
-                ),
+        for r in repairs:
+            sanitized_master_repairs.append(
+                replace(
+                    r,
+                    repaired=(
+                        _c()._sanitize_kurdish_repaired_token(r.repaired)
+                        if r.repaired.strip()
+                        else r.repaired
+                    ),
+                )
             )
+        words, master_idx_map = _c().apply_word_repairs_with_index_map(
+            words, sanitized_master_repairs
+        )
+        remapped_speakers: dict[int, str] = {}
+        for old_i, spk in prev_speakers.items():
+            for new_i in master_idx_map.get(old_i, ()):
+                if 0 <= new_i < len(words):
+                    remapped_speakers[new_i] = spk
+        prev_speakers = remapped_speakers
+        merged_master_repairs: dict[int, WordRepair] = {
+            r.word_index: r for r in script.word_repairs
+        }
+        for sr in sanitized_master_repairs:
+            existing_r = merged_master_repairs.get(sr.word_index)
+            merged_master_repairs[sr.word_index] = WordRepair(
+                word_index=sr.word_index,
+                original=existing_r.original if existing_r is not None else sr.original,
+                repaired=sr.repaired,
+                reason=sr.reason,
+                op=sr.op,
+            )
+        new_beats = (
+            _c().remap_caption_beats_after_repairs(script.caption_beats, master_idx_map, len(words))
+            if script.caption_beats and any(r.op != "replace" for r in sanitized_master_repairs)
+            else script.caption_beats
+        )
+        script = replace(
+            script,
+            caption_beats=new_beats,
+            word_repairs=tuple(merged_master_repairs[k] for k in sorted(merged_master_repairs)),
+        )
         revision_history_entries.append(
             {
                 "author": "studio_master_export",
-                "reason": "; ".join(f"tok_{r.word_index}:{r.reason}" for r in repairs),
+                "reason": "; ".join(
+                    f"tok_{r.word_index}:{r.reason}" for r in sanitized_master_repairs
+                ),
                 "repairs": [
-                    {
-                        "word_index": r.word_index,
-                        "original": r.original,
-                        "repaired": r.repaired,
-                        "reason": r.reason,
-                    }
-                    for r in repairs
+                    _c()._sanitize_word_repair(r).to_dict() for r in sanitized_master_repairs
                 ],
             }
         )
-    if hook_title_ckb is not None and hook_title_ckb.strip():
-        script = replace(script, hook_title_ckb=hook_title_ckb.strip())
+    base_master_hook = (
+        hook_title_ckb.strip()
+        if (hook_title_ckb is not None and hook_title_ckb.strip())
+        else script.hook_title_ckb
+    )
+    synced_master_hook = (
+        _c()._sync_hook_title_for_repairs(base_master_hook, sanitized_master_repairs)
+        if sanitized_master_repairs
+        else base_master_hook
+    )
+    if synced_master_hook != script.hook_title_ckb:
+        script = replace(script, hook_title_ckb=synced_master_hook)
 
     clip_in_ms = (
         _parse_pos_int_meta(meta, "clip_in_ms", 0, words_json_path) if meta.get("clip_in_ms") else 0
@@ -1532,7 +1611,9 @@ def export_v8_clip_master(
         else:
             resolved_b_path = Path(str(entry.get("path", "")))
             if not resolved_b_path.is_file():
-                continue
+                raise _c().V8CompileError(
+                    f"Missing B-roll asset for master export slot {idx_b}: {resolved_b_path}"
+                )
             assert_asset_provenance(resolved_b_path)
         item = BRollItem(
             path=resolved_b_path,
@@ -1694,8 +1775,8 @@ def export_v8_clip_master(
         default_sub = _c().DefaultV8SubtitleRenderer(
             fonts_dir=fonts_dir,
             fps=fps,
-            width=1080 if sub_engine != "libass" else width,
-            height=1920 if sub_engine != "libass" else height,
+            width=1080,
+            height=1920,
             ffmpeg=ffmpeg,
             style_preset=resolved_style,
             speaker_bio=speaker_bio,
@@ -1717,10 +1798,19 @@ def export_v8_clip_master(
             _parse_finite_float_meta(meta, "hook_y_top_px", 140.0, words_json_path)
         )
         raw_hb = meta.get("hard_breaks_ms")
-        if isinstance(raw_hb, list):
-            default_sub.set_hard_breaks_ms(
-                tuple(int(x) for x in raw_hb if isinstance(x, int) and x > 0)
+        hard_breaks_master: tuple[int, ...] = (
+            tuple(
+                int(x) for x in raw_hb if isinstance(x, int) and not isinstance(x, bool) and x > 0
             )
+            if isinstance(raw_hb, list)
+            else ()
+        )
+        if split_timings_master:
+            hard_breaks_master = _c()._merge_split_hard_breaks(
+                hard_breaks_master, split_timings_master, duration_ms
+            )
+        if hard_breaks_master:
+            default_sub.set_hard_breaks_ms(hard_breaks_master)
         raw_co = meta.get("cold_open_end_ms")
         if isinstance(raw_co, int) and not isinstance(raw_co, bool) and raw_co > 0:
             default_sub.set_cold_open_end_ms(raw_co)
@@ -1865,14 +1955,15 @@ def export_v8_clip_master(
                     f"Master export forensic grill failed for {clip_id}: "
                     + "; ".join(grill_rep.defects)
                 )
-        staged_clean = stage_dir / f"{clip_id}.v8.clean.mp4"
-        if staged_clean.is_file():
-            replace_atomic(staged_clean, clean_base_path)
-        replace_atomic(rendered_stage, mp4_path)
+        # Stage cover PNG, SRT, and social handoff zip BEFORE promoting live MP4/clean base so
+        # any cover/SRT/zip failure leaves existing published deliverables untouched.
+        staged_cover: Path | None = None
         if clip_renderer is None:
             staged_cover = stage_dir / "cover.png"
-            extract_v8_cover_png(mp4_path, staged_cover, at_seconds=cover_at_seconds, ffmpeg=ffmpeg)
-            replace_atomic(staged_cover, cover_path)
+            extract_v8_cover_png(
+                rendered_stage, staged_cover, at_seconds=cover_at_seconds, ffmpeg=ffmpeg
+            )
+        staged_srt: Path | None = None
         if srt_path.is_file() or sub_art.chunks:
             srt_chunks = sub_art.chunks
             if srt_chunks:
@@ -1883,10 +1974,43 @@ def export_v8_clip_master(
             write_text_atomic(
                 staged_srt, build_srt(srt_sents, clip_in_ms=0, clip_duration_ms=duration_ms)
             )
+        staged_social_zip: Path | None = None
+        effective_cover_for_zip = (
+            staged_cover
+            if staged_cover is not None
+            else (cover_path if cover_path.is_file() else None)
+        )
+        effective_srt_for_zip = (
+            staged_srt if staged_srt is not None else (srt_path if srt_path.is_file() else None)
+        )
+        if (
+            social_zip_path.is_file()
+            and effective_cover_for_zip is not None
+            and effective_srt_for_zip is not None
+        ):
+            post_txt, preserved_variants = _preserve_social_zip_variants(
+                social_zip_path,
+                default_post_text=f"{script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز",
+                variant_root=stage_dir / "v",
+            )
+            staged_social_zip = write_social_handoff(
+                rendered_stage,
+                effective_srt_for_zip,
+                effective_cover_for_zip,
+                post_txt,
+                variants=preserved_variants,
+            )
+
+        staged_clean = stage_dir / f"{clip_id}.v8.clean.mp4"
+        if staged_clean.is_file():
+            replace_atomic(staged_clean, clean_base_path)
+        replace_atomic(rendered_stage, mp4_path)
+        if staged_cover is not None:
+            replace_atomic(staged_cover, cover_path)
+        if staged_srt is not None:
             replace_atomic(staged_srt, srt_path)
-        if social_zip_path.is_file() and cover_path.is_file() and srt_path.is_file():
-            post_txt = f"{script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
-            write_social_handoff(mp4_path, srt_path, cover_path, post_txt)
+        if staged_social_zip is not None:
+            replace_atomic(staged_social_zip, social_zip_path)
 
     write_text_atomic(script_path, script.to_json(indent=2) + "\n")
     meta["width"] = width
@@ -1906,10 +2030,20 @@ def export_v8_clip_master(
             "start_ms": w.start_ms,
             "end_ms": w.end_ms,
             "conf": round(float(w.conf), 4),
+            **({"speaker": prev_speakers[idx]} if idx in prev_speakers else {}),
         }
         for idx, w in enumerate(words)
     ]
     write_text_atomic(words_json_path, json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    _refresh_editorial_sidecars(
+        out_dir=out_dir,
+        clip_id=clip_id,
+        mp4_path=mp4_path,
+        script_path=script_path,
+        words_json_path=words_json_path,
+        platform_profile=platform_profile,
+        confidential=bool(meta.get("confidential", False)),
+    )
     return ExportMasterResult(
         clip_id=clip_id,
         mp4_path=mp4_path,

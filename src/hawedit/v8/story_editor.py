@@ -49,6 +49,7 @@ from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import (
     CKB_BARE_VERB_PREFIXES,
     CKB_CLIMAX_MARKERS,
+    CKB_LAUGHTER_TOKENS,
     CKB_META_PODCAST_MARKERS,
     CKB_PREPOSITION_INTROS,
     CKB_STAT_MARKERS,
@@ -1696,10 +1697,26 @@ def compute_block_visual_motion(
         raw_scores: list[float] = [0.0] * len(raw_spans)
         sampled_indices = list(range(0, len(raw_spans), step))
 
+        cur_frame = -1
+
         def _read_gray(frame_idx: int) -> Any | None:
+            nonlocal cur_frame
             clamped = max(0, min(total_frames - 1, frame_idx))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
-            ok, bgr = cap.read()
+            # Advance sequentially via grab() across nearby targets (<=90 frames) so consecutive
+            # in-block samples (t0 -> t1 -> t2) skip redundant 4K keyframe GOP seeks.
+            if 0 <= cur_frame <= clamped and (clamped - cur_frame) <= 90:
+                delta = clamped - cur_frame
+                ok = True
+                for _ in range(delta + 1):
+                    if not cap.grab():
+                        ok = False
+                        break
+                    cur_frame += 1
+                ok, bgr = cap.retrieve() if ok else (False, None)
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
+                ok, bgr = cap.read()
+                cur_frame = clamped + 1
             if not ok or bgr is None:
                 return None
             small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
@@ -2257,7 +2274,6 @@ def plan_local_block_multicut_stories(
             windows_to_scan.append((ws, we, 1))
 
     raw_stories: list[Any] = []
-    last_window_err: StoryEditorError | None = None
     for ws, we, ask_n in windows_to_scan:
         win_dom = "\n".join(dom_lines[ws:we])
         win_dur_s = (blocks[we - 1].end_ms - blocks[ws].start_ms) / 1000.0
@@ -2277,32 +2293,24 @@ def plan_local_block_multicut_stories(
             "never pad filler and never cut off a rich story early).\n\n"
             f"TRANSCRIPT DOM:\n{win_dom}\n"
         )
-        try:
-            payload, _ = _call_structured_llm(
-                backend="local-omni",
-                system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                schema={},
-                schema_name="hawedit_dom_block_multicut",
-                model_id=model_id,
-                default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
-                api_key=None,
-                base_url=base_url,
-                transport=transport,
-                local_reasoning_effort=reasoning_effort,
-                local_max_tokens=6144 if reasoning_effort != "none" else 4096,
-            )
-            win_items = payload.get("stories")
-            if isinstance(win_items, list):
-                raw_stories.extend(win_items)
-        except StoryEditorError as exc:
-            last_window_err = exc
-            if len(windows_to_scan) == 1:
-                raise
-            continue
+        payload, _ = _call_structured_llm(
+            backend="local-omni",
+            system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            schema={},
+            schema_name="hawedit_dom_block_multicut",
+            model_id=model_id,
+            default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
+            api_key=None,
+            base_url=base_url,
+            transport=transport,
+            local_reasoning_effort=reasoning_effort,
+            local_max_tokens=6144 if reasoning_effort != "none" else 4096,
+        )
+        win_items = payload.get("stories")
+        if isinstance(win_items, list):
+            raw_stories.extend(win_items)
     if not raw_stories:
-        if last_window_err is not None:
-            raise last_window_err
         raise StoryEditorError("Local DOM block planner returned zero stories")
 
     parsed: list[MultiCutStoryRecipe] = []
@@ -2456,8 +2464,10 @@ def plan_local_block_multicut_stories(
             co_dur = words[ce].end_ms - words[cs].start_ms
             co_clean_end = _closes_cold_open_clause(words, ce, cs)
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in range(cs, ce + 1)]
-            co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
-                len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+            co_has_meta = (
+                any(t in _COLD_OPEN_META_TOKENS or _is_laughter_token(t) for t in co_toks)
+                or (len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی")
+                or (len(co_toks) >= 2 and co_toks[0] == "من" and co_toks[1] == "مەبەستم")
             )
             if (
                 1_500 <= co_dur <= 4_200
@@ -2889,6 +2899,10 @@ def _source_quote_hook(
             "خۆ",
             "بێ",
             "بێت",
+            "بزانی",
+            "بزانێ",
+            "لەوانەیە",
+            "مەبەستم",
             "هەرچیەک",
             "هەرچییەک",
         }
@@ -2938,6 +2952,12 @@ def _source_quote_hook(
                     and first not in edge_blocked
                     and first not in _bad_hook_starts
                     and first not in _SORANI_QUOTATIVE_VERBS
+                    and not (
+                        len(tokens) >= 2
+                        and first == "من"
+                        and tokens[1].strip(_HOOK_EDGE) == "مەبەستم"
+                    )
+                    and not any(_is_laughter_token(t.strip(_HOOK_EDGE)) for t in tokens)
                     and not _is_kurdish_clause_closer(tokens[0])
                     and not first.isdecimal()
                     and not (
@@ -3434,8 +3454,10 @@ def refine_story_pruning(
                 words, (WordSpan(co_s, co_e, "cold_open"),), co_drops_in
             )
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in co_kept]
-            co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
-                len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+            co_has_meta = (
+                any(t in _COLD_OPEN_META_TOKENS or _is_laughter_token(t) for t in co_toks)
+                or (len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی")
+                or (len(co_toks) >= 2 and co_toks[0] == "من" and co_toks[1] == "مەبەستم")
             )
             co_ok, co_bonus = _cold_open_subject_closure_ok(
                 words,
@@ -3646,24 +3668,21 @@ def snap_story_bookends_with_llm(
         f"CURRENT_END: {orig_end} (allowed range: {close_min}..{close_hi})\n"
         f"CLOSING WINDOW:\n{close_str}\n"
     )
-    try:
-        payload, _ = _call_structured_llm(
-            backend=backend,
-            system_prompt=_BOOKEND_SNAP_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            schema=_BOOKEND_SNAP_SCHEMA,
-            schema_name="hawedit_bookend_snap",
-            model_id=model_id,
-            default_gemini_model=DEFAULT_STORY_VERIFIER_MODEL,
-            api_key=api_key,
-            base_url=base_url,
-            transport=transport,
-            local_reasoning_effort="none",
-            gemini_thinking_budget=0,
-            gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
-        )
-    except StoryEditorError:
-        return recipe
+    payload, _ = _call_structured_llm(
+        backend=backend,
+        system_prompt=_BOOKEND_SNAP_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        schema=_BOOKEND_SNAP_SCHEMA,
+        schema_name="hawedit_bookend_snap",
+        model_id=model_id,
+        default_gemini_model=DEFAULT_STORY_VERIFIER_MODEL,
+        api_key=api_key,
+        base_url=base_url,
+        transport=transport,
+        local_reasoning_effort="none",
+        gemini_thinking_budget=0,
+        gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
+    )
 
     raw_start = payload.get("opening_start_word_idx")
     raw_end = payload.get("closing_end_word_idx")
@@ -3736,20 +3755,32 @@ def snap_story_bookends_with_llm(
     )
 
 
+def _is_laughter_token(tok: str) -> bool:
+    """Return True for raw spoken Sorani laughter transcripts ('هاهاها', 'هەهە', 'هههه')."""
+    return bool(tok) and (
+        tok in CKB_LAUGHTER_TOKENS or "هاها" in tok or "هەهە" in tok or "هههه" in tok
+    )
+
+
 def _load_pcm16_mono_slice(
     audio_wav: Path, start_ms: int, end_ms: int
 ) -> tuple[Sequence[int], int, int] | None:
     """Read a bounded PCM16 mono WAV window aligned to whole seconds (zero index drift)."""
-    if not audio_wav.is_file() or end_ms <= start_ms:
+    if end_ms <= start_ms:
         return None
+    if not audio_wav.is_file():
+        raise FileNotFoundError(f"Audio WAV does not exist: {audio_wav}")
     offset_ms = (max(0, start_ms) // 1000) * 1000
     try:
         with wave.open(str(audio_wav), "rb") as wf:
             if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
-                return None
+                raise ValueError(
+                    f"Expected 16-bit mono PCM WAV at {audio_wav}, got "
+                    f"ch={wf.getnchannels()} width={wf.getsampwidth()}"
+                )
             sr = wf.getframerate()
             if sr <= 0:
-                return None
+                raise ValueError(f"Invalid sample rate {sr} in WAV {audio_wav}")
             total_frames = wf.getnframes()
             start_f = min(total_frames, (offset_ms // 1000) * sr)
             end_f = min(total_frames, max(start_f, int(math.ceil(end_ms * sr / 1000.0))))
@@ -3757,8 +3788,8 @@ def _load_pcm16_mono_slice(
                 return None
             wf.setpos(start_f)
             raw = wf.readframes(end_f - start_f)
-    except (wave.Error, OSError, EOFError):
-        return None
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Corrupt or unreadable WAV {audio_wav}: {exc}") from exc
     if not raw:
         return None
     samples: array[int] = array("h")
@@ -4567,7 +4598,7 @@ def _cold_open_has_broken_subject(words: Sequence[Word], cs: int) -> bool:
     if cs <= 0 or cs >= len(words):
         return False
     tok = words[cs].w.strip(_HOOK_EDGE)
-    if not tok or not tok.startswith(CKB_BARE_VERB_PREFIXES):
+    if not tok or tok == "ئەگەر" or not tok.startswith(CKB_BARE_VERB_PREFIXES):
         return False
     prev_idx = cs - 1
     if words[prev_idx].w.strip(_HOOK_EDGE) in CKB_SUBJECT_SKIP_FILLERS:
@@ -4591,7 +4622,11 @@ def _is_cold_open_weak_start(words: Sequence[Word], idx: int, end_idx: int) -> b
         nxt = words[idx + 1].w.strip(_HOOK_EDGE)
         if nxt.startswith("ئای"):
             return False
-    return True
+    return not (
+        tok == "ئەگەر"
+        and end_idx - idx >= 3
+        and _ends_on_unclosed_conditional(words, idx, end_idx) is None
+    )
 
 
 def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
@@ -4783,9 +4818,22 @@ def synthesize_cold_open_span(
                 and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
                 and _is_definite_or_explicit_subject(s_tok, hook_stems)
             )
+            # Only true standalone discourse fillers open a new clause after them — never
+            # subordinators/demonstratives ('کە', 'ئەوە', 'بۆیە') which sit mid-clause.
+            # Exception: a conditional clause starting with 'ئەگەر' after causal/contrastive
+            # connectors ('چونکە', 'بۆیە', 'بەڵام') is self-contained.
+            prev_tok_clean = (
+                words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if s_idx > 0 else ""
+            )
+            standalone_prev_fillers = _AUTO_PRUNE_FILLER_SINGLES | frozenset(
+                {"باشە", "ئینجا", "ئێستا", "جا", "کەواتە"}
+            )
             prev_is_standalone_filler = (
                 s_idx > 0
-                and words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
+                and (
+                    prev_tok_clean in standalone_prev_fillers
+                    or (s_tok == "ئەگەر" and prev_tok_clean in {"چونکە", "بۆیە", "بەڵام"})
+                )
                 and not (
                     s_idx > 1 and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
                 )
@@ -4842,10 +4890,20 @@ def synthesize_cold_open_span(
                 if not _closes_cold_open_clause(words, e_idx, s_idx, dropped=dropped):
                     continue
                 slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
-                if any(bad in slice_toks for bad in ("بەڵێ",)):
+                if any(bad in slice_toks for bad in ("بەڵێ",)) or any(
+                    _is_laughter_token(t) for t in slice_toks
+                ):
                     continue
-                if any(t in _COLD_OPEN_META_TOKENS for t in slice_toks) or (
-                    len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
+                if (
+                    any(t in _COLD_OPEN_META_TOKENS for t in slice_toks)
+                    or (
+                        len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
+                    )
+                    or (
+                        len(slice_toks) >= 2
+                        and slice_toks[0] == "من"
+                        and slice_toks[1] == "مەبەستم"
+                    )
                 ):
                     continue
                 closure_ok, subject_bonus = _cold_open_subject_closure_ok(
@@ -5602,16 +5660,20 @@ def _snap_keep_spans_to_clause_bounds(
                         break
 
     # 1a2. Trim leftover tail of a previous topic when a fresh host Q&A turn opens cleanly inside
-    #      the first 5..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
+    #      the first 1..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
     total_story_ms = words[spans[-1].end_word_idx].end_ms - words[s].start_ms
     if total_story_ms >= 34_000 and (first.end_word_idx - s) >= 45:
-        for q_start in range(s + 5, min(first.end_word_idx - 35, s + 24)):
+        for q_start in range(s + 1, min(first.end_word_idx - 35, s + 24)):
             q_tok = words[q_start].w.strip(_HOOK_EDGE)
             if q_tok not in {"ئێستا", "باشە", "کەواتە", "جا"}:
                 continue
             prev_tok = words[q_start - 1].w.strip(_HOOK_EDGE)
+            is_short_prev_tail = q_start < s + 5 and prev_tok in {"کەم", "زۆر", "باش", "خراپ"}
+            if q_start < s + 5 and not is_short_prev_tail:
+                continue
             prev_resolved = (
-                _is_kurdish_clause_closer(words[q_start - 1].w)
+                is_short_prev_tail
+                or _is_kurdish_clause_closer(words[q_start - 1].w)
                 or _closes_with_copula_complement(words, q_start - 1, s)
                 or prev_tok in {"کەم", "زۆر", "باش", "خراپ"}
             )
@@ -6279,6 +6341,10 @@ def compile_story_to_assembly_spans(
         if recipe.cold_open_span is not None
         else effective_keep_spans
     )
+    if cut_picker_mode != "stock" and audio_wav is None:
+        raise StoryEditorError(
+            f"cut_picker_mode={cut_picker_mode!r} requires audio_wav for RMS valley snapping"
+        )
     pcm_chunks: list[tuple[int, int, Sequence[int], int]] = []
     if audio_wav is not None:
         span_starts = [

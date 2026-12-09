@@ -31,7 +31,9 @@ __all__ = [
 ]
 
 _EDGE_PUNCT: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…\u200c\u200d\u200e\u200f"
-_KURDISH_NORM_TRANS: Final = str.maketrans({"ي": "ی", "ك": "ک", "ھ": "ه", "ة": "ە"})
+_KURDISH_NORM_TRANS: Final = str.maketrans(
+    {"ي": "ی", "ى": "ی", "ك": "ک", "ھ": "ه", "ة": "ە", "ۀ": "ە"}
+)
 _SORANI_DIGIT_TRANS: Final = str.maketrans("0123456789", "٠١٢٣٤٥٦٧٨٩")
 _CKB_STOPWORDS: Final[frozenset[str]] = frozenset(
     {
@@ -182,7 +184,15 @@ class CollectionManifest:
 
 
 def _ckb_stem(raw_token: str) -> str:
-    tok = raw_token.strip().translate(_KURDISH_NORM_TRANS).strip(_EDGE_PUNCT).lower()
+    # Normalize Sorani heh+ZWNJ (ه\u200c) -> ە BEFORE stripping edge ZWNJ/punctuation.
+    tok = (
+        raw_token.strip()
+        .replace("ه\u200c", "ە")
+        .replace("ھ\u200c", "ە")
+        .translate(_KURDISH_NORM_TRANS)
+        .strip(_EDGE_PUNCT)
+        .lower()
+    )
     if len(tok) < 3 or tok in _CKB_STOPWORDS or tok.isdigit():
         return ""
     for suf in _CKB_SUFFIXES:
@@ -196,7 +206,8 @@ def _ckb_stem(raw_token: str) -> str:
 
 def _discover_clip_refs(clip_dirs: Sequence[Path]) -> list[CollectionClipRef]:
     refs: list[CollectionClipRef] = []
-    seen_ids: set[str] = set()
+    seen_paths: set[Path] = set()
+    used_ids: set[str] = set()
     for root in clip_dirs:
         if not root.is_dir():
             raise CollectionError(f"Clip directory does not exist: {root}")
@@ -204,10 +215,13 @@ def _discover_clip_refs(clip_dirs: Sequence[Path]) -> list[CollectionClipRef]:
             rel_parts = words_path.relative_to(root).parts[:-1]
             if any(part == "quarantine" or part.startswith(".") for part in rel_parts):
                 continue
-            clip_id = words_path.name[: -len(".words.json")]
-            if not clip_id or clip_id in seen_ids:
+            resolved_words = words_path.resolve()
+            if resolved_words in seen_paths:
                 continue
-            mp4_path = words_path.parent / f"{clip_id}.v8.mp4"
+            raw_clip_id = words_path.name[: -len(".words.json")]
+            if not raw_clip_id:
+                continue
+            mp4_path = words_path.parent / f"{raw_clip_id}.v8.mp4"
             if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
                 continue
             try:
@@ -217,8 +231,17 @@ def _discover_clip_refs(clip_dirs: Sequence[Path]) -> list[CollectionClipRef]:
             if not isinstance(wdoc, dict) or not isinstance(wdoc.get("words"), list):
                 continue
 
+            clip_id = raw_clip_id
+            if clip_id in used_ids:
+                candidate_id = f"{words_path.parent.name}/{raw_clip_id}"
+                suffix_n = 2
+                while candidate_id in used_ids:
+                    candidate_id = f"{words_path.parent.name}/{raw_clip_id}#{suffix_n}"
+                    suffix_n += 1
+                clip_id = candidate_id
+
             hook_title = clip_id
-            dir_path = words_path.parent / f"{clip_id}.director.json"
+            dir_path = words_path.parent / f"{raw_clip_id}.director.json"
             if dir_path.is_file():
                 try:
                     ddoc = json.loads(dir_path.read_text(encoding="utf-8"))
@@ -244,7 +267,8 @@ def _discover_clip_refs(clip_dirs: Sequence[Path]) -> list[CollectionClipRef]:
             dur_ms = (
                 int(raw_dur) if isinstance(raw_dur, int) and not isinstance(raw_dur, bool) else 0
             )
-            seen_ids.add(clip_id)
+            seen_paths.add(resolved_words)
+            used_ids.add(clip_id)
             refs.append(
                 CollectionClipRef(
                     clip_id=clip_id,
@@ -356,6 +380,42 @@ def build_thematic_collections(
     return manifest
 
 
+def _probe_collection_fps(clips: Sequence[CollectionClipRef]) -> float:
+    """Resolve native target FPS from clip metadata or video header (defaults to 25.0)."""
+    for clip in clips:
+        stem = clip.mp4_path.name.removesuffix(".v8.mp4")
+        words_p = clip.clip_dir / f"{stem}.words.json"
+        if words_p.is_file():
+            try:
+                wdoc = json.loads(words_p.read_text(encoding="utf-8"))
+                raw_fps = wdoc.get("fps") if isinstance(wdoc, dict) else None
+                if (
+                    isinstance(raw_fps, int | float)
+                    and not isinstance(raw_fps, bool)
+                    and math.isfinite(float(raw_fps))
+                    and 1.0 < float(raw_fps) <= 240.0
+                ):
+                    return float(raw_fps)
+            except (OSError, ValueError):
+                pass
+        try:
+            import cv2
+        except ImportError:
+            continue
+        cap = cv2.VideoCapture(str(clip.mp4_path))
+        try:
+            if not cap.isOpened():
+                continue
+            probed = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        except (cv2.error, OSError, TypeError, ValueError):
+            continue
+        finally:
+            cap.release()
+        if math.isfinite(probed) and 1.0 < probed <= 240.0:
+            return probed
+    return 25.0
+
+
 def stitch_collection_compilation(
     collection: ThematicCollection,
     out_mp4: Path,
@@ -372,6 +432,8 @@ def stitch_collection_compilation(
         if not clip.mp4_path.is_file() or clip.mp4_path.stat().st_size == 0:
             raise CollectionError(f"Missing clip MP4 for collection stitch: {clip.mp4_path}")
 
+    target_fps = _probe_collection_fps(collection.clips)
+    fps_expr = f"{target_fps:.6g}"
     cmd: list[str] = [str(binary), "-hide_banner", "-loglevel", "error", "-y"]
     filter_parts: list[str] = []
     concat_in: list[str] = []
@@ -379,7 +441,8 @@ def stitch_collection_compilation(
         cmd.extend(["-i", str(clip.mp4_path)])
         filter_parts.append(
             f"[{idx}:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=25,setpts=PTS-STARTPTS[v{idx}]"
+            f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"
+            f"fps={fps_expr},setpts=PTS-STARTPTS[v{idx}]"
         )
         filter_parts.append(
             f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"

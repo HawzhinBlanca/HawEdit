@@ -8,12 +8,13 @@ import hmac
 import html
 import ipaddress
 import json
+import os
 import re
 import secrets
-import shutil
 import socket
 import sqlite3
 import ssl
+import stat
 import tempfile
 import zipfile
 from argparse import ArgumentParser
@@ -23,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from hawedit.atomic_fs import is_reparse_point
 from hawedit.delivery import ms_to_srt_time, parse_srt_times
 from hawedit.studio_artifacts import UnsatisfiableRange, byte_range
 from hawedit.studio_private import PrivateDirectory
@@ -30,6 +32,7 @@ from hawedit.transcripts import validate_media_id
 from hawedit.v8.blind_review import _CRITERIA
 
 _MAX_REVIEW_MEDIA_BYTES = 512 * 1024 * 1024
+_MAX_REVIEW_PACKAGE_BYTES = 1024 * 1024 * 1024
 _MAX_REVIEW_TEXT_BYTES = 2 * 1024 * 1024
 _TLS_HANDSHAKE_TIMEOUT_S = 15.0
 _REVIEW_HTML_CSP = (
@@ -66,7 +69,10 @@ def _extract_bounded_zip_member(
 
 
 class _ReviewHTTPServer(ThreadingHTTPServer):
-    """ThreadingHTTPServer that runs per-client TLS handshakes inside worker threads."""
+    """ThreadingHTTPServer with Windows port exclusivity and per-client worker TLS handshakes."""
+
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
 
     def __init__(
         self,
@@ -77,6 +83,12 @@ class _ReviewHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self._tls_context = tls_context
         super().__init__(server_address, handler_cls)
+
+    def server_bind(self) -> None:
+        exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+        if exclusive is not None:
+            self.socket.setsockopt(socket.SOL_SOCKET, int(exclusive), 1)
+        super().server_bind()
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         if self._tls_context is not None and isinstance(request, socket.socket):
@@ -153,10 +165,11 @@ class ReviewStore:
             raise ValueError("Invalid review")
         if decision != "review" and not approver:
             raise PermissionError("Only an approver can change release status")
+        clean_ballot = {"scores": dict(scores), "notes": notes, "decision": decision}
         with closing(sqlite3.connect(self.db, timeout=10)) as db, db:
             db.execute(
                 "INSERT OR REPLACE INTO ballots VALUES(?,?,?)",
-                (bundle, name, json.dumps(data, ensure_ascii=False)),
+                (bundle, name, json.dumps(clean_ballot, ensure_ascii=False, allow_nan=False)),
             )
             if decision != "review":
                 db.execute(
@@ -196,8 +209,21 @@ def load_release_candidates(episode: Path, snapshot: Path) -> dict[str, ReviewCl
             raise ValueError("Invalid candidate identifier")
         validate_media_id(clip_id)
         src = episode / (clip_id + ".v8.social.zip")
+        st = src.lstat()
+        if stat.S_ISLNK(st.st_mode) or is_reparse_point(st):
+            raise ValueError(f"Review package must not be a symlink: {src.name}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Review package must be a regular file: {src.name}")
+        if st.st_size > _MAX_REVIEW_PACKAGE_BYTES:
+            raise ValueError(f"Review package exceeds size limit: {src.name}")
         package = snapshot / (clip_id + ".zip")
-        shutil.copyfile(src, package)
+        copied = 0
+        with src.open("rb") as reader, package.open("wb") as writer:
+            while chunk := reader.read(1024 * 1024):
+                copied += len(chunk)
+                if copied > _MAX_REVIEW_PACKAGE_BYTES:
+                    raise ValueError(f"Review package exceeds size limit: {src.name}")
+                writer.write(chunk)
         with package.open("rb") as stream:
             key = hashlib.file_digest(stream, "sha256").hexdigest()
         video = snapshot / (key + ".mp4")

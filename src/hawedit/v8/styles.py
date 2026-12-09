@@ -458,7 +458,7 @@ def get_client_style_preset(
         valid = ", ".join(CLIENT_STYLE_PRESETS)
         raise ValueError(f"unknown style preset {name!r}; expected one of: {valid}")
     preset = (
-        CLIENT_STYLE_PRESETS[name] if name in CLIENT_STYLE_PRESETS else _CUSTOM_STYLE_PRESETS[name]
+        _CUSTOM_STYLE_PRESETS[name] if name in _CUSTOM_STYLE_PRESETS else CLIENT_STYLE_PRESETS[name]
     )
     if accent_hex_override is None:
         return preset

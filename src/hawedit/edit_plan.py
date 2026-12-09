@@ -518,6 +518,7 @@ class VisualEditPlan:
                         "OTIO_SCHEMA": "Track.1",
                         "name": "V1 - Source Video",
                         "kind": "Video",
+                        "markers": markers,
                         "children": video_items,
                     },
                     {

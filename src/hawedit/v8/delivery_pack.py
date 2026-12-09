@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import replace_atomic, write_text_atomic
 from hawedit.captions import find_ffmpeg
 from hawedit.delivery import DeliveryError, build_edl, build_srt, parse_srt_times
 from hawedit.ingest import probe_duration_ms
@@ -410,36 +410,44 @@ def extract_v8_cover_png(
             seek_s = max(0.0, (duration_ms / 1000.0) * 0.25)
 
     output_png_path.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        [
-            str(binary),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-ss",
-            f"{seek_s:.3f}",
-            "-i",
-            str(mp4_path),
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=1080:1920:force_original_aspect_ratio=decrease,"
-            "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
-            "-c:v",
-            "png",
-            "-y",
-            str(output_png_path),
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-        timeout=30.0,
-    )
-    if proc.returncode != 0 or not output_png_path.is_file() or output_png_path.stat().st_size == 0:
-        err = proc.stderr.strip()[:400]
-        raise DeliveryPackError(f"FFmpeg cover PNG extraction failed for {mp4_path}: {err}")
+    with tempfile.NamedTemporaryFile(
+        dir=output_png_path.parent, prefix=".cov_", suffix=".png", delete=False
+    ) as tmp_fh:
+        staged_png = Path(tmp_fh.name)
+    try:
+        proc = subprocess.run(
+            [
+                str(binary),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-ss",
+                f"{seek_s:.3f}",
+                "-i",
+                str(mp4_path),
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale=1080:1920:force_original_aspect_ratio=decrease,"
+                "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black",
+                "-c:v",
+                "png",
+                "-y",
+                str(staged_png),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30.0,
+        )
+        if proc.returncode != 0 or not staged_png.is_file() or staged_png.stat().st_size == 0:
+            err = proc.stderr.strip()[:400]
+            raise DeliveryPackError(f"FFmpeg cover PNG extraction failed for {mp4_path}: {err}")
+        replace_atomic(staged_png, output_png_path)
+    finally:
+        staged_png.unlink(missing_ok=True)
     return output_png_path
 
 
@@ -460,6 +468,8 @@ def _sentences_for_v8_srt(
             f"Failed to build SRT for {result.clip_id}: word starting at "
             f"{past_end_word.start_ms} ms runs past the end of the clip ({duration_ms} ms)."
         )
+    if result.subtitles.chunks:
+        return chunks_to_srt_sentences(result.subtitles.chunks, result.repaired_words)
     power_indices = frozenset(
         beat.power_word_index
         for beat in result.script.caption_beats
@@ -677,9 +687,17 @@ def write_client_delivery_pack(
         else None
     )
     grill = result.grill_report
-    measured_lufs = loudness_lufs
-    measured_tp = true_peak_dbtp
-    measured_lra = grill.lra_lu if grill is not None else None
+    measured_lufs = (
+        loudness_lufs
+        if loudness_lufs is not None
+        else (getattr(grill, "loudness_lufs", None) if grill is not None else None)
+    )
+    measured_tp = (
+        true_peak_dbtp
+        if true_peak_dbtp is not None
+        else (getattr(grill, "audio_true_peak_dbtp", None) if grill is not None else None)
+    )
+    measured_lra = getattr(grill, "lra_lu", None) if grill is not None else None
     if measured_lufs is None and cover_extractor is None and duration_ms > 0:
         from hawedit.render import RenderError, measure_audio_loudness
 

@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import wave
 from array import array
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -2496,28 +2497,46 @@ class WslOmniAsrProducer:
                 request["fused_checkpoint"] = self._wsl_path(self.fused_checkpoint)
                 request["model_identity"] = expected_identity
             payload = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
+            staged_req = request_path.with_name(
+                f".{request_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
             try:
-                with request_path.open("x", encoding="utf-8", newline="\n") as stream:
-                    stream.write(payload)
+                staged_req.write_text(payload, encoding="utf-8", newline="\n")
+                try:
+                    os.link(staged_req, request_path)
+                except FileExistsError:
+                    raise
+                except OSError:
+                    # Fallback on filesystems without hard-link support.
+                    with request_path.open("x", encoding="utf-8", newline="\n") as stream:
+                        stream.write(payload)
             except FileExistsError:
                 # A run killed mid-transcription leaves this behind, and the next attempt used to
-                # die
-                # on a bare FileExistsError naming a path with no instruction - measured at 78 s
-                # wasted
-                # after Stage 0 had already been re-verified. If the request describes exactly this
-                # work it is a resumed run; if it describes different segments, two runs share one
-                # work
-                # directory and that is refused loudly. D-136, restored across the readiness merge,
-                # whose rebuilt request dropped the handler along with the request it guarded.
+                # die on a bare FileExistsError naming a path with no instruction - measured at 78 s
+                # wasted after Stage 0 had already been re-verified. If the request describes
+                # exactly this work it is a resumed run; if it describes different segments (or is
+                # corrupt/truncated), refuse loudly with an actionable recovery message (D-136).
                 existing = request_path.read_text(encoding="utf-8")
                 if existing != payload:
+                    try:
+                        parsed_existing = json.loads(existing)
+                        prev_segs = (
+                            parsed_existing.get("segments", ())
+                            if isinstance(parsed_existing, dict)
+                            else ()
+                        )
+                        existing_desc = f"{len(prev_segs)} segments"
+                    except (ValueError, TypeError, AttributeError):
+                        existing_desc = "corrupt or unreadable JSON"
                     raise RuntimeError(
                         f"{request_path} already describes a different Stage 1 request "
-                        f"({len(json.loads(existing).get('segments', ()))} segments, this run has "
-                        f"{len(prepared)}). Source, speech regions, validator or adapter inputs "
-                        f"changed, or another run uses this directory. Preserve existing Stage 1 "
-                        f"artifacts and use a new work directory after recovery reconciliation."
+                        f"({existing_desc}, this run has {len(prepared)}). Source, speech "
+                        f"regions, validator or adapter inputs changed, or another run uses this "
+                        f"directory. Preserve existing Stage 1 artifacts and use a new work "
+                        f"directory after recovery reconciliation."
                     ) from None
+            finally:
+                staged_req.unlink(missing_ok=True)
 
             wsl_request = self._wsl_path(request_path)
             wsl_output = self._wsl_path(output_path)

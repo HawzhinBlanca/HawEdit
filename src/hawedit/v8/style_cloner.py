@@ -20,6 +20,7 @@ from typing import Any, Final, Literal
 import cv2
 import numpy as np
 
+from hawedit.atomic_fs import replace_atomic
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -245,15 +246,15 @@ def clone_style_from_video(
     """Clone visual subtitle/accent style from ``reference_mp4`` into a portable ``.zip`` pack."""
     if backend not in ("offline-cv", "gemini", "local-omni"):
         raise StyleClonerError(f"Unsupported style cloner backend: {backend!r}")
+    if backend != "offline-cv":
+        raise StyleClonerError(
+            f"Style cloner backend {backend!r} requires explicit VLM transport; use 'offline-cv'"
+        )
     slug = _SAFE_SLUG_RE.sub("_", name.strip().lower()).strip("_")
     if not slug:
         raise StyleClonerError(f"Style pack name must contain alphanumeric characters: {name!r}")
 
     frames = _sample_reference_frames(reference_mp4)
-    if backend != "offline-cv":
-        raise StyleClonerError(
-            f"Style cloner backend {backend!r} requires explicit VLM transport; use 'offline-cv'"
-        )
     active_hex, power_hex, allow_moves, max_scale = _extract_palette_offline_cv(frames)
 
     active_hex = validate_hex_color(active_hex, field_name="active_pill_hex")
@@ -314,7 +315,7 @@ def clone_style_from_video(
                 ),
             )
             zf.writestr("preview.png", preview_bytes)
-        staged.replace(out_zip)
+        replace_atomic(staged, out_zip)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -346,7 +347,13 @@ def load_style_pack_zip(pack_zip: Path) -> ClientStylePreset:
                     )
             if "preset.json" not in zf.namelist():
                 raise StyleClonerError(f"Style pack {pack_zip.name} missing preset.json")
-            raw_preset = json.loads(zf.read("preset.json").decode("utf-8"))
+            with zf.open("preset.json", "r") as stream:
+                raw_bytes = stream.read(_MAX_STYLEPACK_MEMBER_BYTES + 1)
+            if len(raw_bytes) > _MAX_STYLEPACK_MEMBER_BYTES:
+                raise StyleClonerError(
+                    f"Style pack member preset.json exceeds {_MAX_STYLEPACK_MEMBER_BYTES} bytes"
+                )
+            raw_preset = json.loads(raw_bytes.decode("utf-8"))
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         if isinstance(exc, StyleClonerError):
             raise
