@@ -88,6 +88,9 @@ class ClientDeliveryPack:
     editorial_plan_path: Path | None = None
     camera_plan_path: Path | None = None
     platform_profile: str | None = None
+    overlay_face_overlap_defects: tuple[str, ...] = ()
+    speech_rescue: str | None = None
+    lut_applied: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,6 +128,9 @@ class ClientDeliveryPack:
             "max_seam_click_db": self.max_seam_click_db,
             "crop_jitter_px_rms": self.crop_jitter_px_rms,
             "subtitle_p95_cps": self.subtitle_p95_cps,
+            "overlay_face_overlap_defects": list(self.overlay_face_overlap_defects),
+            "speech_rescue": self.speech_rescue,
+            "lut_applied": self.lut_applied,
         }
 
 
@@ -139,16 +145,77 @@ def _compute_face_share(crops: Sequence[LockedCropWindow], duration_ms: int) -> 
     return round(min(1.0, covered / float(duration_ms)), 4)
 
 
+def _extract_overlay_overlap_defects(obj: Any) -> tuple[str, ...]:
+    raw = getattr(obj, "overlay_face_overlap_defects", None)
+    if not raw or isinstance(raw, str | bytes):
+        return ()
+    return tuple(str(item) for item in raw if str(item).strip())
+
+
+def _extract_speech_rescue_label(obj: Any) -> str | None:
+    raw = getattr(obj, "speech_rescue", None)
+    if raw is None or raw is False:
+        return None
+    if isinstance(raw, str):
+        val = raw.strip()
+        return val or None
+    if isinstance(raw, dict):
+        act = raw.get("action_taken") or raw.get("mode_requested") or raw.get("mode")
+        return str(act).strip() if act else None
+    action_attr = getattr(raw, "action_taken", None)
+    if action_attr is not None:
+        return str(action_attr).strip() or None
+    return str(raw).strip() or None
+
+
+def _extract_lut_applied_label(obj: Any) -> str | None:
+    raw = getattr(obj, "lut_applied", None)
+    if raw is None or raw is False:
+        return None
+    if raw is True:
+        return "applied"
+    if isinstance(raw, Path):
+        return raw.name or str(raw)
+    val = str(raw).strip()
+    return val or None
+
+
 def _format_grill_summary(report: VideoGrillReport | None) -> str:
     if report is None:
         return "GRILL NOT RUN"
+    overlap_defects = _extract_overlay_overlap_defects(report)
+    rescue_label = _extract_speech_rescue_label(report)
+    lut_label = _extract_lut_applied_label(report)
+    extra_parts: list[str] = []
+    if overlap_defects:
+        extra_parts.append(f"overlay_face_overlaps={len(overlap_defects)}")
+    if rescue_label:
+        extra_parts.append(f"speech_rescue={rescue_label}")
+    if lut_label:
+        extra_parts.append(f"lut={lut_label}")
+    extra_suffix = (", " + ", ".join(extra_parts)) if extra_parts else ""
+
     if report.passed:
         return (
             f"PASSED (0 double-cuts, 0 trailing, 0 silences, "
-            f"flat={report.audio_flat_factor:.3f}, {report.duration_ms / 1000.0:.2f}s)"
+            f"flat={report.audio_flat_factor:.3f}, {report.duration_ms / 1000.0:.2f}s"
+            f"{extra_suffix})"
         )
-    detail = "; ".join(report.defects) if report.defects else "unspecified defects"
-    return f"FAILED: {detail}"
+    all_defects = list(report.defects)
+    for ov in overlap_defects:
+        if ov not in all_defects:
+            all_defects.append(ov)
+    detail = "; ".join(all_defects) if all_defects else "unspecified defects"
+    meta_parts = [
+        p
+        for p in (
+            f"speech_rescue={rescue_label}" if rescue_label else "",
+            f"lut={lut_label}" if lut_label else "",
+        )
+        if p
+    ]
+    meta_suffix = f" [{', '.join(meta_parts)}]" if meta_parts else ""
+    return f"FAILED: {detail}{meta_suffix}"
 
 
 def _build_speaker_spans(crops: Sequence[LockedCropWindow]) -> tuple[tuple[int, int, str], ...]:
@@ -747,6 +814,14 @@ def write_client_delivery_pack(
             except (OSError, ValueError):
                 pass
 
+    overlap_defects = _extract_overlay_overlap_defects(grill) if grill is not None else ()
+    speech_rescue_label = (
+        _extract_speech_rescue_label(grill) if grill is not None else None
+    ) or _extract_speech_rescue_label(result)
+    lut_applied_label = (
+        _extract_lut_applied_label(grill) if grill is not None else None
+    ) or _extract_lut_applied_label(result)
+
     pack = ClientDeliveryPack(
         clip_id=result.clip_id,
         mp4_path=result.output_mp4,
@@ -778,6 +853,9 @@ def write_client_delivery_pack(
         editorial_plan_path=editorial_plan_path,
         camera_plan_path=camera_plan_path,
         platform_profile=resolved_platform_profile,
+        overlay_face_overlap_defects=overlap_defects,
+        speech_rescue=speech_rescue_label,
+        lut_applied=lut_applied_label,
     )
     verify_client_pack_complete(pack)
     post_parts: list[str] = []
@@ -1080,6 +1158,21 @@ def write_client_review_html(
             research_pills.append(
                 f'<span class="metric-pill">Sub P95 '
                 f"<strong>{pack.subtitle_p95_cps:.1f} CPS</strong></span>"
+            )
+        if pack.overlay_face_overlap_defects:
+            research_pills.append(
+                f'<span class="metric-pill">Overlay-Face Overlaps '
+                f"<strong>{len(pack.overlay_face_overlap_defects)}</strong></span>"
+            )
+        if pack.speech_rescue:
+            rescue_esc = html.escape(pack.speech_rescue, quote=True)
+            research_pills.append(
+                f'<span class="metric-pill">Speech Rescue <strong>{rescue_esc}</strong></span>'
+            )
+        if pack.lut_applied:
+            lut_esc = html.escape(pack.lut_applied, quote=True)
+            research_pills.append(
+                f'<span class="metric-pill">LUT <strong>{lut_esc}</strong></span>'
             )
         research_pills_html = (
             f'<div class="research-pills" aria-label="Signal Forensics">'

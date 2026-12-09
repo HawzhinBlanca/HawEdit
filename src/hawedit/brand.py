@@ -40,6 +40,9 @@ DEFAULT_PROGRESS_BAR_HEIGHT: Final[int] = 6
 _VALID_POSITIONS: Final[frozenset[str]] = frozenset(
     {"top_right", "top_left", "bottom_right", "bottom_left"}
 )
+_VALID_LUT_INTERPS: Final[frozenset[str]] = frozenset(
+    {"nearest", "trilinear", "tetrahedral", "prism", "pyramid"}
+)
 _FFMPEG_COLOR_RE: Final = re.compile(
     r"^(#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|0x[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?|[a-zA-Z]{3,20})"
     r"(@(0(\.\d+)?|1(\.0+)?))?$"
@@ -188,6 +191,8 @@ class BrandKit:
     logo_margin: int = DEFAULT_LOGO_MARGIN
     progress_bar: ProgressBarConfig = field(default_factory=ProgressBarConfig)
     end_card: EndCardConfig = field(default_factory=EndCardConfig)
+    lut_path: Path | None = None
+    lut_interp: str = "tetrahedral"
 
     def __post_init__(self) -> None:
         if isinstance(self.logo_width, bool) or self.logo_width <= 0:
@@ -205,6 +210,11 @@ class BrandKit:
             raise ValueError(
                 f"invalid logo_position: {self.logo_position!r}; expected one of {_VALID_POSITIONS}"
             )
+        if not isinstance(self.lut_interp, str) or self.lut_interp not in _VALID_LUT_INTERPS:
+            raise ValueError(
+                f"invalid lut_interp: {self.lut_interp!r}; expected one of "
+                f"{sorted(_VALID_LUT_INTERPS)}"
+            )
 
     def assert_valid(self) -> None:
         """Validate assets presence, raising BrandKitError on missing files."""
@@ -213,6 +223,11 @@ class BrandKit:
                 raise BrandKitError(f"brand logo file not found: {self.logo_path}")
             if not self.logo_path.is_file():
                 raise BrandKitError(f"brand logo path is not a file: {self.logo_path}")
+        if self.lut_path is not None:
+            if not self.lut_path.exists():
+                raise BrandKitError(f"brand LUT file not found: {self.lut_path}")
+            if not self.lut_path.is_file():
+                raise BrandKitError(f"brand LUT path is not a file: {self.lut_path}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +239,8 @@ class BrandKit:
             "logo_margin": self.logo_margin,
             "progress_bar": self.progress_bar.to_dict(),
             "end_card": self.end_card.to_dict(),
+            "lut_path": str(self.lut_path) if self.lut_path is not None else None,
+            "lut_interp": self.lut_interp,
         }
 
     @classmethod
@@ -248,6 +265,14 @@ class BrandKit:
                 p = base_dir / p
             logo_path = p
 
+        raw_lut = data.get("lut_path")
+        lut_path: Path | None = None
+        if raw_lut:
+            lp = Path(str(raw_lut))
+            if not lp.is_absolute() and base_dir is not None:
+                lp = base_dir / lp
+            lut_path = lp
+
         progress = ProgressBarConfig.from_dict(data.get("progress_bar", {}))
         end_card = EndCardConfig.from_dict(data.get("end_card", {}))
 
@@ -270,6 +295,8 @@ class BrandKit:
             logo_margin=int(raw_logo_margin),
             progress_bar=progress,
             end_card=end_card,
+            lut_path=lut_path,
+            lut_interp=str(data.get("lut_interp", "tetrahedral")),
         )
 
     @classmethod
