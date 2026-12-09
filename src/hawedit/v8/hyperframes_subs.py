@@ -28,6 +28,7 @@ from typing import Any, Final
 from hawedit.atomic_fs import exclusive_file_lock
 from hawedit.captions import assert_font_covers_kurdish
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
+from hawedit.v8.face_occlusion import SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -367,6 +368,10 @@ def _build_overlay_payload(
         (float(e.box[1]) for e in exclusions if float(e.box[3]) >= 0.99 and float(e.box[1]) > 0.5),
         default=0.80,
     )
+    top_norm = max(
+        (float(e.box[3]) for e in exclusions if float(e.box[1]) <= 0.05 and float(e.box[3]) < 0.5),
+        default=0.06,
+    )
     platform_shift_norm = bot_norm - 0.80
     platform_y_shift_px = int(round(platform_shift_norm * height))
     scale_y = height / 1920.0
@@ -409,19 +414,16 @@ def _build_overlay_payload(
             resolved_hook_y = (
                 148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y)))
             )
-        top_norm = max(
-            (
-                float(e.box[3])
-                for e in PLATFORM_UI_EXCLUSIONS.get(platform_profile, ())
-                if float(e.box[1]) <= 0.05 and float(e.box[3]) < 0.5
-            ),
-            default=0.06,
-        )
-        split_hook_y = (
-            int(round(hook_y_top_px))
-            if hook_y_top_px >= float(height) * 0.45
-            else max(68, int(round((top_norm * float(height)) + 8.0 * scale_y)))
-        )
+        # Keep split-screen hooks in the top safe band (110..240 px at 1920p) above the
+        # top-pane forehead, never snapping low onto bottom-pane eyes (~1325 px).
+        safe_top_floor = int(round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * scale_y))
+        top_band_ceil = int(round(240.0 * scale_y))
+        platform_top_y = int(round((top_norm * float(height)) + 8.0 * scale_y))
+        min_split_top = max(safe_top_floor, platform_top_y)
+        if hook_y_top_px < float(height) * 0.45:
+            split_hook_y = max(min_split_top, min(int(round(hook_y_top_px)), top_band_ceil))
+        else:
+            split_hook_y = min(top_band_ceil, min_split_top)
         hook_data = {
             "text": hook_text,
             "start_ms": 0,
@@ -595,6 +597,8 @@ def _build_overlay_payload(
         "y_center_px": int(y_center_px),
         "platform_profile": platform_profile,
         "platform_y_shift_px": int(round(platform_shift_norm * float(height))),
+        "platform_top_px": int(round(top_norm * float(height))),
+        "platform_bot_px": int(round(bot_norm * float(height))),
         "pill_bg_hex": pill_bg_hex,
         "accent_hex": accent_hex,
         "accent_ink_hex": accent_ink_hex,
@@ -616,6 +620,11 @@ def _build_overlay_payload(
             [int(s), int(e), int(ft), int(fb)]
             for s, e, ft, fb in face_boxes_ms
             if e > s and fb > ft
+        ],
+        "protected_boxes": [
+            [int(s), int(e), int(pt), int(pb)]
+            for s, e, pt, pb in protected_boxes_ms
+            if e > s and pb > pt
         ],
         "cold_open_end_ms": co_end,
         "progress_bar": bool(progress_bar),
@@ -1786,10 +1795,61 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       let checklistRowEls = [];
 
       function resolveCaptionY(tMs, isSplit) {{
-        if (isSplit) return Math.round(DATA.height * 0.5);
+        const yScale = DATA.height / 1920.0;
+        if (isSplit) {{
+          const halfBand = Math.max(1, Math.round(90 * yScale));
+          const cands = [
+            Math.floor(DATA.height / 2),
+            Math.round(DATA.height * 0.828),
+            Math.round(DATA.height * 0.427),
+          ];
+          const obs = [];
+          const fboxes = DATA.face_boxes || [];
+          for (let i = 0; i < fboxes.length; i++) {{
+            const fb = fboxes[i];
+            if (tMs >= fb[0] && tMs <= fb[1] && fb[3] > fb[2]) obs.push([fb[2], fb[3]]);
+          }}
+          const pboxes = DATA.protected_boxes || [];
+          for (let i = 0; i < pboxes.length; i++) {{
+            const pb = pboxes[i];
+            if (tMs >= pb[0] && tMs <= pb[1] && pb[3] > pb[2]) obs.push([pb[2], pb[3]]);
+          }}
+          if (obs.length === 0) return cands[0];
+          const bandOv = (cy, boxes) => {{
+            let tot = 0;
+            const c0 = cy - halfBand;
+            const c1 = cy + halfBand;
+            for (let k = 0; k < boxes.length; k++) {{
+              const ov = Math.min(c1, boxes[k][1]) - Math.max(c0, boxes[k][0]);
+              if (ov > 0) tot += ov;
+            }}
+            return tot;
+          }};
+          if (bandOv(cands[0], obs) === 0) return cands[0];
+          const plat = [];
+          if (typeof DATA.platform_top_px === "number" && DATA.platform_top_px > 0) {{
+            plat.push([0, DATA.platform_top_px]);
+          }}
+          if (typeof DATA.platform_bot_px === "number" && DATA.platform_bot_px < DATA.height) {{
+            plat.push([DATA.platform_bot_px, DATA.height]);
+          }}
+          let bestY = cands[0];
+          let bestObs = Infinity;
+          let bestPlat = Infinity;
+          for (let i = 0; i < cands.length; i++) {{
+            const cy = Math.max(1, Math.min(DATA.height - 1, cands[i]));
+            const o = bandOv(cy, obs);
+            const p = bandOv(cy, plat);
+            if (o < bestObs || (o === bestObs && p < bestPlat)) {{
+              bestObs = o;
+              bestPlat = p;
+              bestY = cy;
+            }}
+          }}
+          return bestY;
+        }}
         // Platform-UI-safe sweet spot (~1340 px on 1920h Reels, shifted per platform chrome)
         // while dynamically respecting the speaker's chin envelope when faces sit low.
-        const yScale = DATA.height / 1920.0;
         const pShift = typeof DATA.platform_y_shift_px === "number" ? DATA.platform_y_shift_px : 0;
         const minY = Math.round(1290 * yScale) + pShift;
         const maxY = Math.round(1360 * yScale) + pShift;
@@ -1862,7 +1922,9 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const alpha = Math.min(easeOutCubic(inP), easeOutCubic(outP));
           const dy = (1 - easeOutBack(inP)) * -28;
           const splitHookTop =
-            typeof DATA.hook.split_y_top_px === "number" ? DATA.hook.split_y_top_px : 68;
+            typeof DATA.hook.split_y_top_px === "number"
+              ? DATA.hook.split_y_top_px
+              : Math.round(110 * (DATA.height / 1920.0));
           hookWrap.style.top = (isSplit ? splitHookTop : DATA.hook.y_top_px) + "px";
           hookWrap.style.opacity = alpha.toFixed(4);
           hookWrap.style.transform = "translateY(" + dy.toFixed(1) + "px)";

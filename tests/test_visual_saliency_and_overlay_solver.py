@@ -2421,3 +2421,43 @@ def test_d416_top_card_hair_clearance_routes_medium_shot_to_upper_left() -> None
     )
     assert len(placed_gen) == 1 and placed_gen[0].position == "top"
     assert dec_gen[0].action == "kept"
+
+
+def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> None:
+    """Split-screen keeps 960 when clear, and shifts to 1590/820 when faces encroach on seam."""
+    ch = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "وتاری", 500, 1_500),),
+        start_ms=500,
+        end_ms=1_500,
+    )
+    splits = ((0, 3_000),)
+    # Standard dual-pane faces clear y=960 -> preserves 960.
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        avoid_boxes_ms=((0, 3_000, 200, 540), (0, 3_000, 1160, 1500)),
+    ) == (960,)
+    # Low top-pane face encroaching on 960 -> shifts cleanly to 1590 chest band.
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        avoid_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
+    ) == (1590,)
+    # Protected graphic covering 960 + 820 -> shifts cleanly to 1590.
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        protected_boxes_ms=((0, 3_000, 800, 1080),),
+    ) == (1590,)

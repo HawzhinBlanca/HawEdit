@@ -64,6 +64,7 @@ from hawedit.captions import (
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
 from hawedit.transcripts import Word
+from hawedit.v8.face_occlusion import resolve_split_screen_caption_y
 from hawedit.v8.schema import VisualInterrupt, VisualInterruptPosition
 
 __all__ = [
@@ -1970,6 +1971,8 @@ def resolve_chunk_safe_y_centers(
         raise ValueError(f"hysteresis_ms must be >= 0, got {hysteresis_ms}")
 
     top_excl_y1, bot_excl_y0, _right_excl_x0 = _platform_ui_bounds(platform_profile)
+    top_excl_px = int(round(top_excl_y1 * height))
+    bot_excl_px = int(round(bot_excl_y0 * height))
 
     scale_y = height / 1920.0
     half_band = int(round(115 * scale_y))
@@ -2036,7 +2039,24 @@ def resolve_chunk_safe_y_centers(
                 for s_ms, e_ms in split_screen_windows_ms
             )
         ):
-            resolved.append(height // 2)
+            split_obs = [
+                (int(ptop), int(pbot))
+                for ps, pe, ptop, pbot in protected_boxes_ms
+                if pe > chunk.start_ms and ps < chunk.end_ms and pbot > ptop
+            ]
+            split_obs.extend(
+                (int(atop), int(abot))
+                for a_s, a_e, atop, abot in avoid_boxes_ms
+                if a_e > chunk.start_ms and a_s < chunk.end_ms and abot > atop
+            )
+            resolved.append(
+                resolve_split_screen_caption_y(
+                    height=height,
+                    obstacles=split_obs,
+                    platform_top_px=top_excl_px,
+                    platform_bot_px=bot_excl_px,
+                )
+            )
             continue
 
         if not protected_boxes_ms:

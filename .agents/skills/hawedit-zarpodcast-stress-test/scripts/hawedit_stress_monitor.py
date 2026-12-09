@@ -49,6 +49,10 @@ from hawedit.story_context_graph import (
     verify_context_closure,
 )
 from hawedit.transcripts import Word
+from hawedit.v8.face_occlusion import (
+    DEFAULT_HOOK_DEFER_END_MS,
+    DUAL_PANE_BOTTOM_FACE_Y_FRAC,
+)
 from hawedit.v8.schema import DirectorScript
 from hawedit.v8.tiktok_subs import (
     _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS,
@@ -1398,6 +1402,9 @@ def _check_bit_8_saliency_and_platform(
     issues: list[str] = []
     platform_profile: str | None = None
     protected_boxes_count = 0
+    split_hook_face_overlap = False
+    hook_y_top_px: float | None = None
+    split_hook_overlap_px = 0.0
 
     if words_data is None:
         issues.append("missing .words.json")
@@ -1421,6 +1428,44 @@ def _check_bit_8_saliency_and_platform(
                 ):
                     issues.append(f"protected_boxes_ms[{idx}] malformed: {entry!r}")
                     break
+
+        raw_height = _parse_int(words_data.get("height"))
+        canvas_h = raw_height if (raw_height is not None and raw_height > 0) else 1920
+        show_hook = words_data.get("show_hook_banner") is not False
+        raw_hook_title = words_data.get("hook_title_ckb")
+        has_hook_text = "hook_title_ckb" not in words_data or (
+            isinstance(raw_hook_title, str) and bool(raw_hook_title.strip())
+        )
+        hook_y_top_px = _parse_finite_float(words_data.get("hook_y_top_px"))
+        raw_splits = words_data.get("split_screen_windows_ms")
+        split_overlaps_hook = False
+        if isinstance(raw_splits, list):
+            for entry in raw_splits:
+                if isinstance(entry, list | tuple) and len(entry) >= 2:
+                    s_ms = _parse_int(entry[0])
+                    e_ms = _parse_int(entry[1])
+                    if (
+                        s_ms is not None
+                        and e_ms is not None
+                        and e_ms > s_ms
+                        and s_ms < DEFAULT_HOOK_DEFER_END_MS
+                        and e_ms > 0
+                    ):
+                        split_overlaps_hook = True
+                        break
+        if show_hook and has_hook_text and split_overlaps_hook and hook_y_top_px is not None:
+            scale_y = float(canvas_h) / 1920.0
+            bot_face_y0 = int(round(DUAL_PANE_BOTTOM_FACE_Y_FRAC[0] * canvas_h))
+            bot_face_y1 = int(round(DUAL_PANE_BOTTOM_FACE_Y_FRAC[1] * canvas_h))
+            hook_bot = hook_y_top_px + (180.0 * scale_y)
+            ov_px = min(hook_bot, float(bot_face_y1)) - max(hook_y_top_px, float(bot_face_y0))
+            if ov_px > 0.0:
+                split_hook_face_overlap = True
+                split_hook_overlap_px = round(ov_px, 1)
+                issues.append(
+                    f"split-screen hook_y_top_px={hook_y_top_px:.1f} overlaps bottom-pane face "
+                    f"core ({bot_face_y0}..{bot_face_y1}px at {canvas_h}p, overlap={ov_px:.1f}px)"
+                )
 
     saliency_present = saliency_path.is_file()
     backends_used: list[str] = []
@@ -1468,12 +1513,22 @@ def _check_bit_8_saliency_and_platform(
             "backends_used": backends_used,
             "reaction_span_count": reaction_count,
             "protected_region_count": protected_region_count,
+            "hook_y_top_px": hook_y_top_px,
+            "split_hook_face_overlap": split_hook_face_overlap,
+            "split_hook_overlap_px": split_hook_overlap_px,
         },
         root_cause_hint=(
             None
             if passed
             else (
-                "Inspect visual_saliency wiring and --platform-profile propagation into .words.json"
+                "Keep split-screen hook_y_top_px in the top safe band "
+                "(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX) or defer split windows past hook via "
+                "hawedit.v8.face_occlusion.defer_split_windows_past_hook"
+                if split_hook_face_overlap
+                else (
+                    "Inspect visual_saliency wiring and --platform-profile propagation into "
+                    ".words.json"
+                )
             )
         ),
     )

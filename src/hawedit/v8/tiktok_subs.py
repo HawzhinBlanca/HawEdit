@@ -12,6 +12,7 @@ Three strict fail-stop building blocks:
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import re
 import subprocess
@@ -34,6 +35,7 @@ from hawedit.captions import (
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
+from hawedit.v8.face_occlusion import resolve_split_screen_caption_y
 from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
 
 __all__ = [
@@ -61,6 +63,7 @@ __all__ = [
     "VISUAL_INTERRUPT_MIN_START_MS",
     "VISUAL_INTERRUPT_SPRING_MS",
     "VISUAL_INTERRUPT_TOP_Y_PX",
+    "OverlayBandMetadata",
     "SubtitleReadabilityMetrics",
     "TikTokSubtitleError",
     "ViralCaptionChunk",
@@ -68,8 +71,11 @@ __all__ = [
     "build_viral_tiktok_ass",
     "chunk_viral_kurdish_words",
     "chunks_to_srt_sentences",
+    "compute_active_overlay_y_band",
     "measure_subtitle_readability",
+    "overlay_band_metadata_path",
     "pill_glide_progress",
+    "read_overlay_band_metadata",
     "render_tiktok_frame_rgba",
     "render_tiktok_overlay_video",
     "render_tiktok_preview_png",
@@ -1454,7 +1460,19 @@ def _resolve_chunk_y_center(
             and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
             for s_ms, e_ms in split_screen_windows_ms
         ):
-            return height // 2
+            top_px_f, _ = _platform_card_ui_limits_px(platform_profile, width=1080, height=height)
+            bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(height)))
+            active_faces = [
+                (int(ft), int(fb))
+                for fs, fe, ft, fb in face_boxes_ms
+                if fe > chunk.start_ms and fs < chunk.end_ms and fb > ft
+            ]
+            return resolve_split_screen_caption_y(
+                height=height,
+                obstacles=active_faces,
+                platform_top_px=int(round(top_px_f)),
+                platform_bot_px=bot_px,
+            )
     return y_center_px
 
 
@@ -3417,6 +3435,7 @@ def _render_single_surface(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                face_boxes_ms=face_boxes_ms,
                 platform_profile=platform_profile,
             )
             for c in chunks
@@ -3591,6 +3610,120 @@ def render_tiktok_preview_png(
     return output_png
 
 
+@dataclass(frozen=True, slots=True)
+class OverlayBandMetadata:
+    """Vertical active-band metadata for compositing cropped Skia overlays via ``overlay=0:y``."""
+
+    canvas_width: int
+    canvas_height: int
+    band_y_offset_px: int
+    band_height_px: int
+    cropped: bool
+
+    def __post_init__(self) -> None:
+        for name, val, lo in (
+            ("canvas_width", self.canvas_width, 1),
+            ("canvas_height", self.canvas_height, 1),
+            ("band_y_offset_px", self.band_y_offset_px, 0),
+            ("band_height_px", self.band_height_px, 1),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+                raise ValueError(f"{name} must be an int >= {lo}, got {val!r}")
+        if self.band_y_offset_px + self.band_height_px > self.canvas_height:
+            raise ValueError(
+                f"band [{self.band_y_offset_px}, "
+                f"{self.band_y_offset_px + self.band_height_px}) exceeds "
+                f"canvas_height={self.canvas_height}"
+            )
+
+    @property
+    def overlay_y_offset_px(self) -> int:
+        return self.band_y_offset_px
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "canvas_width": self.canvas_width,
+            "canvas_height": self.canvas_height,
+            "overlay_y_offset_px": self.band_y_offset_px,
+            "band_y_offset_px": self.band_y_offset_px,
+            "band_height_px": self.band_height_px,
+            "cropped": self.cropped,
+        }
+
+
+def overlay_band_metadata_path(overlay_path: Path) -> Path:
+    """Return the sibling JSON sidecar path storing active-band metadata for ``overlay_path``."""
+    return overlay_path.with_name(f"{overlay_path.name}.band.json")
+
+
+def read_overlay_band_metadata(overlay_path: Path) -> OverlayBandMetadata | None:
+    """Read and validate the active-band sidecar metadata for ``overlay_path`` if present."""
+    meta_path = overlay_band_metadata_path(overlay_path)
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("sidecar root must be a JSON object")
+        return OverlayBandMetadata(
+            canvas_width=int(raw["canvas_width"]),
+            canvas_height=int(raw["canvas_height"]),
+            band_y_offset_px=int(raw["overlay_y_offset_px"]),
+            band_height_px=int(raw["band_height_px"]),
+            cropped=bool(raw["cropped"]),
+        )
+    except Exception as exc:
+        raise TikTokSubtitleError(
+            f"Invalid overlay band metadata sidecar {meta_path}: {exc}"
+        ) from exc
+
+
+def compute_active_overlay_y_band(
+    bands: Sequence[tuple[int, int]],
+    *,
+    canvas_height: int,
+    pad_px: int = 0,
+    align_even: bool = True,
+) -> tuple[int, int]:
+    """Compute the clamped ``(y_top, y_bottom)`` active vertical pixel strip for Skia overlays.
+
+    Returns ``(0, canvas_height)`` when ``bands`` has no non-empty intervals so FFmpeg always
+    receives a valid frame height. When ``align_even=True`` (default), expands to even pixel
+    boundaries so both ``y_top`` and strip height ``y_bottom - y_top`` are even.
+    """
+    if isinstance(canvas_height, bool) or not isinstance(canvas_height, int) or canvas_height <= 0:
+        raise ValueError(f"canvas_height must be an int > 0, got {canvas_height!r}")
+    if isinstance(pad_px, bool) or not isinstance(pad_px, int) or pad_px < 0:
+        raise ValueError(f"pad_px must be an int >= 0, got {pad_px!r}")
+
+    valid = [
+        (max(0, min(canvas_height, int(y0))), max(0, min(canvas_height, int(y1))))
+        for y0, y1 in bands
+        if y1 > y0
+    ]
+    valid = [(y0, y1) for y0, y1 in valid if y1 > y0]
+    if not valid:
+        return (0, canvas_height)
+
+    y0 = max(0, min(b0 for b0, _ in valid) - pad_px)
+    y1 = min(canvas_height, max(b1 for _, b1 in valid) + pad_px)
+    if align_even and canvas_height >= 2:
+        y0 -= y0 % 2
+        if y1 % 2 != 0:
+            y1 = min(canvas_height, y1 + 1)
+        if (y1 - y0) % 2 != 0:
+            if y0 > 0:
+                y0 -= 1
+            elif y1 < canvas_height:
+                y1 += 1
+        if (y1 - y0) < 2:
+            if y1 + 2 <= canvas_height:
+                y1 += 2 - (y1 - y0)
+            else:
+                y0 = max(0, y1 - 2)
+    return (y0, y1)
+
+
 def render_tiktok_overlay_video(
     chunks: Sequence[ViralCaptionChunk],
     *,
@@ -3612,6 +3745,7 @@ def render_tiktok_overlay_video(
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
     platform_profile: PlatformProfile = "reels",
+    crop_to_active_band: bool = False,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
     if duration_ms <= 0 or fps <= 0.0 or not math.isfinite(fps) or width <= 0 or height <= 0:
@@ -3687,6 +3821,7 @@ def render_tiktok_overlay_video(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                face_boxes_ms=face_boxes_ms,
                 platform_profile=platform_profile,
             )
             for c in chunks
@@ -3745,9 +3880,6 @@ def render_tiktok_overlay_video(
         raise TikTokSubtitleError(f"Skia failed to allocate {width}x{height} surface")
     canvas = surface.getCanvas()
 
-    row_bytes, total_frames = width * 4, max(1, math.ceil((duration_ms / 1000.0) * fps))
-    frame_buf = bytearray(row_bytes * height)
-    frame_view, blank = memoryview(frame_buf), bytes(row_bytes * height)
     cap_band = (
         (
             max(0, math.floor(min(x.pill_top for x in layouts) - 80)),
@@ -3761,6 +3893,26 @@ def render_tiktok_overlay_video(
         if hook is not None
         else None
     )
+    if crop_to_active_band:
+        static_bands: list[tuple[int, int]] = []
+        if cap_band is not None:
+            static_bands.append(cap_band)
+        if hook_band is not None:
+            static_bands.append(hook_band)
+        for it_lay in interrupt_layouts:
+            static_bands.append(it_lay.dirty_band)
+        if bio_layout is not None:
+            static_bands.append(bio_layout.dirty_band)
+        if end_card_layout is not None:
+            static_bands.append(end_card_layout.dirty_band)
+        band_y0, band_y1 = compute_active_overlay_y_band(static_bands, canvas_height=height)
+    else:
+        band_y0, band_y1 = 0, height
+    pipe_height = band_y1 - band_y0
+
+    row_bytes, total_frames = width * 4, max(1, math.ceil((duration_ms / 1000.0) * fps))
+    frame_buf = bytearray(row_bytes * pipe_height)
+    frame_view, blank = memoryview(frame_buf), bytes(row_bytes * pipe_height)
     band_infos: dict[int, Any] = {}
     output_mov_or_mkv.parent.mkdir(parents=True, exist_ok=True)
     stage_stem = output_mov_or_mkv.stem[:24]
@@ -3779,7 +3931,7 @@ def render_tiktok_overlay_video(
         "-pix_fmt",
         "rgba",
         "-s",
-        f"{width}x{height}",
+        f"{width}x{pipe_height}",
         "-r",
         f"{fps:g}",
         "-i",
@@ -3808,8 +3960,10 @@ def render_tiktok_overlay_video(
                             last_payload = blank
                         else:
                             for y0, y1 in dirty:
-                                frame_buf[y0 * row_bytes : y1 * row_bytes] = blank[
-                                    : (y1 - y0) * row_bytes
+                                ry0 = y0 - band_y0
+                                ry1 = y1 - band_y0
+                                frame_buf[ry0 * row_bytes : ry1 * row_bytes] = blank[
+                                    : (ry1 - ry0) * row_bytes
                                 ]
                             canvas.clear(0)
                             bands: list[tuple[int, int]] = []
@@ -3846,8 +4000,15 @@ def render_tiktok_overlay_video(
                                     merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
                                 else:
                                     merged.append((y0, y1))
+                            clipped_merged: list[tuple[int, int]] = []
                             for y0, y1 in merged:
-                                h = y1 - y0
+                                cy0 = max(band_y0, y0)
+                                cy1 = min(band_y1, y1)
+                                if cy1 <= cy0:
+                                    continue
+                                h = cy1 - cy0
+                                ry0 = cy0 - band_y0
+                                ry1 = cy1 - band_y0
                                 info = band_infos.setdefault(
                                     h,
                                     skia.ImageInfo.Make(
@@ -3859,15 +4020,16 @@ def render_tiktok_overlay_video(
                                 )
                                 if not surface.readPixels(
                                     info,
-                                    frame_view[y0 * row_bytes : y1 * row_bytes],
+                                    frame_view[ry0 * row_bytes : ry1 * row_bytes],
                                     row_bytes,
                                     0,
-                                    y0,
+                                    cy0,
                                 ):
                                     raise TikTokSubtitleError(
                                         f"Skia readPixels failed at frame {f_idx}"
                                     )
-                            dirty, last_payload = merged, frame_buf
+                                clipped_merged.append((cy0, cy1))
+                            dirty, last_payload = clipped_merged, frame_buf
                         last_key = key
                     try:
                         proc.stdin.write(last_payload)
@@ -3897,6 +4059,26 @@ def render_tiktok_overlay_video(
         if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
             raise TikTokSubtitleError(f"FFmpeg produced empty overlay: {output_mov_or_mkv}")
         tmp_output.replace(output_mov_or_mkv)
+        meta_path = overlay_band_metadata_path(output_mov_or_mkv)
+        if crop_to_active_band:
+            band_meta = OverlayBandMetadata(
+                canvas_width=width,
+                canvas_height=height,
+                band_y_offset_px=band_y0,
+                band_height_px=pipe_height,
+                cropped=True,
+            )
+            tmp_meta = meta_path.with_name(f"{meta_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp_meta.write_text(
+                    json.dumps(band_meta.to_dict(), indent=2) + "\n", encoding="utf-8"
+                )
+                tmp_meta.replace(meta_path)
+            except BaseException:
+                tmp_meta.unlink(missing_ok=True)
+                raise
+        else:
+            meta_path.unlink(missing_ok=True)
         committed = True
     finally:
         if not committed:
@@ -4131,8 +4313,12 @@ def build_viral_tiktok_ass(
 
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
-    split_pos = rf"\an5\pos({play_res_x // 2},{play_res_y // 2})"
     default_ass_y = max(1, play_res_y - margin_v)
+    ass_top_px_f, _ = _platform_card_ui_limits_px(
+        platform_profile, width=play_res_x, height=play_res_y
+    )
+    ass_top_px = int(round(ass_top_px_f))
+    ass_bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(play_res_y)))
 
     @dataclass(frozen=True, slots=True)
     class _ClampedChunkSpan:
@@ -4191,7 +4377,27 @@ def build_viral_tiktok_ass(
 
     for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):
         if _in_split(c_start, c_end):
-            pos_tag = split_pos
+            if c_idx < len(chunk_safe_ys):
+                split_y = chunk_safe_ys[c_idx]
+            else:
+                split_obs = [
+                    (int(ft), int(fb))
+                    for fs, fe, ft, fb in face_boxes_ms
+                    if fe > c_start and fs < c_end and fb > ft
+                ]
+                if (
+                    hook_box_ass is not None
+                    and hook_box_ass[1] > c_start
+                    and hook_box_ass[0] < c_end
+                ):
+                    split_obs.append((hook_box_ass[2], hook_box_ass[3]))
+                split_y = resolve_split_screen_caption_y(
+                    height=play_res_y,
+                    obstacles=split_obs,
+                    platform_top_px=ass_top_px,
+                    platform_bot_px=ass_bot_px,
+                )
+            pos_tag = rf"\an5\pos({play_res_x // 2},{split_y})"
         elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:
             pos_tag = rf"\an5\pos({play_res_x // 2},{chunk_safe_ys[c_idx]})"
         else:

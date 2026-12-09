@@ -1280,3 +1280,35 @@ def test_render_tiktok_overlay_video_handles_windows_oserror_and_wait_timeout(
             ffmpeg=fake_ffmpeg,
         )
     assert killed == [True]
+
+
+def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
+    """_resolve_chunk_y_center & build_viral_tiktok_ass avoid encroaching dual-pane faces."""
+    from hawedit.v8.tiktok_subs import _resolve_chunk_y_center
+
+    ch = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "بەرنامە", 400, 1_400),),
+        start_ms=400,
+        end_ms=1_400,
+    )
+    splits = ((0, 3_000),)
+    encroaching_faces = ((0, 3_000, 200, 895), (0, 3_000, 1160, 1500))
+    assert (
+        _resolve_chunk_y_center(
+            ch,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=4_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            face_boxes_ms=encroaching_faces,
+        )
+        == 1590
+    )
+    ass = build_viral_tiktok_ass(
+        (ch,),
+        clip_duration_ms=4_000,
+        split_screen_windows_ms=splits,
+        face_boxes_ms=encroaching_faces,
+    )
+    assert r"\an5\pos(540,1590)" in ass
