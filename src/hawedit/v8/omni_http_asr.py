@@ -199,8 +199,38 @@ def group_vad_regions_for_asr(
     return tuple(windows)
 
 
-def _encode_multipart(wav_bytes: bytes, filename: str, model: str) -> tuple[bytes, dict[str, str]]:
+def _clean_multipart_field(value: str, label: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise OmniHttpAsrError(f"HTTP ASR {label} cannot be empty")
+    if "\r" in cleaned or "\n" in cleaned:
+        raise OmniHttpAsrError(f"HTTP ASR {label} cannot contain CR/LF characters")
+    return cleaned
+
+
+def _encode_multipart(
+    wav_bytes: bytes,
+    filename: str,
+    model: str = DEFAULT_OMNI_ASR_MODEL,
+    language: str | None = None,
+) -> tuple[bytes, dict[str, str]]:
+    clean_model = _clean_multipart_field(model, "model")
+    clean_lang = _clean_multipart_field(language, "language") if language is not None else None
     boundary = "----HawEditOmniHttpAsrV21"
+    tail_parts = [
+        f"\r\n--{boundary}\r\n",
+        f'Content-Disposition: form-data; name="model"\r\n\r\n{clean_model}\r\n',
+        f"--{boundary}\r\n",
+        'Content-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n',
+    ]
+    if clean_lang is not None:
+        tail_parts.extend(
+            [
+                f"--{boundary}\r\n",
+                f'Content-Disposition: form-data; name="language"\r\n\r\n{clean_lang}\r\n',
+            ]
+        )
+    tail_parts.append(f"--{boundary}--\r\n")
     body = (
         (
             f"--{boundary}\r\n"
@@ -208,13 +238,7 @@ def _encode_multipart(wav_bytes: bytes, filename: str, model: str) -> tuple[byte
             f"Content-Type: audio/wav\r\n\r\n"
         ).encode()
         + wav_bytes
-        + (
-            f"\r\n--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="model"\r\n\r\n{model}\r\n'
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="response_format"\r\n\r\nverbose_json\r\n'
-            f"--{boundary}--\r\n"
-        ).encode()
+        + "".join(tail_parts).encode()
     )
     return body, {"Content-Type": f"multipart/form-data; boundary={boundary}"}
 
@@ -475,10 +499,13 @@ def transcribe_episode_via_omni_http(
     endpoints: Sequence[str] = DEFAULT_OMNI_ASR_ENDPOINTS,
     align_endpoints: Sequence[str] = (),
     model: str = DEFAULT_OMNI_ASR_MODEL,
+    language: str | None = None,
     ffmpeg: Path | None = None,
     transport: MultipartTransport | None = None,
 ) -> tuple[tuple[Word, ...], Path, Path]:
-    """Run Stage 0 Silero VAD + concurrent live HTTP v12 ASR + optional same-GPU CTC-1B align."""
+    """Run Stage 0 Silero VAD + concurrent live HTTP ASR + optional same-GPU CTC-1B align."""
+    clean_model = _clean_multipart_field(model, "model")
+    clean_lang = _clean_multipart_field(language, "language") if language is not None else None
     pairs = _resolve_endpoint_pairs(endpoints, align_endpoints)
     use_ctc_align = pairs[0].align_url is not None
     ffmpeg_bin = ffmpeg or find_ffmpeg()
@@ -507,7 +534,7 @@ def transcribe_episode_via_omni_http(
         fname = f"seg_{seg_idx:04d}.wav"
         try:
             wav_bytes = _cut_wav_slice(ffmpeg_bin, audio_wav, s_ms, e_ms, tmp_dir / fname)
-            body, headers = _encode_multipart(wav_bytes, fname, model)
+            body, headers = _encode_multipart(wav_bytes, fname, clean_model, language=clean_lang)
             primary_idx = seg_idx % len(pairs)
             ordered_indices = (primary_idx, *(i for i in range(len(pairs)) if i != primary_idx))
             last_err: str = ""
@@ -624,20 +651,23 @@ def transcribe_episode_via_omni_http(
     tx_dir = work_dir / "transcripts"
     tx_dir.mkdir(parents=True, exist_ok=True)
     raw_path = tx_dir / f"{safe_id}.omni_http.transcript.json"
+    asr_meta: dict[str, Any] = {
+        "model": clean_model,
+        "endpoints": [p.asr_url for p in pairs],
+        "align_endpoints": [p.align_url for p in pairs if p.align_url is not None],
+        "timing_source": (
+            "omni_http_ctc_1b_viterbi" if use_ctc_align else "omni_http_verbose_json"
+        ),
+    }
+    if clean_lang is not None:
+        asr_meta["language"] = clean_lang
     payload_dict: dict[str, Any] = {
         "media_id": safe_id,
         "text_ckb": " ".join(w.w for w in merged),
         "words": [
             {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf} for w in merged
         ],
-        "asr": {
-            "model": model,
-            "endpoints": [p.asr_url for p in pairs],
-            "align_endpoints": [p.align_url for p in pairs if p.align_url is not None],
-            "timing_source": (
-                "omni_http_ctc_1b_viterbi" if use_ctc_align else "omni_http_verbose_json"
-            ),
-        },
+        "asr": asr_meta,
     }
     write_text_atomic(raw_path, json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n")
     return tuple(merged), raw_path, audio_wav

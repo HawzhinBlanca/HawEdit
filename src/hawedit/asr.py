@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib
 import json
 import math
 import os
@@ -77,7 +78,12 @@ from hawedit.qwen_completion import (
     assert_qwen_runtime,
     transcribe_qwen_completed,
 )
-from hawedit.registry import ASR_ROLES, ModelEntry, resolve_role
+from hawedit.registry import (
+    ASR_ROLES,
+    ModelEntry,
+    resolve_non_kurdish_asr,
+    resolve_role,
+)
 from hawedit.transcripts import (
     AsrProvenance,
     RawTranscript,
@@ -109,6 +115,7 @@ __all__ = [
     "AsrProductionFailure",
     "CanonicalTranscriptProducer",
     "ChampionUnavailable",
+    "FastWhisperEnglishAsrBackend",
     "Hardware",
     "IncomparableHardware",
     "Measurement",
@@ -116,6 +123,7 @@ __all__ = [
     "OmniAsrAdapter",
     "OmniAsrBackend",
     "OmniAsrProducer",
+    "Qwen3MultilingualAsrBackend",
     "QwenSoraniValidator",
     "SegmentTranscript",
     "SoraniValidator",
@@ -785,6 +793,287 @@ class QwenSoraniValidator:
         return str(results[0].text)
 
 
+def _validate_asr_language(language: str) -> str:
+    if not isinstance(language, str) or not language.strip():
+        raise ValueError("ASR language must be a non-empty string")
+    return language.strip()
+
+
+class Qwen3MultilingualAsrBackend:
+    """Non-Kurdish multilingual ASR hook reusing ``qwen-asr==0.0.6`` (Apache-2.0, D-426).
+
+    Strictly scoped to non-Kurdish languages (e.g. ``en``, ``ar``); Kurdish ``ckb`` is refused
+    loudly so Sorani always runs on OmniASR + Sorani champion LoRA.
+    """
+
+    model_id = "Qwen/Qwen3-ASR-1.7B"
+
+    def __init__(
+        self,
+        model_dir: Path,
+        *,
+        language: str = "en",
+        device: str = DEFAULT_ASR_DEVICE,
+        model_id: str = "Qwen/Qwen3-ASR-1.7B",
+    ) -> None:
+        clean_lang = _validate_asr_language(language)
+        resolve_non_kurdish_asr(model_id, language=clean_lang)
+        if not model_dir.is_dir():
+            raise RuntimeError(f"no multilingual Qwen3-ASR weights at {model_dir}")
+        self.model_id = model_id
+        self.model_dir = model_dir
+        self.language = clean_lang
+        self.device = os.environ.get("HAWEDIT_ASR_MULTILINGUAL_DEVICE", device)
+        self._model: Any | None = None
+
+    def _load(self) -> Any:
+        if self._model is None:
+            assert_transformers_config_safe(
+                self.model_dir,
+                frozenset(
+                    {
+                        "qwen3_asr",
+                        "qwen3_asr_audio_encoder",
+                        "qwen3_asr_text",
+                        "qwen3_asr_thinker",
+                    }
+                ),
+            )
+            try:
+                import torch
+                from qwen_asr import Qwen3ASRModel
+            except ImportError as exc:
+                raise RuntimeError(
+                    "Qwen3MultilingualAsrBackend needs qwen-asr==0.0.6 and torch (Apache-2.0)"
+                ) from exc
+            if self.device.startswith("cuda") and not torch.cuda.is_available():
+                raise RuntimeError(
+                    f"multilingual ASR device {self.device!r} was requested but CUDA is unavailable"
+                )
+            self._model = Qwen3ASRModel.from_pretrained(
+                str(self.model_dir),
+                dtype=torch.bfloat16,
+                device_map=self.device,
+                max_inference_batch_size=1,
+            )
+        return self._model
+
+    def transcribe_segment(
+        self,
+        audio_path: Path,
+        duration_s: float,
+        *,
+        language: str | None = None,
+    ) -> ASRResult:
+        effective_lang = _validate_asr_language(self.language if language is None else language)
+        resolve_non_kurdish_asr(self.model_id, language=effective_lang)
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"multilingual ASR audio segment is missing: {audio_path}")
+        if not 0 < duration_s <= LONG_AUDIO_THRESHOLD_S:
+            raise ValueError(
+                f"multilingual ASR segment is {duration_s:.3f}s; "
+                f"expected 0..{LONG_AUDIO_THRESHOLD_S:.0f}s"
+            )
+        assert_qwen_runtime()
+        model = self._load()
+        results = transcribe_qwen_completed(model, _qwen_audio_input(audio_path))
+        if len(results) != 1 or not str(results[0].text).strip():
+            raise RuntimeError("Qwen3 multilingual ASR returned no transcription for segment")
+        item = results[0]
+        raw_words = getattr(item, "words", None)
+        words: list[Word] = []
+        if isinstance(raw_words, Sequence) and not isinstance(raw_words, str | bytes):
+            prev_end = 0
+            for raw_w in raw_words:
+                tok = str(
+                    raw_w.get("word", "")
+                    if isinstance(raw_w, Mapping)
+                    else getattr(raw_w, "word", "")
+                ).strip()
+                if not tok:
+                    continue
+                raw_s = (
+                    raw_w.get("start")
+                    if isinstance(raw_w, Mapping)
+                    else getattr(raw_w, "start", None)
+                )
+                raw_e = (
+                    raw_w.get("end") if isinstance(raw_w, Mapping) else getattr(raw_w, "end", None)
+                )
+                if raw_s is None or raw_e is None:
+                    continue
+                s_ms = max(prev_end, int(round(float(raw_s) * 1000.0)))
+                e_ms = max(s_ms + 1, int(round(float(raw_e) * 1000.0)))
+                raw_conf = (
+                    raw_w.get("confidence", 0.90)
+                    if isinstance(raw_w, Mapping)
+                    else getattr(raw_w, "confidence", 0.90)
+                )
+                conf = max(0.0, min(1.0, float(raw_conf)))
+                words.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
+                prev_end = e_ms
+        return ASRResult(text_raw=str(item.text).strip(), words=tuple(words))
+
+
+class FastWhisperEnglishAsrBackend:
+    """Optional non-Kurdish / English ASR backend backed by ``faster-whisper`` (MIT, D-426).
+
+    Lazy-imports ``faster_whisper`` ONLY when explicitly instantiated and invoked for a
+    non-Kurdish language (``lang != "ckb"``). Strict fail-stop if ``faster_whisper`` is
+    uninstalled or if called for Kurdish ``ckb`` (BLUEPRINT §7 excludes Whisper for ``ckb``).
+    """
+
+    model_id = "faster-whisper"
+
+    def __init__(
+        self,
+        *,
+        model_size: str = "large-v3-turbo",
+        device: str = "cuda",
+        compute_type: str = "float16",
+        language: str = "en",
+        beam_size: int = 5,
+    ) -> None:
+        clean_lang = _validate_asr_language(language)
+        resolve_non_kurdish_asr(self.model_id, language=clean_lang)
+        if not isinstance(model_size, str) or not model_size.strip():
+            raise ValueError("model_size must be a non-empty string")
+        if not isinstance(device, str) or not device.strip():
+            raise ValueError("device must be a non-empty string")
+        if not isinstance(compute_type, str) or not compute_type.strip():
+            raise ValueError("compute_type must be a non-empty string")
+        if type(beam_size) is not int or beam_size < 1:
+            raise ValueError(f"beam_size must be an integer >= 1, got {beam_size!r}")
+        self.model_size = model_size.strip()
+        self.device = device.strip()
+        self.compute_type = compute_type.strip()
+        self.language = clean_lang
+        self.beam_size = beam_size
+        self._model: Any | None = None
+
+    def _load(self) -> Any:
+        if self._model is None:
+            try:
+                fw_mod = importlib.import_module("faster_whisper")
+            except ImportError as exc:
+                raise RuntimeError(
+                    "FastWhisperEnglishAsrBackend requires the optional 'en_asr' extra "
+                    "(faster-whisper==1.1.1, MIT): pip install -e '.[en_asr]'"
+                ) from exc
+            whisper_cls = getattr(fw_mod, "WhisperModel", None)
+            if whisper_cls is None:
+                raise RuntimeError("faster_whisper module does not expose WhisperModel")
+            self._model = whisper_cls(
+                self.model_size,
+                device=self.device,
+                compute_type=self.compute_type,
+            )
+        return self._model
+
+    def _decode_words(
+        self,
+        audio_path: Path,
+        *,
+        effective_lang: str,
+    ) -> tuple[str, tuple[Word, ...], float]:
+        if not audio_path.is_file():
+            raise FileNotFoundError(f"ASR audio file is missing: {audio_path}")
+        model = self._load()
+        segments_iter, _info = model.transcribe(
+            str(audio_path),
+            language=effective_lang,
+            beam_size=self.beam_size,
+            word_timestamps=True,
+            vad_filter=False,
+        )
+        texts: list[str] = []
+        words: list[Word] = []
+        logprobs: list[float] = []
+        prev_end = 0
+        for seg in segments_iter:
+            seg_text = str(getattr(seg, "text", "") or "").strip()
+            if seg_text:
+                texts.append(seg_text)
+            seg_lp = getattr(seg, "avg_logprob", None)
+            if (
+                isinstance(seg_lp, int | float)
+                and math.isfinite(float(seg_lp))
+                and float(seg_lp) <= 0.0
+            ):
+                logprobs.append(float(seg_lp))
+            raw_words = getattr(seg, "words", None)
+            if not raw_words:
+                continue
+            for item in raw_words:
+                tok = str(getattr(item, "word", "") or "").strip()
+                if not tok:
+                    continue
+                raw_s = getattr(item, "start", None)
+                raw_e = getattr(item, "end", None)
+                if raw_s is None or raw_e is None:
+                    raise RuntimeError(
+                        f"faster-whisper word {tok!r} missing start/end timestamps "
+                        "(zero uniform-timing fallback)"
+                    )
+                rel_s = float(raw_s)
+                rel_e = float(raw_e)
+                if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
+                    raise RuntimeError(
+                        f"faster-whisper word {tok!r} returned non-finite timestamps"
+                    )
+                s_ms = max(prev_end, max(0, int(round(rel_s * 1000.0))))
+                e_ms = max(s_ms + 1, int(round(rel_e * 1000.0)))
+                prob_raw = getattr(item, "probability", 0.90)
+                try:
+                    prob = float(prob_raw)
+                except (TypeError, ValueError):
+                    prob = 0.90
+                conf = max(0.0, min(1.0, prob)) if math.isfinite(prob) else 0.90
+                words.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
+                prev_end = e_ms
+        joined = " ".join(texts).strip()
+        if not joined:
+            raise RuntimeError(f"faster-whisper returned no transcription for {audio_path}")
+        if not words:
+            raise RuntimeError(
+                f"faster-whisper returned text without word timestamps for {audio_path} "
+                "(zero uniform-timing fallback)"
+            )
+        mean_lp = sum(logprobs) / len(logprobs) if logprobs else _mean_aligned_logprob(words)
+        return joined, tuple(words), min(0.0, mean_lp)
+
+    def transcribe_segment(
+        self,
+        audio_path: Path,
+        duration_s: float,
+        *,
+        language: str | None = None,
+    ) -> SegmentTranscript:
+        effective_lang = _validate_asr_language(self.language if language is None else language)
+        resolve_non_kurdish_asr(self.model_id, language=effective_lang)
+        if not math.isfinite(duration_s) or duration_s <= 0.0:
+            raise ValueError(f"duration_s must be positive and finite, got {duration_s!r}")
+        joined, words, mean_lp = self._decode_words(audio_path, effective_lang=effective_lang)
+        return SegmentTranscript(
+            text_raw=joined,
+            ctc_text=joined,
+            words=words,
+            mean_logprob=mean_lp,
+        )
+
+    def transcribe_file(
+        self,
+        audio_path: Path,
+        *,
+        language: str | None = None,
+    ) -> tuple[Word, ...]:
+        """Transcribe a complete non-Kurdish audio file with native word timestamps."""
+        effective_lang = _validate_asr_language(self.language if language is None else language)
+        resolve_non_kurdish_asr(self.model_id, language=effective_lang)
+        _, words, _ = self._decode_words(audio_path, effective_lang=effective_lang)
+        return words
+
+
 class OmniAsrBackend:
     """Meta's official LLM-7B decoder plus CTC-3B emissions and our Viterbi aligner.
 
@@ -1412,7 +1701,9 @@ class OmniAsrProducer:
         context_grouping: bool = False,
         fused_checkpoint: Path | None = None,
         validate_hard_segments: bool = True,
+        language: str = "ckb_Arab",
     ) -> None:
+        clean_lang = _validate_asr_language(language)
         if type(context_grouping) is not bool:
             raise ValueError("ASR context grouping must be a boolean")
         if type(validate_hard_segments) is not bool:
@@ -1421,6 +1712,11 @@ class OmniAsrProducer:
             raise ValueError(
                 "pass the adapter to the backend, not to both: a supplied backend already "
                 "decides which weights run, and a second answer here could contradict it"
+            )
+        if backend is not None and clean_lang != "ckb_Arab":
+            raise ValueError(
+                "pass language to the backend, not to both: a supplied backend already "
+                "decides which language it transcribes"
             )
         if validator is not None and validator_model_dir is not None:
             raise ValueError("provide a validator or validator_model_dir, not both")
@@ -1432,8 +1728,9 @@ class OmniAsrProducer:
                 "validate_hard_segments is False"
             )
         self.backend = backend or OmniAsrBackend(
-            lora_adapter=lora_adapter, fused_checkpoint=fused_checkpoint
+            language=clean_lang, lora_adapter=lora_adapter, fused_checkpoint=fused_checkpoint
         )
+        self.language = str(getattr(self.backend, "language", clean_lang))
         self.validator = validator
         self.validator_model_dir = validator_model_dir
         self.context_grouping = context_grouping
@@ -1456,6 +1753,7 @@ class OmniAsrProducer:
             type(self.backend) is OmniAsrBackend,
             self.context_grouping,
             self.validate_hard_segments,
+            language=self.language,
         )
 
     def _validator(self) -> SoraniValidator:
@@ -2116,8 +2414,10 @@ def _producer_admission_policy(
     has_real_backend: bool,
     context_grouping: bool,
     validate_hard_segments: bool,
+    *,
+    language: str = "ckb_Arab",
 ) -> str | None:
-    """Shared cache-key policy ensuring validated and validator-off runs stay isolated."""
+    """Shared cache-key policy ensuring validated, validator-off, and non-ckb runs stay isolated."""
     parts: list[str] = []
     if has_real_backend:
         parts.append(ASR_COMPLETION_POLICY_ID if validate_hard_segments else COMPLETION_POLICY_ID)
@@ -2125,6 +2425,8 @@ def _producer_admission_policy(
         parts.append(CONTEXT_GROUPING_POLICY_ID)
     if not validate_hard_segments:
         parts.append("validator-off")
+    if language != "ckb_Arab":
+        parts.append(f"lang-{language}")
     return "+".join(parts) if parts else None
 
 
@@ -2309,7 +2611,9 @@ class WslOmniAsrProducer:
         fused_checkpoint: Path | None = None,
         strict_runtime: bool = True,
         validate_hard_segments: bool = True,
+        language: str = "ckb_Arab",
     ) -> None:
+        clean_lang = _validate_asr_language(language)
         if type(context_grouping) is not bool:
             raise ValueError("ASR context grouping must be a boolean")
         if type(validate_hard_segments) is not bool:
@@ -2332,6 +2636,7 @@ class WslOmniAsrProducer:
         self.context_grouping = context_grouping
         self.strict_runtime = strict_runtime
         self.validate_hard_segments = validate_hard_segments
+        self.language = clean_lang
         self._receipt_distro: str | None = None
 
     @property
@@ -2353,7 +2658,7 @@ class WslOmniAsrProducer:
     def admission_policy(self) -> str:
         """The source-bound worker uses the same canonical completion contract."""
         policy = _producer_admission_policy(
-            True, self.context_grouping, self.validate_hard_segments
+            True, self.context_grouping, self.validate_hard_segments, language=self.language
         )
         assert policy is not None
         return policy
@@ -2483,6 +2788,9 @@ class WslOmniAsrProducer:
                 request["validator_model_dir"] = self._wsl_path(verified_validator_dir)
             else:
                 request["validate_hard_segments"] = False
+            if self.language != "ckb_Arab":
+                # Omitted for default ckb_Arab so stock Kurdish requests stay byte-identical.
+                request["language"] = self.language
             if self.lora_adapter is not None:
                 # Only present for an adapted run, so an unadapted request stays
                 # byte-identical to the one D-136's resume check compares against. Its
@@ -2603,8 +2911,10 @@ def create_omni_asr_producer(
     fused_checkpoint: Path | None = None,
     strict_runtime: bool | None = None,
     validate_hard_segments: bool = False,
+    language: str = "ckb_Arab",
 ) -> CanonicalTranscriptProducer:
     """Choose direct Linux inference or the WSL bridge without hiding that decision."""
+    clean_lang = _validate_asr_language(language)
     if runtime not in {"auto", "local", "wsl"}:
         raise ValueError("OmniASR runtime must be one of: auto, local, wsl")
     if type(validate_hard_segments) is not bool:
@@ -2630,12 +2940,14 @@ def create_omni_asr_producer(
                 context_grouping=True,
                 strict_runtime=use_strict,
                 validate_hard_segments=validate_hard_segments,
+                language=clean_lang,
             )
             if use_wsl
             else OmniAsrProducer(
                 fused_checkpoint=fused_checkpoint,
                 context_grouping=True,
                 validate_hard_segments=validate_hard_segments,
+                language=clean_lang,
             )
         )
     return (
@@ -2645,12 +2957,14 @@ def create_omni_asr_producer(
             context_grouping=True,
             strict_runtime=use_strict,
             validate_hard_segments=validate_hard_segments,
+            language=clean_lang,
         )
         if use_wsl
         else OmniAsrProducer(
             lora_adapter=lora_adapter,
             context_grouping=True,
             validate_hard_segments=validate_hard_segments,
+            language=clean_lang,
         )
     )
 

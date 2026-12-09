@@ -58,6 +58,7 @@ __all__ = [
     "MIRAGE_MODEL_REVISION",
     "CactusMirageError",
     "MirageBRollVerdict",
+    "MirageClipFrameCache",
     "MirageFrameAnalysis",
     "MirageObjectBox",
     "MirageRunnerProtocol",
@@ -1082,6 +1083,59 @@ def _classify_obstacle_kind(label: str) -> ProtectedRegionKind | None:
     return None
 
 
+def _validate_crop_source_size(
+    crop_source_size: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if crop_source_size is None:
+        return None
+    if len(crop_source_size) != 2:
+        raise CactusMirageError(
+            f"crop_source_size must be a (width, height) pair, got {crop_source_size!r}"
+        )
+    src_w, src_h = crop_source_size
+    if type(src_w) is not int or type(src_h) is not int or src_w <= 0 or src_h <= 0:
+        raise CactusMirageError(
+            f"crop_source_size dimensions must be positive ints, got {crop_source_size!r}"
+        )
+    return (src_w, src_h)
+
+
+def _apply_mirage_crop(
+    bgr: NDArray[np.uint8],
+    active_crop: tuple[int, int, int, int, int, int],
+    crop_source_size: tuple[int, int] | None,
+) -> NDArray[np.uint8]:
+    """Apply an exact or proportionally scaled crop window, failing loudly on out-of-bounds."""
+    fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+    _, _, cx, cy, cw_px, ch_px = active_crop
+    if cx < 0 or cy < 0 or cw_px <= 0 or ch_px <= 0:
+        raise CactusMirageError(
+            f"Invalid Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}): "
+            "origin must be >= 0 and dimensions must be > 0"
+        )
+    if crop_source_size is not None:
+        src_w, src_h = crop_source_size
+        if cx + cw_px > src_w or cy + ch_px > src_h:
+            raise CactusMirageError(
+                f"Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}) exceeds "
+                f"crop_source_size ({src_w}x{src_h})"
+            )
+        sx = fw / float(src_w)
+        sy = fh / float(src_h)
+        x0 = max(0, min(fw - 1, int(round(cx * sx))))
+        y0 = max(0, min(fh - 1, int(round(cy * sy))))
+        x1 = max(x0 + 1, min(fw, int(round((cx + cw_px) * sx))))
+        y1 = max(y0 + 1, min(fh, int(round((cy + ch_px) * sy))))
+        return bgr[y0:y1, x0:x1]
+    if cx + cw_px > fw or cy + ch_px > fh:
+        raise CactusMirageError(
+            f"Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}) exceeds decoded frame size "
+            f"({fw}x{fh}); pass crop_source_size=(src_w, src_h) to scale proportionally "
+            "(zero silent clamping)"
+        )
+    return bgr[cy : cy + ch_px, cx : cx + cw_px]
+
+
 def analyze_video_keyframes_with_mirage(
     video_mp4: Path,
     duration_ms: int,
@@ -1089,6 +1143,7 @@ def analyze_video_keyframes_with_mirage(
     sample_step_ms: int = 2_000,
     max_samples: int = 24,
     crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+    crop_source_size: tuple[int, int] | None = None,
     weights_path: Path | None = None,
     lib_path: Path | None = None,
     expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
@@ -1099,6 +1154,7 @@ def analyze_video_keyframes_with_mirage(
         raise CactusMirageError(f"Invalid video input for Mirage keyframe scan: {video_mp4}")
     if sample_step_ms <= 0 or max_samples <= 0:
         raise CactusMirageError("sample_step_ms and max_samples must be positive")
+    validated_source_size = _validate_crop_source_size(crop_source_size)
 
     model = _get_mirage_runner(
         weights_path=weights_path,
@@ -1133,18 +1189,14 @@ def analyze_video_keyframes_with_mirage(
             ok, bgr = cap.read()
             if not ok or bgr is None or bgr.size == 0:
                 continue
-            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
             active_crop = next(
                 (cw for cw in crop_windows if cw[0] <= t_ms < cw[1]),
                 None,
             )
             if active_crop is not None:
-                _, _, cx, cy, cw_px, ch_px = active_crop
-                x0 = max(0, min(fw - 1, cx))
-                y0 = max(0, min(fh - 1, cy))
-                x1 = max(x0 + 1, min(fw, cx + cw_px))
-                y1 = max(y0 + 1, min(fh, cy + ch_px))
-                bgr = bgr[y0:y1, x0:x1]
+                bgr = _apply_mirage_crop(
+                    np.asarray(bgr, dtype=np.uint8), active_crop, validated_source_size
+                )
             rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
             ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
             with _RUNTIME_LOCK:
@@ -1203,6 +1255,85 @@ def analyze_video_keyframes_with_mirage(
     )
 
 
+class MirageClipFrameCache:
+    """Thread-safe per-clip memo so awareness and saliency share ONE Mirage keyframe scan."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], MirageVideoScanResult] = {}
+        self._hits = 0
+        self._misses = 0
+
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        with self._lock:
+            return self._misses
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def get_or_analyze(
+        self,
+        video_mp4: Path,
+        duration_ms: int,
+        *,
+        sample_step_ms: int = 2_000,
+        max_samples: int = 24,
+        crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+        crop_source_size: tuple[int, int] | None = None,
+        weights_path: Path | None = None,
+        lib_path: Path | None = None,
+        expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+        runner: MirageRunnerProtocol | None = None,
+    ) -> MirageVideoScanResult:
+        """Return cached Mirage clip scan or run ``analyze_video_keyframes_with_mirage`` once."""
+        if not video_mp4.is_file():
+            raise CactusMirageError(f"Invalid video input for Mirage keyframe scan: {video_mp4}")
+        st = video_mp4.stat()
+        key: tuple[Any, ...] = (
+            str(video_mp4.resolve()),
+            st.st_size,
+            st.st_mtime_ns,
+            duration_ms,
+            sample_step_ms,
+            max_samples,
+            tuple(crop_windows),
+            crop_source_size,
+        )
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._hits += 1
+                return cached
+            result = analyze_video_keyframes_with_mirage(
+                video_mp4,
+                duration_ms,
+                sample_step_ms=sample_step_ms,
+                max_samples=max_samples,
+                crop_windows=crop_windows,
+                crop_source_size=crop_source_size,
+                weights_path=weights_path,
+                lib_path=lib_path,
+                expected_sha256=expected_sha256,
+                runner=runner,
+            )
+            self._entries[key] = result
+            self._misses += 1
+            return result
+
+
 @dataclass(frozen=True, slots=True)
 class MirageStripEntry:
     """One coarse episode-level visual pulse sample returned by Cactus Mirage (D-425)."""
@@ -1248,6 +1379,7 @@ def scan_episode_strip_with_mirage(
     max_width: int = 480,
     max_samples: int = 160,
     cache_dir: Path | None = None,
+    proxy_video: Path | None = None,
     weights_path: Path | None = None,
     lib_path: Path | None = None,
     expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
@@ -1257,10 +1389,16 @@ def scan_episode_strip_with_mirage(
 
     Downscales keyframes to ``<= max_width`` (``INTER_AREA``) before IPC and queries only
     ``sections=["objects", "events"]`` (skipping ``bbox`` and ``extract()``) under
-    ``_RUNTIME_LOCK`` with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425).
+    ``_RUNTIME_LOCK`` with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425). When
+    ``proxy_video`` is supplied (e.g. a 640p H.264 GOP-25 ``EpisodeMediaProxy``), frames are
+    decoded from the fast proxy while preserving the source-video cache identity.
     """
     if not video_mp4.is_file() or duration_ms <= 0:
         raise CactusMirageError(f"Invalid video input for Mirage episode strip: {video_mp4}")
+    if proxy_video is not None and not proxy_video.is_file():
+        raise CactusMirageError(
+            f"Mirage episode strip proxy video not found: {proxy_video} (zero silent fallback)"
+        )
     if step_ms <= 0 or max_samples <= 0:
         raise CactusMirageError("step_ms and max_samples must be positive")
     if max_width < 64:
@@ -1318,14 +1456,17 @@ def scan_episode_strip_with_mirage(
     if not sample_times:
         sample_times = [duration_ms // 2]
 
-    cap = cv2.VideoCapture(str(video_mp4))
+    decode_path = proxy_video if proxy_video is not None else video_mp4
+    cap = cv2.VideoCapture(str(decode_path))
     entries: list[MirageStripEntry] = []
     frames_scanned = 0
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         if total_frames <= 0:
-            raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
+            raise CactusMirageError(f"Video contains no decodable frames: {decode_path}")
+        cur_frame = -1
+        last_bgr: NDArray[np.uint8] | None = None
         for t_ms in sample_times:
             frame_no = (
                 min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
@@ -1335,14 +1476,28 @@ def scan_episode_strip_with_mirage(
                     int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
                 )
             )
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
-            ok, bgr = cap.read()
-            if not ok or bgr is None or bgr.size == 0:
-                continue
+            if frame_no == cur_frame and last_bgr is not None:
+                bgr = last_bgr
+            else:
+                if 0 < frame_no - cur_frame <= 30:
+                    while cur_frame < frame_no - 1 and cap.grab():
+                        cur_frame += 1
+                else:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+                    cur_frame = frame_no - 1
+                ok, raw_bgr = cap.read()
+                if not ok or raw_bgr is None or raw_bgr.size == 0:
+                    continue
+                cur_frame += 1
+                bgr = np.asarray(raw_bgr, dtype=np.uint8)
+                last_bgr = bgr
             fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
             if fw > max_width and fh > 0:
                 new_h = max(2, int(round(fh * (max_width / float(fw)))))
-                bgr = cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA)
+                bgr = np.asarray(
+                    cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA),
+                    dtype=np.uint8,
+                )
             rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
             ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
             with _RUNTIME_LOCK:

@@ -18070,3 +18070,36 @@ Adopted the approved 5-pillar lean architecture upgrade closing the remaining ga
    - Kept `editorial_polish` and `direct_clip` decoupled (preserving model tiering, replay, and `local-omni` GBNF) while running `polish` → B-roll concurrently with `direct_clip` for `gemini` only; overlapped `render_subtitles` with clean-base `render_clip`; parallelized grill video MAD and audio PCM passes; hoisted episode probes and parallelized Gemini candidate pruning/verification.
    - Wired `target_width`/`target_height` into `render_clip`, defaulted `keep_clean_base=True` in Studio, added `render_tier="draft"|"master"` (`480x854` fast preview), persisted `b_roll`/`assembly_spans`/`camera_filter` in `.words.json`, extended `POST .../revise` with card toggles & local/cached B-roll swaps, and added zero-LLM 4K master export (`POST .../export-master`) under strict `_local_write`, CSP, and `confidential` zero-egress guards.
 
+
+
+## D-426 — Non-Kurdish Multilingual & English ASR (`Qwen3-ASR-1.7B` Apache-2.0 + Optional `[en_asr]` `faster-whisper` MIT) (2026-12-09)
+
+Extended HawEdit's ASR layer to support global English, Arabic, and multilingual podcasts while keeping Kurdish (`ckb` / `ckb_Arab`) strictly untouched on the canonical OmniASR-7B + Sorani LoRA champion pipeline:
+
+1. **Frozen §7 Registry Preservation (`src/hawedit/registry.py`, `pyproject.toml`):**
+   - `BLUEPRINT.md` §7's `REGISTRY` (15 Kurdish production models) and `EXCLUDED` (9 exclusions, including `"Whisper"` — *"OmniASR is stronger for ckb"*) remain 100% unmodified.
+   - Added disjoint `NON_KURDISH_ASR_MODELS` (`"Qwen/Qwen3-ASR-1.7B"` `Apache-2.0`, `"faster-whisper"` `MIT`) and `resolve_non_kurdish_asr(model_id, language=...)`, which hard-rejects any Kurdish (`ckb` / `ckb_Arab` / `ku` / `sorani`) language tag with `ModelExcluded` and verifies commercial usability per D-002 (zero NonCommercial licences).
+   - Added optional extra `en_asr = ["faster-whisper==1.1.1"]` (`MIT`, CTranslate2 `MIT`) in `pyproject.toml` plus `"faster_whisper.*"` mypy override so bare CI and Kurdish-only environments never install or import it.
+2. **Multilingual ASR Plumbing & Backends (`src/hawedit/asr.py`, `src/hawedit/v8/omni_http_asr.py`):**
+   - Plumbed `language: str = "ckb_Arab"` cleanly through `OmniAsrProducer`, `WslOmniAsrProducer`, and `create_omni_asr_producer` (default `"ckb_Arab"`, omitting `"language"` from default stock WSL requests and admission policies for 100% backwards compatibility).
+   - Added `FastWhisperEnglishAsrBackend` (lazy-imports `faster_whisper` strictly when `language != "ckb"` and explicitly requested; strict fail-stop if absent, called for `ckb`, or missing word timestamps — zero uniform-timing fallback) and `Qwen3MultilingualAsrBackend` reusing existing `qwen-asr==0.0.6` (`Apache-2.0`) under `assert_transformers_config_safe`.
+   - Extended `omni_http_asr._encode_multipart` and `transcribe_episode_via_omni_http` with optional `model` and `language: str | None = None` so OpenAI-compatible `faster-whisper` and `Qwen3-ASR` servers work directly over `--asr-url` with `--lang en|ar|ckb`.
+
+
+## D-427 — Optional GTCRN Apache-2.0 (~0.5 MB) ONNX Speech Rescue & Zero-Dep `wpe_dereverb_numpy` (2026-12-09)
+
+Approved optional low-latency dialogue restoration for reverberant or noisy podcast rooms without adding any new PyPI runtime dependencies or NonCommercial licences:
+
+1. **Zero-Dependency Linear-Prediction Dereverberation (`wpe_dereverb_numpy`):**
+   - Pure NumPy/SciPy-free STFT Weighted Prediction Error (WPE) dereverberation (`Apache-2.0` in-house implementation) removing late room reflections before loudness normalization without pulling `torch`/`nara-wpe`.
+2. **Optional GTCRN ONNX Speech Rescue (~0.5 MB, `Apache-2.0`):**
+   - Executes via the already-pinned `onnxruntime==1.20.1` (`MIT`) in the `media` extra, gated behind explicit opt-in and SHA-256 weight verification with strict fail-stop if requested weights are missing or tampered (zero silent bypass). Licence audited per D-002 (`Apache-2.0`, commercially clean; zero NC/GPL/LGPL obligations).
+
+
+## D-428 — Platform-Aware Default Viral Duration Budgets (`reels: 30–58 s`) (2026-12-09)
+
+Standardized default viral duration budgets when `--max-duration-ms` is omitted so short-form vertical exports match platform retention curves without silently overriding explicit operator budgets:
+
+1. **Default Budget (`reels` / vertical short-form):**
+   - When `--max-duration-ms` is omitted, default viral reel nomination and clause-bounded trimming target `30–58 s` (keeping Instagram Reels / TikTok / YouTube Shorts strictly under the 60 s high-completion threshold with clean clause closure per D-425).
+   - When `--max-duration-ms` (or `--min-duration-ms`) is explicitly supplied by the operator or platform preset (e.g., `shorts`, `tiktok`, `youtube_long`), the explicit budget is honoured verbatim without silent clamping.
