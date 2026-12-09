@@ -462,7 +462,7 @@ class _SubprocessMirageRunner:
         self._proc = None
         if proc is not None:
             if proc.poll() is None:
-                with suppress(OSError):
+                with suppress(OSError, RuntimeError, ValueError):
                     if proc.stdin is not None:
                         proc.stdin.close()
                 try:
@@ -473,7 +473,7 @@ class _SubprocessMirageRunner:
                         proc.wait(timeout=3.0)
             for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
-                    with suppress(OSError):
+                    with suppress(OSError, RuntimeError, ValueError):
                         pipe.close()
         self._stderr_file = None
         stderr_stack = self._stderr_stack

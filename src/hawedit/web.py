@@ -3409,7 +3409,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
         staged_cover = mp4_path.parent / f".cov_{uuid.uuid4().hex[:8]}.png"
         staged_zip = mp4_path.parent / f".soc_{uuid.uuid4().hex[:8]}.zip"
-        max_social_zip_bytes = 256 * 1024 * 1024
+        max_social_zip_bytes = 512 * 1024 * 1024
         try:
             with JOB_MANAGER._clip_mutation_lock(job_id, clip_id):
                 extract_v8_cover_png(mp4_path, staged_cover, at_seconds=at_seconds)
