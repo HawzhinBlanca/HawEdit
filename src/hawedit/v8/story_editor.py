@@ -49,6 +49,7 @@ from hawedit.transcripts import Word
 from hawedit.v8.ckb_lexicon import (
     CKB_BARE_VERB_PREFIXES,
     CKB_CLIMAX_MARKERS,
+    CKB_LAUGHTER_TOKENS,
     CKB_META_PODCAST_MARKERS,
     CKB_PREPOSITION_INTROS,
     CKB_STAT_MARKERS,
@@ -1705,18 +1706,13 @@ def compute_block_visual_motion(
             # in-block samples (t0 -> t1 -> t2) skip redundant 4K keyframe GOP seeks.
             if 0 <= cur_frame <= clamped and (clamped - cur_frame) <= 90:
                 delta = clamped - cur_frame
-                if delta == 0:
-                    ok = cap.grab()
-                    ok, bgr = cap.retrieve() if ok else (False, None)
+                ok = True
+                for _ in range(delta + 1):
+                    if not cap.grab():
+                        ok = False
+                        break
                     cur_frame += 1
-                else:
-                    ok = True
-                    for _ in range(delta):
-                        if not cap.grab():
-                            ok = False
-                            break
-                        cur_frame += 1
-                    ok, bgr = cap.retrieve() if ok else (False, None)
+                ok, bgr = cap.retrieve() if ok else (False, None)
             else:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
                 ok, bgr = cap.read()
@@ -2468,8 +2464,10 @@ def plan_local_block_multicut_stories(
             co_dur = words[ce].end_ms - words[cs].start_ms
             co_clean_end = _closes_cold_open_clause(words, ce, cs)
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in range(cs, ce + 1)]
-            co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
-                len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+            co_has_meta = (
+                any(t in _COLD_OPEN_META_TOKENS or _is_laughter_token(t) for t in co_toks)
+                or (len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی")
+                or (len(co_toks) >= 2 and co_toks[0] == "من" and co_toks[1] == "مەبەستم")
             )
             if (
                 1_500 <= co_dur <= 4_200
@@ -2901,6 +2899,10 @@ def _source_quote_hook(
             "خۆ",
             "بێ",
             "بێت",
+            "بزانی",
+            "بزانێ",
+            "لەوانەیە",
+            "مەبەستم",
             "هەرچیەک",
             "هەرچییەک",
         }
@@ -2950,6 +2952,12 @@ def _source_quote_hook(
                     and first not in edge_blocked
                     and first not in _bad_hook_starts
                     and first not in _SORANI_QUOTATIVE_VERBS
+                    and not (
+                        len(tokens) >= 2
+                        and first == "من"
+                        and tokens[1].strip(_HOOK_EDGE) == "مەبەستم"
+                    )
+                    and not any(_is_laughter_token(t.strip(_HOOK_EDGE)) for t in tokens)
                     and not _is_kurdish_clause_closer(tokens[0])
                     and not first.isdecimal()
                     and not (
@@ -3446,8 +3454,10 @@ def refine_story_pruning(
                 words, (WordSpan(co_s, co_e, "cold_open"),), co_drops_in
             )
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in co_kept]
-            co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
-                len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+            co_has_meta = (
+                any(t in _COLD_OPEN_META_TOKENS or _is_laughter_token(t) for t in co_toks)
+                or (len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی")
+                or (len(co_toks) >= 2 and co_toks[0] == "من" and co_toks[1] == "مەبەستم")
             )
             co_ok, co_bonus = _cold_open_subject_closure_ok(
                 words,
@@ -3745,20 +3755,32 @@ def snap_story_bookends_with_llm(
     )
 
 
+def _is_laughter_token(tok: str) -> bool:
+    """Return True for raw spoken Sorani laughter transcripts ('هاهاها', 'هەهە', 'هههه')."""
+    return bool(tok) and (
+        tok in CKB_LAUGHTER_TOKENS or "هاها" in tok or "هەهە" in tok or "هههه" in tok
+    )
+
+
 def _load_pcm16_mono_slice(
     audio_wav: Path, start_ms: int, end_ms: int
 ) -> tuple[Sequence[int], int, int] | None:
     """Read a bounded PCM16 mono WAV window aligned to whole seconds (zero index drift)."""
-    if not audio_wav.is_file() or end_ms <= start_ms:
+    if end_ms <= start_ms:
         return None
+    if not audio_wav.is_file():
+        raise FileNotFoundError(f"Audio WAV does not exist: {audio_wav}")
     offset_ms = (max(0, start_ms) // 1000) * 1000
     try:
         with wave.open(str(audio_wav), "rb") as wf:
             if wf.getnchannels() != 1 or wf.getsampwidth() != 2:
-                return None
+                raise ValueError(
+                    f"Expected 16-bit mono PCM WAV at {audio_wav}, got "
+                    f"ch={wf.getnchannels()} width={wf.getsampwidth()}"
+                )
             sr = wf.getframerate()
             if sr <= 0:
-                return None
+                raise ValueError(f"Invalid sample rate {sr} in WAV {audio_wav}")
             total_frames = wf.getnframes()
             start_f = min(total_frames, (offset_ms // 1000) * sr)
             end_f = min(total_frames, max(start_f, int(math.ceil(end_ms * sr / 1000.0))))
@@ -3766,8 +3788,8 @@ def _load_pcm16_mono_slice(
                 return None
             wf.setpos(start_f)
             raw = wf.readframes(end_f - start_f)
-    except (wave.Error, OSError, EOFError):
-        return None
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Corrupt or unreadable WAV {audio_wav}: {exc}") from exc
     if not raw:
         return None
     samples: array[int] = array("h")
@@ -4792,9 +4814,14 @@ def synthesize_cold_open_span(
                 and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
                 and _is_definite_or_explicit_subject(s_tok, hook_stems)
             )
+            # Only true standalone discourse fillers open a new clause after them — never
+            # subordinators/demonstratives ('کە', 'ئەوە', 'بۆیە') which sit mid-clause.
+            standalone_prev_fillers = _AUTO_PRUNE_FILLER_SINGLES | frozenset(
+                {"باشە", "ئینجا", "ئێستا", "جا", "کەواتە"}
+            )
             prev_is_standalone_filler = (
                 s_idx > 0
-                and words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
+                and words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in standalone_prev_fillers
                 and not (
                     s_idx > 1 and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
                 )
@@ -4851,10 +4878,20 @@ def synthesize_cold_open_span(
                 if not _closes_cold_open_clause(words, e_idx, s_idx, dropped=dropped):
                     continue
                 slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
-                if any(bad in slice_toks for bad in ("بەڵێ",)):
+                if any(bad in slice_toks for bad in ("بەڵێ",)) or any(
+                    _is_laughter_token(t) for t in slice_toks
+                ):
                     continue
-                if any(t in _COLD_OPEN_META_TOKENS for t in slice_toks) or (
-                    len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
+                if (
+                    any(t in _COLD_OPEN_META_TOKENS for t in slice_toks)
+                    or (
+                        len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
+                    )
+                    or (
+                        len(slice_toks) >= 2
+                        and slice_toks[0] == "من"
+                        and slice_toks[1] == "مەبەستم"
+                    )
                 ):
                     continue
                 closure_ok, subject_bonus = _cold_open_subject_closure_ok(
@@ -5611,16 +5648,20 @@ def _snap_keep_spans_to_clause_bounds(
                         break
 
     # 1a2. Trim leftover tail of a previous topic when a fresh host Q&A turn opens cleanly inside
-    #      the first 5..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
+    #      the first 1..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
     total_story_ms = words[spans[-1].end_word_idx].end_ms - words[s].start_ms
     if total_story_ms >= 34_000 and (first.end_word_idx - s) >= 45:
-        for q_start in range(s + 5, min(first.end_word_idx - 35, s + 24)):
+        for q_start in range(s + 1, min(first.end_word_idx - 35, s + 24)):
             q_tok = words[q_start].w.strip(_HOOK_EDGE)
             if q_tok not in {"ئێستا", "باشە", "کەواتە", "جا"}:
                 continue
             prev_tok = words[q_start - 1].w.strip(_HOOK_EDGE)
+            is_short_prev_tail = q_start < s + 5 and prev_tok in {"کەم", "زۆر", "باش", "خراپ"}
+            if q_start < s + 5 and not is_short_prev_tail:
+                continue
             prev_resolved = (
-                _is_kurdish_clause_closer(words[q_start - 1].w)
+                is_short_prev_tail
+                or _is_kurdish_clause_closer(words[q_start - 1].w)
                 or _closes_with_copula_complement(words, q_start - 1, s)
                 or prev_tok in {"کەم", "زۆر", "باش", "خراپ"}
             )
@@ -6333,13 +6374,10 @@ def compile_story_to_assembly_spans(
                     merged_windows.append((ws, we))
             for ws, we in merged_windows:
                 loaded = _load_pcm16_mono_slice(audio_wav, ws, we)
-                if loaded is None:
-                    raise StoryEditorError(
-                        f"Failed to load PCM audio slice [{ws}, {we}] ms from {audio_wav}"
-                    )
-                c_samples, c_sr, c_off = loaded
-                c_end = c_off + (len(c_samples) * 1000) // max(1, c_sr)
-                pcm_chunks.append((c_off, c_end, c_samples, c_sr))
+                if loaded is not None:
+                    c_samples, c_sr, c_off = loaded
+                    c_end = c_off + (len(c_samples) * 1000) // max(1, c_sr)
+                    pcm_chunks.append((c_off, c_end, c_samples, c_sr))
     max_source_ms = (
         source_duration_ms
         if source_duration_ms is not None

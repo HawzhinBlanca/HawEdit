@@ -769,3 +769,40 @@ def test_multi_token_repairs_with_editorial_otio_export(tmp_path: Path) -> None:
         "دەژی",
         "کۆتایی",
     ]
+
+
+def test_detect_kurdish_asr_suspects_is_scale_adaptive_across_ctc_regimes() -> None:
+    """Scale-adaptive suspect gating avoids 99.9% low_conf spam on collapsed or low-scale CTC."""
+    # 1. Collapsed pre-blank=0 scale (median ~0.005): zero low_conf spam, structural tags survive.
+    collapsed_tokens = [
+        "ئەمڕۆ",
+        "کاڵکوڵەی",
+        "شنی",
+        "دابەشیەکەین",
+        "ماددە",
+        "ماددە",
+        *[f"وشەی{i}" for i in range(14)],
+    ]
+    collapsed_words = _make_words(
+        collapsed_tokens,
+        confs=[0.004, 0.001, 0.002, 0.005, 0.006, 0.005, *([0.005] * 14)],
+    )
+    s_collapsed = detect_kurdish_asr_suspects(collapsed_words)
+    assert not any(tag.startswith("low_conf:") for tags in s_collapsed.values() for tag in tags)
+    assert "merge-candidate" in s_collapsed[1] and "merge-candidate" in s_collapsed[2]
+    assert "split-candidate" in s_collapsed[3]
+    assert "stutter-delete" in s_collapsed[5]
+
+    # 2. Lower post-blank=0 podcast scale (median ~0.45): only bottom <=15% get low_conf tags.
+    low_scale_confs = [0.02, 0.05, 0.25, *([0.45] * 12), *([0.82] * 5)]
+    low_scale_words = _make_words([f"وشە{i}" for i in range(20)], confs=low_scale_confs)
+    s_low = detect_kurdish_asr_suspects(low_scale_words)
+    low_flagged = [i for i, tags in s_low.items() if any(t.startswith("low_conf:") for t in tags)]
+    assert low_flagged == [0, 1]
+
+    # 3. High-confidence recording (median 0.85, >25% below 0.65): caps low_conf at p20.
+    hi_confs = [0.15, 0.25, 0.35, 0.45, 0.50, 0.55, 0.60, *([0.85] * 13)]
+    hi_words = _make_words([f"بابەت{i}" for i in range(20)], confs=hi_confs)
+    s_hi = detect_kurdish_asr_suspects(hi_words)
+    hi_flagged = [i for i, tags in s_hi.items() if any(t.startswith("low_conf:") for t in tags)]
+    assert len(hi_flagged) <= 4 and 0 in hi_flagged and 1 in hi_flagged

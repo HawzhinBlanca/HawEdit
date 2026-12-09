@@ -13,6 +13,7 @@ __all__ = [
     "CKB_BARE_VERB_PREFIXES",
     "CKB_CLIMAX_MARKERS",
     "CKB_INSIGHT_ANCHORS",
+    "CKB_LAUGHTER_TOKENS",
     "CKB_META_PODCAST_MARKERS",
     "CKB_PREPOSITION_INTROS",
     "CKB_STAT_MARKERS",
@@ -154,6 +155,10 @@ CKB_PREPOSITION_INTROS: Final[frozenset[str]] = frozenset(
     {"ناو", "لەناو", "لەسەر", "بەسەر", "بۆ", "بە", "لە"}
 )
 
+CKB_LAUGHTER_TOKENS: Final[frozenset[str]] = frozenset(
+    {"هاها", "هاهاها", "هاهاهاها", "هەهە", "هەهەهە", "هههه", "ههههه"}
+)
+
 # Weak discourse starters that should not open a standalone cold-open hook.
 CKB_WEAK_START_WORDS: Final[frozenset[str]] = frozenset(
     {
@@ -192,6 +197,16 @@ CKB_WEAK_START_WORDS: Final[frozenset[str]] = frozenset(
         "وەڵای",
         "وەڵڵای",
         "وەڵا",
+        "بێ",
+        "بێت",
+        "بزانی",
+        "بزانێ",
+        "بکات",
+        "بکا",
+        "بکە",
+        "بکەی",
+        "لەوانەیە",
+        "مەبەستم",
         *CKB_PREPOSITION_INTROS,
     }
 )
