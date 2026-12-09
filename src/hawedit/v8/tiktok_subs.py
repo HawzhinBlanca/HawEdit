@@ -391,6 +391,29 @@ def _is_numeral_unit_pair(left_text: str, right_text: str) -> bool:
     return is_num and right_clean in _SORANI_UNIT_WORDS
 
 
+_ATOMIC_SORANI_ACRONYM_BIGRAMS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("ئەی", "ئای"),
+        ("جی", "پی"),
+        ("پی", "تی"),
+        ("بی", "وای"),
+        ("وای", "دی"),
+        ("وای", "فای"),
+    }
+)
+
+
+def _is_bound_display_pair(left_text: str, right_text: str) -> bool:
+    """Return True for atomic numeral+unit pairs or indivisible Sorani acronym bigrams."""
+    if _is_numeral_unit_pair(left_text, right_text):
+        return True
+    if _ends_sentence(left_text) or any(p in left_text for p in ("،", "؛", ";", ":")):
+        return False
+    if left_text.rstrip("«»\"'“”‘’()[] ").endswith(","):
+        return False
+    return (_clean(left_text), _clean(right_text)) in _ATOMIC_SORANI_ACRONYM_BIGRAMS
+
+
 def chunk_viral_kurdish_words(
     words: Sequence[Word],
     *,
@@ -537,7 +560,7 @@ def chunk_viral_kurdish_words(
     def is_bound_num_unit(a: int, b: int) -> bool:
         return (
             0 <= a < b < n
-            and _is_numeral_unit_pair(items[a].text, items[b].text)
+            and _is_bound_display_pair(items[a].text, items[b].text)
             and not _crosses_break(
                 items[a].end_ms, items[b].start_ms, items[a].start_ms, items[b].end_ms
             )
@@ -681,13 +704,13 @@ def pace_viral_captions(
             )
             dangles_end = has_next_close and (
                 _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
-                or _is_numeral_unit_pair(chunk.words[-1].text, groups[g_idx + 1].words[0].text)
+                or _is_bound_display_pair(chunk.words[-1].text, groups[g_idx + 1].words[0].text)
             )
             prior_is_dangling_proc = (
                 len(prior.words) == 1
                 and (
                     _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
-                    or _is_numeral_unit_pair(prior.words[0].text, chunk.words[0].text)
+                    or _is_bound_display_pair(prior.words[0].text, chunk.words[0].text)
                 )
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
@@ -807,7 +830,7 @@ def pace_viral_captions(
                             and not _crosses_hard(merged_chunk, merged[sl_end])
                             and (
                                 _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
-                                or _is_numeral_unit_pair(
+                                or _is_bound_display_pair(
                                     merged_chunk.words[-1].text, merged[sl_end].words[0].text
                                 )
                             )
@@ -835,7 +858,7 @@ def pace_viral_captions(
                         c2 = _chunk_from_words(w2)
                         if _crosses_hard(c1, c2):
                             continue
-                        if _is_numeral_unit_pair(w1[-1].text, w2[0].text):
+                        if _is_bound_display_pair(w1[-1].text, w2[0].text):
                             continue
                         if max(c1.end_ms - c1.start_ms, c2.end_ms - c2.start_ms) > max_span:
                             continue
@@ -956,6 +979,75 @@ def pace_viral_captions(
             for w in chunk.words
         )
         paced.append(replace(chunk, words=clamped_words, start_ms=start, end_ms=end))
+
+    # Bounded <= 80 ms display-boundary CPS smoothing for rapid bursts (> 26 CPS) adjacent
+    # to slow cues (<= 23 CPS, >= 360 ms), keeping hard breaks and monotonic bounds intact.
+    for idx in range(len(paced)):
+        ch = paced[idx]
+        vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
+        dur = ch.end_ms - ch.start_ms
+        if vis_len == 0 or dur <= 0 or (vis_len * 1000.0 / dur) <= 26.0:
+            continue
+        need = max(0, math.ceil(vis_len * 1000.0 / 24.5) - dur)
+        if (
+            need > 0
+            and idx + 1 < len(paced)
+            and ch.end_ms == paced[idx + 1].start_ms
+            and not _crosses_hard(ch, paced[idx + 1])
+        ):
+            nxt = paced[idx + 1]
+            nxt_vis = len(" ".join(nxt.text.replace("\u200e", "").replace("\u200f", "").split()))
+            nxt_min = max(360, math.ceil(nxt_vis * 1000.0 / 23.0))
+            slack = (nxt.end_ms - nxt.start_ms) - nxt_min
+            if slack > 0:
+                shift = min(80, need, slack)
+                new_b = ch.end_ms + shift
+                if new_b < nxt.end_ms and not any(ch.end_ms < br <= new_b for br in hard_breaks_ms):
+                    paced[idx] = replace(ch, end_ms=new_b)
+                    nxt_words = tuple(
+                        replace(
+                            w,
+                            start_ms=max(new_b, min(w.start_ms, nxt.end_ms)),
+                            end_ms=max(
+                                max(new_b, min(w.start_ms, nxt.end_ms)),
+                                min(w.end_ms, nxt.end_ms),
+                            ),
+                        )
+                        for w in nxt.words
+                    )
+                    paced[idx + 1] = replace(nxt, words=nxt_words, start_ms=new_b)
+                    ch = paced[idx]
+                    dur = ch.end_ms - ch.start_ms
+                    need = max(0, math.ceil(vis_len * 1000.0 / 24.5) - dur)
+        if (
+            need > 0
+            and idx > 0
+            and ch.start_ms == paced[idx - 1].end_ms
+            and not _crosses_hard(paced[idx - 1], ch)
+        ):
+            prv = paced[idx - 1]
+            prv_vis = len(" ".join(prv.text.replace("\u200e", "").replace("\u200f", "").split()))
+            prv_min = max(360, math.ceil(prv_vis * 1000.0 / 23.0))
+            slack = (prv.end_ms - prv.start_ms) - prv_min
+            if slack > 0:
+                shift = min(80, need, slack)
+                new_b = ch.start_ms - shift
+                if new_b > prv.start_ms and not any(
+                    new_b <= br < ch.start_ms for br in hard_breaks_ms
+                ):
+                    prv_words = tuple(
+                        replace(
+                            w,
+                            start_ms=max(prv.start_ms, min(w.start_ms, new_b)),
+                            end_ms=max(
+                                max(prv.start_ms, min(w.start_ms, new_b)),
+                                min(w.end_ms, new_b),
+                            ),
+                        )
+                        for w in prv.words
+                    )
+                    paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
+                    paced[idx] = replace(ch, start_ms=new_b)
     return tuple(paced)
 
 

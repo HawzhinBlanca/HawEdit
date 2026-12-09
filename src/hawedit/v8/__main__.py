@@ -1389,11 +1389,22 @@ def main(
         parser = argparse.ArgumentParser(prog="hawedit.v8 localize")
         parser.add_argument("srt", type=Path, help="Finished Sorani reel SRT")
         parser.add_argument("--language", choices=("ar", "en"), action="append", required=True)
-        parser.add_argument("--model", help="Model served by the local director")
+        parser.add_argument("--model", help="Model served by the director/localization backend")
+        parser.add_argument(
+            "--backend",
+            choices=("local-omni", "gemini"),
+            default="local-omni",
+            help="Localization backend (default: local-omni)",
+        )
         options = parser.parse_args(argv_list[1:])
         try:
             for language in dict.fromkeys(options.language):
-                print(translate_sidecar(options.srt, language, options.model))
+                out_srt = (
+                    translate_sidecar(options.srt, language, options.model, backend=options.backend)
+                    if options.backend != "local-omni"
+                    else translate_sidecar(options.srt, language, options.model)
+                )
+                print(out_srt)
         except (OSError, ValueError, StoryEditorError, DeliveryError) as exc:
             print(f"Subtitle translation failed: {exc}", file=sys.stderr)
             return 2

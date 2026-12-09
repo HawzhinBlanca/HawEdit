@@ -1903,6 +1903,11 @@ def compile_v8_episode(
                     subtitle_languages=cfg.subtitle_languages,
                     dub_languages=cfg.dub_languages,
                     translation_model=cfg.translation_model,
+                    translation_backend=(
+                        "gemini"
+                        if (cfg.director == "gemini" and not cfg.confidential)
+                        else "local-omni"
+                    ),
                     post_cta=(
                         cfg.end_card_title_ckb,
                         cfg.end_card_subtitle_ckb,
@@ -2203,6 +2208,11 @@ def compile_v8_episode(
                 subtitle_languages=cfg.subtitle_languages,
                 dub_languages=cfg.dub_languages,
                 translation_model=cfg.translation_model,
+                translation_backend=(
+                    "gemini"
+                    if (cfg.director == "gemini" and not cfg.confidential)
+                    else "local-omni"
+                ),
                 retained_intervals_ms=compile_res.retained_intervals_ms,
                 keep_overlay=cfg.keep_overlay,
                 ffmpeg=cfg.ffmpeg,

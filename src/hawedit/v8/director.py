@@ -212,16 +212,19 @@ DIRECTOR_SYSTEM_PROMPT: Final[str] = (
     "handles all remaining 1-2 word / max-3-short <= 14 characters chunks automatically!).\n"
     "   - Pick semantic `power_word_index` on genuine story punchlines/concepts — NEVER on "
     "random loud filler words.\n\n"
-    "4. TIMELINE CUTS (`cuts`):\n"
-    "   - Always emit `cuts: []` — real-media video/audio assembly handles silence tightening and "
-    "semantic slicing upstream and hard-rejects non-empty `cuts`.\n\n"
+    "4. TIMELINE CUTS (`cuts`, `cold_open_span_ms`):\n"
+    "   - Always emit `cuts: []` and `cold_open_span_ms: null` — real-media video/audio assembly "
+    "handles silence tightening, cold-open splicing, and semantic cuts upstream and hard-rejects "
+    "non-empty `cuts` or non-null `cold_open_span_ms`.\n\n"
     "5. HOOK TITLE & EARNED MOTION-GRAPHIC CALLOUTS (`hook_title_ckb`, `visual_interrupts`):\n"
     "   - Write a punchy 4-6 word Central Kurdish (Sorani, Arabic script — NEVER English) "
     "`hook_title_ckb` using a curiosity-gap or emotional hook (never raw opening filler).\n"
     "   - Emit 1-3 `visual_interrupts` on clips >= 28 s (0 on clips < 28 s) spaced >= 9 s apart. "
-    "Whenever the speaker states a vivid number, year, or percentage, format `text_ckb` as an "
-    'animated Stat Card: `"<NUMBER> | <2-4 WORD SORANI LABEL>"` (e.g. `"80% | کۆمەڵگەی کوردی"` '
-    'or `"1969 | گەیشتن بە مانگ"`).\n\n'
+    "Match the card format to the spoken content: animated Stat Card "
+    '`"<NUMBER> | <2-4 WORD SORANI LABEL>"` (e.g. `"80% | کۆمەڵگەی کوردی"`), 2-column comparison '
+    '`"VS:<TITLE> | <SIDE_A> ;; <SIDE_B>"` (e.g. `"VS:بەراورد | دەعوەتی پێشوەختە ;; شەڕی کاشێر"`) '
+    "when contrasting two concepts, or multi-step timeline "
+    '`"TIMELINE:<TITLE> | <STEP1> ;; <STEP2>"` when tracing years/stages.\n\n'
     "Respond with ONLY a single valid JSON object matching the exact schema."
 )
 
@@ -251,8 +254,9 @@ CRITIQUE_SYSTEM_PROMPT: Final[str] = (
     "- `score`: float in `[0.0, 100.0]`.\n"
     "- `issues`: concrete, actionable list of ship-stopping defects (empty when approved).\n"
     "- `patch`: null if approved, or a minimal bounded DirectorScript patch object fixing "
-    "ONLY the detected defects (allowed keys: `hook_title_ckb`, `word_repairs`, `cuts`, "
-    "`camera_moves`, `caption_beats`, `visual_interrupts`, `cold_open_span_ms`). When patching "
+    "ONLY the detected defects (allowed keys: `hook_title_ckb`, `word_repairs`, `camera_moves`, "
+    "`caption_beats`, `visual_interrupts`; NEVER patch `cuts` non-empty or `cold_open_span_ms` "
+    "non-null on real-media clips). When patching "
     "`word_repairs`, include BOTH existing repairs and every newly fixed word (using the exact "
     "`word_index` and `original` from the transcript, and non-empty `repaired`)."
 )

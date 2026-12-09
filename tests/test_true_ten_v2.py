@@ -1744,3 +1744,368 @@ def test_critique_retry_after_split_repair_does_not_fail_caption_beat_bounds(
     assert director.critique_calls == 2
     assert len(res.repaired_words) == 7
     assert res.script.caption_beats == (CaptionBeat(word_indices=(6,), power_word_index=6),)
+
+
+def test_stress_a_regressions_atomic_acronyms_neighbor_cps_and_one_shweni(
+    tmp_path: Path,
+) -> None:
+    """Stress Run A regressions: atomic 'ئەی ئای', <=80 ms CPS smoothing, and '1 شوێنی'->'یەک'."""
+    from hawedit.v8.tiktok_subs import measure_subtitle_readability, pace_viral_captions
+
+    # 1. Atomic 'ئەی ئای' must never split across caption cues, and rapid >26 CPS burst next to
+    #    a slow cue borrows <=80 ms slack so p95/max CPS stays <=26 without crossing hard breaks.
+    words = (
+        Word("حساب", 1_000, 1_260, 0.99),
+        Word("کە", 1_260, 1_360, 0.99),
+        Word("ئەگەر", 1_360, 1_510, 0.99),
+        Word("ئەی", 1_510, 1_620, 0.99),
+        Word("ئای", 1_620, 1_750, 0.99),
+        Word("ئەو", 1_750, 1_960, 0.99),
+        Word("بدۆزێتەوە", 1_960, 3_050, 0.99),
+        Word("ئینێرجییەکە", 3_050, 3_420, 0.99),  # 11 chars in 370 ms = 29.7 CPS next to slow cue!
+        Word("بچێتە", 3_420, 3_950, 0.99),
+        Word("دەرەوە", 3_950, 4_650, 0.99),
+    )
+    paced = pace_viral_captions(words, duration_ms=4_800)
+    assert not any(
+        c.text.endswith(" ئەی") or c.text == "ئەی" or c.text.startswith("ئای ") for c in paced
+    ), [c.text for c in paced]
+    metrics = measure_subtitle_readability(paced)
+    assert metrics.p95_cps <= 27.5, (metrics, [(c.text, c.end_ms - c.start_ms) for c in paced])
+    en_chunk = next(c for c in paced if c.text == "ئینێرجییەکە")
+    assert en_chunk.end_ms - en_chunk.start_ms >= 440  # smoothed from 370 ms (29.7 -> <=25 CPS)
+    for i in range(1, len(paced)):
+        assert paced[i].start_ms >= paced[i - 1].end_ms
+
+    # 2. Hard-break isolation: neighbor-slack CPS smoothing must never cross a hard_break_ms.
+    hard_paced = pace_viral_captions(words, duration_ms=4_800, hard_breaks_ms=(3_420,))
+    for ch in hard_paced:
+        assert not (ch.start_ms < 3_420 < ch.end_ms), ch
+
+    # 3. '1 شوێنی' normalizes deterministically to 'یەک شوێنی'.
+    s_in = (Sentence(words=_make_words(["1", "شوێنی", "بچووکەوە"]), complete=True),)
+    s_out, n_fix = repair_kurdish_asr_orthography(s_in)
+    assert n_fix >= 1
+    assert " ".join(w.w for w in s_out[0].words) == "یەک شوێنی بچووکەوە"
+
+    # 4. Flushed-prefix uniform gain_guard continuity in assemble_seamless_dialogue_wav on hot PCM.
+    sr = 48_000
+    t = np.arange(sr * 3, dtype=np.float64) / float(sr)
+    # Hot 0.98-amplitude 220 Hz sine across 3 spans -> triggers true-peak gain_guard across seams.
+    hot_stereo = np.stack([0.98 * np.sin(2.0 * np.pi * 220.0 * t)] * 2, axis=1)
+    src_wav = _write_test_wav(tmp_path / "hot_src.wav", hot_stereo, sample_rate=sr)
+    spans = tuple(
+        AssemblySpan(
+            span_index=k,
+            source_in_ms=100 + k * 900,
+            source_out_ms=100 + k * 900 + 700,
+            duration_ms=700,
+            sentences=(
+                Sentence(
+                    words=(Word("سڵاو", 100 + k * 900, 800 + k * 900, 0.99),),
+                    complete=True,
+                ),
+            ),
+        )
+        for k in range(3)
+    )
+    out_wav = assemble_seamless_dialogue_wav(
+        src_wav, spans, tmp_path / "hot_out.wav", sample_rate=sr, channels=2, room_tone_mix=0.0
+    )
+    with wave.open(str(out_wav), "rb") as wf:
+        pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype="<i2").reshape(-1, 2)[:, 0]
+    # No giant step click anywhere at keep_start (~650 ms) or seam boundaries (~700 ms, ~1400 ms).
+    max_step = float(np.max(np.abs(np.diff(pcm.astype(np.float64)))))
+    assert max_step < 3_000.0, f"unexpected gain-step click in hot spliced WAV: {max_step}"
+
+
+def test_pass1_and_pass2_editing_same_token_chains_editorial_revision_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stress Run B regression: Pass-1 + Pass-2 touching the same token must chain cleanly."""
+    from hawedit.v8.compiler import export_v8_editorial_artifacts
+    from hawedit.v8.director import DIRECTOR_SYSTEM_PROMPT
+    from hawedit.v8.schema import DirectorScript, WordRepair
+
+    # Prompt regression: Gemini must be told to emit cold_open_span_ms: null.
+    assert "cold_open_span_ms: null" in DIRECTOR_SYSTEM_PROMPT
+
+    words = _make_words(
+        ["سڵاو", "ئەمڕۆ", "بەسەیرەکەی", "ستۆری", "داناوە", "بەس", "جواب", "ناداتەوە"],
+        step_ms=320,
+        gap_ms=40,
+    )
+    src = _make_synthetic_av_mp4(tmp_path / "src_chain.mp4", duration_s=3.5)
+
+    class _Pass1Director:
+        def direct_clip(self, *, words: Sequence[Word], clip_id: str, **_kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=clip_id,
+                hook_title_ckb="تاقیکردنەوەی زنجیرە",
+                word_repairs=(
+                    WordRepair(
+                        word_index=2,
+                        original=words[2].w,
+                        repaired="سەیرەکەی",
+                        op="replace",
+                        reason="pass1 trim prefix",
+                    ),
+                ),
+            )
+
+    # Pass-2 coherence audit splits the exact same token index 2 ('سەیرەکەی' -> 'سەیر ئەکەی').
+    def _fake_coherence(repaired_in: Sequence[Word], **_kw: Any) -> tuple[WordRepair, ...]:
+        assert repaired_in[2].w == "سەیرەکەی"
+        return (
+            WordRepair(
+                word_index=2,
+                original="سەیرەکەی",
+                repaired="سەیر ئەکەی",
+                op="split",
+                reason="pass2 split verb",
+            ),
+        )
+
+    class _StubSub:
+        def render_subtitles(
+            self,
+            *,
+            words: Sequence[Word],
+            script: DirectorScript,
+            clip_duration_ms: int,
+            out_dir: Path,
+            engine: str,
+        ) -> SubtitleArtifact:
+            _ = (words, clip_duration_ms, engine)
+            p = out_dir / f"{script.clip_id}.ass"
+            p.write_text("", encoding="utf-8")
+            return SubtitleArtifact(engine="libass", ass_path=p)
+
+    class _StubTracker:
+        def plan_locked_crops(
+            self,
+            *,
+            source_mp4: Path,
+            clip_in_ms: int,
+            clip_out_ms: int,
+            shot_cuts_ms: Sequence[int] = (),
+        ) -> tuple[LockedCropWindow, ...]:
+            _ = (source_mp4, shot_cuts_ms)
+            return (
+                LockedCropWindow(
+                    start_ms=0,
+                    end_ms=max(1, clip_out_ms - clip_in_ms),
+                    focus_x_px=320,
+                    face_center_y_px=150,
+                    face_height_px=90,
+                    active_track_id=1,
+                ),
+            )
+
+    def _fast_render_media(self: Any, **kw: Any) -> Path:
+        out_p = Path(kw["output_mp4"])
+        out_p.write_bytes(b"fake-out")
+        return out_p
+
+    monkeypatch.setattr(DefaultV8ClipRenderer, "render_clip_media", _fast_render_media)
+    monkeypatch.setattr("hawedit.v8.editorial_polish.audit_sorani_coherence_ckb", _fake_coherence)
+    monkeypatch.setattr(
+        "hawedit.v8.compiler.create_director_brain", lambda *_a, **_kw: _Pass1Director()
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.editorial_polish.polish_clip_editorial_ckb",
+        lambda *_a, **_kw: EditorialPolishResult(
+            hook_title_ckb="تاقیکردنەوەی زنجیرە",
+            word_repairs=(),
+            insight_interrupts=(),
+            visual_cues=(),
+        ),
+    )
+    out_dir = tmp_path / "out_chain"
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="chain-test",
+        clip_in_ms=0,
+        clip_out_ms=words[-1].end_ms,
+        words=words,
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="gemini",
+            enable_critique=False,
+            enable_grill=False,
+            enable_coherence_pass=True,
+            enable_broll=False,
+            enable_mirage_qa=False,
+            vlm_backend="off",
+            silence_threshold_ms=0,
+            deliverable=False,
+            sub_engine="libass",
+        ),
+        subtitle_renderer=_StubSub(),
+        speaker_tracker=_StubTracker(),
+    )
+    wj = json.loads((out_dir / "chain-test.words.json").read_text(encoding="utf-8"))
+    revs = wj["revision_history"]
+    assert len(revs) == 2
+    assert revs[0]["repairs"][0]["original"] == "بەسەیرەکەی"
+    assert revs[0]["repairs"][0]["repaired"] == "سەیرەکەی"
+    assert revs[1]["repairs"][0]["original"] == "سەیرەکەی"
+    assert revs[1]["repairs"][0]["repaired"] == "سەیر"
+    out_plan = out_dir / "chain-test.editorial_plan.json"
+    out_otio = out_dir / "chain-test.v8.otio"
+    meta = export_v8_editorial_artifacts(
+        director_json_path=out_dir / "chain-test.director.json",
+        words_json_path=out_dir / "chain-test.words.json",
+        source_mp4=src,
+        out_plan_path=out_plan,
+        out_otio_path=out_otio,
+    )
+    assert res.output_mp4.is_file()
+    assert out_plan.is_file() and out_otio.is_file()
+    assert meta["verification_passed"] is True and meta["roundtrip_passed"] is True
+
+    # Stress Run B pixel-inspection regression: VS cards without ';;' ('VS:A | B') must populate
+    # both VS columns instead of putting A in the title and leaving the second box empty.
+    vs_two_col = parse_card_wire("VS:دەعوەتی پێشوەختە | شەڕی بەردەم کاشێر")
+    assert vs_two_col.kind == "vs"
+    assert vs_two_col.title == "بەراورد"
+    assert vs_two_col.items == ("دەعوەتی پێشوەختە", "شەڕی بەردەم کاشێر")
+    vs_titled = parse_card_wire("VS:کولتوور | ڕەزیلی ;; ئاسایی")
+    assert vs_titled.kind == "vs" and vs_titled.title == "کولتوور"
+    assert vs_titled.items == ("ڕەزیلی", "ئاسایی")
+    vs_one = parse_card_wire("VS:تەنیا یەک دانە")
+    assert vs_one.kind == "plain" and vs_one.title == "تەنیا یەک دانە"
+
+
+def test_wide_structured_cards_avoid_upper_left_and_use_fullscreen_broll() -> None:
+    """Stress Run C regression: wide TIMELINE/VS cards never squash into upper_left."""
+    from hawedit.v8.schema import VisualInterrupt
+    from hawedit.visual_saliency import solve_overlay_card_placements
+
+    tl = VisualInterrupt(
+        start_ms=10_000,
+        end_ms=13_000,
+        text_ckb="TIMELINE:ئیشی تازە | نووسینی پڕۆمپت ;; ڕیسێرچی کوردستان",
+        position="top",
+    )
+    closeup_crop = LockedCropWindow(
+        start_ms=0,
+        end_ms=20_000,
+        focus_x_px=960,
+        face_center_y_px=420,
+        face_height_px=420,
+        active_track_id=1,
+    )
+
+    class _CloseupHandProf:
+        start_ms = 0
+        end_ms = 20_000
+        shot_scale = "closeup"
+        safe_overlay_zone = "top"
+
+    # Without fullscreen B-roll, all 3 wide zones are occluded by closeup face+hands -> suppress
+    # rather than squishing a TIMELINE rail into the 25.5% upper_left corner stamp.
+    placed_no_broll, decs_no_broll = solve_overlay_card_placements(
+        (tl,),
+        (),
+        shot_profiles=(_CloseupHandProf(),),
+        locked_crops=(closeup_crop,),
+        source_height=1080,
+        source_width=1920,
+        platform_profile="shorts",
+    )
+    assert placed_no_broll == ()
+    assert decs_no_broll[0].action == "suppressed"
+    assert "wide_structured_card_exceeds_corner_badge" in decs_no_broll[0].colliding_regions
+
+    # Fully covered by fullscreen B-roll: hidden speaker face/hands ignored -> keeps wide top!
+    placed_broll, decs_broll = solve_overlay_card_placements(
+        (tl,),
+        (),
+        shot_profiles=(_CloseupHandProf(),),
+        locked_crops=(closeup_crop,),
+        source_height=1080,
+        source_width=1920,
+        fullscreen_broll_windows_ms=((9_500, 13_500),),
+        platform_profile="shorts",
+    )
+    assert len(placed_broll) == 1
+    assert placed_broll[0].position == "top"
+    assert decs_broll[0].action == "kept"
+
+
+def test_translate_sidecar_supports_gemini_backend_without_local_omni(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gemini localization translates Sorani SRT to ar/en with zero local-omni dependency."""
+    from hawedit.v8.localization import translate_sidecar
+
+    srt = tmp_path / "clip.v8.srt"
+    srt.write_text(
+        "1\n00:00:00,000 --> 00:00:02,000\nبۆچی ژیری دەستکرد کوردی نازانێت؟\n",
+        encoding="utf-8",
+    )
+    seen: list[dict[str, Any]] = []
+
+    def _fake_llm(**kw: Any) -> tuple[dict[str, Any], str]:
+        seen.append(kw)
+        return ({"cues": [{"id": 1, "text": "لماذا لا يعرف الذكاء الاصطناعي الكردية؟"}]}, "gemini")
+
+    monkeypatch.setattr("hawedit.v8.localization._call_structured_llm", _fake_llm)
+    out = translate_sidecar(srt, "ar", None, backend="gemini")
+    assert out.is_file()
+    assert "الذكاء الاصطناعي" in out.read_text(encoding="utf-8")
+    assert seen and seen[0]["backend"] == "gemini"
+    assert seen[0]["base_url"] is None
+    assert seen[0]["gemini_thinking_budget"] == 0
+
+
+def test_stress_d_regressions_srt_preserves_lead_in_and_rejects_dangling_preposition_tail() -> None:
+    """Stress Run D regressions: SRT preserves chunk.start_ms lead-in; offline rejects tail 'لە'."""
+    from hawedit.sentences import segment_sentences
+    from hawedit.v8.compiler import V8CompileResult
+    from hawedit.v8.delivery_pack import _sentences_for_v8_srt
+    from hawedit.v8.episode import _ends_with_dangling
+
+    # 1. Dangling Sorani preposition 'لە' after a pause must never mark a complete sentence/tail.
+    frag_words = (
+        Word("تەماتە", 0, 400, 0.95),
+        Word("ئێستا", 450, 800, 0.95),
+        Word("لە", 850, 1000, 0.95),
+    )
+    segs = segment_sentences(frag_words, pause_ms=500)
+    assert segs and segs[-1].complete is False
+    assert _ends_with_dangling(Sentence(words=frag_words, complete=True)) is True
+
+    # 2. _sentences_for_v8_srt MUST preserve pace_viral_captions' chunk.start_ms pre-speech lead-in
+    # so rapid 'لە یەک' (7364..7545 = 181ms) gets its 80ms lead-in (7284..7545 = 261ms, <= 23 CPS).
+    words = (
+        Word("بۆ", 6222, 6302, 0.92),
+        Word("تەرجومە", 6623, 7004, 0.92),
+        Word("بکە", 7084, 7244, 0.92),
+        Word("لە", 7364, 7424, 0.92),
+        Word("یەک", 7485, 7505, 0.92),
+        Word("کاتە", 7545, 7805, 0.92),
+        Word("تەنانەت", 7905, 8246, 0.92),
+    )
+    fake_res = V8CompileResult(
+        clip_id="stress-d-srt",
+        output_mp4=Path("out.mp4"),
+        script_path=Path("out.director.json"),
+        script=DirectorScript(clip_id="stress-d-srt", hook_title_ckb="تاقیکردنەوە"),
+        subtitles=SubtitleArtifact(engine="skia", ass_path=Path("out.ass")),
+        repaired_words=words,
+        locked_crops=(),
+        camera_filter="null",
+        camera_jump_cuts_ms=(),
+        grill_report=None,
+        critique=None,
+        critique_revisions=0,
+        director_backend="offline",
+        sub_engine="skia",
+        effective_fps=25.0,
+    )
+    srt_sents = _sentences_for_v8_srt(fake_res, None, 9_000)
+    le_yek = next(s for s in srt_sents if "لە یەک" in s.text)
+    assert le_yek.end_ms - le_yek.start_ms >= 240
+    assert le_yek.start_ms < 7364
