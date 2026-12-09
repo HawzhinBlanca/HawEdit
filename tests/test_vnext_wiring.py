@@ -5619,6 +5619,46 @@ def test_microedit_tiers1_to_3_virtual_bcam_seam_wiring_and_cfr_presnap(
     ]
     assert out_crops[0].start_ms == 0 and out_crops[-1].end_ms == 12_000
 
+    # 1b. Opening segment seg_s==0 with an early pre-midpoint seam (r08-mc cold-open -> body shape
+    #     [0..5000, 5000..15000] and solo-stretch [0..7000, 7000..15000]) ALWAYS opens on native
+    #     1.00x medium and punches to vcam_closeup at first_seam > 0 (zero Shot-0 drops!).
+    viral_style_pre = get_client_style_preset("viral_gold")
+    for early_seam in (5_000, 7_000):
+        early_crops = (LockedCropWindow(0, 15_000, 620, 400, 180, active_track_id=1),)
+        early_dets = tuple(
+            FaceDetectionFrame(at_ms=t, track_id=1, cx=620.0, cy=400.0, w=150.0, h=180.0)
+            for t in range(0, 15_000, 500)
+        )
+        early_scores = tuple(
+            ActiveSpeakerScore(
+                at_ms=t, track_id=1, score=0.92, is_speaking=True, backend="mouth_av_corr"
+            )
+            for t in range(0, 15_000, 500)
+        )
+        plan_early, _ = _plan_semi_markov_camera_for_clip(
+            duration_ms=15_000,
+            locked_crops=early_crops,
+            detections=early_dets,
+            scores=early_scores,
+            source_width=1920,
+            source_height=1080,
+            same_angle_seams_ms=(early_seam,),
+        )
+        assert plan_early.shots[0].start_ms == 0
+        assert plan_early.shots[0].scale == "medium"
+        assert not plan_early.shots[0].camera_id.startswith("vcam_")
+        vcam_shots = [s for s in plan_early.shots if s.camera_id.startswith("vcam_")]
+        assert vcam_shots and vcam_shots[0].start_ms == early_seam
+        extracted_early = _extract_camera_plan_scale_moves(
+            plan_early,
+            early_crops,
+            source_height=1080,
+            duration_ms=15_000,
+            style=viral_style_pre,
+        )
+        assert len(extracted_early) == len(vcam_shots)
+        assert extracted_early[0].start_ms == early_seam
+
     # 2. Tiny background/poster face (h=50 px < 8% of 1080) is demoted to eyeline='center' on
     #    seam segments so it CANNOT win a reverse-angle seam bridge over the speaker!
     poster_crops = (LockedCropWindow(0, 9_000, 500, 420, 290, active_track_id=1),)

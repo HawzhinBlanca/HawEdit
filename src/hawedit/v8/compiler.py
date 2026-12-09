@@ -5047,7 +5047,8 @@ def _plan_semi_markov_camera_for_clip(
     camera_options: list[CameraSourceOption] = []
     for crop in clamped:
         seg_s, seg_e = crop.start_ms, crop.end_ms
-        seg_has_seam = any(seg_s + 1_200 <= s <= seg_e - 1_200 for s in valid_seams)
+        seg_seams = tuple(s for s in valid_seams if seg_s + 1_200 <= s <= seg_e - 1_200)
+        seg_has_seam = bool(seg_seams)
         seg_in_split = any(
             sw_s < seg_e and sw_e > seg_s for sw_s, sw_e in split_windows_ms if sw_e > sw_s
         )
@@ -5174,12 +5175,15 @@ def _plan_semi_markov_camera_for_clip(
                 and fh > 0
                 and scale in ("wide", "medium")
             ):
+                # Never expose a virtual B-cam at t=0 (render.py & scale extractor require
+                # at_ms > 0): opening segments start at native 1.00x and punch at first seam.
+                vcam_start = seg_seams[0] if seg_s == 0 else seg_s
                 camera_options.append(
                     CameraSourceOption(
                         camera_id=f"vcam_{tkey}_closeup_{eyeline}",
                         track_id=tkey,
                         scale="closeup",
-                        start_ms=seg_s,
+                        start_ms=vcam_start,
                         end_ms=seg_e,
                         speaker_visible_score=max(0.15, round(vis_score * 0.94, 4)),
                         face_identity_confidence=id_conf,
