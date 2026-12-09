@@ -46,7 +46,7 @@ from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 if TYPE_CHECKING:
     from hawedit.assembly import AssemblySpan
@@ -1892,10 +1892,16 @@ class BRollItem:
     hard_cut_in: bool = False
     hard_cut_out: bool = False
     ken_burns_style: str = "zoom_in"
+    lut_path: Path | None = None
 
     def __post_init__(self) -> None:
         if not self.path.is_file():
             raise FileNotFoundError(f"b-roll media file not found: {self.path}")
+        if self.lut_path is not None:
+            if not self.lut_path.is_file():
+                raise FileNotFoundError(f"b-roll LUT file not found: {self.lut_path}")
+            if self.lut_path.suffix.lower() != ".cube":
+                raise ValueError(f"b-roll LUT must be a .cube file, got {self.lut_path.name!r}")
         if self.start_ms < 0:
             raise ValueError(f"start_ms must be non-negative, got {self.start_ms}")
         if self.duration_ms <= 0:
@@ -1917,6 +1923,26 @@ class BRollItem:
 _BROLL_VIDEO_SUFFIXES: Final[frozenset[str]] = frozenset({".mp4", ".mov", ".mkv", ".webm"})
 
 
+def _top_pip_geometry(
+    item: BRollItem,
+    target_width: int = VERTICAL_WIDTH,
+    target_height: int = VERTICAL_HEIGHT,
+) -> tuple[int, int, int, int]:
+    """Return ``(pip_w, pip_h, pip_r, pip_y)`` for a ``top_pip`` B-roll overlay."""
+    scale_x = float(target_width) / float(VERTICAL_WIDTH)
+    scale_y = float(target_height) / float(VERTICAL_HEIGHT)
+    scaled_item_w = int(round(item.width * scale_x))
+    max_pip_w = max(160, int(round(920 * scale_x)))
+    min_pip_w = max(120, int(round(320 * scale_x)))
+    pip_w = max(min_pip_w, min(max_pip_w, scaled_item_w - (scaled_item_w % 2)))
+    max_pip_h = max(120, int(round(520 * scale_y)))
+    min_pip_h = max(90, int(round(240 * scale_y)))
+    pip_h = max(min_pip_h, min(max_pip_h, int(round(pip_w * 9.0 / 16.0)) // 2 * 2))
+    pip_r = max(10, int(round(28 * scale_x)))
+    pip_y = max(48, int(round(150 * scale_y)))
+    return pip_w, pip_h, pip_r, pip_y
+
+
 def build_broll_overlay_clause(
     input_idx: int,
     item: BRollItem,
@@ -1926,6 +1952,9 @@ def build_broll_overlay_clause(
     fps: float = 25.0,
     target_width: int = VERTICAL_WIDTH,
     target_height: int = VERTICAL_HEIGHT,
+    alpha_mask_input_idx: int | None = None,
+    lut_path: Path | None = None,
+    lut_interp: str = "tetrahedral",
 ) -> tuple[str, str]:
     """Build FFmpeg filtergraph clause for image/video B-roll (upper, top_pip, fullscreen)."""
     b_dur_s = item.duration_ms / 1000.0
@@ -1953,12 +1982,19 @@ def build_broll_overlay_clause(
     scale_x = float(target_width) / float(VERTICAL_WIDTH)
     scale_y = float(target_height) / float(VERTICAL_HEIGHT)
 
+    eff_lut = lut_path if lut_path is not None else item.lut_path
+    lut_chain = ""
+    if eff_lut is not None:
+        from hawedit.v8.color_harmony import build_ffmpeg_lut3d_filter
+
+        lut_chain = f",format=rgb24,{build_ffmpeg_lut3d_filter(eff_lut, interp=lut_interp)}"
+
     if item.position == "fullscreen":
         if is_video:
             prep_core = (
                 f"trim=duration={b_dur_s:.3f},setpts=PTS-STARTPTS,"
                 f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase,"
-                f"crop={target_width}:{target_height},fps={fps:g},format=rgba"
+                f"crop={target_width}:{target_height},fps={fps:g}{lut_chain},format=rgba"
             )
         elif item.ken_burns:
             kb_w, kb_h = target_width * 2, target_height * 2
@@ -1984,13 +2020,13 @@ def build_broll_overlay_clause(
                 f"scale={kb_w}:{kb_h}:force_original_aspect_ratio=increase,"
                 f"crop={kb_w}:{kb_h},"
                 f"{zp_expr}:d={total_frames}:s={target_width}x{target_height}:"
-                f"fps={fps:g},format=rgba"
+                f"fps={fps:g}{lut_chain},format=rgba"
             )
         else:
             prep_core = (
-                f"loop=loop=-1:size=2,"
                 f"scale={target_width}:{target_height}:force_original_aspect_ratio=increase,"
-                f"crop={target_width}:{target_height},format=rgba"
+                f"crop={target_width}:{target_height}{lut_chain},format=rgba,"
+                "loop=loop=-1:size=2"
             )
         scrim_y = int(round(1240 * scale_y))
         scrim_h = int(round(380 * scale_y))
@@ -2006,18 +2042,78 @@ def build_broll_overlay_clause(
         return f"{broll_prep}{broll_overlay}", v_next
 
     if item.position == "top_pip":
-        scaled_item_w = int(round(item.width * scale_x))
-        max_pip_w = max(160, int(round(920 * scale_x)))
-        min_pip_w = max(120, int(round(320 * scale_x)))
-        pip_w = max(min_pip_w, min(max_pip_w, scaled_item_w - (scaled_item_w % 2)))
-        max_pip_h = max(120, int(round(520 * scale_y)))
-        min_pip_h = max(90, int(round(240 * scale_y)))
-        pip_h = max(min_pip_h, min(max_pip_h, int(round(pip_w * 9.0 / 16.0)) // 2 * 2))
-        pip_r = max(10, int(round(28 * scale_x)))
-        pip_y = max(48, int(round(150 * scale_y)))
-        # Smooth anti-aliased rounded-corner alpha mask with crisp 3 px brand-gold rim.
+        pip_w, pip_h, pip_r, pip_y = _top_pip_geometry(item, target_width, target_height)
+        if alpha_mask_input_idx is not None:
+            # Fast cached SDF PNG mask via alphamerge (zero per-pixel CPU geq evaluation).
+            pip_rgb_tag = f"broll_rgb_{slot_idx}"
+            pip_mask_tag = f"broll_mask_{slot_idx}"
+            gold_pad = f"{lut_chain},pad=iw+6:ih+6:3:3:color=0xFFD700@0.92,format=rgba"
+            if is_video:
+                rgb_core = (
+                    f"trim=duration={b_dur_s:.3f},setpts=PTS-STARTPTS,"
+                    f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
+                    f"crop={pip_w}:{pip_h},fps={fps:g}{gold_pad}"
+                )
+                broll_prep = (
+                    f"[{input_idx}:v]{rgb_core}[{pip_rgb_tag}];"
+                    f"[{alpha_mask_input_idx}:v]format=gray,loop=loop=-1:size=2,fps={fps:g}"
+                    f"[{pip_mask_tag}];"
+                    f"[{pip_rgb_tag}][{pip_mask_tag}]alphamerge=shortest=1,"
+                    f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
+                )
+            elif item.ken_burns:
+                if item.ken_burns_style == "zoom_out":
+                    pip_zp = (
+                        f"zoompan=z='1.09-0.09*on/{total_frames}':"
+                        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                    )
+                elif item.ken_burns_style == "pan_lr":
+                    pip_zp = (
+                        f"zoompan=z='1.07':x='(iw-iw/zoom)*on/{total_frames}':y='ih/2-(ih/zoom/2)'"
+                    )
+                elif item.ken_burns_style == "pan_rl":
+                    pip_zp = (
+                        f"zoompan=z='1.07':x='(iw-iw/zoom)*(1-on/{total_frames})':"
+                        "y='ih/2-(ih/zoom/2)'"
+                    )
+                else:
+                    pip_zp = (
+                        f"zoompan=z='1.0+0.09*on/{total_frames}':"
+                        "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+                    )
+                rgb_core = (
+                    f"scale={pip_w * 2}:{pip_h * 2}:force_original_aspect_ratio=increase,"
+                    f"crop={pip_w * 2}:{pip_h * 2},"
+                    f"{pip_zp}:d={total_frames}:s={pip_w}x{pip_h}:fps={fps:g}{gold_pad}"
+                )
+                broll_prep = (
+                    f"[{input_idx}:v]{rgb_core}[{pip_rgb_tag}];"
+                    f"[{alpha_mask_input_idx}:v]format=gray,loop=loop=-1:size=2,fps={fps:g}"
+                    f"[{pip_mask_tag}];"
+                    f"[{pip_rgb_tag}][{pip_mask_tag}]alphamerge=shortest=1,"
+                    f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
+                )
+            else:
+                rgb_core = (
+                    f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
+                    f"crop={pip_w}:{pip_h}{gold_pad}"
+                )
+                broll_prep = (
+                    f"[{input_idx}:v]{rgb_core}[{pip_rgb_tag}];"
+                    f"[{alpha_mask_input_idx}:v]format=gray[{pip_mask_tag}];"
+                    f"[{pip_rgb_tag}][{pip_mask_tag}]alphamerge,loop=loop=-1:size=2,"
+                    f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
+                )
+            broll_overlay = (
+                f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y={pip_y}:"
+                f"enable='between(t,{b_st_s:.3f},{en_end_s:.3f})':eof_action=pass{v_next};"
+            )
+            return f"{broll_prep}{broll_overlay}", v_next
+
+        # Pure-string fallback when caller invokes build_broll_overlay_clause without an extra
+        # alpha-mask input stream; render_clip always supplies alpha_mask_input_idx (alphamerge).
         rounded_alpha = (
-            f"pad=iw+6:ih+6:3:3:color=0xFFD700@0.92,format=rgba,"
+            f"{lut_chain},pad=iw+6:ih+6:3:3:color=0xFFD700@0.92,format=rgba,"
             f"geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':"
             f"a='if(gt(abs(W/2-X),W/2-{pip_r})*gt(abs(H/2-Y),H/2-{pip_r}),"
             f"clip(({pip_r}-hypot({pip_r}-(W/2-abs(W/2-X)),{pip_r}-(H/2-abs(H/2-Y))))*170,0,255),"
@@ -2027,7 +2123,7 @@ def build_broll_overlay_clause(
             prep_core = (
                 f"trim=duration={b_dur_s:.3f},setpts=PTS-STARTPTS,"
                 f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
-                f"crop={pip_w}:{pip_h},fps={fps:g},{rounded_alpha}"
+                f"crop={pip_w}:{pip_h},fps={fps:g}{rounded_alpha}"
             )
         elif item.ken_burns:
             if item.ken_burns_style == "zoom_out":
@@ -2049,14 +2145,14 @@ def build_broll_overlay_clause(
             prep_core = (
                 f"scale={pip_w * 2}:{pip_h * 2}:force_original_aspect_ratio=increase,"
                 f"crop={pip_w * 2}:{pip_h * 2},"
-                f"{pip_zp}:d={total_frames}:s={pip_w}x{pip_h}:fps={fps:g},"
+                f"{pip_zp}:d={total_frames}:s={pip_w}x{pip_h}:fps={fps:g}"
                 f"{rounded_alpha}"
             )
         else:
             # Compute software rounded-corner geq alpha ONCE on the single still before looping.
             prep_core = (
                 f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
-                f"crop={pip_w}:{pip_h},{rounded_alpha},"
+                f"crop={pip_w}:{pip_h}{rounded_alpha},"
                 "loop=loop=-1:size=2"
             )
         broll_prep = (
@@ -2081,8 +2177,9 @@ def build_broll_overlay_clause(
         else "loop=loop=-1:size=2,"
     )
     broll_prep = (
-        f"[{input_idx}:v]format=rgba,{loop_part}"
-        f"scale={scaled_w}:-2,setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
+        f"[{input_idx}:v]{loop_part}"
+        f"scale={scaled_w}:-2{lut_chain},format=rgba,"
+        f"setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}[{b_out_tag}];"
     )
     broll_overlay = (
         f"{v_current}[{b_out_tag}]overlay=x=(W-w)/2:y={b_y}:"
@@ -2306,6 +2403,10 @@ def render_clip(
     cinema_riser_events_ms: Sequence[int] = (),
     target_width: int = VERTICAL_WIDTH,
     target_height: int = VERTICAL_HEIGHT,
+    hwdecode: Literal["auto", "cuda", "off"] = "auto",
+    lut_path: Path | None = None,
+    lut_interp: str = "tetrahedral",
+    cached_loudness: LoudnessStats | None = None,
 ) -> RenderResult:
     """Cut, reframe, burn in Kurdish captions and encode one clip.
 
@@ -2319,10 +2420,36 @@ def render_clip(
         RenderError: no ffmpeg, the requested encoder is absent, or the encode failed.
     """
     clip.assert_renderable(for_review=for_review)
+    if hwdecode not in ("auto", "cuda", "off"):
+        raise ValueError(f"hwdecode must be 'auto', 'cuda', or 'off', got {hwdecode!r}")
     if brand_kit is not None:
         brand_kit.assert_valid()
         if brand_kit.logo_path is not None:
             assert_asset_provenance(brand_kit.logo_path)
+
+    effective_lut_path: Path | None = (
+        lut_path
+        if lut_path is not None
+        else (brand_kit.lut_path if brand_kit is not None else None)
+    )
+    effective_lut_interp = (
+        lut_interp
+        if lut_path is not None
+        else (
+            brand_kit.lut_interp
+            if (brand_kit is not None and brand_kit.lut_path is not None)
+            else lut_interp
+        )
+    )
+    brand_lut_f: str | None = None
+    if effective_lut_path is not None:
+        from hawedit.v8.color_harmony import ColorHarmonyError, build_ffmpeg_lut3d_filter
+
+        assert_asset_provenance(effective_lut_path)
+        try:
+            brand_lut_f = build_ffmpeg_lut3d_filter(effective_lut_path, interp=effective_lut_interp)
+        except (ColorHarmonyError, ValueError) as exc:
+            raise RenderError(f"Invalid brand look LUT {effective_lut_path}: {exc}") from exc
 
     if music_bed_path is not None:
         if deliverable:
@@ -2526,8 +2653,29 @@ def render_clip(
 
     filter_script: Path | None = None
     sfx_wav_path: Path | None = None
+    pip_mask_paths: list[Path] = []
     try:
         decode_threads = [] if (deliverable or has_assembly) else ["-threads", "1"]
+        hwdecode_args: list[str] = []
+        if hwdecode != "off":
+            from hawedit.v8.episode_proxy import probe_cuda_hwdecode_supported
+
+            source_codec = ""
+            try:
+                source_codec = (
+                    probe_stream(source, "stream=codec_name", binary, video_only=True)
+                    .strip()
+                    .lower()
+                )
+            except IngestError:
+                source_codec = ""
+            if source_codec and probe_cuda_hwdecode_supported(binary, source_codec):
+                hwdecode_args = ["-hwaccel", "cuda"]
+            elif hwdecode == "cuda":
+                raise RenderError(
+                    f"hwdecode='cuda' requested but CUDA hardware decode is unsupported for "
+                    f"codec {source_codec or 'unknown'!r} on {binary} (strict fail-stop)"
+                )
         color_metadata = list(DELIVERY_COLOR_ARGS) if deliverable else []
         clip_fps = fps if fps is not None else frame_rate(source, binary)
         if (
@@ -2547,7 +2695,9 @@ def render_clip(
         use_two_pass = deliverable or two_pass_loudness
         fade_cfg = (15, 60) if use_speech_chain and effective_duration_ms >= 500 else None
         if use_two_pass:
-            if seamless_audio_wav is not None:
+            if cached_loudness is not None:
+                loudness_p1 = cached_loudness
+            elif seamless_audio_wav is not None:
                 if not seamless_audio_wav.is_file():
                     raise RenderError(f"seamless audio WAV not found: {seamless_audio_wav}")
                 loudness_p1 = measure_audio_loudness(
@@ -2625,12 +2775,34 @@ def render_clip(
             logo_input_idx = current_input_idx
             current_input_idx += 1
 
-        b_roll_inputs: list[tuple[int, BRollItem]] = []
+        b_roll_inputs: list[tuple[int, BRollItem, int | None]] = []
         if has_b_roll:
+            from hawedit.v8.color_harmony import ensure_rounded_rect_alpha_mask_png
+
+            pip_mask_idx_by_geom: dict[tuple[int, int, int], int] = {}
             for b_item in b_roll:
                 extra_inputs.extend(["-i", str(b_item.path)])
-                b_roll_inputs.append((current_input_idx, b_item))
+                b_in_idx = current_input_idx
                 current_input_idx += 1
+                mask_in_idx: int | None = None
+                if b_item.position == "top_pip":
+                    pip_w, pip_h, pip_r, _ = _top_pip_geometry(b_item, target_width, target_height)
+                    geom_key = (pip_w + 6, pip_h + 6, pip_r)
+                    cached_idx = pip_mask_idx_by_geom.get(geom_key)
+                    if cached_idx is None:
+                        mask_p = staging.with_name(
+                            f".{staging.stem}.pipmask_{geom_key[0]}x{geom_key[1]}_r{geom_key[2]}.png"
+                        )
+                        ensure_rounded_rect_alpha_mask_png(
+                            geom_key[0], geom_key[1], geom_key[2], mask_p
+                        )
+                        pip_mask_paths.append(mask_p)
+                        extra_inputs.extend(["-i", str(mask_p)])
+                        cached_idx = current_input_idx
+                        current_input_idx += 1
+                        pip_mask_idx_by_geom[geom_key] = cached_idx
+                    mask_in_idx = cached_idx
+                b_roll_inputs.append((b_in_idx, b_item, mask_in_idx))
 
         music_input_idx: int | None = None
         if has_music and music_bed_path is not None:
@@ -2857,6 +3029,39 @@ def render_clip(
                 framed_before_silence = True
             post_cinema_motion = None if applied_cinema_before_split else cinema_motion
 
+            sub_ov_scale = ""
+            sub_ov_y = 0
+            if has_sub_overlay and subtitle_overlay_path is not None:
+                from hawedit.v8.tiktok_subs import read_overlay_band_metadata
+
+                ov_band = read_overlay_band_metadata(subtitle_overlay_path)
+                if ov_band is not None and ov_band.cropped:
+                    if (
+                        target_width != ov_band.canvas_width
+                        or target_height != ov_band.canvas_height
+                    ):
+                        scaled_band_h = max(
+                            2,
+                            int(
+                                round(
+                                    ov_band.band_height_px * target_height / ov_band.canvas_height
+                                )
+                            )
+                            // 2
+                            * 2,
+                        )
+                        sub_ov_scale = f"scale={target_width}:{scaled_band_h}:flags=lanczos,"
+                        sub_ov_y = int(
+                            round(
+                                ov_band.overlay_y_offset_px * target_height / ov_band.canvas_height
+                            )
+                        )
+                    else:
+                        sub_ov_scale = ""
+                        sub_ov_y = ov_band.overlay_y_offset_px
+                elif target_width != VERTICAL_WIDTH or target_height != VERTICAL_HEIGHT:
+                    sub_ov_scale = f"scale={target_width}:{target_height}:flags=lanczos,"
+
             if has_b_roll:
                 if framed_before_silence:
                     if post_cinema_motion:
@@ -2878,7 +3083,7 @@ def render_clip(
                         v_base = f"{v_in}{video_filter}[v_cut];"
                     v_current = "[v_cut]"
                 broll_steps = ""
-                for idx, (b_in_idx, b_item) in enumerate(b_roll_inputs):
+                for idx, (b_in_idx, b_item, mask_in_idx) in enumerate(b_roll_inputs):
                     clause, v_current = build_broll_overlay_clause(
                         b_in_idx,
                         b_item,
@@ -2887,69 +3092,83 @@ def render_clip(
                         fps=clip_fps,
                         target_width=target_width,
                         target_height=target_height,
+                        alpha_mask_input_idx=mask_in_idx,
+                        lut_interp=effective_lut_interp,
                     )
                     broll_steps += clause
-                sub_ov_scale = (
-                    f"scale={target_width}:{target_height}:flags=lanczos,"
-                    if (target_width != VERTICAL_WIDTH or target_height != VERTICAL_HEIGHT)
-                    else ""
-                )
+                lut_step = ""
+                if brand_lut_f is not None:
+                    lut_step = f"{v_current}{brand_lut_f}[v_lut];"
+                    v_current = "[v_lut]"
                 if has_sub_overlay and sub_overlay_input_idx is not None:
                     v_sub_chain = (
                         f"[{sub_overlay_input_idx}:v]{sub_ov_scale}format=rgba[v_sub_ov];"
-                        f"{v_current}[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
+                        f"{v_current}[v_sub_ov]overlay=0:{sub_ov_y}:eof_action=pass:shortest=0[v_sub]"
                     )
                 else:
                     v_sub_chain = f"{v_current}{sub_f}[v_sub]"
-                full_video = f"{v_base}{broll_steps}{v_sub_chain}"
+                full_video = f"{v_base}{broll_steps}{lut_step}{v_sub_chain}"
             else:
-                sub_ov_scale = (
-                    f"scale={target_width}:{target_height}:flags=lanczos,"
-                    if (target_width != VERTICAL_WIDTH or target_height != VERTICAL_HEIGHT)
-                    else ""
-                )
+                lut_suffix = f",{brand_lut_f}" if brand_lut_f is not None else ""
                 if has_sub_overlay and sub_overlay_input_idx is not None:
                     ov_prep = f"[{sub_overlay_input_idx}:v]{sub_ov_scale}format=rgba[v_sub_ov];"
-                    ov_op = "[v_sub_ov]overlay=0:0:eof_action=pass:shortest=0[v_sub]"
+                    ov_op = f"[v_sub_ov]overlay=0:{sub_ov_y}:eof_action=pass:shortest=0[v_sub]"
                     ov_end = f"[v_pre_sub]{ov_op}"
                     if framed_before_silence:
-                        v_base = (
-                            f"{v_in}{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
-                            if post_cinema_motion
-                            else f"{ov_prep}{v_in}{ov_op}"
-                        )
+                        if post_cinema_motion:
+                            v_base = (
+                                f"{v_in}{post_cinema_motion}{lut_suffix}[v_pre_sub];"
+                                f"{ov_prep}{ov_end}"
+                            )
+                        elif brand_lut_f is not None:
+                            v_base = f"{v_in}{brand_lut_f}[v_pre_sub];{ov_prep}{ov_end}"
+                        else:
+                            v_base = f"{ov_prep}{v_in}{ov_op}"
                     elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                        v_base = (
-                            f"{v_in}{video_filter}[v_split];"
-                            f"[v_split]{post_cinema_motion}[v_pre_sub];{ov_prep}{ov_end}"
-                            if post_cinema_motion
-                            else f"{v_in}{video_filter}[v_split];{ov_prep}[v_split]{ov_op}"
-                        )
+                        if post_cinema_motion:
+                            v_base = (
+                                f"{v_in}{video_filter}[v_split];"
+                                f"[v_split]{post_cinema_motion}{lut_suffix}[v_pre_sub];"
+                                f"{ov_prep}{ov_end}"
+                            )
+                        elif brand_lut_f is not None:
+                            v_base = (
+                                f"{v_in}{video_filter}[v_split];"
+                                f"[v_split]{brand_lut_f}[v_pre_sub];{ov_prep}{ov_end}"
+                            )
+                        else:
+                            v_base = f"{v_in}{video_filter}[v_split];{ov_prep}[v_split]{ov_op}"
                     else:
                         v_base = (
-                            f"{v_in}{video_filter},{post_cinema_motion}[v_pre_sub];"
+                            f"{v_in}{video_filter},{post_cinema_motion}{lut_suffix}[v_pre_sub];"
                             f"{ov_prep}{ov_end}"
                             if post_cinema_motion
-                            else f"{v_in}{video_filter}[v_pre_sub];{ov_prep}{ov_end}"
+                            else f"{v_in}{video_filter}{lut_suffix}[v_pre_sub];{ov_prep}{ov_end}"
                         )
                 elif framed_before_silence:
-                    v_base = (
-                        f"{v_in}{post_cinema_motion},{sub_f}[v_sub]"
-                        if post_cinema_motion
-                        else f"{v_in}{sub_f}[v_sub]"
-                    )
+                    if post_cinema_motion:
+                        v_base = f"{v_in}{post_cinema_motion}{lut_suffix},{sub_f}[v_sub]"
+                    elif brand_lut_f is not None:
+                        v_base = f"{v_in}{brand_lut_f},{sub_f}[v_sub]"
+                    else:
+                        v_base = f"{v_in}{sub_f}[v_sub]"
                 elif effective_reframe in (Reframe.BLURRED_FILL, Reframe.TWO_PERSON_SPLIT):
-                    v_base = (
-                        f"{v_in}{video_filter}[v_split];"
-                        f"[v_split]{post_cinema_motion},{sub_f}[v_sub]"
-                        if post_cinema_motion
-                        else f"{v_in}{video_filter}[v_split];[v_split]{sub_f}[v_sub]"
-                    )
+                    if post_cinema_motion:
+                        v_base = (
+                            f"{v_in}{video_filter}[v_split];"
+                            f"[v_split]{post_cinema_motion}{lut_suffix},{sub_f}[v_sub]"
+                        )
+                    elif brand_lut_f is not None:
+                        v_base = (
+                            f"{v_in}{video_filter}[v_split];[v_split]{brand_lut_f},{sub_f}[v_sub]"
+                        )
+                    else:
+                        v_base = f"{v_in}{video_filter}[v_split];[v_split]{sub_f}[v_sub]"
                 else:
                     v_base = (
-                        f"{v_in}{video_filter},{post_cinema_motion},{sub_f}[v_sub]"
+                        f"{v_in}{video_filter},{post_cinema_motion}{lut_suffix},{sub_f}[v_sub]"
                         if post_cinema_motion
-                        else f"{v_in}{video_filter},{sub_f}[v_sub]"
+                        else f"{v_in}{video_filter}{lut_suffix},{sub_f}[v_sub]"
                     )
                 full_video = v_base
 
@@ -3006,7 +3225,7 @@ def render_clip(
                     f"[music_in][dia_sc]{sc_filter}[ducked_music];"
                     f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
                     f"[a_mixed]{speech_af},"
-                    f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
+                    f"alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false[a_out]"
                 )
             elif has_sfx and sfx_input_idx is not None:
                 a_chain = (
@@ -3014,7 +3233,7 @@ def render_clip(
                     f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
                     f"[dia_norm][sfx_st]amix=inputs=2:duration=first:"
                     f"dropout_transition=0:normalize=0,"
-                    f"alimiter=limit=-1.0dB:attack=5:release=50:asc=1:level=false[a_out]"
+                    f"alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false[a_out]"
                 )
             else:
                 a_chain = f"{a_in}{speech_af}[a_out]"
@@ -3044,6 +3263,8 @@ def render_clip(
             v_filters = [video_filter]
             if cinema_motion:
                 v_filters.append(cinema_motion)
+            if brand_lut_f is not None:
+                v_filters.append(brand_lut_f)
             v_filters.append(sub_f)
             outer_fades = ",".join(
                 audio_cut_fade_filters(effective_duration_ms, fade_in=True, fade_out=True)
@@ -3072,14 +3293,21 @@ def render_clip(
             filter_script.write_text(filter_script_content, encoding="utf-8")
         try:
             if use_per_span_assembly:
-                source_input_args = assembly_input_args
+                if hwdecode_args:
+                    source_input_args = []
+                    for tok in assembly_input_args:
+                        if tok == "-i":
+                            source_input_args.extend(hwdecode_args)
+                        source_input_args.append(tok)
+                else:
+                    source_input_args = assembly_input_args
             else:
                 input_cut_args = (
                     assembly_input_args
                     if has_assembly
                     else ["-ss", f"{clip.in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
                 )
-                source_input_args = [*input_cut_args, "-i", str(source)]
+                source_input_args = [*hwdecode_args, *input_cut_args, "-i", str(source)]
             result = subprocess.run(
                 [
                     str(binary),
@@ -3152,6 +3380,8 @@ def render_clip(
             filter_script.unlink(missing_ok=True)
         if sfx_wav_path is not None:
             sfx_wav_path.unlink(missing_ok=True)
+        for pip_mask_p in pip_mask_paths:
+            pip_mask_p.unlink(missing_ok=True)
 
     return RenderResult(
         clip_id=clip.clip_id,

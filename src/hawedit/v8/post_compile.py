@@ -29,7 +29,11 @@ from hawedit.transcripts import Word
 from hawedit.v8.broll import DEFAULT_BROLL_CACHE_DIR
 from hawedit.v8.schema import CAMERA_MIN_SCALE, DirectorScript, DirectorScriptError, WordRepair
 from hawedit.v8.styles import get_client_style_preset
-from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+from hawedit.v8.tiktok_subs import (
+    chunks_to_srt_sentences,
+    overlay_band_metadata_path,
+    pace_viral_captions,
+)
 
 if TYPE_CHECKING:
     from hawedit.placement_optimizer import PlatformProfile
@@ -1002,6 +1006,7 @@ def remux_v8_clip_subtitles(
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
             show_cards=eff_show_cards,
             platform_profile=platform_profile,
+            crop_to_active_band=bool(meta.get("crop_skia_overlay_band", True)),
         )
         default_sub.protect_outro_faces(
             locked_crops, source_width, source_height, duration_ms, split_timings
@@ -1165,12 +1170,19 @@ def remux_v8_clip_subtitles(
                 final_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if overlay_path.is_file() and overlay_path.resolve() != final_overlay.resolve():
                     _c()._replace_with_retry(overlay_path, final_overlay)
+                    src_band = overlay_band_metadata_path(overlay_path)
+                    dst_band = overlay_band_metadata_path(final_overlay)
+                    if src_band.is_file():
+                        _c()._replace_with_retry(src_band, dst_band)
+                    else:
+                        dst_band.unlink(missing_ok=True)
         finally:
             staged_mp4.unlink(missing_ok=True)
             if staged_social_zip is not None:
                 staged_social_zip.unlink(missing_ok=True)
             if not keep_overlay:
                 overlay_path.unlink(missing_ok=True)
+                overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
 
     if grill_report is not None:
         grill_report = replace(grill_report, mp4_path=mp4_path)
@@ -1785,6 +1797,7 @@ def export_v8_clip_master(
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
             show_cards=eff_show_cards,
             platform_profile=platform_profile,
+            crop_to_active_band=bool(meta.get("crop_skia_overlay_band", True)),
         )
         default_sub.protect_outro_faces(
             locked_crops, source_width, source_height, duration_ms, split_timings_master

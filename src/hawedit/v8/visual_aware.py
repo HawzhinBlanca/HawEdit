@@ -1069,6 +1069,9 @@ def run_local_video_awareness(
     backend: VlmBackend = "cuda-4b",
     mirage_weights: Path | None = None,
     mirage_runner: object | None = None,
+    mirage_cache: object | None = None,
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+    crop_source_size: tuple[int, int] | None = None,
 ) -> VisualGroundings | None:
     """Run pinned §7 VideoChat3-4B/TimeLens2-4B on CUDA or Cactus Mirage on CPU."""
     if backend == "off":
@@ -1076,16 +1079,29 @@ def run_local_video_awareness(
     if backend == "cactus-mirage":
         from hawedit.v8.cactus_mirage import (
             CactusMirageError,
+            MirageClipFrameCache,
             analyze_video_keyframes_with_mirage,
         )
 
         try:
-            scan = analyze_video_keyframes_with_mirage(
-                video_mp4,
-                duration_ms,
-                weights_path=mirage_weights,
-                runner=mirage_runner,  # type: ignore[arg-type]
-            )
+            if isinstance(mirage_cache, MirageClipFrameCache):
+                scan = mirage_cache.get_or_analyze(
+                    video_mp4,
+                    duration_ms,
+                    crop_windows=crop_windows,
+                    crop_source_size=crop_source_size,
+                    weights_path=mirage_weights,
+                    runner=mirage_runner,  # type: ignore[arg-type]
+                )
+            else:
+                scan = analyze_video_keyframes_with_mirage(
+                    video_mp4,
+                    duration_ms,
+                    crop_windows=crop_windows,
+                    crop_source_size=crop_source_size,
+                    weights_path=mirage_weights,
+                    runner=mirage_runner,  # type: ignore[arg-type]
+                )
         except CactusMirageError as exc:
             if strict:
                 raise VisualAwareError(str(exc)) from exc

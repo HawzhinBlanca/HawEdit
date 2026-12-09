@@ -2736,10 +2736,11 @@ class OfflineRestrainedDirector:
                 # Lazy import breaks cycle: editorial_polish -> director.
                 from hawedit.v8.editorial_polish import is_echo_or_weak_hook
 
-                # Only test verbatim opening-echo when the transcript extends past the opening;
-                # conversational prefixes and flat fragments are flagged at any length.
+                # Only test verbatim opening-echo when at least 2 words extend past the 6-word
+                # opening window (matching body_tokens >= 2 below); conversational prefixes and
+                # flat fragments are flagged at any length.
                 opening_window: Sequence[Word] = (
-                    repaired_words[:6] if len(repaired_words) >= 6 else ()
+                    repaired_words[:6] if len(repaired_words) >= 8 else ()
                 )
                 bad_hook, bad_reason = is_echo_or_weak_hook(
                     hook_stripped, opening_window, language=lang_profile.code

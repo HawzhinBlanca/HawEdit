@@ -36,7 +36,11 @@ from hawedit.v8.compiler import LockedCropWindow, V8CompileResult, VideoGrillRep
 from hawedit.v8.dubbing import dub_reel
 from hawedit.v8.localization import translate_sidecar
 from hawedit.v8.media_settings import media_setting
-from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+from hawedit.v8.tiktok_subs import (
+    chunks_to_srt_sentences,
+    overlay_band_metadata_path,
+    pace_viral_captions,
+)
 
 __all__ = [
     "ClientDeliveryPack",
@@ -741,6 +745,7 @@ def write_client_delivery_pack(
     ):
         overlay_bytes_reclaimed = overlay_path.stat().st_size
         overlay_path.unlink()
+        overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
         overlay_cleaned = True
 
     resolved_face_share = (
