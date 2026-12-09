@@ -11,6 +11,7 @@ discovered or delivered clip spans against verified human-picked teaser gold sou
 
 from __future__ import annotations
 
+import bisect
 import math
 import wave
 from collections.abc import Sequence
@@ -27,6 +28,7 @@ __all__ = [
     "BURST_STD_FACTOR",
     "FAST_SPEECH_WPS_THRESHOLD",
     "HIGH_ENERGY_Z_THRESHOLD",
+    "ProsodyHighlightPeak",
     "ReactionAudioSpan",
     "SentenceAudioMetrics",
     "TeaserGoldSpan",
@@ -37,6 +39,7 @@ __all__ = [
     "detect_laughter_and_reaction_spans",
     "detect_voiced_hesitation_spans",
     "evaluate_teaser_overlap",
+    "extract_prosody_highlight_peaks",
 ]
 
 BURST_FRAME_MS: Final[int] = 100
@@ -983,3 +986,329 @@ def detect_voiced_hesitation_spans(
         raise ValueError(f"Malformed WAV {audio_path}: {exc}") from exc
 
     return tuple(detected)
+
+
+_PROSODY_LAUGHTER_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "هاها",
+        "هاهاها",
+        "هاهاهاها",
+        "هەهە",
+        "هەهەهە",
+        "هههه",
+        "ههههه",
+        "haha",
+        "hahaha",
+        "hehe",
+        "hehehe",
+        "lol",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ProsodyHighlightPeak:
+    """Rhapsody (arXiv:2505.19429) multimodal prosody highlight window in source ms."""
+
+    start_ms: int
+    end_ms: int
+    energy_z: float
+    pitch_var_z: float
+    speech_rate_z: float
+    laughter_score: float
+    composite_score: float
+    tags: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.start_ms < 0 or self.end_ms <= self.start_ms:
+            raise ValueError(f"Invalid ProsodyHighlightPeak [{self.start_ms}, {self.end_ms})")
+
+
+def _sigmoid_clamped(z: float) -> float:
+    return 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, z))))
+
+
+def _batch_f0_autocorr_hz(blocks: Any, sr: float) -> Any:
+    """Estimate fundamental frequency (75..350 Hz) per row via batched FFT autocorrelation."""
+    import numpy as np
+
+    n_rows, length = int(blocks.shape[0]), int(blocks.shape[1])
+    out = np.zeros(n_rows, dtype=np.float64)
+    if n_rows == 0 or length < 64 or sr <= 0.0:
+        return out
+
+    lag_lo = max(1, int(sr // 350.0))
+    lag_hi = min(length // 2, int(math.ceil(sr / 75.0)) + 1)
+    if lag_hi <= lag_lo:
+        return out
+
+    centered = blocks.astype(np.float64) - np.mean(blocks, axis=1, keepdims=True, dtype=np.float64)
+    energies = np.asarray(np.sum(centered * centered, axis=1, dtype=np.float64), dtype=np.float64)
+    valid_e = energies > 1e-8
+    if not bool(np.any(valid_e)):
+        return out
+
+    sub = centered[valid_e]
+    sub_e = energies[valid_e]
+    n_fft = 1 << (2 * length - 1).bit_length()
+    spec = np.fft.rfft(sub, n=n_fft, axis=1)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)
+    band = ac[:, lag_lo:lag_hi]
+    best_rel = np.argmax(band, axis=1)
+    peak_ac = band[np.arange(sub.shape[0]), best_rel]
+    norm_peak = peak_ac / np.maximum(sub_e, 1e-12)
+    voiced_mask = norm_peak >= 0.40
+    f0_vals = np.zeros(sub.shape[0], dtype=np.float64)
+    if bool(np.any(voiced_mask)):
+        best_lags = (lag_lo + best_rel[voiced_mask]).astype(np.float64)
+        f0_vals[voiced_mask] = sr / best_lags
+    out[valid_e] = f0_vals
+    return out
+
+
+def _window_laughter_modulation_score(env_rms: Any) -> float:
+    """Estimate rhythmic laughter / vocal-burst modulation in [0.0, 1.0] from 50 ms RMS frames."""
+    n = int(env_rms.size)
+    if n < 5:
+        return 0.0
+    act_thresh = 10.0 ** (-32.0 / 20.0)
+    peak_rms = float(env_rms.max())
+    if peak_rms < act_thresh:
+        return 0.0
+
+    ordered = sorted(float(v) for v in env_rms)
+    med_rms = max(_EPS, ordered[n // 2])
+    p25_rms = max(_EPS, ordered[n // 4])
+    deep_valley = 10.0 ** (-40.0 / 20.0)
+    baseline = p25_rms if p25_rms < deep_valley else med_rms
+    mod_ratio = peak_rms / baseline
+    if mod_ratio < 1.55:
+        return 0.0
+
+    vals = [float(v) for v in env_rms]
+    thresh = max(act_thresh, baseline * 1.45)
+    peaks: list[int] = []
+    for idx in range(1, n - 1):
+        v = vals[idx]
+        if v >= thresh and v >= vals[idx - 1] and v >= vals[idx + 1]:
+            if not peaks:
+                peaks.append(idx)
+            elif idx - peaks[-1] >= 2:
+                valley = min(vals[peaks[-1] : idx + 1])
+                if min(vals[peaks[-1]], v) / max(_EPS, valley) >= 1.45:
+                    peaks.append(idx)
+    if len(peaks) < 2:
+        return 0.0
+    return round(min(1.0, 0.30 + 0.14 * len(peaks) + 0.06 * min(5.0, mod_ratio - 1.0)), 4)
+
+
+def extract_prosody_highlight_peaks(
+    wav_path: Path,
+    words: Sequence[Word] = (),
+    *,
+    window_ms: int = 5000,
+    step_ms: int = 2500,
+    top_k: int = 24,
+) -> tuple[ProsodyHighlightPeak, ...]:
+    """Extract Rhapsody-style multimodal prosody highlight peaks using pure NumPy + ``wave``.
+
+    Combines episode-normalized RMS energy, voiced autocorrelation F0 semitone variance,
+    word-rate acceleration (when ``words`` is provided), and rhythmic laughter/burst modulation.
+    Streams the PCM WAV in bounded chunks so multi-hour podcasts stay O(1) in audio RAM.
+    Returned sorted by ``composite_score`` descending (tie-broken by ``start_ms`` ascending).
+    """
+    import numpy as np
+
+    if isinstance(window_ms, bool) or window_ms <= 0:
+        raise ValueError(f"window_ms must be a positive integer, got {window_ms!r}")
+    if isinstance(step_ms, bool) or step_ms <= 0:
+        raise ValueError(f"step_ms must be a positive integer, got {step_ms!r}")
+    if isinstance(top_k, bool) or top_k < 0:
+        raise ValueError(f"top_k must be a non-negative integer, got {top_k!r}")
+
+    sub_ms = 50
+    voiced_rms_floor = 10.0 ** (-38.0 / 20.0)
+    sub_rms_chunks: list[Any] = []
+    sub_f0_chunks: list[Any] = []
+
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            sr = wf.getframerate()
+            n_channels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            total_frames = wf.getnframes()
+            if sr <= 0:
+                raise ValueError(f"Invalid WAV sample rate: {sr}")
+            if n_channels < 1:
+                raise ValueError(f"Invalid WAV channel count: {n_channels}")
+            if sampwidth not in (1, 2, 3, 4):
+                raise ValueError(f"Unsupported PCM WAV sample width: {sampwidth} bytes")
+            if total_frames <= 0 or top_k == 0:
+                return ()
+
+            total_dur_ms = max(1, int(round(total_frames * 1000.0 / sr)))
+            sub_n = max(1, int(round(sr * sub_ms / 1000.0)))
+            decim = max(1, sr // 16_000)
+            eff_sr = float(sr) / float(decim)
+            chunk_subs = 200  # 10 s bounded streaming chunk
+            chunk_frames = sub_n * chunk_subs
+
+            while True:
+                raw_bytes = wf.readframes(chunk_frames)
+                if not raw_bytes:
+                    break
+                dec = _decode_pcm_mono_float32(
+                    raw_bytes, n_channels=n_channels, sampwidth=sampwidth
+                )
+                n_read = int(dec.size)
+                if n_read == 0:
+                    break
+                n_full = n_read // sub_n
+                if n_full > 0:
+                    blocks = dec[: n_full * sub_n].reshape(n_full, sub_n)
+                    rms_arr = np.sqrt(np.mean(blocks * blocks, axis=1, dtype=np.float64))
+                    f0_arr = np.zeros(n_full, dtype=np.float64)
+                    active_mask = rms_arr >= voiced_rms_floor
+                    if bool(np.any(active_mask)):
+                        active_blocks = blocks[active_mask, ::decim]
+                        f0_arr[active_mask] = _batch_f0_autocorr_hz(active_blocks, eff_sr)
+                    sub_rms_chunks.append(rms_arr)
+                    sub_f0_chunks.append(f0_arr)
+                elif not sub_rms_chunks:
+                    # Preserve ultra-short (< 50 ms) clips as a single subframe.
+                    rms_val = float(np.sqrt(np.mean(dec * dec, dtype=np.float64)))
+                    sub_rms_chunks.append(np.asarray([rms_val], dtype=np.float64))
+                    sub_f0_chunks.append(np.asarray([0.0], dtype=np.float64))
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"Malformed WAV {wav_path}: {exc}") from exc
+
+    if not sub_rms_chunks:
+        return ()
+
+    sub_rms = np.concatenate(sub_rms_chunks)
+    sub_f0 = np.concatenate(sub_f0_chunks)
+    n_subs = int(sub_rms.size)
+
+    win_subs = max(1, int(round(window_ms / sub_ms)))
+    step_subs = max(1, int(round(step_ms / sub_ms)))
+    min_tail_subs = max(1, win_subs // 4)
+
+    word_mids: list[int] = []
+    laugh_word_mids: list[int] = []
+    if words:
+        for w in words:
+            mid = (w.start_ms + w.end_ms) // 2
+            word_mids.append(mid)
+            clean_tok = w.w.strip(_HESITATION_STRIP_CHARS).lower()
+            if clean_tok in _PROSODY_LAUGHTER_TOKENS:
+                laugh_word_mids.append(mid)
+        word_mids.sort()
+        laugh_word_mids.sort()
+
+    raw_windows: list[tuple[int, int, float, float, float, float]] = []
+    pos = 0
+    while pos < n_subs:
+        end_sub = min(n_subs, pos + win_subs)
+        if raw_windows and (end_sub - pos) < min_tail_subs:
+            break
+        s_ms = pos * sub_ms
+        e_ms = min(total_dur_ms, max(s_ms + 1, end_sub * sub_ms))
+        rms_slice = sub_rms[pos:end_sub]
+        f0_slice = sub_f0[pos:end_sub]
+        win_rms = float(np.sqrt(np.mean(rms_slice * rms_slice, dtype=np.float64)))
+
+        voiced_f0 = f0_slice[f0_slice > 0.0]
+        if int(voiced_f0.size) >= 3:
+            semitones = 12.0 * np.log2(voiced_f0 / 100.0)
+            pitch_var = float(np.std(semitones, dtype=np.float64))
+        else:
+            pitch_var = 0.0
+
+        dur_s = max(0.1, (e_ms - s_ms) / 1000.0)
+        if word_mids:
+            lo_w = bisect.bisect_left(word_mids, s_ms)
+            hi_w = bisect.bisect_right(word_mids, e_ms)
+            wps = (hi_w - lo_w) / dur_s
+        else:
+            wps = 0.0
+
+        laugh_score = _window_laughter_modulation_score(rms_slice)
+        if laugh_word_mids:
+            lo_l = bisect.bisect_left(laugh_word_mids, s_ms)
+            hi_l = bisect.bisect_right(laugh_word_mids, e_ms)
+            if hi_l > lo_l:
+                laugh_score = max(laugh_score, 0.75)
+
+        raw_windows.append((s_ms, e_ms, win_rms, pitch_var, wps, laugh_score))
+        if end_sub >= n_subs:
+            break
+        pos += step_subs
+
+    if not raw_windows:
+        return ()
+
+    rms_vec = np.asarray([row[2] for row in raw_windows], dtype=np.float64)
+    pvar_vec = np.asarray([row[3] for row in raw_windows], dtype=np.float64)
+    wps_vec = np.asarray([row[4] for row in raw_windows], dtype=np.float64)
+
+    mean_rms, std_rms = float(np.mean(rms_vec)), float(np.std(rms_vec))
+    mean_pvar, std_pvar = float(np.mean(pvar_vec)), float(np.std(pvar_vec))
+    mean_wps, std_wps = float(np.mean(wps_vec)), float(np.std(wps_vec))
+    has_words = bool(word_mids)
+
+    candidates: list[ProsodyHighlightPeak] = []
+    for s_ms, e_ms, w_rms, w_pvar, w_wps, w_laugh in raw_windows:
+        if w_rms < 1e-4 and w_wps <= 0.0 and w_laugh <= 0.0:
+            continue
+        ez = (w_rms - mean_rms) / std_rms if std_rms > 1e-9 else 0.0
+        pz = (w_pvar - mean_pvar) / std_pvar if std_pvar > 1e-9 else 0.0
+        rz = (w_wps - mean_wps) / std_wps if (has_words and std_wps > 1e-9) else 0.0
+
+        e_sig = _sigmoid_clamped(ez)
+        p_sig = _sigmoid_clamped(pz)
+        r_sig = _sigmoid_clamped(rz)
+        if has_words:
+            comp = 0.35 * e_sig + 0.30 * p_sig + 0.20 * r_sig + 0.15 * w_laugh
+        else:
+            comp = 0.45 * e_sig + 0.35 * p_sig + 0.20 * w_laugh
+        comp = round(max(0.0, min(1.0, comp)), 4)
+
+        tags_list: list[str] = []
+        if ez >= HIGH_ENERGY_Z_THRESHOLD:
+            tags_list.append("high-energy")
+        if pz >= 1.0:
+            tags_list.append("pitch-surge")
+        if rz >= 1.0:
+            tags_list.append("fast-delivery")
+        if w_laugh >= 0.45:
+            tags_list.append("laughter-burst")
+        if not tags_list and comp >= 0.55:
+            tags_list.append("prosody-peak")
+
+        candidates.append(
+            ProsodyHighlightPeak(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                energy_z=round(ez, 4),
+                pitch_var_z=round(pz, 4),
+                speech_rate_z=round(rz, 4),
+                laughter_score=round(w_laugh, 4),
+                composite_score=comp,
+                tags=tuple(tags_list),
+            )
+        )
+
+    candidates.sort(key=lambda p: (-p.composite_score, p.start_ms))
+    selected: list[ProsodyHighlightPeak] = []
+    for peak in candidates:
+        if len(selected) >= top_k:
+            break
+        peak_dur = peak.end_ms - peak.start_ms
+        if any(
+            _span_overlap_ms(peak.start_ms, peak.end_ms, kept.start_ms, kept.end_ms)
+            > 0.50 * min(peak_dur, kept.end_ms - kept.start_ms)
+            for kept in selected
+        ):
+            continue
+        selected.append(peak)
+    return tuple(selected)

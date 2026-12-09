@@ -50,6 +50,11 @@ from hawedit.v8.director import (
     _strip_json_wrappers,
     select_local_chat_model,
 )
+from hawedit.v8.lang_profile import (
+    LanguageProfile,
+    detect_transcript_language,
+    get_language_profile,
+)
 from hawedit.v8.schema import VisualInterrupt, WordRepair, WordRepairOp
 from hawedit.v8.story_editor import VisualCue
 
@@ -62,6 +67,7 @@ __all__ = [
     "audit_sorani_coherence_ckb",
     "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
+    "is_echo_or_weak_hook",
     "polish_clip_editorial_ckb",
     "repair_kurdish_spoken_numbers_and_compounds",
     "repair_kurdish_spoken_years",
@@ -70,6 +76,7 @@ __all__ = [
 MAX_POLISH_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
 _RETRYABLE_GEMINI_STATUSES: Final[frozenset[int]] = TRANSIENT_HTTP_STATUSES | {0}
 _KURDISH_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
+_LATIN_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z]")
 _STRIP_EDGE: Final[str] = ".,،!؟?؛;:\"'«»()[] "
 _UNSUPPORTED_DECORATIVE_CHARS: Final[str] = "\u2713\u2714"
 _UNCLOSED_EZAFE_SUFFIXES: Final[tuple[str, ...]] = ("ییەکی", "یەکی", "ێکی", "ەکی")
@@ -169,8 +176,10 @@ _POLISH_CLEAN_SYSTEM_PROMPT: Final[str] = (
     "1. `hook_title_ckb`: A scroll-stopping, bold, GRAMMATICALLY COMPLETE 3 to 6 word Sorani "
     "Kurdish title (<= 46 chars) capturing THIS clip's specific conflict, question, or core claim. "
     "Write ONE clean Sorani clause (never glue two separate spoken sentences together). Use "
-    "authentic Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic 1-2 word topic "
-    "label and NEVER end on a dangling preposition or unclosed ezafe.\n"
+    "authentic Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER echo the clip's opening words "
+    "verbatim, NEVER start with conversational filler (`من مەبەستم`, `واتە`, `یانی`), NEVER "
+    "output a generic 1-2 word topic label, and NEVER end on a dangling preposition or unclosed "
+    "ezafe.\n"
     "2. `word_repairs`: 0 to 10 precise Sorani ASR spelling/loanword fixes for unmistakable "
     "speech-recognition corruptions (NEVER alter numeric tokens or valid colloquial Sorani like "
     "`ئەکا`, `ئەڵێم`, `یەعنی`, `هەنێ`). Supported `op` values (default `'replace'`):\n"
@@ -195,8 +204,10 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
     "1. `hook_title_ckb`: A scroll-stopping, bold, GRAMMATICALLY COMPLETE 3 to 6 word Sorani "
     "Kurdish title (<= 46 chars) capturing THIS clip's specific conflict, question, or core claim. "
     "Write ONE clean, cohesive Sorani clause (never glue two separate spoken sentences together). "
-    "Use authentic native Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER output a generic "
-    "1-2 word topic label and NEVER end on a dangling preposition or unclosed ezafe.\n"
+    "Use authentic native Sorani spelling and ezafe (ڕ، ڵ، ڤ، ێ، ۆ). NEVER echo the clip's "
+    "opening words verbatim, NEVER start with conversational filler (`من مەبەستم`, `واتە`, "
+    "`یانی`), NEVER output a generic 1-2 word topic label, and NEVER end on a dangling "
+    "preposition or unclosed ezafe.\n"
     "2. `word_repairs`: 0 to 8 precise Sorani ASR fixes (`op`: `'replace'`, `'merge'` with "
     "`end_word_index` for split words like `باخ`+`لاوەیە`->`پاقلاوەیە`, "
     "`پاراستا`+`مۆڵ`->`پەراسێتەمۆڵ`, `سەیدە`+`لە`+`1`->`سەیدەلییەک`, `'split'` for glued "
@@ -324,37 +335,86 @@ def _clean_single_line(
     return collapsed.strip(strip_edge) if strip_edge else collapsed
 
 
-def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[str]) -> str:
-    """Guarantee a clean, authentic Sorani badge kicker (never a garbled ASR word)."""
-    defaults = {
-        "checklist": "تواناکان",
-        "vs": "بەراورد",
-        "timeline": "ڕێڕەوی کات",
-        "stat": "ئاماری گرنگ",
-    }
+def _has_target_script(text: str, *, require_arabic_script: bool) -> bool:
+    if require_arabic_script:
+        return _KURDISH_SCRIPT_RE.search(text) is not None
+    return _LATIN_SCRIPT_RE.search(text) is not None
+
+
+def _normalize_card_kicker(
+    kicker: str,
+    card_type: str,
+    garbled_originals: set[str],
+    *,
+    language: str = "ckb",
+) -> str:
+    """Guarantee a clean badge kicker in the target language (never a garbled ASR word)."""
+    if language == "en":
+        defaults = {
+            "checklist": "Key Steps",
+            "vs": "Comparison",
+            "timeline": "Timeline",
+            "stat": "Key Stat",
+        }
+        default_fallback = "Key Point"
+        require_arabic = False
+    elif language == "ar":
+        defaults = {
+            "checklist": "النقاط الأساسية",
+            "vs": "مقارنة",
+            "timeline": "التسلسل الزمني",
+            "stat": "إحصائية مهمة",
+        }
+        default_fallback = "نقطة رئيسية"
+        require_arabic = True
+    else:
+        defaults = {
+            "checklist": "تواناکان",
+            "vs": "بەراورد",
+            "timeline": "ڕێڕەوی کات",
+            "stat": "ئاماری گرنگ",
+        }
+        default_fallback = "خاڵی سەرەکی"
+        require_arabic = True
     clean = _clean_single_line(
         kicker, strip_edge='"«» ', strip_wire_delims=True, normalize_digits=True
     )
     if (
         clean
-        and _KURDISH_SCRIPT_RE.search(clean) is not None
+        and _has_target_script(clean, require_arabic_script=require_arabic)
         and not _contains_broken_asr_token(clean, garbled_originals)
-        and (clean in _CLEAN_CARD_KICKERS or len(clean.split()) >= 2)
+        and (
+            (language == "ckb" and clean in _CLEAN_CARD_KICKERS)
+            or (language != "ckb" and 1 <= len(clean.split()) <= 3)
+            or len(clean.split()) >= 2
+        )
     ):
         return clean[:24]
-    return defaults.get(card_type, "خاڵی سەرەکی")
+    return defaults.get(card_type, default_fallback)
 
 
-def _is_clean_card_bullet(text: str, garbled_originals: set[str]) -> bool:
-    """Require complete 2..4 word Sorani phrases for checklist/VS cards (zero fragments)."""
+def _is_clean_card_bullet(
+    text: str,
+    garbled_originals: set[str],
+    *,
+    require_arabic_script: bool = True,
+    language: str = "ckb",
+) -> bool:
+    """Require complete 2..4 word phrases for checklist/VS cards (zero fragments)."""
     toks = [t.strip(_STRIP_EDGE) for t in text.split() if t.strip(_STRIP_EDGE)]
     if not (2 <= len(toks) <= 4) or len(text) > 30:
         return False
-    if _KURDISH_SCRIPT_RE.search(text) is None:
+    if not _has_target_script(text, require_arabic_script=require_arabic_script):
         return False
+    if _contains_broken_asr_token(text, garbled_originals):
+        return False
+    if language != "ckb":
+        profile = get_language_profile(language)
+        tail_key = toks[-1].lower() if not profile.is_rtl else toks[-1]
+        return tail_key not in profile.dangling_conjunctions
     if toks[0] in _BAD_CARD_START_TOKENS or toks[-1] in _INCOMPLETE_DIRECTIONAL_VERBS:
         return False
-    if has_unclosed_sorani_ezafe(text) or _contains_broken_asr_token(text, garbled_originals):
+    if has_unclosed_sorani_ezafe(text):
         return False
     return not (set(toks) & _INSIGHT_FILLER_TOKENS)
 
@@ -644,8 +704,13 @@ def detect_kurdish_asr_suspects(
     return {k: tuple(v) for k, v in suspects.items()}
 
 
-def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
-    """Reject multi-word expansions, non-Kurdish hallucinations, or wild rewrites."""
+def _is_safe_single_word_repair(
+    original: str,
+    repaired: str,
+    *,
+    require_arabic_script: bool = True,
+) -> bool:
+    """Reject multi-word expansions, wrong-script hallucinations, or wild rewrites."""
     orig = original.strip()
     rep = repaired.strip()
     if not orig or not rep or orig == rep:
@@ -654,12 +719,13 @@ def _is_safe_single_word_repair(original: str, repaired: str) -> bool:
         return False
     if len(rep) > max(24, len(orig) * 2 + 4):
         return False
-    if _KURDISH_SCRIPT_RE.search(rep) is None:
+    if not _has_target_script(rep, require_arabic_script=require_arabic_script):
         return False
-    # Never strip or rewrite valid Sorani grammatical endings ('ێکی', 'ییە', 'ەکا').
-    for suf in ("ێکی", "ییە", "ەکا"):
-        if orig.endswith(suf) and not rep.endswith(suf) and rep.startswith(orig[: -len(suf)]):
-            return False
+    if require_arabic_script:
+        # Never strip or rewrite valid Sorani grammatical endings ('ێکی', 'ییە', 'ەکا').
+        for suf in ("ێکی", "ییە", "ەکا"):
+            if orig.endswith(suf) and not rep.endswith(suf) and rep.startswith(orig[: -len(suf)]):
+                return False
     # Never alter numeric tokens.
     return any(ch.isdecimal() for ch in orig) == any(ch.isdecimal() for ch in rep)
 
@@ -1008,10 +1074,13 @@ def _is_safe_multi_token_repair(
     word_index: int,
     end_word_index: int | None,
     repaired: str,
+    require_arabic_script: bool = True,
 ) -> bool:
-    """Validate replace/merge/split/delete repairs while protecting Sorani grammar & numbers."""
+    """Validate replace/merge/split/delete repairs while protecting grammar & numbers."""
     if op == "replace":
-        return end_word_index is None and _is_safe_single_word_repair(words[word_index].w, repaired)
+        return end_word_index is None and _is_safe_single_word_repair(
+            words[word_index].w, repaired, require_arabic_script=require_arabic_script
+        )
     if op == "merge":
         if end_word_index is None or not (word_index < end_word_index <= word_index + 2):
             return False
@@ -1032,7 +1101,7 @@ def _is_safe_multi_token_repair(
                 or t.strip(_STRIP_EDGE) in _SPOKEN_NUM_WORDS_ALL
                 for t in span_toks
             )
-        if _KURDISH_SCRIPT_RE.search(rep) is None:
+        if not _has_target_script(rep, require_arabic_script=require_arabic_script):
             return False
         # Allow merging ASR digit-split Kurdish words like "سەیدە لە 1" -> "سەیدەلییەک"
         # where ASR hallucinated a bare "1" for the Sorani suffix "یەک".
@@ -1050,7 +1119,9 @@ def _is_safe_multi_token_repair(
         parts = [p for p in repaired.strip().split() if p]
         if not (2 <= len(parts) <= 3):
             return False
-        if any(_KURDISH_SCRIPT_RE.search(p) is None for p in parts):
+        if any(
+            not _has_target_script(p, require_arabic_script=require_arabic_script) for p in parts
+        ):
             return False
         joined_rep = "".join(parts)
         if len(joined_rep) > max(28, len(orig) + 8):
@@ -1115,22 +1186,155 @@ def _sorani_hook_stem(tok: str) -> str:
     return norm
 
 
+_HOOK_FRAGMENT_STARTERS_BY_LANG: Final[dict[str, frozenset[str]]] = {
+    "ckb": frozenset(
+        {"و", "کە", "بەڵام", "چونکە", "بۆیە", "بەهۆی", "بێ", "بێت", "لە", "بە", "بۆ", "یا", "یان"}
+    ),
+    "en": frozenset(
+        {"and", "but", "so", "or", "because", "that", "which", "of", "to", "for", "with", "from"}
+    ),
+    "ar": frozenset({"و", "أو", "لكن", "ولكن", "لأن", "أن", "إن", "بسبب"}),
+}
+_CROSS_SCRIPT_EN_ECHO_PREFIXES: Final[tuple[str, ...]] = ("i mean", "so basically")
+
+
+def _ordered_token_lcs_len(a: Sequence[str], b: Sequence[str]) -> int:
+    """Length of the longest common subsequence of two short token lists."""
+    if not a or not b:
+        return 0
+    prev = [0] * (len(b) + 1)
+    for tok_a in a:
+        curr = [0] * (len(b) + 1)
+        for j, tok_b in enumerate(b, start=1):
+            curr[j] = prev[j - 1] + 1 if tok_a == tok_b else max(prev[j], curr[j - 1])
+        prev = curr
+    return prev[-1]
+
+
+def _norm_echo_token(raw_tok: str, *, casefold: bool) -> str:
+    cleaned = raw_tok.strip(_STRIP_EDGE + "-–—").translate(_ARABIC_TO_ASCII_DIGITS)
+    return cleaned.lower() if casefold else cleaned
+
+
+def is_echo_or_weak_hook(
+    hook_text: str,
+    opening_words: Sequence[Word | str],
+    *,
+    language: str = "ckb",
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` if ``hook_text`` echoes the opening or is a weak/flat fragment.
+
+    Rejects:
+    - Empty or 1-word hooks.
+    - Conversational clarification prefixes (``من مەبەستم``, ``واتە``, ``یانی``, ``I mean``,
+      ``So basically``, etc.).
+    - Flat/dangling fragments (bare conjunction/preposition edge or unclosed Sorani ezafe).
+    - ``>= 0.70`` ordered token overlap against ``opening_words[:6]``.
+    """
+    raw = " ".join(str(hook_text or "").split()).strip()
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    lang_key = language.strip().lower()
+    if lang_key == "auto":
+        source_for_detect: Sequence[Word | str] = opening_words if opening_words else (raw,)
+        resolved_lang: str = detect_transcript_language(source_for_detect)
+    else:
+        resolved_lang = lang_key
+    profile = get_language_profile(resolved_lang)
+    casefold = not profile.is_rtl or _LATIN_SCRIPT_RE.search(raw) is not None
+
+    hook_tokens = [t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold))]
+    if not hook_tokens:
+        return True, "empty_hook"
+    if len(hook_tokens) < 2:
+        return True, "too_short_fragment"
+
+    prefixes_to_check: tuple[str, ...] = profile.echo_conversational_prefixes
+    if profile.code != "en" and _LATIN_SCRIPT_RE.search(raw) is not None:
+        prefixes_to_check = (*prefixes_to_check, *_CROSS_SCRIPT_EN_ECHO_PREFIXES)
+    for pref in prefixes_to_check:
+        pref_toks = [t for p in pref.split() if (t := _norm_echo_token(p, casefold=casefold))]
+        if pref_toks and hook_tokens[: len(pref_toks)] == pref_toks:
+            return True, f"conversational_prefix:{pref}"
+
+    bad_starts = _HOOK_FRAGMENT_STARTERS_BY_LANG.get(profile.code, frozenset())
+    if hook_tokens[0] in bad_starts:
+        return True, f"weak_fragment_start:{hook_tokens[0]}"
+
+    if hook_tokens[-1] in profile.dangling_conjunctions:
+        return True, f"dangling_ending:{hook_tokens[-1]}"
+    if profile.code == "ckb" and has_unclosed_sorani_ezafe(raw):
+        return True, "unclosed_ezafe_fragment"
+
+    open_tokens: list[str] = []
+    for item in opening_words[:6]:
+        w_str = item.w if isinstance(item, Word) else str(item)
+        for piece in w_str.split():
+            tok = _norm_echo_token(piece, casefold=casefold)
+            if tok:
+                open_tokens.append(tok)
+    if len(open_tokens) >= 2:
+        lcs_len = _ordered_token_lcs_len(hook_tokens, open_tokens)
+        overlap_ratio = lcs_len / float(len(hook_tokens))
+        if overlap_ratio >= 0.70:
+            return True, f"verbatim_opening_echo:{overlap_ratio:.2f}"
+
+    return False, ""
+
+
+def _polish_system_prompt_for_language(profile: LanguageProfile, *, clean_mode: bool) -> str:
+    if profile.code == "ckb":
+        return _POLISH_CLEAN_SYSTEM_PROMPT if clean_mode else _POLISH_SYSTEM_PROMPT
+    lang_name = "English" if profile.code == "en" else "Arabic"
+    if clean_mode:
+        return (
+            f"You are a Top-1% Native {lang_name} Copy-Editor & Viral Short-Form Editor.\n"
+            "You receive a short reel's numbered words `[idx] word`.\n"
+            "Return ONE strict JSON object with ONLY 2 fields:\n"
+            f"1. `hook_title_ckb`: {profile.hook_instruction_block}\n"
+            f"2. `word_repairs`: 0 to 10 precise {lang_name} ASR spelling fixes (`replace`, "
+            "`merge`, `split`, or `delete` for duplicate stutters). NEVER alter numeric tokens.\n"
+            "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
+            "Respond with strict JSON ONLY."
+        )
+    return (
+        f"You are a Top-1% Native {lang_name} Short-Form Viral Editor.\n"
+        "You receive a short reel's numbered words `[idx] word` and its cut timestamps.\n"
+        "Return ONE strict JSON object with 4 fields:\n"
+        f"1. `hook_title_ckb`: {profile.hook_instruction_block}\n"
+        f"2. `word_repairs`: 0 to 8 precise {lang_name} ASR fixes (`replace`, `merge`, "
+        "`split`, `delete`). NEVER alter numeric tokens or invent facts.\n"
+        f"3. `insight_cards`: 2 to 3 distinct {lang_name} motion cards (`vs`, `checklist`, "
+        "`timeline`, `stat`, `insight`) spaced >= 18 words apart, NEVER repeating the hook.\n"
+        "4. `visual_cues`: 3 to 4 specific English B-roll scene descriptions (3-5 words).\n"
+        "NEVER output checkmark symbols, emojis, or line breaks in any string field.\n"
+        "Respond with strict JSON ONLY."
+    )
+
+
 def _is_topically_grounded_hook(
     hook_ckb: str,
     words: Sequence[Word],
     *,
     extra_tokens: Sequence[str] = (),
+    language: str = "ckb",
 ) -> bool:
-    """Ensure a synthesized Sorani hook shares >= 2 substantive stems with the clip transcript."""
+    """Ensure a synthesized hook shares >= 2 substantive stems with the clip transcript."""
+    profile = get_language_profile(language)
+    casefold = not profile.is_rtl
+    stop_endings = _BAD_HOOK_ENDINGS if profile.code == "ckb" else profile.dangling_conjunctions
     clip_stems: set[str] = set()
 
     def _index_token(raw_tok: str) -> None:
         tok = raw_tok.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
-        if len(tok) >= 3 and tok not in _BAD_HOOK_ENDINGS:
+        if casefold:
+            tok = tok.lower()
+        if len(tok) >= 3 and tok not in stop_endings:
             clip_stems.add(tok)
-            stem = _sorani_hook_stem(tok)
-            if len(stem) >= 3:
-                clip_stems.add(stem)
+            if profile.code == "ckb":
+                stem = _sorani_hook_stem(tok)
+                if len(stem) >= 3:
+                    clip_stems.add(stem)
             if len(tok) >= 4:
                 clip_stems.add(tok[:4])
 
@@ -1145,14 +1349,21 @@ def _is_topically_grounded_hook(
     substantive = [
         tok
         for raw_t in hook_ckb.split()
-        if len(tok := raw_t.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)) >= 3
-        and tok not in _BAD_HOOK_ENDINGS
+        if len(
+            tok := (
+                raw_t.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS).lower()
+                if casefold
+                else raw_t.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
+            )
+        )
+        >= 3
+        and tok not in stop_endings
     ]
     if not substantive:
         return False
     matched = 0
     for tok in substantive:
-        stem = _sorani_hook_stem(tok)
+        stem = _sorani_hook_stem(tok) if profile.code == "ckb" else tok
         if (
             tok in clip_stems
             or (len(stem) >= 3 and stem in clip_stems)
@@ -1184,13 +1395,22 @@ def polish_clip_editorial_ckb(
     audio_wav: Path | None = None,
     local_modality: str | None = None,
     visual_context: Sequence[str] = (),
+    language: str = "ckb",
 ) -> EditorialPolishResult:
-    """Synthesize a Sorani hook, multi-token ASR fixes, and visual-grounded cards/B-roll cues."""
+    """Synthesize a curiosity-gap hook, ASR fixes, and visual-grounded cards/B-roll cues."""
     if not words or duration_ms <= 0:
         raise EditorialPolishError("Cannot polish an empty clip transcript")
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    lang_key = language.strip().lower()
+    resolved_lang = detect_transcript_language(words) if lang_key == "auto" else lang_key
+    profile = get_language_profile(resolved_lang)
+    lang_label = (
+        "Sorani" if profile.code == "ckb" else ("English" if profile.code == "en" else "Arabic")
+    )
 
     clean_mode = not include_cards and not include_visual_cues
-    suspects = detect_kurdish_asr_suspects(words)
+    suspects = detect_kurdish_asr_suspects(words) if profile.code == "ckb" else {}
     numbered = " ".join(
         f"[{idx}*SUSPECT:{','.join(suspects[idx])}]{w.w}" if idx in suspects else f"[{idx}]{w.w}"
         for idx, w in enumerate(words)
@@ -1208,8 +1428,8 @@ def polish_clip_editorial_ckb(
         else ""
     )
     audio_note = (
-        "Listen carefully to the attached Sorani clip WAV audio and correct misheard ASR tokens "
-        "(using replace, merge, split, or stutter delete) while preserving Sorani morphology.\n"
+        f"Listen carefully to the attached {lang_label} clip WAV audio and correct misheard ASR "
+        "tokens (using replace, merge, split, or stutter delete).\n"
         if audio_wav is not None
         else ""
     )
@@ -1219,7 +1439,7 @@ def polish_clip_editorial_ckb(
             f"{draft_line}"
             f"{visual_line}"
             f"{audio_note}"
-            f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
+            f"Numbered {lang_label} transcript ({len(words)} words):\n{numbered}\n"
         )
     else:
         cuts_str = ", ".join(f"{ms / 1000.0:.1f}s" for ms in cut_times_ms[:6]) or "none"
@@ -1228,7 +1448,7 @@ def polish_clip_editorial_ckb(
             f"{draft_line}"
             f"{visual_line}"
             f"{audio_note}"
-            f"Numbered Sorani transcript ({len(words)} words):\n{numbered}\n"
+            f"Numbered {lang_label} transcript ({len(words)} words):\n{numbered}\n"
         )
     payload = _call_polish_llm(
         user_prompt,
@@ -1236,7 +1456,7 @@ def polish_clip_editorial_ckb(
         model_id=model_id,
         base_url=base_url,
         transport=transport,
-        system_prompt=_POLISH_CLEAN_SYSTEM_PROMPT if clean_mode else _POLISH_SYSTEM_PROMPT,
+        system_prompt=_polish_system_prompt_for_language(profile, clean_mode=clean_mode),
         schema=EDITORIAL_POLISH_CLEAN_SCHEMA if clean_mode else EDITORIAL_POLISH_SCHEMA,
         max_tokens=512 if clean_mode else 1600,
         audio_wav=audio_wav,
@@ -1282,6 +1502,7 @@ def polish_clip_editorial_ckb(
                 word_index=widx,
                 end_word_index=end_widx if op == "merge" else None,
                 repaired=rep,
+                require_arabic_script=profile.requires_arabic_script,
             ):
                 continue
             seen_indices.update(range(widx, span_end + 1))
@@ -1331,16 +1552,20 @@ def polish_clip_editorial_ckb(
             )
         )
     )
+    hook_is_echo, _echo_reason = is_echo_or_weak_hook(raw_hook, words[:6], language=profile.code)
     hook_synthesized = False
     if (
         raw_hook
         and not is_clause_stitch
-        and _KURDISH_SCRIPT_RE.search(raw_hook) is not None
+        and not hook_is_echo
+        and _has_target_script(raw_hook, require_arabic_script=profile.requires_arabic_script)
         and 3 <= len(hook_tokens) <= 7
         and len(raw_hook) <= 52
-        and not has_unclosed_sorani_ezafe(raw_hook)
+        and (profile.code != "ckb" or not has_unclosed_sorani_ezafe(raw_hook))
         and not _contains_broken_asr_token(raw_hook, garbled_originals)
-        and _is_topically_grounded_hook(raw_hook, words, extra_tokens=repaired_extra_tokens)
+        and _is_topically_grounded_hook(
+            raw_hook, words, extra_tokens=repaired_extra_tokens, language=profile.code
+        )
     ):
         clean_hook = raw_hook
         hook_synthesized = True
@@ -1379,7 +1604,12 @@ def polish_clip_editorial_ckb(
                     bt = _clean_single_line(
                         b, strip_edge='"«»•- ', strip_wire_delims=True, normalize_digits=True
                     )
-                    if bt and _is_clean_card_bullet(bt, garbled_originals):
+                    if bt and _is_clean_card_bullet(
+                        bt,
+                        garbled_originals,
+                        require_arabic_script=profile.requires_arabic_script,
+                        language=profile.code,
+                    ):
                         clean_bullets.append(bt)
 
             # A 'stat' card MUST carry a genuine numeric figure; never badge plain prose as a stat.
@@ -1399,7 +1629,9 @@ def polish_clip_editorial_ckb(
             text_ckb = ""
             card_toks: set[str] = set()
             if card_type == "checklist" and len(clean_bullets) >= 2:
-                title_part = _normalize_card_kicker(raw_kicker, "checklist", garbled_originals)
+                title_part = _normalize_card_kicker(
+                    raw_kicker, "checklist", garbled_originals, language=profile.code
+                )
                 text_ckb = f"LIST:{title_part} | " + " ;; ".join(clean_bullets[:3])
                 card_toks = {
                     t.strip(_STRIP_EDGE)
@@ -1408,7 +1640,9 @@ def polish_clip_editorial_ckb(
                     if t.strip(_STRIP_EDGE)
                 }
             elif card_type == "vs" and len(clean_bullets) >= 2:
-                title_part = _normalize_card_kicker(raw_kicker, "vs", garbled_originals)
+                title_part = _normalize_card_kicker(
+                    raw_kicker, "vs", garbled_originals, language=profile.code
+                )
                 text_ckb = f"VS:{title_part} | {clean_bullets[0]} ;; {clean_bullets[1]}"
                 card_toks = {
                     t.strip(_STRIP_EDGE)
@@ -1430,13 +1664,17 @@ def polish_clip_editorial_ckb(
                         and len(cm) <= 24
                         and (
                             _DIGIT_RE.search(cm) is not None
-                            or _KURDISH_SCRIPT_RE.search(cm) is not None
+                            or _has_target_script(
+                                cm, require_arabic_script=profile.requires_arabic_script
+                            )
                         )
                         and not _contains_broken_asr_token(cm, garbled_originals)
                     ):
                         clean_milestones.append(cm)
                 if len(clean_milestones) >= 2:
-                    title_part = _normalize_card_kicker(raw_kicker, "timeline", garbled_originals)
+                    title_part = _normalize_card_kicker(
+                        raw_kicker, "timeline", garbled_originals, language=profile.code
+                    )
                     text_ckb = f"TIMELINE:{title_part} | " + " ;; ".join(clean_milestones[:4])
                     card_toks = {
                         t.strip(_STRIP_EDGE)
@@ -1456,22 +1694,34 @@ def polish_clip_editorial_ckb(
                 )
                 if (
                     not headline
-                    or _KURDISH_SCRIPT_RE.search(headline) is None
+                    or not _has_target_script(
+                        headline, require_arabic_script=profile.requires_arabic_script
+                    )
                     or len(headline) > 36
                     or (not stat_hero and len(headline) < 12)
-                    or has_unclosed_sorani_ezafe(headline)
+                    or (profile.code == "ckb" and has_unclosed_sorani_ezafe(headline))
                     or _contains_broken_asr_token(headline, garbled_originals)
-                    or bool(hl_toks & _INSIGHT_FILLER_TOKENS)
-                    or bool(hl_toks & _INCOMPLETE_DIRECTIONAL_VERBS)
-                    or (hl_tok_list and hl_tok_list[0] in _BAD_CARD_START_TOKENS)
+                    or (profile.code == "ckb" and bool(hl_toks & _INSIGHT_FILLER_TOKENS))
+                    or (profile.code == "ckb" and bool(hl_toks & _INCOMPLETE_DIRECTIONAL_VERBS))
+                    or (
+                        profile.code == "ckb"
+                        and bool(hl_tok_list)
+                        and hl_tok_list[0] in _BAD_CARD_START_TOKENS
+                    )
                     or (duplicates_hook and not stat_hero)
                 ):
                     continue
                 # When a rejected vs/checklist demotes to plain insight, never keep a vs/list badge.
                 eff_type = "stat" if stat_hero else "insight"
                 eff_raw_kicker = "" if card_type in ("vs", "checklist") else raw_kicker
-                kicker = _normalize_card_kicker(eff_raw_kicker, eff_type, garbled_originals)
-                if not stat_hero and any(m in kicker for m in ("ئامار", "ژمارە", "ڕێژە")):
+                kicker = _normalize_card_kicker(
+                    eff_raw_kicker, eff_type, garbled_originals, language=profile.code
+                )
+                if (
+                    profile.code == "ckb"
+                    and not stat_hero
+                    and any(m in kicker for m in ("ئامار", "ژمارە", "ڕێژە"))
+                ):
                     kicker = "خاڵی سەرەکی"
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
                 card_toks = hl_toks

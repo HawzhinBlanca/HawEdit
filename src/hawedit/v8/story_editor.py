@@ -37,6 +37,7 @@ from typing import Any, Final, Literal
 
 from hawedit.assembly import AssemblySpan
 from hawedit.audio_craft import AudioCraftError, CutPickerMode, snap_cut_guarded
+from hawedit.audio_signals import ProsodyHighlightPeak
 from hawedit.credentials import GEMINI_API_KEY, read_credential
 from hawedit.gemini import API_ROOT, extract_response_text
 from hawedit.http_transport import (
@@ -51,6 +52,7 @@ from hawedit.v8.ckb_lexicon import (
     CKB_CLIMAX_MARKERS,
     CKB_LAUGHTER_TOKENS,
     CKB_META_PODCAST_MARKERS,
+    CKB_PRECEDING_DEMONSTRATIVE_PREPS,
     CKB_PREPOSITION_INTROS,
     CKB_STAT_MARKERS,
     CKB_SUBJECT_SKIP_FILLERS,
@@ -71,6 +73,11 @@ from hawedit.v8.director import (
     _openai_strict_schema,
     _strip_json_wrappers,
     select_local_chat_model,
+)
+from hawedit.v8.lang_profile import (
+    LanguageProfile,
+    detect_transcript_language,
+    get_language_profile,
 )
 
 __all__ = [
@@ -836,11 +843,135 @@ def _line_rms(samples: Sequence[int], sr: int, start_ms: int, end_ms: int) -> fl
     return math.sqrt(sq / max(1, cnt))
 
 
+def _resolve_story_language_profile(language: str, words: Sequence[Word]) -> LanguageProfile:
+    """Resolve ``language`` (including ``'auto'``) to a concrete ``LanguageProfile``."""
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    key = language.strip().lower()
+    if key == "auto":
+        return get_language_profile(detect_transcript_language(words))
+    return get_language_profile(key)
+
+
+def _language_display_name(profile: LanguageProfile) -> str:
+    if profile.code == "en":
+        return "English"
+    if profile.code == "ar":
+        return "Arabic"
+    return "Sorani"
+
+
+def _story_architect_system_prompt(profile: LanguageProfile, *, compact: bool) -> str:
+    if profile.code == "ckb":
+        return _NOMINATION_PROMPT if compact else STORY_ARCHITECT_SYSTEM_PROMPT
+    lang_name = _language_display_name(profile)
+    fillers_sample = ", ".join(f"`{t}`" for t in sorted(profile.filler_tokens)[:8])
+    if compact:
+        return (
+            f"You edit {lang_name} podcasts. Nominate the single strongest standalone reel in "
+            "this excerpt. Choose 2 or more source spans in spoken order matching the target "
+            "duration with a hook, enough context, and a resolved payoff. Preserve names, "
+            "numbers, negation, attribution, and speaker intent. Avoid mid-sentence starts, "
+            f"greetings, repeats, and incomplete endings. Use inclusive word indices. "
+            f"{profile.hook_instruction_block} Score editorial strength from 0 to 1. "
+            "If there is no complete story of the target duration, return an empty stories array."
+        )
+    return (
+        f"You are the Lead Viral Story Architect & Senior {lang_name} Short-Form Video Editor.\n"
+        f"You receive the word-indexed {lang_name} transcript (`idx:word`), annotated with "
+        "acoustic peaks (`[ENERGY:HIGH]`, `[PEAK: ...]`) and pauses (`[PAUSE:1.2s]`).\n"
+        "Craft complete, self-contained viral vertical reels sized adaptively within the target "
+        "duration window by assembling multi-cut stories and pruning verbal crutches WITHOUT "
+        "changing speaker meaning.\n\n"
+        "MANDATORY EDITORIAL RULES:\n"
+        "1. COMPLETE, SELF-CONTAINED MULTI-CUT STORIES: Open on a clear, high-stakes hook "
+        "(never greetings or mid-sentence fragments) and end on a resolved punchline.\n"
+        f"2. SURGICAL PRUNING (`drop_ranges`): Prune {lang_name} verbal crutches "
+        f"({fillers_sample}), false starts, and redundant hedges without dropping negations, "
+        "numbers, or core subjects.\n"
+        f"3. HOOK TITLE (`hook_title_ckb`): {profile.hook_instruction_block}\n"
+        "4. CONTENT-AWARE VISUAL CUES (`visual_cues`): Emit 2-4 concrete visual cues anchored "
+        "to exact `anchor_word_idx` values inside `keep_spans`.\n"
+        "Return ONLY valid JSON matching the exact schema."
+    )
+
+
+def _story_refiner_system_prompt(profile: LanguageProfile) -> str:
+    if profile.code == "ckb":
+        return STORY_REFINER_SYSTEM_PROMPT
+    lang_name = _language_display_name(profile)
+    fillers_sample = ", ".join(f"`{t}`" for t in sorted(profile.filler_tokens)[:8])
+    return (
+        f"You are the Line-by-Line {lang_name} Master Short-Form Editor (Pass 2).\n"
+        "You receive ONE candidate multi-cut story with exact original word indices (`idx:word`). "
+        "Perform surgical word-level polish WITHOUT altering speaker meaning or grammar:\n"
+        "1. STUMBLES & FALSE STARTS (`kind: 'stumble'`): Drop verbal restarts and duplicated "
+        "slips.\n"
+        f"2. {lang_name.upper()} FILLER CRUTCHES (`kind: 'filler'`): Catch crutches like "
+        f"{fillers_sample}.\n"
+        "3. DILUTING HEDGES (`kind: 'redundant_clause'`): Drop rambling filler clauses.\n"
+        "4. STRICT MEANING GUARD: NEVER drop negations, numbers, names, grammatical connectors, "
+        "or words anchoring a nominated visual cue.\n"
+        "5. HOOK TITLE (`hook_title_ckb`): " + profile.hook_instruction_block + "\n"
+        "6. COLD-OPEN CLIMAX TEASER (`cold_open_start_word_idx`, `cold_open_end_word_idx`): "
+        "For `shortlist-*` clips return `-1` for both. Otherwise return a complete 2.0-3.8s "
+        "self-contained punchline from later in the story, or `-1` for both.\n"
+        "7. VISUAL CUES (`visual_cues`): Keep or upgrade 2-4 concrete visual cues.\n"
+        "Return ONLY valid JSON matching the schema."
+    )
+
+
+def _block_multicut_system_prompt(profile: LanguageProfile) -> str:
+    if profile.code == "ckb":
+        return _BLOCK_MULTICUT_SYSTEM_PROMPT
+    lang_name = _language_display_name(profile)
+    return (
+        f"You are the Lead {lang_name} Short-Form Video Editor (Multimodal Transcript DOM).\n"
+        "You receive a podcast chapter packed into numbered spoken blocks "
+        "`[B00 | mm:ss-mm:ss | Xs]` annotated with acoustic delivery cues (`[ENERGY:HIGH]`, "
+        "`[BURST]`, `[PEAK: ...]`, `[FAST]`, `[RESET]`) and narrative cues.\n"
+        "Craft complete, self-contained viral multi-cut reels sized adaptively within the "
+        "prompt's target duration window.\n"
+        "MANDATORY RULES:\n"
+        "1. Fill `edit_plan_en` (2 short sentences) explaining why this story wins.\n"
+        "2. Skip podcast greetings, host small-talk, and trailing host questions.\n"
+        "3. Start on a clear, self-contained opening block and end on a resolved punchline.\n"
+        "4. Set `cold_open_block_id` to a punchy 1.8-4.0s complete-sentence climax block inside "
+        "`keep_block_ids` (not the first block), or -1 if none.\n"
+        f"5. Hook title (`hook_title_ckb`): {profile.hook_instruction_block}\n"
+        "6. Respond with ONLY valid JSON matching:\n"
+        '{"stories":[{"edit_plan_en":"...","story_id":"s1","hook_title_ckb":"...",'
+        '"keep_block_ids":[10,12,15,16],"cold_open_block_id":16,'
+        '"stat_cues":[{"block_id":12,"stat_hero":"20%","label_ckb":"..."}],'
+        '"viral_score":0.95,"rationale_ckb":"..."}]}'
+    )
+
+
+def _format_prosody_peak_tag(
+    s_ms: int, e_ms: int, prosody_peaks: Sequence[ProsodyHighlightPeak]
+) -> str:
+    """Return concise ``[PEAK: ...]`` tag for the strongest peak overlapping ``[s_ms, e_ms)``."""
+    if not prosody_peaks:
+        return ""
+    hi_ms = max(e_ms, s_ms + 1)
+    best: ProsodyHighlightPeak | None = None
+    for peak in prosody_peaks:
+        if peak.end_ms <= s_ms or peak.start_ms >= hi_ms:
+            continue
+        if best is None or peak.composite_score > best.composite_score:
+            best = peak
+    if best is None:
+        return ""
+    lbl = ",".join(best.tags[:2]) if best.tags else "prosody"
+    return f"[PEAK: {lbl} {best.composite_score:.2f}]"
+
+
 def _format_indexed_episode_transcript(
     words: Sequence[Word],
     *,
     audio_wav: Path | None = None,
     pulse_annotations: Sequence[tuple[int, int, str]] = (),
+    prosody_peaks: Sequence[ProsodyHighlightPeak] = (),
 ) -> str:
     """Format episode words with indices, pauses, Stage 0 WAV peaks, and visual/audio pulse tags."""
     chunks: list[tuple[int, int, list[str], int]] = []
@@ -889,6 +1020,10 @@ def _format_indexed_episode_transcript(
         tags: list[str] = []
         if c_idx in high_energy_lines:
             tags.append("[ENERGY:HIGH]")
+        if prosody_peaks:
+            peak_tag = _format_prosody_peak_tag(s_ms, e_ms, prosody_peaks)
+            if peak_tag:
+                tags.append(peak_tag)
         if pulse_annotations:
             chunk_pulse_labels: list[str] = []
             scene_label = ""
@@ -1359,6 +1494,8 @@ def plan_episode_multicut_stories(
     max_duration_ms: int = 55_000,
     audio_wav: Path | None = None,
     pulse_annotations: Sequence[tuple[int, int, str]] = (),
+    prosody_peaks: Sequence[ProsodyHighlightPeak] = (),
+    language: str = "ckb",
     model_id: str | None = None,
     api_key: str | None = None,
     base_url: str | None = None,
@@ -1370,6 +1507,8 @@ def plan_episode_multicut_stories(
         raise StoryEditorError("Cannot plan multi-cut stories from an empty transcript")
     if max_stories < 1:
         raise StoryEditorError(f"max_stories must be >= 1, got {max_stories}")
+    lang_profile = _resolve_story_language_profile(language, words)
+    lang_header = _language_display_name(lang_profile).upper()
 
     cache_endpoint: str | None = None
     cache_model: str | None = None
@@ -1406,6 +1545,7 @@ def plan_episode_multicut_stories(
             win_words,
             audio_wav=audio_wav,
             pulse_annotations=pulse_annotations,
+            prosody_peaks=prosody_peaks,
         )
         user_prompt = (
             f"Source section duration: {ep_dur_s:.1f} s "
@@ -1413,10 +1553,10 @@ def plan_episode_multicut_stories(
             f"Return {win_max_stories} distinct non-overlapping viral multi-cut stories in "
             "`stories` (spread across early, middle, and late sections of the transcript).\n"
             f"{duration_guidance}\n\n"
-            f"INDEXED SORANI TRANSCRIPT:\n{indexed_text}\n"
+            f"INDEXED {lang_header} TRANSCRIPT:\n{indexed_text}\n"
         )
 
-        system = _NOMINATION_PROMPT if compact else STORY_ARCHITECT_SYSTEM_PROMPT
+        system = _story_architect_system_prompt(lang_profile, compact=compact)
         schema = _NOMINATION_SCHEMA if compact else MULTICUT_EPISODE_SCHEMA
         cache_file = None
         if checkpoint_dir is not None:
@@ -1758,6 +1898,7 @@ def format_episode_transcript_dom(
     *,
     audio_wav: Path | None = None,
     visual_motion_by_block: Sequence[float] | None = None,
+    prosody_peaks: Sequence[ProsodyHighlightPeak] = (),
 ) -> tuple[str, tuple[TranscriptBlock, ...]]:
     """Pack an episode transcript into an acoustic-prosody Transcript-as-DOM list (D-396/D-398)."""
     if not words:
@@ -1902,6 +2043,10 @@ def format_episode_transcript_dom(
             tags += " [CLIMAX]"
         if is_meta:
             tags += " [META]"
+        if prosody_peaks:
+            peak_tag = _format_prosody_peak_tag(s_ms, e_ms, prosody_peaks)
+            if peak_tag:
+                tags += f" {peak_tag}"
         lines.append(
             f"[B{bid:02d} | {m0:02d}:{s0:02d}-{m1:02d}:{s1:02d} | "
             f"{(e_ms - s_ms) / 1000.0:.1f}s]{tags} {text}"
@@ -2016,7 +2161,11 @@ def _cure_local_story_boundaries_word_level(
 
     # Validate or cure cold_open from surgeon output.
     co_span = recipe.cold_open_span
-    if co_span is not None and _cold_open_has_broken_subject(words, co_span.start_word_idx):
+    if co_span is not None and (
+        _cold_open_has_broken_subject(words, co_span.start_word_idx)
+        or _is_cold_open_weak_start(words, co_span.start_word_idx, co_span.end_word_idx)
+        or _cold_open_preceded_by_bound_modifier(words, co_span.start_word_idx)
+    ):
         co_span = None
     co_s = payload.get("cold_open_start_idx")
     co_e = payload.get("cold_open_end_idx")
@@ -2026,9 +2175,7 @@ def _cure_local_story_boundaries_word_level(
         and story_lo < co_s < co_e <= story_hi
         and (co_e - co_s + 1) >= 4
     ):
-        while co_s < co_e and _is_cold_open_weak_start(words, co_s, co_e):
-            co_s += 1
-        co_s = _trim_cold_open_leading_orphan(words, co_s, co_e)
+        co_s = _snap_cold_open_start_safe(words, co_s, co_e)
         while co_e > co_s and words[co_e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
             co_e -= 1
         co_dur = words[co_e].end_ms - words[co_s].start_ms
@@ -2040,6 +2187,8 @@ def _cure_local_story_boundaries_word_level(
             1_500 <= co_dur <= 4_000
             and (co_e - co_s + 1) >= 4
             and not co_has_meta
+            and not _is_cold_open_weak_start(words, co_s, co_e)
+            and not _cold_open_preceded_by_bound_modifier(words, co_s)
             and not _cold_open_has_broken_subject(words, co_s)
             and _closes_cold_open_clause(words, co_e, co_s)
             and _ends_on_unclosed_conditional(words, co_s, co_e) is None
@@ -2184,6 +2333,8 @@ def plan_local_block_multicut_stories(
     max_duration_ms: int = 60_000,
     audio_wav: Path | None = None,
     visual_motion_by_block: Sequence[float] | None = None,
+    prosody_peaks: Sequence[ProsodyHighlightPeak] = (),
+    language: str = "ckb",
     model_id: str | None = None,
     base_url: str | None = None,
     transport: Transport | None = None,
@@ -2193,10 +2344,12 @@ def plan_local_block_multicut_stories(
     """Plan multi-cut stories locally over acoustic-prosody DOM blocks (D-396/D-398/D-399)."""
     if not words:
         raise StoryEditorError("Cannot plan block multi-cut stories from an empty transcript")
+    lang_profile = _resolve_story_language_profile(language, words)
     dom_text, blocks = format_episode_transcript_dom(
         words,
         audio_wav=audio_wav,
         visual_motion_by_block=visual_motion_by_block,
+        prosody_peaks=prosody_peaks,
     )
     if not blocks:
         raise StoryEditorError("Transcript produced zero DOM blocks")
@@ -2251,8 +2404,18 @@ def plan_local_block_multicut_stories(
             m_close = float(cal.get("closure_clean", 1.0))
             m_laugh = float(cal.get("laughter_payoff", 1.0))
             m_mot = float(cal.get("visual_motion", 1.0))
+            w_prosody = (
+                sum(
+                    p.composite_score
+                    for p in prosody_peaks
+                    if p.end_ms > w_blks[0].start_ms and p.start_ms < w_blks[-1].end_ms
+                )
+                if prosody_peaks and w_blks
+                else 0.0
+            )
             w_score = (
-                m_ac * (1.8 * w_excite + 1.6 * w_burst + 1.1 * w_hi + 2.5 * ex_std)
+                m_ac
+                * (1.8 * w_excite + 1.6 * w_burst + 1.1 * w_hi + 2.5 * ex_std + 0.25 * w_prosody)
                 + m_mot * (0.8 * w_motion)
                 + m_close * (1.5 * w_climax)
                 + m_hook * (1.3 * w_question + 1.2 * w_contrast + 1.4 * w_stat)
@@ -2295,7 +2458,7 @@ def plan_local_block_multicut_stories(
         )
         payload, _ = _call_structured_llm(
             backend="local-omni",
-            system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
+            system_prompt=_block_multicut_system_prompt(lang_profile),
             user_prompt=user_prompt,
             schema={},
             schema_name="hawedit_dom_block_multicut",
@@ -2446,14 +2609,12 @@ def plan_local_block_multicut_stories(
         ):
             blk = blocks[co_bid]
             cs, ce = blk.start_word_idx, blk.end_word_idx
-            while cs < ce and _is_cold_open_weak_start(words, cs, ce):
-                cs += 1
-            cs = _trim_cold_open_leading_orphan(words, cs, ce)
+            cs = _snap_cold_open_start_safe(words, cs, ce, language=lang_profile.code)
             while ce > cs and words[ce].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
                 ce -= 1
             # Extend up to +3 words within the story if needed to reach the closing Sorani verb.
             story_max_idx = keeps[-1].end_word_idx
-            if not _closes_cold_open_clause(words, ce, cs):
+            if lang_profile.code == "ckb" and not _closes_cold_open_clause(words, ce, cs):
                 for fwd in range(1, min(4, story_max_idx - ce + 1)):
                     cand = ce + fwd
                     if words[cand].start_ms - words[cand - 1].end_ms > 450:
@@ -2462,7 +2623,13 @@ def plan_local_block_multicut_stories(
                         ce = cand
                         break
             co_dur = words[ce].end_ms - words[cs].start_ms
-            co_clean_end = _closes_cold_open_clause(words, ce, cs)
+            co_clean_end = (
+                _closes_cold_open_clause(words, ce, cs)
+                if lang_profile.code == "ckb"
+                else (
+                    words[ce].w.strip(_HOOK_EDGE).lower() not in lang_profile.dangling_conjunctions
+                )
+            )
             co_toks = [words[k].w.strip(_HOOK_EDGE) for k in range(cs, ce + 1)]
             co_has_meta = (
                 any(t in _COLD_OPEN_META_TOKENS or _is_laughter_token(t) for t in co_toks)
@@ -2474,8 +2641,15 @@ def plan_local_block_multicut_stories(
                 and (ce - cs + 1) >= 4
                 and co_clean_end
                 and not co_has_meta
-                and not _cold_open_has_broken_subject(words, cs)
-                and _ends_on_unclosed_conditional(words, cs, ce) is None
+                and not _is_cold_open_weak_start(words, cs, ce, language=lang_profile.code)
+                and not _cold_open_preceded_by_bound_modifier(words, cs, language=lang_profile.code)
+                and (
+                    lang_profile.code != "ckb"
+                    or (
+                        not _cold_open_has_broken_subject(words, cs)
+                        and _ends_on_unclosed_conditional(words, cs, ce) is None
+                    )
+                )
             ):
                 co_span = WordSpan(cs, ce, "cold_open")
 
@@ -2515,6 +2689,16 @@ def plan_local_block_multicut_stories(
             ex_var = 0.0
         acoustic_bonus = 0.14 * mean_excite + burst_bonus + min(0.06, ex_var * 0.25)
         motion_bonus = 0.06 * mean_motion
+        prosody_bonus = 0.0
+        if prosody_peaks:
+            matched_peaks = [
+                p
+                for p in prosody_peaks
+                if any(p.end_ms > b.start_ms and p.start_ms < b.end_ms for b in sel_blks)
+            ]
+            if matched_peaks:
+                peak_strength = max(p.composite_score for p in matched_peaks)
+                prosody_bonus = 0.25 * max(0.0, min(1.0, peak_strength))
 
         first_blk = sel_blks[0]
         first_toks = [t.strip(_HOOK_EDGE) for t in first_blk.text.split() if t.strip(_HOOK_EDGE)]
@@ -2572,6 +2756,7 @@ def plan_local_block_multicut_stories(
                 0.62 * score
                 + acoustic_bonus
                 + motion_bonus
+                + prosody_bonus
                 + opener_adj
                 + closer_adj
                 + min(0.08, stat_blks * 0.04)
@@ -3154,8 +3339,11 @@ def refine_story_pruning(
     base_url: str | None = None,
     transport: Transport | None = None,
     min_kept_ms: int = 0,
+    language: str = "ckb",
 ) -> MultiCutStoryRecipe:
-    """Pass 2 line-by-line Sorani Master Editor: catch stumbles, crutches & upgrade visual cues."""
+    """Pass 2 line-by-line Master Editor: catch stumbles, crutches & upgrade visual cues."""
+    lang_profile = _resolve_story_language_profile(language, words)
+    lang_label = "Kurdish" if lang_profile.code == "ckb" else _language_display_name(lang_profile)
     n_words = len(words)
     kept_set: set[int] = set()
     beat_lines: list[str] = []
@@ -3178,15 +3366,34 @@ def refine_story_pruning(
         if recipe.drop_ranges
         else "none"
     )
+    if lang_profile.code == "ckb":
+        filler_single_lexicon: frozenset[str] = _AUTO_PRUNE_FILLER_SINGLES
+    else:
+        filler_single_lexicon = frozenset(
+            t.lower() if not lang_profile.is_rtl else t
+            for t in lang_profile.filler_tokens
+            if " " not in t
+        )
     single_fillers = {
         wi
         for wi in kept_set
-        if words[wi].w.strip().strip(_STRIP_PUNCT_FILLER) in _AUTO_PRUNE_FILLER_SINGLES
+        if (
+            (
+                words[wi].w.strip().strip(_STRIP_PUNCT_FILLER).lower()
+                if not lang_profile.is_rtl
+                else words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
+            )
+            in filler_single_lexicon
+        )
     }
     protected_cue_words = _protected_visual_cue_word_indices(
         words, recipe.keep_spans, recipe.drop_ranges, recipe.visual_cues, single_fillers
     )
-    det_fillers = _detect_spoken_filler_indices(words, recipe.keep_spans) - protected_cue_words
+    det_fillers = (
+        _detect_spoken_filler_indices(words, recipe.keep_spans) - protected_cue_words
+        if lang_profile.code == "ckb"
+        else single_fillers - protected_cue_words
+    )
     protected_cues_lines = [
         f"- anchor {vc.anchor_word_idx} ({vc.layout}"
         + (f", stat={vc.stat_hero!r}" if vc.stat_hero else "")
@@ -3207,18 +3414,18 @@ def refine_story_pruning(
     )
     user_prompt = (
         f"Story ID: {recipe.story_id}\n"
-        f"Current Kurdish Hook Title: {recipe.hook_title_ckb}\n"
+        f"Current {lang_label} Hook Title: {recipe.hook_title_ckb}\n"
         f"Pass-1 drop_ranges:\n{existing_drops_txt}\n\n"
         f"{protected_cues_block}"
-        "WORD-INDEXED STORY BEATS (inspect EVERY word for stumbles, repeated restarts, Kurdish "
-        "verbal crutches, and non-essential hedges; return the COMPLETE final `drop_ranges` and "
-        "2-4 concrete `visual_cues` anchored to surviving word indices):\n"
+        f"WORD-INDEXED STORY BEATS (inspect EVERY word for stumbles, repeated restarts, "
+        f"{lang_label} verbal crutches, and non-essential hedges; return the COMPLETE final "
+        "`drop_ranges` and 2-4 concrete `visual_cues` anchored to surviving word indices):\n"
         + "\n".join(beat_lines)
         + "\n"
     )
     payload, _ = _call_structured_llm(
         backend=backend,
-        system_prompt=STORY_REFINER_SYSTEM_PROMPT,
+        system_prompt=_story_refiner_system_prompt(lang_profile),
         user_prompt=user_prompt,
         schema=STORY_REFINER_SCHEMA,
         schema_name="hawedit_v11_story_refiner",
@@ -3242,7 +3449,8 @@ def refine_story_pruning(
         non_filler: list[int] = []
         for wi in range(ds, de + 1):
             tok = words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if wi in det_fillers or tok in _AUTO_PRUNE_FILLER_SINGLES:
+            tok_key = tok.lower() if not lang_profile.is_rtl else tok
+            if wi in det_fillers or tok_key in filler_single_lexicon:
                 continue
             nxt = words[wi + 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi + 1 < len(words) else ""
             prv = words[wi - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if wi > 0 else ""
@@ -3401,11 +3609,12 @@ def refine_story_pruning(
     final_cold_open = recipe.cold_open_span
     final_co_bonus = -10
     if final_cold_open is not None:
-        co_s0 = _trim_cold_open_leading_orphan(
+        co_s0 = _snap_cold_open_start_safe(
             words,
             final_cold_open.start_word_idx,
             final_cold_open.end_word_idx,
             dropped=co_dropped,
+            language=lang_profile.code,
         )
         co_e0 = _trim_cold_open_trailing_orphan(
             words, co_s0, final_cold_open.end_word_idx, dropped=co_dropped
@@ -3424,8 +3633,21 @@ def refine_story_pruning(
                 body_stems,
                 dropped=co_dropped,
                 beat0_stems=b0_stems,
+                language=lang_profile.code,
             )
-            if not ok0 or words[co_e0].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
+            bad_co_start0 = _is_cold_open_weak_start(
+                words, co_s0, co_e0, language=lang_profile.code
+            ) or _cold_open_preceded_by_bound_modifier(words, co_s0, language=lang_profile.code)
+            bad_co_end0 = (
+                words[co_e0].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS
+                or _ends_on_unclosed_conditional(words, co_s0, co_e0, dropped=co_dropped)
+                is not None
+                if lang_profile.code == "ckb"
+                else (
+                    words[co_e0].w.strip(_HOOK_EDGE).lower() in lang_profile.dangling_conjunctions
+                )
+            )
+            if not ok0 or bad_co_start0 or bad_co_end0:
                 final_cold_open = None
             elif co_s0 != final_cold_open.start_word_idx or co_e0 != final_cold_open.end_word_idx:
                 final_cold_open = WordSpan(
@@ -3442,7 +3664,9 @@ def refine_story_pruning(
         and co_e in kept_set
         and co_s != recipe.keep_spans[0].start_word_idx
     ):
-        co_s = _trim_cold_open_leading_orphan(words, co_s, co_e, dropped=co_dropped)
+        co_s = _snap_cold_open_start_safe(
+            words, co_s, co_e, dropped=co_dropped, language=lang_profile.code
+        )
         co_e = _trim_cold_open_trailing_orphan(words, co_s, co_e, dropped=co_dropped)
         co_kept = [k for k in range(co_s, co_e + 1) if k not in co_dropped]
         co_drops_in = tuple(
@@ -3467,14 +3691,24 @@ def refine_story_pruning(
                 body_stems,
                 dropped=co_dropped,
                 beat0_stems=b0_stems,
+                language=lang_profile.code,
+            )
+            co_bad_start = _is_cold_open_weak_start(
+                words, co_s, co_e, language=lang_profile.code
+            ) or _cold_open_preceded_by_bound_modifier(words, co_s, language=lang_profile.code)
+            co_bad_end = (
+                words[co_e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS
+                or _ends_on_unclosed_conditional(words, co_s, co_e, dropped=co_dropped) is not None
+                if lang_profile.code == "ckb"
+                else (words[co_e].w.strip(_HOOK_EDGE).lower() in lang_profile.dangling_conjunctions)
             )
             if (
                 1_400 <= co_dur <= 4_500
                 and co_ok
                 and (final_cold_open is None or co_bonus >= final_co_bonus)
                 and not co_has_meta
-                and words[co_e].w.strip(_HOOK_EDGE) not in _DANGLING_ENDING_TAILS
-                and _ends_on_unclosed_conditional(words, co_s, co_e, dropped=co_dropped) is None
+                and not co_bad_start
+                and not co_bad_end
             ):
                 final_cold_open = WordSpan(start_word_idx=co_s, end_word_idx=co_e, role="cold_open")
     refined = replace(
@@ -3484,6 +3718,8 @@ def refine_story_pruning(
         visual_cues=final_cues,
         cold_open_span=final_cold_open,
     )
+    if lang_profile.code != "ckb":
+        return refined
     return _trim_trailing_dangling_clause(words, refined, min_kept_ms=min_kept_ms)
 
 
@@ -4444,6 +4680,107 @@ def _closes_cold_open_clause(
     return False
 
 
+_EN_PRECEDING_BOUND_MODIFIERS: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "of",
+        "in",
+        "on",
+        "to",
+        "for",
+        "with",
+        "by",
+        "from",
+        "because",
+    }
+)
+_AR_PRECEDING_BOUND_MODIFIERS: Final[frozenset[str]] = frozenset(
+    {"هذا", "هذه", "ذلك", "تلك", "بسبب", "في", "من", "على", "إلى", "عن", "مع"}
+)
+_COLD_OPEN_SKIPPABLE_LEADERS_CKB: Final[frozenset[str]] = CKB_SUBJECT_SKIP_FILLERS | frozenset(
+    {
+        "چونکە",
+        "بۆیە",
+        "بەڵام",
+        "جا",
+        "کەواتە",
+        "ئینجا",
+        "ئێستا",
+        "باشە",
+        "وەڵا",
+        "وەڵڵا",
+        "وەڵای",
+        "وەڵڵای",
+        "بەڵێ",
+    }
+)
+
+
+def _cold_open_preceded_by_bound_modifier(
+    words: Sequence[Word], s_idx: int, *, language: str = "ckb"
+) -> bool:
+    """Return True if ``words[s_idx - 1]`` is a bound demonstrative/preposition (mid-NP cut)."""
+    if s_idx <= 0 or s_idx >= len(words):
+        return False
+    prev_raw = words[s_idx - 1].w
+    if prev_raw.rstrip("""'"»""").endswith(tuple(_HOOK_TERMINAL)):
+        return False
+    prev_tok = prev_raw.strip(_HOOK_EDGE)
+    if not prev_tok:
+        return False
+    if language == "en":
+        return prev_tok.lower() in _EN_PRECEDING_BOUND_MODIFIERS
+    if language == "ar":
+        return prev_tok in _AR_PRECEDING_BOUND_MODIFIERS
+    return prev_tok in CKB_PRECEDING_DEMONSTRATIVE_PREPS
+
+
+def _snap_cold_open_start_safe(
+    words: Sequence[Word],
+    s_idx: int,
+    e_idx: int,
+    *,
+    dropped: AbstractSet[int] = frozenset(),
+    language: str = "ckb",
+) -> int:
+    """Trim pause orphan and skip standalone discourse leaders without masking NP cuts."""
+    cur = _trim_cold_open_leading_orphan(words, s_idx, e_idx, dropped=dropped)
+    kept = [k for k in range(cur, e_idx + 1) if 0 <= k < len(words) and k not in dropped]
+    if len(kept) < 4:
+        return kept[0] if kept else cur
+    if _cold_open_preceded_by_bound_modifier(words, kept[0], language=language):
+        return kept[0]
+    profile = get_language_profile(language)
+    skippable = (
+        _COLD_OPEN_SKIPPABLE_LEADERS_CKB
+        if profile.code == "ckb"
+        else frozenset(
+            t.lower() if not profile.is_rtl else t
+            for t in (profile.filler_tokens | {"so", "well", "because", "but", "and"})
+            if " " not in t
+        )
+    )
+    pos = 0
+    for _ in range(2):
+        if len(kept) - pos <= 3:
+            break
+        wi = kept[pos]
+        if not _is_cold_open_weak_start(words, wi, kept[-1], language=profile.code):
+            break
+        tok = words[wi].w.strip(_HOOK_EDGE)
+        tok_key = tok.lower() if not profile.is_rtl else tok
+        if tok_key not in skippable:
+            break
+        pos += 1
+    return kept[pos]
+
+
 def _cold_open_subject_closure_ok(
     words: Sequence[Word],
     s_idx: int,
@@ -4453,6 +4790,7 @@ def _cold_open_subject_closure_ok(
     *,
     dropped: AbstractSet[int] = frozenset(),
     beat0_stems: frozenset[str] | None = None,
+    language: str = "ckb",
 ) -> tuple[bool, int]:
     """Verify referent & subject self-containment via StoryContextGraph cues + subject alignment.
 
@@ -4464,7 +4802,22 @@ def _cold_open_subject_closure_ok(
     kept_indices = [k for k in range(s_idx, e_idx + 1) if k not in dropped]
     if not kept_indices:
         return False, -10
-    if _cold_open_has_broken_subject(words, kept_indices[0]):
+    first_k = kept_indices[0]
+    last_k = kept_indices[-1]
+    if _is_cold_open_weak_start(words, first_k, last_k, language=language):
+        return False, -10
+    if _cold_open_preceded_by_bound_modifier(words, first_k, language=language):
+        return False, -10
+    if language != "ckb":
+        profile = get_language_profile(language)
+        slice_toks_other = [t for k in kept_indices if (t := words[k].w.strip(_HOOK_EDGE))]
+        if not slice_toks_other:
+            return False, -10
+        tail_key = slice_toks_other[-1].lower() if not profile.is_rtl else slice_toks_other[-1]
+        if tail_key in profile.dangling_conjunctions:
+            return False, -10
+        return True, 0
+    if _cold_open_has_broken_subject(words, first_k):
         return False, -10
     slice_toks = [t for k in kept_indices if (t := words[k].w.strip(_HOOK_EDGE))]
     slice_text = " ".join(slice_toks)
@@ -4613,10 +4966,18 @@ def _cold_open_has_broken_subject(words: Sequence[Word], cs: int) -> bool:
     )
 
 
-def _is_cold_open_weak_start(words: Sequence[Word], idx: int, end_idx: int) -> bool:
+def _is_cold_open_weak_start(
+    words: Sequence[Word], idx: int, end_idx: int, *, language: str = "ckb"
+) -> bool:
     """Return True if ``words[idx]`` is a weak cold-open starter, preserving 'ئەی ئای' ('AI')."""
     tok = words[idx].w.strip(_HOOK_EDGE)
-    if not tok or tok not in _COLD_OPEN_WEAK_STARTS:
+    if not tok:
+        return False
+    if language != "ckb":
+        profile = get_language_profile(language)
+        key = tok.lower() if not profile.is_rtl else tok
+        return key in profile.weak_start_tokens
+    if tok not in _COLD_OPEN_WEAK_STARTS:
         return False
     if tok == "ئەی" and idx + 1 <= end_idx:
         nxt = words[idx + 1].w.strip(_HOOK_EDGE)
