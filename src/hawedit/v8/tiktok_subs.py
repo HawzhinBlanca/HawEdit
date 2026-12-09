@@ -1079,19 +1079,13 @@ def pace_viral_captions(
             if slack > 0:
                 shift = min(80, need, slack)
                 new_b = ch.end_ms + shift
-                if new_b < nxt.end_ms and not any(ch.end_ms < br <= new_b for br in hard_breaks_ms):
+                if (
+                    new_b < nxt.end_ms
+                    and (nxt.end_ms - new_b) >= max(1, len(nxt.words))
+                    and not any(ch.end_ms < br <= new_b for br in hard_breaks_ms)
+                ):
                     paced[idx] = replace(ch, end_ms=new_b)
-                    nxt_words = tuple(
-                        replace(
-                            w,
-                            start_ms=max(new_b, min(w.start_ms, nxt.end_ms)),
-                            end_ms=max(
-                                max(new_b, min(w.start_ms, nxt.end_ms)),
-                                min(w.end_ms, nxt.end_ms),
-                            ),
-                        )
-                        for w in nxt.words
-                    )
+                    nxt_words = _clamp_chunk_words_to_bounds(nxt.words, new_b, nxt.end_ms)
                     paced[idx + 1] = replace(nxt, words=nxt_words, start_ms=new_b)
                     ch = paced[idx]
                     dur = ch.end_ms - ch.start_ms
@@ -1109,23 +1103,38 @@ def pace_viral_captions(
             if slack > 0:
                 shift = min(80, need, slack)
                 new_b = ch.start_ms - shift
-                if new_b > prv.start_ms and not any(
-                    new_b <= br < ch.start_ms for br in hard_breaks_ms
+                if (
+                    new_b > prv.start_ms
+                    and (new_b - prv.start_ms) >= max(1, len(prv.words))
+                    and not any(new_b <= br < ch.start_ms for br in hard_breaks_ms)
                 ):
-                    prv_words = tuple(
-                        replace(
-                            w,
-                            start_ms=max(prv.start_ms, min(w.start_ms, new_b)),
-                            end_ms=max(
-                                max(prv.start_ms, min(w.start_ms, new_b)),
-                                min(w.end_ms, new_b),
-                            ),
-                        )
-                        for w in prv.words
-                    )
+                    prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
                     paced[idx] = replace(ch, start_ms=new_b)
     return tuple(paced)
+
+
+def _clamp_chunk_words_to_bounds(
+    chunk_words: Sequence[ViralCaptionWord],
+    lo_ms: int,
+    hi_ms: int,
+) -> tuple[ViralCaptionWord, ...]:
+    """Clamp chunk word spans into ``[lo_ms, hi_ms]`` while preserving ``start_ms < end_ms``."""
+    n = len(chunk_words)
+    if n == 0 or hi_ms <= lo_ms:
+        return tuple(chunk_words)
+    clamped: list[ViralCaptionWord] = []
+    prev_s = lo_ms
+    for i, w in enumerate(chunk_words):
+        rem = n - i
+        min_s = max(prev_s, lo_ms + i) if (hi_ms - lo_ms) >= n else lo_ms
+        max_s = max(min_s, hi_ms - rem) if (hi_ms - lo_ms) >= n else max(lo_ms, hi_ms - 1)
+        s_ms = max(min_s, min(w.start_ms, max_s))
+        max_e = max(s_ms + 1, hi_ms - (rem - 1)) if (hi_ms - lo_ms) >= n else hi_ms
+        e_ms = max(s_ms + 1, min(w.end_ms, max_e))
+        clamped.append(replace(w, start_ms=s_ms, end_ms=e_ms))
+        prev_s = s_ms
+    return tuple(clamped)
 
 
 def chunks_to_srt_sentences(
@@ -1139,23 +1148,24 @@ def chunks_to_srt_sentences(
     for chunk in chunks:
         if not chunk.words:
             continue
+        c_start = chunk.start_ms
+        c_end = max(c_start + 1, chunk.end_ms)
         last_i = len(chunk.words) - 1
-        out.append(
-            Sentence(
-                words=tuple(
-                    Word(
-                        w.text,
-                        chunk.start_ms if i == 0 else w.start_ms,
-                        chunk.end_ms
-                        if i == last_i
-                        else max((chunk.start_ms if i == 0 else w.start_ms) + 1, w.end_ms),
-                        words[w.index].conf if 0 <= w.index < len(words) else 1.0,
-                    )
-                    for i, w in enumerate(chunk.words)
-                ),
-                complete=True,
+        sent_words: list[Word] = []
+        for i, w in enumerate(chunk.words):
+            raw_s = c_start if i == 0 else w.start_ms
+            w_start = max(c_start, min(raw_s, c_end - 1))
+            raw_e = c_end if i == last_i else w.end_ms
+            w_end = max(w_start + 1, min(raw_e, c_end) if i < last_i else raw_e)
+            sent_words.append(
+                Word(
+                    w.text,
+                    w_start,
+                    w_end,
+                    words[w.index].conf if 0 <= w.index < len(words) else 1.0,
+                )
             )
-        )
+        out.append(Sentence(words=tuple(sent_words), complete=True))
     return tuple(out)
 
 

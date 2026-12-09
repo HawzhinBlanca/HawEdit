@@ -1312,3 +1312,40 @@ def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
         face_boxes_ms=encroaching_faces,
     )
     assert r"\an5\pos(540,1590)" in ass
+
+
+def test_r3_pace_viral_captions_and_chunks_to_srt_never_collapse_trailing_word() -> None:
+    """R3 r04 regression: slack stealing never collapses ('هەر', 'بەجدی') to start_ms >= end_ms."""
+    from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+
+    # Previous chunk has a long first word + ultra-short trailing word right before a fast dense
+    # next chunk that steals up to 80 ms of slack from prv.end_ms (mirroring r04 chunk[41]).
+    words = (
+        Word("هەر", 36_080, 37_680, 0.99),
+        Word("بەجدی", 37_690, 37_740, 0.98),
+        Word("کۆمپیوتەرەکانی", 37_745, 37_920, 0.99),
+        Word("داهاتوومان", 37_925, 38_100, 0.99),
+    )
+    chunks = pace_viral_captions(words, duration_ms=39_000, hard_breaks_ms=())
+    assert chunks
+    for ch in chunks:
+        for cw in ch.words:
+            assert cw.end_ms > cw.start_ms, ch
+    sents = chunks_to_srt_sentences(chunks, words)
+    assert len(sents) == len(chunks)
+    assert all(w.end_ms > w.start_ms for s in sents for w in s.words)
+
+    # Defense-in-depth: exact degenerate ('هەر', 36080..37663), ('بەجدی', 37663..37663) chunk.
+    degen = (
+        ViralCaptionChunk(
+            words=(
+                ViralCaptionWord(0, "هەر", 36_080, 37_663),
+                ViralCaptionWord(1, "بەجدی", 37_663, 37_663),
+            ),
+            start_ms=36_080,
+            end_ms=37_663,
+        ),
+    )
+    degen_sents = chunks_to_srt_sentences(degen, words)
+    assert len(degen_sents) == 1
+    assert all(w.end_ms > w.start_ms for w in degen_sents[0].words)
