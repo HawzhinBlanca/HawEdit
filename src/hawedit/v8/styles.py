@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 __all__ = [
     "CLIENT_STYLE_PRESETS",
     "DEFAULT_STYLE_PRESET_NAME",
     "ClientStylePreset",
+    "HookBannerLayout",
     "get_client_style_preset",
     "hex_to_rgb",
     "list_client_style_presets",
@@ -27,6 +28,10 @@ __all__ = [
     "wcag_contrast_ratio",
 ]
 
+HookBannerLayout = Literal["pill_card", "editorial_ribbon", "kinetic_headline"]
+_HOOK_BANNER_LAYOUTS: Final[frozenset[str]] = frozenset(
+    {"pill_card", "editorial_ribbon", "kinetic_headline"}
+)
 DEFAULT_STYLE_PRESET_NAME: Final[str] = "viral_gold"
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
@@ -106,6 +111,7 @@ class ClientStylePreset:
     progress_bar_hex: str
     allow_camera_moves: bool
     max_camera_scale: float
+    hook_layout: HookBannerLayout = "pill_card"
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -148,6 +154,11 @@ class ClientStylePreset:
                 "max_camera_scale must be 1.00 when allow_camera_moves is False, "
                 f"got {self.max_camera_scale}"
             )
+        if self.hook_layout not in _HOOK_BANNER_LAYOUTS:
+            raise ValueError(
+                f"hook_layout must be one of {sorted(_HOOK_BANNER_LAYOUTS)}, "
+                f"got {self.hook_layout!r}"
+            )
 
     @property
     def accent_hex(self) -> str:
@@ -175,6 +186,7 @@ class ClientStylePreset:
             "progress_bar_hex": self.progress_bar_hex,
             "allow_camera_moves": self.allow_camera_moves,
             "max_camera_scale": self.max_camera_scale,
+            "hook_layout": self.hook_layout,
             "swatches": [self.active_pill_hex, self.power_pill_hex, self.progress_bar_hex],
             "active_contrast_ratio": round(
                 wcag_contrast_ratio(self.active_text_hex, self.active_pill_hex), 2
@@ -206,6 +218,7 @@ class ClientStylePreset:
             "progress_bar_hex": self.progress_bar_hex,
             "allow_camera_moves": self.allow_camera_moves,
             "max_camera_scale": self.max_camera_scale,
+            "hook_layout": self.hook_layout,
         }
 
     @classmethod
@@ -235,6 +248,15 @@ class ClientStylePreset:
         raw_scale = float(data.get("max_camera_scale", 1.12 if allow_moves else 1.0))
         if not allow_moves:
             raw_scale = 1.0
+        raw_layout = data.get("hook_layout")
+        if raw_layout is None:
+            hook_layout: HookBannerLayout = "pill_card"
+        elif isinstance(raw_layout, str) and raw_layout in _HOOK_BANNER_LAYOUTS:
+            hook_layout = raw_layout  # type: ignore[assignment]
+        else:
+            raise ValueError(
+                f"hook_layout must be one of {sorted(_HOOK_BANNER_LAYOUTS)}, got {raw_layout!r}"
+            )
         return cls(
             name=str(data["name"]),
             display_name=str(data.get("display_name") or data["name"]),
@@ -282,6 +304,7 @@ class ClientStylePreset:
             ),
             allow_camera_moves=allow_moves,
             max_camera_scale=raw_scale,
+            hook_layout=hook_layout,
         )
 
 
@@ -309,6 +332,7 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
         progress_bar_hex="#FFD700",
         allow_camera_moves=True,
         max_camera_scale=1.14,
+        hook_layout="pill_card",
     ),
     "crimson_punch": ClientStylePreset(
         name="crimson_punch",
@@ -333,6 +357,7 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
         progress_bar_hex="#FF2E63",
         allow_camera_moves=True,
         max_camera_scale=1.15,
+        hook_layout="kinetic_headline",
     ),
     "executive_cyan": ClientStylePreset(
         name="executive_cyan",
@@ -357,6 +382,7 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
         progress_bar_hex="#00D4FF",
         allow_camera_moves=True,
         max_camera_scale=1.08,
+        hook_layout="editorial_ribbon",
     ),
     "luxury_minimal": ClientStylePreset(
         name="luxury_minimal",
@@ -381,6 +407,7 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
         progress_bar_hex="#F5C451",
         allow_camera_moves=True,
         max_camera_scale=1.08,
+        hook_layout="editorial_ribbon",
     ),
     "broadcast_news": ClientStylePreset(
         name="broadcast_news",
@@ -405,6 +432,7 @@ CLIENT_STYLE_PRESETS: Final[dict[str, ClientStylePreset]] = {
         progress_bar_hex="#1D4ED8",
         allow_camera_moves=False,
         max_camera_scale=1.00,
+        hook_layout="editorial_ribbon",
     ),
 }
 

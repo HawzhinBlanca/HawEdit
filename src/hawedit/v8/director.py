@@ -2047,9 +2047,25 @@ class OfflineRestrainedDirector:
         )
 
         # 7. Concise 3-5 word Sorani hook title from repaired opening words (no dangling edges).
-        _hook_weak = {"و", "لە", "بە", "بۆ", "کە", "یا", "یان", "ئێستا", "با", "بڵێین"}
+        _hook_weak = {
+            "و",
+            "لە",
+            "بە",
+            "بۆ",
+            "کە",
+            "یا",
+            "یان",
+            "ئێستا",
+            "با",
+            "بڵێین",
+            "بکە",
+            "خۆ",
+            "بێ",
+            "هەرچیەک",
+            "هەرچییەک",
+        }
         title_tokens = [
-            w.w.strip(_PUNCT_STRIP) for w in repaired_words[:8] if w.w.strip(_PUNCT_STRIP)
+            w.w.strip(_PUNCT_STRIP) for w in repaired_words[:10] if w.w.strip(_PUNCT_STRIP)
         ]
         while len(title_tokens) > 3 and title_tokens[0] in _hook_weak:
             title_tokens.pop(0)
@@ -2405,8 +2421,29 @@ class OfflineRestrainedDirector:
                 "ئەم",
                 "تا",
                 "ئێستا",
+                "بەشی",
+                "جۆری",
+                "بابەتی",
+                "ئەڵێ",
+                "دەڵێ",
+                "بێیتە",
+                "میاوە",
             }
-            _bad_start = _dangling | {"هەیە", "زۆر", "با", "بڵێین", "چونکە", "بۆیە"}
+            _bad_start = _dangling | {
+                "هەیە",
+                "زۆر",
+                "با",
+                "بڵێین",
+                "چونکە",
+                "بۆیە",
+                "ئەوەی",
+                "ئەمەی",
+                "بکە",
+                "بکا",
+                "ئەتوانی",
+                "ئەتوانێ",
+                "دەتوانێ",
+            }
             while len(phrase_words) > 1 and phrase_words[0].w.strip(_PUNCT_STRIP) in _bad_start:
                 phrase_words.pop(0)
             while len(phrase_words) > 1 and phrase_words[-1].w.strip(_PUNCT_STRIP) in _dangling:

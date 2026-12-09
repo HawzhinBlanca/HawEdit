@@ -32,6 +32,7 @@ from hawedit.captions import (
     find_ffmpeg,
 )
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
+from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
 from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
 
@@ -66,6 +67,7 @@ __all__ = [
     "ViralCaptionWord",
     "build_viral_tiktok_ass",
     "chunk_viral_kurdish_words",
+    "chunks_to_srt_sentences",
     "measure_subtitle_readability",
     "pill_glide_progress",
     "render_tiktok_frame_rgba",
@@ -1049,6 +1051,37 @@ def pace_viral_captions(
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
                     paced[idx] = replace(ch, start_ms=new_b)
     return tuple(paced)
+
+
+def chunks_to_srt_sentences(
+    chunks: Sequence[ViralCaptionChunk],
+    words: Sequence[Word],
+) -> tuple[Sentence, ...]:
+    """Convert paced ``ViralCaptionChunk`` items to SRT ``Sentence`` cues preserving lead-in."""
+    from hawedit.sentences import Sentence
+
+    out: list[Sentence] = []
+    for chunk in chunks:
+        if not chunk.words:
+            continue
+        last_i = len(chunk.words) - 1
+        out.append(
+            Sentence(
+                words=tuple(
+                    Word(
+                        w.text,
+                        chunk.start_ms if i == 0 else w.start_ms,
+                        chunk.end_ms
+                        if i == last_i
+                        else max((chunk.start_ms if i == 0 else w.start_ms) + 1, w.end_ms),
+                        words[w.index].conf if 0 <= w.index < len(words) else 1.0,
+                    )
+                    for i, w in enumerate(chunk.words)
+                ),
+                complete=True,
+            )
+        )
+    return tuple(out)
 
 
 def spring_bounce_scale(elapsed_ms: float, *, duration_ms: float = SPRING_BOUNCE_MS) -> float:
@@ -2396,15 +2429,92 @@ def _draw_hook_title(
             max(0.0, (HOOK_DURATION_MS - t_ms) / 250.0) if t_ms > HOOK_DURATION_MS - 250.0 else 1.0
         )
     )
-    rrect = skia.RRect.MakeRectXY(
-        skia.Rect.MakeLTRB(hook.box_left, hook.box_top, hook.box_right, hook.box_bottom), 24.0, 24.0
-    )
     hr, hg, hb, ha = preset.hook_fill_rgba
     br, bg, bb = _hex_to_rgb(preset.hook_border_hex)
+    ar, ag, ab_c = _hex_to_rgb(preset.accent_hex)
+    pr, pg, pb = _hex_to_rgb(preset.power_pill_hex)
+    hook_layout = getattr(preset, "hook_layout", "pill_card")
+    full_a = max(0, min(255, round(alpha * 255)))
     canvas.save()
     canvas.translate(hook.center_x, hook.center_y)
     canvas.scale(scale, scale)
     canvas.translate(-hook.center_x, -hook.center_y)
+    if hook_layout == "kinetic_headline":
+        # Frameless high-impact editorial headline: soft diffused scrim + thick preset marker bar.
+        scrim_rrect = skia.RRect.MakeRectXY(
+            skia.Rect.MakeLTRB(
+                hook.box_left - 14.0,
+                hook.box_top - 4.0,
+                hook.box_right + 14.0,
+                hook.box_bottom + 8.0,
+            ),
+            36.0,
+            36.0,
+        )
+        canvas.drawRRect(
+            scrim_rrect,
+            skia.Paint(
+                AntiAlias=True,
+                Color=skia.ColorSetARGB(round(135 * alpha), 6, 8, 14),
+                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 22.0),
+            ),
+        )
+        bar_pad = max(24.0, (hook.box_right - hook.box_left) * 0.14)
+        underline_rrect = skia.RRect.MakeRectXY(
+            skia.Rect.MakeLTRB(
+                hook.box_left + bar_pad,
+                hook.box_bottom - 5.0,
+                hook.box_right - bar_pad,
+                hook.box_bottom + 5.0,
+            ),
+            5.0,
+            5.0,
+        )
+        canvas.drawRRect(
+            underline_rrect,
+            skia.Paint(
+                AntiAlias=True,
+                Color=skia.ColorSetARGB(round(140 * alpha), br, bg, bb),
+                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 8.0),
+            ),
+        )
+        canvas.drawRRect(
+            underline_rrect,
+            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, br, bg, bb)),
+        )
+        t_stroke = skia.Paint(
+            AntiAlias=True,
+            Style=skia.Paint.kStroke_Style,
+            StrokeWidth=5.0,
+            StrokeJoin=skia.Paint.kRound_Join,
+            Color=skia.ColorSetARGB(round(220 * alpha), 8, 8, 12),
+        )
+        t_sh = skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(round(215 * alpha), 0, 0, 0),
+            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6.0),
+        )
+        t_fg = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 255, 255))
+        t_accent = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, pr, pg, pb))
+        for line_idx, (shaped, bx, by) in enumerate(hook.lines):
+            if shaped.blob is None:
+                continue
+            canvas.drawTextBlob(shaped.blob, bx, by + 5.0, t_sh)
+            canvas.drawTextBlob(shaped.blob, bx, by, t_stroke)
+            paint = t_accent if hook.accent_line_index == line_idx else t_fg
+            canvas.drawTextBlob(shaped.blob, bx, by, paint)
+        canvas.restore()
+        return
+
+    corner_r = 14.0 if hook_layout == "editorial_ribbon" else 24.0
+    ed_extra_r = 14.0 if hook_layout == "editorial_ribbon" else 0.0
+    rrect = skia.RRect.MakeRectXY(
+        skia.Rect.MakeLTRB(
+            hook.box_left, hook.box_top, hook.box_right + ed_extra_r, hook.box_bottom
+        ),
+        corner_r,
+        corner_r,
+    )
     sh = skia.Paint(
         AntiAlias=True,
         Color=skia.ColorSetARGB(round(145 * alpha), 0, 0, 0),
@@ -2417,22 +2527,43 @@ def _draw_hook_title(
     canvas.drawRRect(
         rrect, skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(round(ha * alpha), hr, hg, hb))
     )
+    border_w = 1.5 if hook_layout == "editorial_ribbon" else 2.0
+    border_a = (
+        round(preset.hook_border_alpha * 0.62 * alpha)
+        if hook_layout == "editorial_ribbon"
+        else round(preset.hook_border_alpha * alpha)
+    )
     canvas.drawRRect(
         rrect,
         skia.Paint(
             AntiAlias=True,
             Style=skia.Paint.kStroke_Style,
-            StrokeWidth=2.0,
-            Color=skia.ColorSetARGB(round(preset.hook_border_alpha * alpha), br, bg, bb),
+            StrokeWidth=border_w,
+            Color=skia.ColorSetARGB(border_a, br, bg, bb),
         ),
     )
-    full_a = max(0, min(255, round(alpha * 255)))
-    if hook.accent_bar_rect is not None:
+    if hook_layout == "editorial_ribbon":
+        # Sleek vertical RTL right-edge brand ribbon (MasterClass / Bloomberg editorial feel).
+        rib_rrect = skia.RRect.MakeRectXY(
+            skia.Rect.MakeLTRB(
+                hook.box_right + ed_extra_r - 16.0,
+                hook.box_top + 16.0,
+                hook.box_right + ed_extra_r - 7.0,
+                hook.box_bottom - 16.0,
+            ),
+            4.5,
+            4.5,
+        )
+        canvas.drawRRect(
+            rib_rrect,
+            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, br, bg, bb)),
+        )
+    elif hook.accent_bar_rect is not None:
         al, at, ar_, ab = hook.accent_bar_rect
         bar_rrect = skia.RRect.MakeRectXY(skia.Rect.MakeLTRB(al, at, ar_, ab), 3.0, 3.0)
         canvas.drawRRect(
             bar_rrect,
-            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 215, 0)),
+            skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, ar, ag, ab_c)),
         )
     t_sh = skia.Paint(
         AntiAlias=True,
@@ -2440,12 +2571,13 @@ def _draw_hook_title(
         MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 4.0),
     )
     t_fg = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 255, 255))
-    t_gold = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, 255, 215, 0))
+    accent_ink_rgb = (br, bg, bb) if hook_layout == "editorial_ribbon" else (ar, ag, ab_c)
+    t_accent = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(full_a, *accent_ink_rgb))
     for line_idx, (shaped, bx, by) in enumerate(hook.lines):
         if shaped.blob is None:
             continue
         canvas.drawTextBlob(shaped.blob, bx, by + 3.0, t_sh)
-        paint = t_gold if hook.accent_line_index == line_idx else t_fg
+        paint = t_accent if hook.accent_line_index == line_idx else t_fg
         canvas.drawTextBlob(shaped.blob, bx, by, paint)
     canvas.restore()
 
