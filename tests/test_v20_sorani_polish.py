@@ -395,3 +395,90 @@ def test_d415_polish_clip_editorial_defaults_to_gemini_hydrogen_and_90s_timeout(
         words, duration_ms=4_000, backend="gemini", include_cards=False, audio_wav=wav_path
     )
     assert seen_timeouts == [90.0, 180.0]
+
+
+def test_polish_hook_uses_repaired_stems_and_normalizes_eastern_digits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hook grounding matches repaired/stemmed Sorani tokens and normalizes Eastern digits."""
+    from hawedit.v8 import editorial_polish as ep
+
+    words = _make_words(
+        [
+            "ئەو",
+            "گۆرانیانەی",
+            "لە",
+            "سیدی",
+            "چیت",
+            "سکۆدس",
+            "بەردێکی",
+            "1",
+            "گرامی",
+            "بۆ",
+            "100",
+            "ساڵ",
+            "سەیارەکەت",
+            "دەڕوات.",
+        ],
+        step_ms=1_000,
+    )
+    resp_bytes = json.dumps(
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "text": json.dumps(
+                                    {
+                                        "hook_title_ckb": "نهێنی چیتس و گۆرانی لە ١٠٠ ساڵدا",
+                                        "word_repairs": [
+                                            {
+                                                "word_index": 4,
+                                                "original": "چیت",
+                                                "repaired": "چیتس",
+                                                "reason": "loanword",
+                                            },
+                                            {
+                                                "word_index": 5,
+                                                "original": "سکۆدس",
+                                                "repaired": "کۆدس",
+                                                "reason": "loanword",
+                                            },
+                                        ],
+                                        "insight_cards": [
+                                            {
+                                                "anchor_word_idx": 10,
+                                                "card_type": "stat",
+                                                "kicker_ckb": "ئاماری گرنگ",
+                                                "headline_ckb": "بەردێکی ١ گرامی بۆ سەیارە",
+                                                "stat_hero": "١٠٠ ساڵ",
+                                                "bullets_ckb": [],
+                                            }
+                                        ],
+                                        "visual_cues": [],
+                                    },
+                                    ensure_ascii=False,
+                                )
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    monkeypatch.setattr(ep, "read_credential", lambda _k: "test-key")
+    res = polish_clip_editorial_ckb(
+        words,
+        duration_ms=18_000,
+        backend="gemini",
+        current_hook_ckb="من مەبەستم دەنگەکەی بوو",
+        include_cards=True,
+        include_visual_cues=False,
+        transport=lambda _u, _b, _h: (200, resp_bytes),
+    )
+    assert res.hook_synthesized is True
+    assert res.hook_title_ckb == "نهێنی چیتس و گۆرانی لە 100 ساڵدا"
+    assert len(res.insight_interrupts) == 1
+    assert res.insight_interrupts[0].text_ckb == "100 ساڵ | بەردێکی 1 گرامی بۆ سەیارە"

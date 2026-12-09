@@ -1261,3 +1261,46 @@ def test_d415_r6_symbolic_accent_color_normalization() -> None:
             payload, clip_id="r6-sym-color", duration_ms=3_500, words=words
         )
         assert script.caption_beats[0].accent_color == expected, raw_color
+
+
+def test_parse_director_script_strips_noop_repairs_and_normalizes_digits() -> None:
+    """Director JSON parser drops no-op repairs (orig==rep) and normalizes Eastern digits."""
+    from hawedit.v8.director import _parse_director_script_json
+
+    words = (
+        Word("تەناو", 0, 400, 0.99),
+        Word("فیزیای", 450, 900, 0.99),
+        Word("بەردێکی", 950, 1_400, 0.99),
+        Word("1", 1_450, 1_700, 0.99),
+        Word("گرامی", 1_750, 2_200, 0.99),
+        Word("100", 2_250, 2_600, 0.99),
+        Word("ساڵ", 2_650, 3_100, 0.99),
+    )
+    payload = json.dumps(
+        {
+            "hook_title_ckb": "بەردێکی ١ گرامی بۆ ١٠٠ ساڵ!",
+            "word_repairs": [
+                {"word_index": 0, "original": "تەناو", "repaired": "تەناو", "reason": "no-op"},
+                {"word_index": 1, "original": "فیزیای", "repaired": "فیزیایی", "reason": "ortho"},
+            ],
+            "cuts": [],
+            "camera_moves": [],
+            "caption_beats": [],
+            "visual_interrupts": [
+                {
+                    "start_ms": 1_000,
+                    "end_ms": 3_000,
+                    "text_ckb": "١٠٠ ساڵ | بەردێکی ١ گرامی",
+                    "position": "top",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+    script = _parse_director_script_json(
+        payload, clip_id="noop-digit-norm", duration_ms=3_500, words=words
+    )
+    assert script.hook_title_ckb == "بەردێکی 1 گرامی بۆ 100 ساڵ!"
+    assert len(script.word_repairs) == 1
+    assert script.word_repairs[0].word_index == 1
+    assert script.visual_interrupts[0].text_ckb == "100 ساڵ | بەردێکی 1 گرامی"

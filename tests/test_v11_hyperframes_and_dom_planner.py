@@ -29,7 +29,12 @@ from hawedit.v8.story_editor import (
     format_episode_transcript_dom,
     plan_local_block_multicut_stories,
 )
-from hawedit.v8.tiktok_subs import TikTokSubtitleError, pace_viral_captions
+from hawedit.v8.tiktok_subs import (
+    TikTokSubtitleError,
+    ViralCaptionChunk,
+    ViralCaptionWord,
+    pace_viral_captions,
+)
 
 
 def _make_words(tokens: list[str], *, step_ms: int = 420, gap_ms: int = 80) -> tuple[Word, ...]:
@@ -926,3 +931,37 @@ def test_v13_stutter_ezafe_insight_endcard_and_studio_preview(tmp_path: Path) ->
         music_mood="curious",
     )
     assert sfx.is_file() and sfx.stat().st_size > 100_000
+
+
+def test_hyperframes_rtl_hero_kicker_css_script_escape_and_private_lock() -> None:
+    """HyperFrames preserves Arabic/Kurdish joins, escapes <script> JSON, & avoids shared /tmp."""
+    import tempfile
+
+    from hawedit.v8.hyperframes_subs import _hyperframes_lock_path, build_hyperframes_overlay_html
+
+    chunk = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "سڵاو", 0, 600),),
+        start_ms=0,
+        end_ms=600,
+    )
+    html_doc = build_hyperframes_overlay_html(
+        (chunk,),
+        duration_ms=10_000,
+        hook_title_ckb="تاقیکردنەوە </script><!--\u2028\u2029کۆتایی",
+        visual_interrupts=(
+            (2_000, 4_500, "100 ساڵ | بەردێکی 1 گرامی", "top"),
+            (5_500, 8_000, "80% | کۆمەڵگەی کوردی", "top"),
+        ),
+    )
+    # No non-zero positive letter-spacing on Kurdish Arabic-script kickers.
+    assert "letter-spacing: 0.02em" not in html_doc
+    assert "#stat-hero.hero-rtl" in html_doc and "#stat-hero.hero-ltr" in html_doc
+    assert '"hero": "100 ساڵ", "hero_is_rtl": true' in html_doc
+    assert '"hero": "80%", "hero_is_rtl": false' in html_doc
+    # Embedded JSON safely escapes HTML tags, comment delimiters, and JS line terminators.
+    assert "\\u003c/script\\u003e\\u003c!--\\u2028\\u2029کۆتایی" in html_doc
+    assert "</script><!--" not in html_doc
+    assert "\u2028" not in html_doc and "\u2029" not in html_doc
+    # Lock file never lives directly in shared system tempdir.
+    lock_p = _hyperframes_lock_path()
+    assert lock_p.parent.resolve() != Path(tempfile.gettempdir()).resolve()

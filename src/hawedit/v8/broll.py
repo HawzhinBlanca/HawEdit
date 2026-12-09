@@ -185,6 +185,8 @@ def write_asset_provenance(
     query_en: str,
     source_url: str = "",
     similarity: float = 1.0,
+    verified_broll: bool = False,
+    mirage_tags: Sequence[str] = (),
 ) -> Path:
     """Write a cryptographic ``.provenance.json`` sidecar for ``assert_asset_provenance``."""
     if not asset_path.is_file():
@@ -193,7 +195,7 @@ def write_asset_provenance(
         raise BRollError(f"Refusing NonCommercial or restricted license: {license_name!r}")
     sha256 = hashlib.sha256(asset_path.read_bytes()).hexdigest()
     sidecar = asset_path.with_name(f"{asset_path.name}.provenance.json")
-    payload = {
+    payload: dict[str, Any] = {
         "sha256": sha256,
         "provider": provider,
         "license": license_name,
@@ -201,8 +203,19 @@ def write_asset_provenance(
         "source_url": source_url,
         "similarity": round(float(similarity), 4),
     }
+    if verified_broll:
+        payload["verified_broll"] = True
+    clean_tags = [str(t) for t in mirage_tags if isinstance(t, str) and t.strip()]
+    if clean_tags:
+        payload["mirage_tags"] = clean_tags
     write_text_atomic(sidecar, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return sidecar
+
+
+def _provenance_lock_path(asset_path: Path) -> Path:
+    """Unified lockfile path for atomic asset promotion and provenance metadata updates."""
+    prov = asset_path.with_name(f"{asset_path.name}.provenance.json")
+    return prov.with_name(f".{prov.name}.lock")
 
 
 def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
@@ -781,6 +794,37 @@ _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
 )
 
 
+_INSIGHT_BAD_START_VERBS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "دەتەوێ",
+        "ئەتەوێ",
+        "دەتەوێت",
+        "ئەتەوێت",
+        "نەمەزانی",
+        "نەمدەزانی",
+        "ئەمەزانی",
+        "دەمزانی",
+        "نازانم",
+        "ئەزانم",
+        "دەزانم",
+        "ئەمەوێ",
+        "دەمەوێ",
+    }
+)
+_INSIGHT_INCOMPLETE_TAIL_OBJECTS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "پرنت",
+        "کلیک",
+        "کۆپی",
+        "سەردان",
+        "پەیوەندی",
+        "ئیشی",
+        "کاری",
+        "حسابی",
+    }
+)
+
+
 def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
     """Return a clean verbatim 2..4 word Sorani phrase around ``idx`` not crossing >450ms pauses."""
     n = len(words)
@@ -816,8 +860,11 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
         if (
             2 <= len(raw_toks) <= 4
             and raw_toks[0] != "پێویستە"
+            and raw_toks[0] not in _INSIGHT_BAD_START_VERBS_CKB
+            and raw_toks[-1] not in _INSIGHT_INCOMPLETE_TAIL_OBJECTS_CKB
             and not ({"کە", "پێویستە"} <= set(raw_toks))
             and not any(t.isdecimal() for t in raw_toks)
+            and not any("هاها" in t or "هەهە" in t or "هههه" in t for t in raw_toks)
             and not (set(raw_toks) & _INSIGHT_BANNED_FILLERS_CKB)
         ):
             joined = " ".join(raw_toks)
@@ -1391,16 +1438,15 @@ def _promote_verified_stock_video_candidate(
             pass
     promoted = cache_dir / f"{prefix}_{key}.mp4"
     promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
-    if asset.path == promoted and promoted_prov.is_file():
-        return asset
     with exclusive_file_lock(
-        cache_dir / f".{prefix}_{key}.lock",
+        _provenance_lock_path(promoted),
         label=lock_label,
         create_parent=True,
         timeout_s=30.0,
     ):
         if not (promoted.is_file() and promoted_prov.is_file()):
-            _stage_file_atomic(asset.path, promoted)
+            if asset.path != promoted:
+                _stage_file_atomic(asset.path, promoted)
             write_asset_provenance(
                 promoted,
                 provider=asset.provider,
@@ -1408,15 +1454,26 @@ def _promote_verified_stock_video_candidate(
                 query_en=asset.query_en,
                 source_url=source_url,
                 similarity=asset.similarity,
+                verified_broll=True,
+                mirage_tags=mirage_tags,
             )
-            pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+        else:
+            try:
+                pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pdoc = None
             if isinstance(pdoc, dict):
-                pdoc["verified_broll"] = True
-                if mirage_tags:
+                dirty = False
+                if not pdoc.get("verified_broll"):
+                    pdoc["verified_broll"] = True
+                    dirty = True
+                if mirage_tags and not pdoc.get("mirage_tags"):
                     pdoc["mirage_tags"] = mirage_tags
-                write_text_atomic(
-                    promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
-                )
+                    dirty = True
+                if dirty:
+                    write_text_atomic(
+                        promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                    )
     return BRollAsset(
         path=promoted,
         provider=asset.provider,
@@ -1674,8 +1731,6 @@ def _promote_verified_ai_candidate(
     cache_dir.mkdir(parents=True, exist_ok=True)
     promoted = cache_dir / f"nb_{key}.png"
     promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
-    if asset.path == promoted and promoted_prov.is_file():
-        return asset
     mirage_tags: list[str] = []
     cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
     if cand_prov.is_file():
@@ -1686,28 +1741,40 @@ def _promote_verified_ai_candidate(
         except (OSError, ValueError):
             pass
     with exclusive_file_lock(
-        cache_dir / f".nb_{key}.lock",
+        _provenance_lock_path(promoted),
         label="gemini broll cache lock",
         create_parent=True,
         timeout_s=60.0,
     ):
         if not (promoted.is_file() and promoted_prov.is_file()):
-            _stage_file_atomic(asset.path, promoted)
+            if asset.path != promoted:
+                _stage_file_atomic(asset.path, promoted)
             write_asset_provenance(
                 promoted,
                 provider=asset.provider,
                 license_name=asset.license_name,
                 query_en=asset.query_en,
                 similarity=asset.similarity,
+                verified_broll=True,
+                mirage_tags=mirage_tags,
             )
-            pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+        else:
+            try:
+                pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pdoc = None
             if isinstance(pdoc, dict):
-                pdoc["verified_broll"] = True
-                if mirage_tags:
+                dirty = False
+                if not pdoc.get("verified_broll"):
+                    pdoc["verified_broll"] = True
+                    dirty = True
+                if mirage_tags and not pdoc.get("mirage_tags"):
                     pdoc["mirage_tags"] = mirage_tags
-                write_text_atomic(
-                    promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
-                )
+                    dirty = True
+                if dirty:
+                    write_text_atomic(
+                        promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                    )
     return BRollAsset(
         path=promoted,
         provider=asset.provider,
@@ -1869,7 +1936,7 @@ def resolve_visual_cues_to_broll(
             prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
             if prov_p.is_file() and verdict.detected_tags:
                 with exclusive_file_lock(
-                    prov_p.with_name(f".{prov_p.name}.lock"),
+                    _provenance_lock_path(cand.path),
                     label="broll provenance lock",
                     create_parent=True,
                     timeout_s=30.0,

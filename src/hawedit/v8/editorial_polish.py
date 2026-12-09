@@ -297,12 +297,18 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
 
 
 def _clean_single_line(
-    value: object, *, strip_edge: str = "", strip_wire_delims: bool = False
+    value: object,
+    *,
+    strip_edge: str = "",
+    strip_wire_delims: bool = False,
+    normalize_digits: bool = False,
 ) -> str:
-    """Collapse newlines/whitespace and strip uncovered decorative checkmarks."""
+    """Collapse newlines/whitespace, strip uncovered checkmarks, and optionally normalize digits."""
     raw = str(value or "")
     for ch in _UNSUPPORTED_DECORATIVE_CHARS:
         raw = raw.replace(ch, "")
+    if normalize_digits:
+        raw = raw.translate(_ARABIC_TO_ASCII_DIGITS)
     if strip_wire_delims:
         raw = raw.replace(";;", " ").replace("|", " ")
     collapsed = " ".join(raw.split())
@@ -317,7 +323,9 @@ def _normalize_card_kicker(kicker: str, card_type: str, garbled_originals: set[s
         "timeline": "ڕێڕەوی کات",
         "stat": "ئاماری گرنگ",
     }
-    clean = _clean_single_line(kicker, strip_edge='"«» ', strip_wire_delims=True)
+    clean = _clean_single_line(
+        kicker, strip_edge='"«» ', strip_wire_delims=True, normalize_digits=True
+    )
     if (
         clean
         and _KURDISH_SCRIPT_RE.search(clean) is not None
@@ -572,13 +580,35 @@ def detect_kurdish_asr_suspects(
     *,
     low_conf_threshold: float = 0.65,
 ) -> dict[int, tuple[str, ...]]:
-    """Confidence-gated local pre-scanner flagging high-risk Sorani ASR tokens (D-424).
+    """Scale-adaptive confidence-gated local pre-scanner flagging high-risk Sorani ASR tokens.
 
     Adapts the Cactus Hybrid escalation pattern natively in pure Python: clean high-confidence
-    tokens stay untouched while low-confidence, stuttered, split-loanword, and glued-verb spans
-    are flagged for audio-grounded proofread inspection.
+    tokens stay untouched while relatively low-confidence, stuttered, split-loanword, and
+    glued-verb spans are flagged for audio-grounded proofread inspection without flooding prompts
+    on uncalibrated or lower-scale CTC recordings.
     """
     suspects: dict[int, list[str]] = {}
+    if not words:
+        return {}
+
+    # Calibrate the low-confidence cutoff against this clip's distribution so pre-fix blank=1
+    # transcripts (median ~0.005) and fast Sorani podcasts (median ~0.45) never tag >60% of tokens.
+    sorted_confs = sorted(w.conf for w in words)
+    n_words = len(sorted_confs)
+    clip_med = sorted_confs[n_words // 2]
+    p15 = sorted_confs[int(n_words * 0.15)]
+    p20 = sorted_confs[int(n_words * 0.20)]
+    if clip_med < 0.05:
+        eff_low_conf = 0.0
+    elif clip_med < low_conf_threshold:
+        eff_low_conf = min(low_conf_threshold, 0.45 * clip_med, p15)
+    elif (
+        n_words >= 12
+        and sum(1 for c in sorted_confs if c < low_conf_threshold) / float(n_words) > 0.25
+    ):
+        eff_low_conf = min(low_conf_threshold, p20)
+    else:
+        eff_low_conf = low_conf_threshold
 
     def _add(idx: int, tag: str) -> None:
         bucket = suspects.setdefault(idx, [])
@@ -589,7 +619,7 @@ def detect_kurdish_asr_suspects(
         tok = w.w.strip(_STRIP_EDGE)
         if not tok:
             continue
-        if w.conf < low_conf_threshold:
+        if eff_low_conf > 0.0 and w.conf < eff_low_conf:
             _add(idx, f"low_conf:{w.conf:.2f}")
         if idx > 0:
             prev_tok = words[idx - 1].w.strip(_STRIP_EDGE)
@@ -1037,27 +1067,89 @@ def _is_safe_multi_token_repair(
     return False
 
 
-def _is_topically_grounded_hook(hook_ckb: str, words: Sequence[Word]) -> bool:
+_HOOK_STEM_SUFFIXES: Final[tuple[str, ...]] = (
+    "ەکانمان",
+    "ەکانتان",
+    "ەکانیان",
+    "ییەکان",
+    "ییەکە",
+    "ییەکی",
+    "ەکانی",
+    "ەکان",
+    "ەکەی",
+    "ەکەم",
+    "ەکەت",
+    "ەکە",
+    "یەکان",
+    "یەکە",
+    "ێکی",
+    "ێک",
+    "ییە",
+    "یە",
+    "یش",
+    "ەوە",
+    "ان",
+    "دا",
+    "یا",
+    "ە",
+    "ی",
+)
+
+
+def _sorani_hook_stem(tok: str) -> str:
+    norm = tok.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
+    if len(norm) < 3:
+        return norm
+    for suf in _HOOK_STEM_SUFFIXES:
+        if norm.endswith(suf) and len(norm) - len(suf) >= 3:
+            return norm[: -len(suf)]
+    return norm
+
+
+def _is_topically_grounded_hook(
+    hook_ckb: str,
+    words: Sequence[Word],
+    *,
+    extra_tokens: Sequence[str] = (),
+) -> bool:
     """Ensure a synthesized Sorani hook shares >= 2 substantive stems with the clip transcript."""
     clip_stems: set[str] = set()
-    for w in words:
-        tok = w.w.strip(_STRIP_EDGE)
+
+    def _index_token(raw_tok: str) -> None:
+        tok = raw_tok.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
         if len(tok) >= 3 and tok not in _BAD_HOOK_ENDINGS:
             clip_stems.add(tok)
+            stem = _sorani_hook_stem(tok)
+            if len(stem) >= 3:
+                clip_stems.add(stem)
             if len(tok) >= 4:
                 clip_stems.add(tok[:4])
+
+    for w in words:
+        for part in w.w.split():
+            _index_token(part)
+    for extra in extra_tokens:
+        for part in extra.split():
+            _index_token(part)
     if not clip_stems:
         return True
     substantive = [
-        raw_t.strip(_STRIP_EDGE)
+        tok
         for raw_t in hook_ckb.split()
-        if len(raw_t.strip(_STRIP_EDGE)) >= 3 and raw_t.strip(_STRIP_EDGE) not in _BAD_HOOK_ENDINGS
+        if len(tok := raw_t.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)) >= 3
+        and tok not in _BAD_HOOK_ENDINGS
     ]
     if not substantive:
         return False
-    matched = sum(
-        1 for tok in substantive if tok in clip_stems or (len(tok) >= 4 and tok[:4] in clip_stems)
-    )
+    matched = 0
+    for tok in substantive:
+        stem = _sorani_hook_stem(tok)
+        if (
+            tok in clip_stems
+            or (len(stem) >= 3 and stem in clip_stems)
+            or (len(tok) >= 4 and tok[:4] in clip_stems)
+        ):
+            matched += 1
     return matched >= min(2, len(substantive))
 
 
@@ -1202,7 +1294,12 @@ def polish_clip_editorial_ckb(
     }
 
     # 2. Validate hook_title_ckb (grammatically complete, 3..7 words, topically grounded)
-    raw_hook = _clean_single_line(payload.get("hook_title_ckb"), strip_edge='"«»')
+    raw_hook = _clean_single_line(
+        payload.get("hook_title_ckb"), strip_edge='"«»', normalize_digits=True
+    )
+    repaired_extra_tokens = tuple(
+        part for r in repairs if r.repaired for part in r.repaired.split()
+    )
     hook_tokens = raw_hook.split()
     hook_clean_toks = [t.strip(_STRIP_EDGE) for t in hook_tokens if t.strip(_STRIP_EDGE)]
     # Reject 2-sentence stitches, clipped AI starts ("ئایەکە"), garbled loanwords, or weak modals.
@@ -1234,12 +1331,12 @@ def polish_clip_editorial_ckb(
         and len(raw_hook) <= 52
         and not has_unclosed_sorani_ezafe(raw_hook)
         and not _contains_broken_asr_token(raw_hook, garbled_originals)
-        and _is_topically_grounded_hook(raw_hook, words)
+        and _is_topically_grounded_hook(raw_hook, words, extra_tokens=repaired_extra_tokens)
     ):
         clean_hook = raw_hook
         hook_synthesized = True
     else:
-        clean_hook = _clean_single_line(current_hook_ckb)
+        clean_hook = _clean_single_line(current_hook_ckb, normalize_digits=True)
     hook_token_set = {t.strip(_STRIP_EDGE) for t in clean_hook.split() if t.strip(_STRIP_EDGE)}
 
     # 3. Validate grammatically complete Sorani insight / stat / checklist / VS motion cards
@@ -1254,16 +1351,25 @@ def polish_clip_editorial_ckb(
             if type(aidx) is not int or not (0 <= aidx < len(words)):
                 continue
             card_type = _clean_single_line(card.get("card_type") or "insight").lower()
-            raw_kicker = _clean_single_line(card.get("kicker_ckb"), strip_wire_delims=True)[:24]
+            raw_kicker = _clean_single_line(
+                card.get("kicker_ckb"), strip_wire_delims=True, normalize_digits=True
+            )[:24]
             headline = _clean_single_line(
-                card.get("headline_ckb"), strip_edge='"«»', strip_wire_delims=True
+                card.get("headline_ckb"),
+                strip_edge='"«»',
+                strip_wire_delims=True,
+                normalize_digits=True,
             )
-            stat_hero = _clean_single_line(card.get("stat_hero"), strip_wire_delims=True)[:16]
+            stat_hero = _clean_single_line(
+                card.get("stat_hero"), strip_wire_delims=True, normalize_digits=True
+            )[:16]
             raw_bullets = card.get("bullets_ckb")
             clean_bullets: list[str] = []
             if isinstance(raw_bullets, list):
                 for b in raw_bullets:
-                    bt = _clean_single_line(b, strip_edge='"«»•- ', strip_wire_delims=True)
+                    bt = _clean_single_line(
+                        b, strip_edge='"«»•- ', strip_wire_delims=True, normalize_digits=True
+                    )
                     if bt and _is_clean_card_bullet(bt, garbled_originals):
                         clean_bullets.append(bt)
 
@@ -1305,7 +1411,9 @@ def polish_clip_editorial_ckb(
                 raw_milestones = raw_bullets if isinstance(raw_bullets, list) else []
                 clean_milestones: list[str] = []
                 for rm in raw_milestones[:4]:
-                    cm = _clean_single_line(rm, strip_edge='"«» ', strip_wire_delims=True)
+                    cm = _clean_single_line(
+                        rm, strip_edge='"«» ', strip_wire_delims=True, normalize_digits=True
+                    )
                     toks_m = [t.strip(_STRIP_EDGE) for t in cm.split() if t.strip(_STRIP_EDGE)]
                     if (
                         cm

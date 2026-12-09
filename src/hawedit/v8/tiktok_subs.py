@@ -406,14 +406,22 @@ _ATOMIC_SORANI_ACRONYM_BIGRAMS: Final[frozenset[tuple[str, str]]] = frozenset(
 
 
 def _is_bound_display_pair(left_text: str, right_text: str) -> bool:
-    """Return True for atomic numeral+unit pairs or indivisible Sorani acronym bigrams."""
+    """Return True for atomic numeral+unit pairs, inflected Sorani acronyms, or 'وای لێ*'."""
     if _is_numeral_unit_pair(left_text, right_text):
         return True
     if _ends_sentence(left_text) or any(p in left_text for p in ("،", "؛", ";", ":")):
         return False
     if left_text.rstrip("«»\"'“”‘’()[] ").endswith(","):
         return False
-    return (_clean(left_text), _clean(right_text)) in _ATOMIC_SORANI_ACRONYM_BIGRAMS
+    left_c = _clean(left_text)
+    right_c = _clean(right_text)
+    if (left_c, right_c) in _ATOMIC_SORANI_ACRONYM_BIGRAMS:
+        return True
+    if left_c == "ئەی" and right_c.startswith("ئای"):
+        return True
+    if left_c == "وای" and right_c.startswith(("دی", "فای", "لێ")):
+        return True
+    return left_c == "پی" and right_c.startswith("تی")
 
 
 def chunk_viral_kurdish_words(
@@ -514,6 +522,32 @@ def chunk_viral_kurdish_words(
                     continue
                 norm_prev = _norm_phonological_dedup(prev_clean)
                 norm_next = _norm_phonological_dedup(cur_clean)
+                # Display-only dedup of exact proclitic stutters created by 1:1 repairs ('لە لە').
+                if norm_prev and norm_prev == norm_next and prev_clean in KURDISH_PROCLITICS:
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        prev.text,
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
+                # Display-only dedup of bare-stem + inflected echo ('دی' + 'دییەکە' -> 'دییەکە').
+                if (
+                    len(norm_prev) >= 2
+                    and prev_clean not in KURDISH_PROCLITICS
+                    and norm_prev not in _SUFFIX_DEDUP_STOPWORDS
+                    and norm_next.startswith(norm_prev)
+                    and norm_next[len(norm_prev) :].startswith(("یەک", "ەک", "یە", "انە"))
+                ):
+                    items[-1] = ViralCaptionWord(
+                        prev.index,
+                        raw,
+                        prev.start_ms,
+                        max(prev.end_ms, w.end_ms),
+                        prev.is_power_word or is_pw,
+                    )
+                    continue
                 if (
                     len(norm_next) >= 3
                     and len(norm_prev) >= len(norm_next) + 3
@@ -3802,8 +3836,12 @@ def render_tiktok_overlay_video(
                         last_key = key
                     try:
                         proc.stdin.write(last_payload)
-                    except BrokenPipeError as exc:
-                        proc.wait(timeout=10.0)
+                    except (BrokenPipeError, OSError) as exc:
+                        try:
+                            proc.wait(timeout=10.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5.0)
                         stderr_file.seek(0)
                         err_text = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
                         raise TikTokSubtitleError(
