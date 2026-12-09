@@ -79,6 +79,11 @@ _MAX_ANTICIPATORY_BONUS: Final[float] = 1.90
 # 2-leg L/J-cut bridge-flash exploits while keeping all normal >= 1.5 s L/J-cuts intact).
 _MIN_ANTICIPATORY_SHOT_HOLD_MS: Final[int] = 1_000
 _DURATION_RHYTHM_WEIGHT: Final[float] = 0.04
+# Micro-edit seam-bridge & jump-cut masking weights (active ONLY when same_angle_seams_ms != ()).
+# Net seam-bridge transition cost stays strictly negative (-2.40 + 0.40 + 1.60 = -0.40 < 0).
+_UNMASKED_JUMP_CUT_PENALTY: Final[float] = -7.00
+_SEAM_BRIDGE_BONUS: Final[float] = 1.60
+_SEAM_PROXIMITY_GUARD_MS: Final[int] = 450
 
 
 class EditorialCameraError(ValueError):
@@ -468,6 +473,7 @@ class _CameraChannel:
     signature_break_prefix: tuple[int, ...]
     emission_prefix: tuple[float, ...]
     reaction_ms_prefix: tuple[int, ...]
+    seam_crossing_prefix: tuple[int, ...] = ()
 
 
 def _eyeline_score(
@@ -515,6 +521,7 @@ def _evaluate_transition(
     use_reaction_evidence: bool,
     l_cut_lead_ms: int,
     j_cut_lead_ms: int,
+    same_angle_seams_ms: frozenset[int] = frozenset(),
 ) -> tuple[float, CutType, int, int, bool, str]:
     """Score and classify the transition from `prev_opt` to `next_opt` at `cut_ms`.
 
@@ -523,19 +530,9 @@ def _evaluate_transition(
     eye_delta, eye_violation = _eyeline_score(prev_opt, next_opt)
     base_score = _CUT_BASE_PENALTY + eye_delta
 
-    if not allow_anticipatory_cuts:
-        return (base_score, "straight", 0, 0, eye_violation, "straight cut")
-
-    if (cut_ms - prev_start_ms) < _MIN_ANTICIPATORY_SHOT_HOLD_MS or (
+    held_both_sides = (cut_ms - prev_start_ms) >= _MIN_ANTICIPATORY_SHOT_HOLD_MS and (
         next_end_ms - cut_ms
-    ) < _MIN_ANTICIPATORY_SHOT_HOLD_MS:
-        return (base_score, "straight", 0, 0, eye_violation, "straight cut")
-
-    prev_spans = tuple((o.start_ms, o.end_ms) for o in prev_channel.options)
-    next_spans = tuple((o.start_ms, o.end_ms) for o in next_channel.options)
-
-    min_l_handle = min(200, l_cut_lead_ms) if l_cut_lead_ms > 0 else 0
-    min_j_handle = min(200, j_cut_lead_ms) if j_cut_lead_ms > 0 else 0
+    ) >= _MIN_ANTICIPATORY_SHOT_HOLD_MS
 
     best_bonus = 0.0
     best_type: CutType = "straight"
@@ -543,7 +540,54 @@ def _evaluate_transition(
     best_handle = 0
     best_reason = "straight cut"
 
-    # 1. Check verified L-cut: hold previous picture past a genuine speaker-change turn start.
+    # Reverse-angle seam-bridge cut landing EXACTLY on a same-angle jump-cut masks the splice
+    # without violating lip-sync or triangle inequality (net transition <= -0.40 < 0).
+    if (
+        same_angle_seams_ms
+        and held_both_sides
+        and cut_ms in same_angle_seams_ms
+        and not eye_violation
+        and prev_opt.track_id != next_opt.track_id
+        and (prev_opt.eyeline_dir, next_opt.eyeline_dir) in {("left", "right"), ("right", "left")}
+    ):
+        best_bonus = _SEAM_BRIDGE_BONUS
+        best_reason = (
+            f"reverse-angle seam bridge at {cut_ms}ms "
+            f"({prev_opt.camera_id} -> {next_opt.camera_id})"
+        )
+
+    if not allow_anticipatory_cuts or not held_both_sides:
+        return (
+            base_score + best_bonus,
+            best_type,
+            best_offset,
+            best_handle,
+            eye_violation,
+            best_reason,
+        )
+
+    # Never place an L/J-cut 1..450 ms from a same-angle splice (prevents <= 350 ms double-cuts).
+    near_seam_flash = bool(same_angle_seams_ms) and any(
+        0 < abs(cut_ms - seam) <= _SEAM_PROXIMITY_GUARD_MS for seam in same_angle_seams_ms
+    )
+    if near_seam_flash:
+        return (
+            base_score + best_bonus,
+            best_type,
+            best_offset,
+            best_handle,
+            eye_violation,
+            best_reason,
+        )
+
+    prev_spans = tuple((o.start_ms, o.end_ms) for o in prev_channel.options)
+    next_spans = tuple((o.start_ms, o.end_ms) for o in next_channel.options)
+
+    min_l_handle = min(200, l_cut_lead_ms) if l_cut_lead_ms > 0 else 0
+    min_j_handle = min(200, j_cut_lead_ms) if j_cut_lead_ms > 0 else 0
+
+    # 1. Check verified L-cut: hold previous picture past a genuine speaker-change turn start
+    #    or past a contemporaneous listener reaction end.
     if l_cut_lead_ms > 0:
         for turn_idx, turn in enumerate(turns):
             if turn.start_ms <= 0:
@@ -573,7 +617,10 @@ def _evaluate_transition(
                 and _overlap_ms(rx.start_ms, rx.end_ms, turn.start_ms - 500, cut_ms) > 0
                 for rx in reactions
             )
-            if has_outgoing_beat or has_outgoing_reaction:
+            next_lacks_preroll = j_cut_lead_ms <= 0 or not _intervals_cover(
+                next_spans, max(0, turn.start_ms - min_j_handle), turn.start_ms
+            )
+            if has_outgoing_beat or has_outgoing_reaction or next_lacks_preroll:
                 handle_s = handle / 1000.0
                 bonus = min(_MAX_ANTICIPATORY_BONUS, 0.40 + 2.65 * handle_s)
                 if bonus > best_bonus:
@@ -584,6 +631,34 @@ def _evaluate_transition(
                     best_reason = (
                         f"L-cut holding {prev_opt.camera_id} +{handle}ms across "
                         f"{turn.speaker_track_id} speech start ({turn.start_ms}ms)"
+                    )
+
+        if use_reaction_evidence:
+            for rx in reactions:
+                handle = cut_ms - rx.end_ms
+                if not (min_l_handle <= handle <= l_cut_lead_ms):
+                    continue
+                if prev_start_ms > rx.start_ms:
+                    continue
+                if not prev_opt.shows_track(rx.listener_track_id):
+                    continue
+                if next_opt.shows_track(rx.listener_track_id):
+                    continue
+                if not _intervals_cover(prev_spans, rx.end_ms, cut_ms):
+                    continue
+                handle_s = handle / 1000.0
+                bonus = min(
+                    _MAX_ANTICIPATORY_BONUS,
+                    0.40 + 2.65 * handle_s * max(0.5, float(rx.energy)),
+                )
+                if bonus > best_bonus:
+                    best_bonus = bonus
+                    best_type = "l_cut"
+                    best_offset = handle
+                    best_handle = handle
+                    best_reason = (
+                        f"L-cut holding {rx.kind} reaction on {prev_opt.camera_id} "
+                        f"+{handle}ms past {rx.end_ms}ms"
                     )
 
     # 2. Check verified J-cut: pre-cut video before a genuine speaker change or reaction.
@@ -706,6 +781,7 @@ def _build_channels(
     beats: tuple[EditorialBeatMarker, ...],
     *,
     use_reaction_evidence: bool,
+    same_angle_seams_ms: frozenset[int] = frozenset(),
 ) -> tuple[_CameraChannel, ...]:
     """Precompute O(1) prefix-sum emission tables per valid camera over `grid_ms`."""
     by_cam: dict[str, list[CameraSourceOption]] = {}
@@ -730,8 +806,10 @@ def _build_channels(
         sig_break_prefix: list[int] = [0]
         emission_prefix: list[float] = [0.0]
         reaction_ms_prefix: list[int] = [0]
+        seam_crossing_prefix: list[int] = [0]
 
         prev_sig: tuple[str, CameraScale, EyelineDir, bool, str] | None = None
+        prev_active: CameraSourceOption | None = None
 
         for cell_idx in range(n_cells):
             c0 = grid_ms[cell_idx]
@@ -760,6 +838,20 @@ def _build_channels(
             sig_break_prefix.append(sig_break_prefix[-1] + is_break)
             prev_sig = sig
 
+            is_seam_cross = (
+                1
+                if (
+                    cell_idx > 0
+                    and c0 in same_angle_seams_ms
+                    and active is not None
+                    and prev_active is not None
+                    and not is_break
+                )
+                else 0
+            )
+            seam_crossing_prefix.append(seam_crossing_prefix[-1] + is_seam_cross)
+            prev_active = active
+
             if active is None:
                 emission_prefix.append(emission_prefix[-1])
                 reaction_ms_prefix.append(reaction_ms_prefix[-1])
@@ -780,9 +872,14 @@ def _build_channels(
                 if active.shows_track(rx.listener_track_id):
                     rx_ms = max(rx_ms, ov)
                     if use_reaction_evidence:
+                        # Single-track vertical crops isolate the reacting face tightly; reserve
+                        # wide-shot dilution for true multi-person frames (>= 2 visible tracks).
                         rate = (
                             _REACTION_CLOSE_RATE
-                            if active.scale in {"closeup", "medium"}
+                            if (
+                                active.scale in {"closeup", "medium"}
+                                or len(active.visible_track_ids) <= 1
+                            )
                             else _REACTION_WIDE_RATE
                         )
                         cell_score += (
@@ -851,6 +948,7 @@ def _build_channels(
                 signature_break_prefix=tuple(sig_break_prefix),
                 emission_prefix=tuple(emission_prefix),
                 reaction_ms_prefix=tuple(reaction_ms_prefix),
+                seam_crossing_prefix=tuple(seam_crossing_prefix),
             )
         )
 
@@ -877,6 +975,7 @@ def _build_speaker_locked_baseline(
     min_hold_ms: int,
     max_hold_ms: int,
     use_reaction_evidence: bool,
+    same_angle_seams_ms: frozenset[int] = frozenset(),
 ) -> tuple[tuple[PlannedCameraShot, ...], float, int]:
     """Compute naive speaker-locked straight-cut baseline from the exact same validated inputs."""
     n_cells = len(grid_ms) - 1
@@ -935,7 +1034,13 @@ def _build_speaker_locked_baseline(
 
         shot_emission = ch.emission_prefix[ei] - ch.emission_prefix[si]
         shot_prior = _duration_prior(t1 - t0, min_hold_ms, max_hold_ms)
-        total_score += shot_emission + shot_prior
+        shot_seam_pen = (
+            (ch.seam_crossing_prefix[ei] - ch.seam_crossing_prefix[si + 1])
+            * _UNMASKED_JUMP_CUT_PENALTY
+            if ch.seam_crossing_prefix
+            else 0.0
+        )
+        total_score += shot_emission + shot_prior + shot_seam_pen
 
         if shot_idx > 0:
             prev_si, _, prev_ch_idx = raw_runs[shot_idx - 1]
@@ -957,6 +1062,7 @@ def _build_speaker_locked_baseline(
                 use_reaction_evidence=use_reaction_evidence,
                 l_cut_lead_ms=0,
                 j_cut_lead_ms=0,
+                same_angle_seams_ms=same_angle_seams_ms,
             )
             total_score += tr_score
 
@@ -1002,6 +1108,7 @@ def plan_camera_semi_markov(
     j_cut_lead_ms: int = 500,
     step_ms: int = 250,
     single_camera_mode: bool = False,
+    same_angle_seams_ms: Sequence[int] = (),
 ) -> CameraPlanResult:
     """Solve globally optimal virtual camera shots via exact Semi-Markov Dynamic Programming.
 
@@ -1031,6 +1138,15 @@ def plan_camera_semi_markov(
         raise EditorialCameraError(f"j_cut_lead_ms must be >= 0, got {j_cut_lead_ms!r}")
     if not camera_options:
         raise EditorialCameraError("camera_options must not be empty")
+    validated_seams: set[int] = set()
+    for raw_seam in same_angle_seams_ms:
+        if type(raw_seam) is not int or raw_seam < 0:
+            raise EditorialCameraError(
+                f"same_angle_seams_ms entries must be non-negative integers, got {raw_seam!r}"
+            )
+        if 0 < raw_seam < duration_ms:
+            validated_seams.add(raw_seam)
+    seam_set = frozenset(validated_seams)
 
     for opt in camera_options:
         if not isinstance(opt, CameraSourceOption):
@@ -1130,6 +1246,10 @@ def plan_camera_semi_markov(
                 _add_point(rx.end_ms + l_cut_lead_ms)
     for beat in ordered_beats:
         _add_point(beat.at_ms)
+    for seam_ms in seam_set:
+        _add_point(seam_ms)
+        _add_point(seam_ms - effective_min_hold)
+        _add_point(seam_ms + effective_min_hold)
 
     grid_ms = tuple(sorted(grid_points))
     m_pts = len(grid_ms)
@@ -1140,6 +1260,7 @@ def plan_camera_semi_markov(
         ordered_reactions,
         ordered_beats,
         use_reaction_evidence=use_reaction_evidence,
+        same_angle_seams_ms=seam_set,
     )
     n_cams = len(channels)
 
@@ -1310,7 +1431,16 @@ def plan_camera_semi_markov(
                     step_over_max_ns = 0
                 cur_opt = ch.cell_option[i]
                 assert cur_opt is not None
-                shot_score = (ch.emission_prefix[j] - ch.emission_prefix[i]) + prior
+                seam_crossings = (
+                    ch.seam_crossing_prefix[j] - ch.seam_crossing_prefix[i + 1]
+                    if ch.seam_crossing_prefix
+                    else 0
+                )
+                shot_score = (
+                    (ch.emission_prefix[j] - ch.emission_prefix[i])
+                    + prior
+                    + seam_crossings * _UNMASKED_JUMP_CUT_PENALTY
+                )
 
                 if i == 0:
                     cand_key = (-step_short, -step_deficit_sq, -step_over_max_ns, shot_score)
@@ -1363,6 +1493,7 @@ def plan_camera_semi_markov(
                         use_reaction_evidence=use_reaction_evidence,
                         l_cut_lead_ms=l_cut_lead_ms,
                         j_cut_lead_ms=j_cut_lead_ms,
+                        same_angle_seams_ms=seam_set,
                     )
                     cand_key = (
                         prev_key[0] - step_short,
@@ -1498,8 +1629,14 @@ def plan_camera_semi_markov(
             alt_opt = alt_ch.cell_option[si]
             assert alt_opt is not None
             alt_emission = alt_ch.emission_prefix[ei] - alt_ch.emission_prefix[si]
+            alt_seam_pen = (
+                (alt_ch.seam_crossing_prefix[ei] - alt_ch.seam_crossing_prefix[si + 1])
+                * _UNMASKED_JUMP_CUT_PENALTY
+                if alt_ch.seam_crossing_prefix
+                else 0.0
+            )
             if shot_idx == 0 or prev_c_idx < 0:
-                alt_s_score = alt_emission + prior
+                alt_s_score = alt_emission + prior + alt_seam_pen
                 alt_tr_score = 0.0
             elif (
                 alt_c == prev_c_idx
@@ -1516,14 +1653,20 @@ def plan_camera_semi_markov(
                     continue
                 prev_prior = _duration_prior(t0 - prev_t0, effective_min_hold, effective_max_hold)
                 merged_prior = _duration_prior(combined_dur, effective_min_hold, effective_max_hold)
-                alt_s_score = alt_emission + (merged_prior - prev_prior)
+                merged_seam_pen = (
+                    (alt_ch.seam_crossing_prefix[ei] - alt_ch.seam_crossing_prefix[si])
+                    * _UNMASKED_JUMP_CUT_PENALTY
+                    if alt_ch.seam_crossing_prefix
+                    else 0.0
+                )
+                alt_s_score = alt_emission + (merged_prior - prev_prior) + merged_seam_pen
                 alt_tr_score = 0.0
             else:
                 prev_ch = channels[prev_c_idx]
                 prev_opt = prev_ch.cell_option[si - 1]
                 assert prev_opt is not None
                 prev_si = reversed_path[shot_idx - 1][0]
-                alt_s_score = alt_emission + prior
+                alt_s_score = alt_emission + prior + alt_seam_pen
                 alt_tr_score, _, _, _, _, _ = _evaluate_transition(
                     prev_opt,
                     alt_opt,
@@ -1539,6 +1682,7 @@ def plan_camera_semi_markov(
                     use_reaction_evidence=use_reaction_evidence,
                     l_cut_lead_ms=l_cut_lead_ms,
                     j_cut_lead_ms=j_cut_lead_ms,
+                    same_angle_seams_ms=seam_set,
                 )
             alts.append(
                 CameraAlternative(
@@ -1580,6 +1724,7 @@ def plan_camera_semi_markov(
         min_hold_ms=effective_min_hold,
         max_hold_ms=effective_max_hold,
         use_reaction_evidence=use_reaction_evidence,
+        same_angle_seams_ms=seam_set,
     )
 
     return CameraPlanResult(

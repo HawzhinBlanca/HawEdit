@@ -5569,3 +5569,253 @@ def test_ocr_review_fixes_flash_fps_split_and_assembly_bounds(
     assert 0.0 <= t0_s < t0_e <= 0.060 + 1e-6
     assert 1.000 < t1_s < t1_e < 1.400
     assert (t1_e - t1_s) >= 0.080 - 1e-3
+
+
+def test_microedit_tiers1_to_3_virtual_bcam_seam_wiring_and_cfr_presnap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tiers 1-3 compiler wiring: virtual B-cam synthesis & background-face demotion,
+    shot.scale -> native punch_cut guardrails, fullscreen B-roll J-cut preservation, and
+    -2 ms CFR seam pre-snap into DefaultV8ClipRenderer.set_native_punch_ins."""
+    import hawedit.v8.compiler as compiler_mod
+    from hawedit.assembly import AssemblySpan
+    from hawedit.render import BRollItem
+    from hawedit.sentences import Sentence
+    from hawedit.v8.compiler import (
+        DefaultV8ClipRenderer,
+        _align_broll_windows_to_cuts,
+        _extract_camera_plan_scale_moves,
+        _merge_virtual_punch_moves,
+    )
+    from hawedit.v8.styles import get_client_style_preset
+
+    # 1. Solo medium shot + same_angle_seams_ms synthesizes vcam_ closeup and toggles
+    #    medium -> closeup -> medium while preserving the 2-tuple return contract.
+    med_crops = (LockedCropWindow(0, 12_000, 620, 400, 180, active_track_id=1),)
+    med_dets = tuple(
+        FaceDetectionFrame(at_ms=t, track_id=1, cx=620.0, cy=400.0, w=150.0, h=180.0)
+        for t in range(0, 12_000, 500)
+    )
+    med_scores = tuple(
+        ActiveSpeakerScore(
+            at_ms=t, track_id=1, score=0.92, is_speaking=True, backend="mouth_av_corr"
+        )
+        for t in range(0, 12_000, 500)
+    )
+    plan_vcam, out_crops = _plan_semi_markov_camera_for_clip(
+        duration_ms=12_000,
+        locked_crops=med_crops,
+        detections=med_dets,
+        scores=med_scores,
+        source_width=1920,
+        source_height=1080,
+        same_angle_seams_ms=(4_000, 8_000),
+    )
+    assert [(s.scale, s.start_ms, s.end_ms) for s in plan_vcam.shots] == [
+        ("medium", 0, 4_000),
+        ("closeup", 4_000, 8_000),
+        ("medium", 8_000, 12_000),
+    ]
+    assert out_crops[0].start_ms == 0 and out_crops[-1].end_ms == 12_000
+
+    # 2. Tiny background/poster face (h=50 px < 8% of 1080) is demoted to eyeline='center' on
+    #    seam segments so it CANNOT win a reverse-angle seam bridge over the speaker!
+    poster_crops = (LockedCropWindow(0, 9_000, 500, 420, 290, active_track_id=1),)
+    poster_dets = tuple(
+        d
+        for t in range(0, 9_000, 500)
+        for d in (
+            FaceDetectionFrame(at_ms=t, track_id=1, cx=500.0, cy=420.0, w=230.0, h=290.0),
+            FaceDetectionFrame(at_ms=t, track_id=2, cx=1_450.0, cy=420.0, w=40.0, h=50.0),
+        )
+    )
+    poster_scores = tuple(
+        ActiveSpeakerScore(
+            at_ms=t, track_id=1, score=0.92, is_speaking=True, backend="mouth_av_corr"
+        )
+        for t in range(0, 9_000, 500)
+    )
+    plan_poster, _ = _plan_semi_markov_camera_for_clip(
+        duration_ms=9_000,
+        locked_crops=poster_crops,
+        detections=poster_dets,
+        scores=poster_scores,
+        source_width=1920,
+        source_height=1080,
+        same_angle_seams_ms=(4_500,),
+    )
+    assert all(s.track_id != "track_2" for s in plan_poster.shots)
+
+    # 3. _extract_camera_plan_scale_moves fires ONLY on medium/wide (face_share < 0.22),
+    #    never stacks zoom on real studio closeups (>= 0.22), and honors broadcast_news=False.
+    viral_style = get_client_style_preset("viral_gold")
+    news_style = get_client_style_preset("broadcast_news")
+    scale_moves_med = _extract_camera_plan_scale_moves(
+        plan_vcam,
+        med_crops,
+        source_height=1080,
+        duration_ms=12_000,
+        style=viral_style,
+    )
+    assert len(scale_moves_med) == 1
+    assert (scale_moves_med[0].start_ms, scale_moves_med[0].end_ms) == (4_000, 8_000)
+    assert scale_moves_med[0].scale_end == pytest.approx(min(1.15, viral_style.max_camera_scale))
+    assert (
+        _extract_camera_plan_scale_moves(
+            plan_vcam,
+            med_crops,
+            source_height=1080,
+            duration_ms=12_000,
+            style=news_style,
+        )
+        == ()
+    )
+    real_cu_crops = (LockedCropWindow(0, 12_000, 620, 400, 300, active_track_id=1),)
+    assert (
+        _extract_camera_plan_scale_moves(
+            plan_vcam,
+            real_cu_crops,
+            source_height=1080,
+            duration_ms=12_000,
+            style=viral_style,
+        )
+        == ()
+    )
+
+    # 4. _merge_virtual_punch_moves clamps medium-closeup <= 1.09x, blocks back-to-back glued
+    #    punch_cuts at identical boundaries, and holds trailing 6..12s seam punch cleanly to end.
+    merged = _merge_virtual_punch_moves(
+        (),
+        (
+            CameraMove(4_000, 8_000, "punch_cut", 1.15, 1.15, "vcam"),
+            CameraMove(8_000, 12_000, "punch_cut", 1.14, 1.14, "glued"),
+        ),
+        duration_ms=20_000,
+        cfr_cuts_ms=(4_000, 8_000, 12_000),
+        forbidden_windows_ms=(),
+        medium_closeup_windows_ms=((0, 20_000),),
+        style=viral_style,
+    )
+    assert len(merged) == 1
+    assert (merged[0].start_ms, merged[0].end_ms) == (4_000, 8_000)
+    assert merged[0].scale_end <= 1.09 + 1e-6
+
+    trailing = _merge_virtual_punch_moves(
+        (),
+        (CameraMove(10_000, 12_600, "punch_cut", 1.14, 1.14, "last seam"),),
+        duration_ms=20_000,
+        cfr_cuts_ms=(10_000,),
+        forbidden_windows_ms=(),
+        medium_closeup_windows_ms=(),
+        style=viral_style,
+    )
+    assert len(trailing) == 1
+    assert (trailing[0].start_ms, trailing[0].end_ms) == (10_000, 20_000)
+
+    # 5. _align_broll_windows_to_cuts preserves fullscreen J-cut bridge across interior same-angle
+    #    seam while still snapping top_pip and genuine camera-angle cuts.
+    b_path = tmp_path / "br.jpg"
+    b_path.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+    aligned = _align_broll_windows_to_cuts(
+        (
+            BRollItem(path=b_path, start_ms=4_500, duration_ms=2_500, position="fullscreen"),
+            BRollItem(path=b_path, start_ms=9_600, duration_ms=2_400, position="top_pip"),
+        ),
+        visual_cuts_ms=(5_000, 10_000),
+        duration_ms=15_000,
+        same_angle_seams_ms=(5_000, 10_000),
+    )
+    assert aligned[0].start_ms == 4_500 and aligned[0].duration_ms == 2_500
+    assert aligned[1].start_ms == 10_000 and aligned[1].hard_cut_in is True
+
+    # 6. End-to-end CFR -2 ms seam pre-snap into DefaultV8ClipRenderer.set_native_punch_ins.
+    seen_punches: list[tuple[tuple[int, float], ...]] = []
+    orig_set_native = DefaultV8ClipRenderer.set_native_punch_ins
+
+    def _spy_set_native(
+        self: DefaultV8ClipRenderer, punch_ins: Sequence[tuple[int, float]]
+    ) -> None:
+        seen_punches.append(tuple(punch_ins))
+        orig_set_native(self, punch_ins)
+
+    fake_src = tmp_path / "presnap.mp4"
+    fake_src.write_bytes(b"ftypmp42-src")
+    fake_proxy = tmp_path / "presnap_proxy.mp4"
+    fake_proxy.write_bytes(b"ftypmp42-proxy")
+    spans = (
+        AssemblySpan(0, 0, 4_000, 4_000, (Sentence((Word("ئەزانی", 200, 700, 0.99),), True),)),
+        AssemblySpan(
+            1, 5_000, 9_000, 4_000, (Sentence((Word("کوردی", 5_200, 5_900, 0.99),), True),)
+        ),
+    )
+    prep_ps = compiler_mod._PreparedTimeline(
+        source_width=1920,
+        source_height=1080,
+        source_fps=25.0,
+        effective_duration_ms=8_000,
+        effective_words=(Word("ئەزانی", 200, 700, 0.99), Word("کوردی", 4_200, 4_900, 0.99)),
+        raw_shot_cuts_ms=(),
+        effective_shot_cuts_ms=(),
+        effective_jump_cuts_ms=(4_000,),
+        silence_plan=None,
+        assembly_spans=spans,
+        clip_wav_path=tmp_path / "ps.wav",
+        proxy_mp4_path=fake_proxy,
+        director_proxy_mp4=None,
+    )
+    monkeypatch.setattr(compiler_mod, "_prepare_real_timeline", lambda **_kw: prep_ps)
+    monkeypatch.setattr(compiler_mod, "detect_exact_assembled_cuts_ms", lambda *_a, **_kw: (4_000,))
+    monkeypatch.setattr(DefaultV8ClipRenderer, "set_native_punch_ins", _spy_set_native)
+    monkeypatch.setattr(
+        DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: _StubRenderer().render_clip_media(**kw),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: type(
+            "_S",
+            (),
+            {
+                "protected_regions": (),
+                "reaction_spans": (),
+                "to_dict": lambda self: {
+                    "protected_regions": [],
+                    "reaction_spans": [],
+                    "backends_used": [],
+                },
+            },
+        )(),
+    )
+    compile_v8_clip(
+        source_mp4=fake_src,
+        clip_id="presnap-01",
+        clip_in_ms=0,
+        clip_out_ms=8_000,
+        words=(Word("ئەزانی", 200, 700, 0.99), Word("کوردی", 4_200, 4_900, 0.99)),
+        out_dir=tmp_path / "presnap_out",
+        config=V8CompileConfig(
+            director_backend="offline",
+            enable_asd=True,
+            enable_broll=False,
+            enable_audio_proofread=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            sub_engine="libass",
+        ),
+        director=_StubDirector(
+            DirectorScript(
+                clip_id="presnap-01",
+                hook_title_ckb="ئەزانی کوردی چۆنە؟",
+                camera_moves=(CameraMove(4_000, 8_000, "punch_cut", 1.14, 1.14, "seam punch"),),
+                caption_beats=(CaptionBeat(word_indices=(0, 1)),),
+            )
+        ),
+        speaker_tracker=_StubTracker(
+            [LockedCropWindow(0, 8_000, 620, 400, 180, active_track_id=1)]
+        ),
+        subtitle_renderer=_StubSubtitles(),
+    )
+    assert seen_punches == [((3_998, 1.14),)]

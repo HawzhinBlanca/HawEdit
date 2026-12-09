@@ -2105,6 +2105,148 @@ class TestSemiMarkovCameraPlanner:
         assert all(s.duration_ms >= 1_500 for s in plan_no_short.shots)
         assert all(s.camera_id != "camA" for s in plan_no_short.shots)
 
+    def test_reaction_tail_l_cut_and_no_preroll_speaker_turn_l_cut(self) -> None:
+        # 1. Reaction-tail L-cut: single speaker turn with a contemporaneous listener laugh
+        #    [3000, 5000] holds the reverse-angle reaction past 5000ms (L-cut back to speaker),
+        #    while allow_anticipatory_cuts=False cleanly ablates it back to 0 L-cuts.
+        cams = _two_cam_setup(10_000)
+        rx = ContemporaneousReaction(
+            start_ms=3_000,
+            end_ms=5_000,
+            source_start_ms=3_000,
+            source_end_ms=5_000,
+            listener_track_id="guest",
+            energy=0.95,
+            kind="laugh",
+        )
+        plan_l = plan_camera_semi_markov(
+            10_000,
+            cams,
+            (SpeakerTurnSpan(0, 10_000, "host"),),
+            reactions=(rx,),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+            use_reaction_evidence=True,
+            l_cut_lead_ms=600,
+            j_cut_lead_ms=500,
+            step_ms=250,
+        )
+        assert plan_l.l_cut_count >= 1
+        assert plan_l.reaction_coverage_ms >= 2_000
+        l_shots = [s for s in plan_l.shots if s.cut_type == "l_cut"]
+        assert l_shots
+        assert 5_000 < l_shots[0].start_ms <= 5_600
+        assert 0 < l_shots[0].av_offset_ms <= 600
+        assert l_shots[0].handle_ms == l_shots[0].av_offset_ms
+        for rec in plan_l.decision_log[1:]:
+            assert rec.transition_score < 0.0
+
+        plan_straight = plan_camera_semi_markov(
+            10_000,
+            cams,
+            (SpeakerTurnSpan(0, 10_000, "host"),),
+            reactions=(rx,),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=False,
+            use_reaction_evidence=True,
+            l_cut_lead_ms=600,
+            j_cut_lead_ms=500,
+            step_ms=250,
+        )
+        assert plan_straight.l_cut_count == 0
+
+        # 2. Speaker-turn L-cut when incoming camera lacks pre-roll handle (even without beats).
+        cam_host = CameraSourceOption(
+            "cam_a", "host", "closeup", 0, 10_000, 0.95, 0.95, "right", False
+        )
+        cam_guest_no_pre = CameraSourceOption(
+            "cam_b", "guest", "closeup", 5_000, 10_000, 0.95, 0.95, "left", True
+        )
+        plan_nopre = plan_camera_semi_markov(
+            10_000,
+            (cam_host, cam_guest_no_pre),
+            (SpeakerTurnSpan(0, 5_000, "host"), SpeakerTurnSpan(5_000, 10_000, "guest")),
+            min_hold_ms=1_500,
+            max_hold_ms=6_000,
+            allow_anticipatory_cuts=True,
+            l_cut_lead_ms=600,
+            j_cut_lead_ms=500,
+            step_ms=250,
+        )
+        assert plan_nopre.l_cut_count == 1
+        assert plan_nopre.j_cut_count == 0
+        guest_shots = [s for s in plan_nopre.shots if s.camera_id == "cam_b"]
+        assert guest_shots and 5_000 < guest_shots[0].start_ms <= 5_600
+
+    def test_same_angle_seams_reverse_angle_bridge_and_virtual_bcam_toggle(self) -> None:
+        # 1. Two-speaker closeup with a same-angle jump-cut seam at 4500ms cuts cleanly AT 4500ms
+        #    to the opposing-eyeline listener (no unmasked crossing, no <=450ms double-cut flash).
+        cams_2 = _two_cam_setup(9_000)
+        plan_bridge = plan_camera_semi_markov(
+            9_000,
+            cams_2,
+            (SpeakerTurnSpan(0, 9_000, "host"),),
+            same_angle_seams_ms=(4_500,),
+            min_hold_ms=1_500,
+            max_hold_ms=10_000,
+            allow_anticipatory_cuts=True,
+            step_ms=250,
+        )
+        cut_times = [s.start_ms for s in plan_bridge.shots[1:]]
+        assert 4_500 in cut_times
+        assert all(not (0 < abs(ct - 4_500) <= 450) for ct in cut_times)
+        assert any(s.start_ms == 4_500 and s.camera_id == "cam_b" for s in plan_bridge.shots)
+        assert plan_bridge.eyeline_violation_count == 0
+        for rec in plan_bridge.decision_log[1:]:
+            assert rec.transition_score < 0.0
+
+        # 2. Solo medium + paired virtual B-cam closeup:
+        #    - stays 100% medium when same_angle_seams_ms=() (zero unmotivated zoom)
+        #    - toggles medium -> closeup -> medium across seams (4000, 8000).
+        cam_med = CameraSourceOption(
+            "cam_host_med", "host", "medium", 0, 12_000, 0.95, 0.95, "right", False
+        )
+        vcam_cu = CameraSourceOption(
+            "vcam_host_closeup_right",
+            "host",
+            "closeup",
+            0,
+            12_000,
+            round(0.95 * 0.94, 4),
+            0.95,
+            "right",
+            False,
+        )
+        turns_solo = (SpeakerTurnSpan(0, 12_000, "host"),)
+
+        plan_clean = plan_camera_semi_markov(
+            12_000,
+            (cam_med, vcam_cu),
+            turns_solo,
+            same_angle_seams_ms=(),
+            min_hold_ms=1_500,
+            max_hold_ms=12_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert [(s.camera_id, s.scale) for s in plan_clean.shots] == [("cam_host_med", "medium")]
+
+        plan_toggle = plan_camera_semi_markov(
+            12_000,
+            (cam_med, vcam_cu),
+            turns_solo,
+            same_angle_seams_ms=(4_000, 8_000),
+            min_hold_ms=1_500,
+            max_hold_ms=12_000,
+            allow_anticipatory_cuts=False,
+        )
+        assert [(s.scale, s.start_ms, s.end_ms) for s in plan_toggle.shots] == [
+            ("medium", 0, 4_000),
+            ("closeup", 4_000, 8_000),
+            ("medium", 8_000, 12_000),
+        ]
+
 
 def test_d416_mid_sentence_referent_phrase_does_not_flag_leading_referent() -> None:
     """D-416 (R7-3): Mid-sentence referent phrase ('بۆ ئەوە' at token #12) refers to an

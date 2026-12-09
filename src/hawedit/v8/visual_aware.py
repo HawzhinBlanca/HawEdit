@@ -24,6 +24,7 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from pathlib import Path
 from typing import Final, Literal
 
@@ -51,6 +52,7 @@ __all__ = [
     "apply_visual_groundings_to_profiles",
     "choreograph_cut_covers",
     "compute_two_person_split_crops",
+    "detect_true_camera_angle_cuts_ms",
     "format_visual_groundings_for_director",
     "local_gpu_lock",
     "measure_hand_motion_saliency",
@@ -432,6 +434,64 @@ def analyze_shot_visual_profiles(
     return tuple(profiles)
 
 
+def detect_true_camera_angle_cuts_ms(
+    locked_crops: Sequence[LockedCropLike],
+    *,
+    source_width: int,
+    source_height: int,
+    shot_profiles: Sequence[ShotVisualProfile] = (),
+    fallback_shot_cuts_ms: Sequence[int] = (),
+    semantic_cut_times_ms: Sequence[tuple[int, int]] = (),
+) -> tuple[int, ...]:
+    """Return timestamps of genuine camera-angle cuts, excluding same-angle jump cuts."""
+    angle_cuts: set[int] = set()
+    ordered_crops = sorted(locked_crops, key=lambda c: (c.start_ms, c.end_ms))
+
+    def _profile_for(crop: LockedCropLike) -> ShotVisualProfile | None:
+        if not shot_profiles:
+            return None
+        mid = (crop.start_ms + crop.end_ms) // 2
+        return next((p for p in shot_profiles if p.start_ms <= mid < p.end_ms), None)
+
+    for prev_c, curr_c in pairwise(ordered_crops):
+        cut_ms = int(curr_c.start_ms)
+        if cut_ms <= 0:
+            continue
+        dx_angle = source_width > 0 and abs(curr_c.focus_x_px - prev_c.focus_x_px) >= int(
+            round(source_width * 0.14)
+        )
+        face_toggle = (prev_c.face_height_px > 0) != (curr_c.face_height_px > 0)
+        scale_jump = (
+            prev_c.face_height_px > 0
+            and curr_c.face_height_px > 0
+            and abs(curr_c.face_height_px - prev_c.face_height_px)
+            / float(max(prev_c.face_height_px, curr_c.face_height_px))
+            >= 0.25
+        )
+        prev_prof = _profile_for(prev_c)
+        curr_prof = _profile_for(curr_c)
+        profile_change = (
+            prev_prof is not None
+            and curr_prof is not None
+            and prev_prof.shot_scale != curr_prof.shot_scale
+        )
+        if dx_angle or face_toggle or scale_jump or profile_change:
+            angle_cuts.add(cut_ms)
+
+    # Keep non-seam studio cuts from fallback_shot_cuts_ms while never letting a same-angle
+    # semantic jump cut cancel itself out just because it crossed proxy scene-diff threshold.
+    seam_times = tuple(int(t) for t, rem in semantic_cut_times_ms if abs(rem) >= 250)
+    for sc in fallback_shot_cuts_ms:
+        sc_ms = int(sc)
+        if sc_ms <= 0:
+            continue
+        if any(abs(sc_ms - st) <= _SAME_SHOT_CUT_MARGIN_MS for st in seam_times):
+            continue
+        angle_cuts.add(sc_ms)
+
+    return tuple(sorted(angle_cuts))
+
+
 def choreograph_cut_covers(
     semantic_cut_times_ms: Sequence[tuple[int, int]],
     shot_profiles: Sequence[ShotVisualProfile],
@@ -449,10 +509,10 @@ def choreograph_cut_covers(
 
     actions: list[CutCoverAction] = []
     used_cues: set[int] = set()
-    punch_times: list[int] = []
+    punch_candidates: list[tuple[int, int]] = []
 
     for cut_ms, removed_ms in sorted(semantic_cut_times_ms, key=lambda pair: pair[0]):
-        if removed_ms < 250 or cut_ms <= 600 or cut_ms >= duration_ms - 800:
+        if abs(removed_ms) < 250 or cut_ms <= 600 or cut_ms >= duration_ms - 800:
             continue
         # If a real camera angle cut already happens within +-350 ms, no jump-cut cover needed.
         if any(abs(cut_ms - sc) <= _SAME_SHOT_CUT_MARGIN_MS for sc in existing_shot_cuts_ms):
@@ -510,23 +570,29 @@ def choreograph_cut_covers(
             )
             continue
 
-        # 3. Restrained punch-cut toggle (respecting camera restraint budget & spacing).
-        if len(punch_times) < max_punch_cuts and all(
-            abs(cut_ms - pt) >= min_punch_spacing_ms for pt in punch_times
-        ):
-            p_end = min(duration_ms - 300, cut_ms + 2_600)
-            if p_end >= cut_ms + 1_800:
-                punch_times.append(cut_ms)
-                actions.append(
-                    CutCoverAction(
-                        at_ms=cut_ms,
-                        start_ms=cut_ms,
-                        end_ms=p_end,
-                        kind="punch_cut",
-                        reason=f"Restrained 1.12x punch-cut masks {removed_ms} ms semantic cut",
-                    )
-                )
+        punch_candidates.append((cut_ms, removed_ms))
 
+    # 3. Prioritize largest unmasked jump cuts for restrained punch-cut toggles.
+    punch_times: list[int] = []
+    for cut_ms, removed_ms in sorted(punch_candidates, key=lambda pair: (-abs(pair[1]), pair[0])):
+        if len(punch_times) >= max_punch_cuts:
+            break
+        if any(abs(cut_ms - pt) < min_punch_spacing_ms for pt in punch_times):
+            continue
+        p_end = min(duration_ms - 300, cut_ms + 2_600)
+        if p_end >= cut_ms + 1_800:
+            punch_times.append(cut_ms)
+            actions.append(
+                CutCoverAction(
+                    at_ms=cut_ms,
+                    start_ms=cut_ms,
+                    end_ms=p_end,
+                    kind="punch_cut",
+                    reason=f"Restrained 1.12x punch-cut masks {removed_ms} ms semantic cut",
+                )
+            )
+
+    actions.sort(key=lambda a: (a.at_ms, a.start_ms))
     return tuple(actions)
 
 
