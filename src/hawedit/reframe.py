@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, is_dataclass, replace
 from itertools import pairwise
 from pathlib import Path
-from typing import Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final, Protocol, TypeVar, cast
 
 from hawedit.diarization import Segment, assert_exclusive
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 __all__ = [
     "DEFAULT_MIN_CONFIDENCE",
@@ -20,21 +24,26 @@ __all__ = [
     "MIN_FACE_AREA",
     "VALID_SPEAKER_STATES",
     "FocusPoint",
+    "LockedCropLike",
     "MotionSpeakerTracker",
     "OpenCvFaceTracker",
+    "PerceptualAnchorMetrics",
     "SpeakerAssociationError",
     "SpeakerFocusPoint",
     "SpeakerSubjectTracker",
     "SubjectTracker",
     "choose_face",
+    "clamp_locked_crops_hysteresis",
     "compute_two_person_split_crops",
     "detect_motion_focus_points",
     "detect_rapid_speaker_exchange",
+    "extract_blink_and_saccade_anchors",
     "layout_policy",
     "median_face_box",
     "per_shot_face_boxes",
     "probe_first_frame_face",
     "stabilize",
+    "track_salient_non_face_roi",
     "validate_speaker_focus_points",
 ]
 
@@ -2038,3 +2047,502 @@ def layout_policy(
         cut_on_max_pan=cut_on_max_pan,
         edge_guard_px=edge_guard_px,
     )
+
+
+class LockedCropLike(Protocol):
+    """Structural geometry protocol satisfied by ``LockedShotCrop`` and ``LockedCropWindow``."""
+
+    @property
+    def start_ms(self) -> int: ...
+    @property
+    def end_ms(self) -> int: ...
+    @property
+    def focus_x_px(self) -> int: ...
+    @property
+    def face_center_y_px(self) -> int: ...
+    @property
+    def face_height_px(self) -> int: ...
+    @property
+    def active_track_id(self) -> int | None: ...
+
+
+_CropT = TypeVar("_CropT", bound=LockedCropLike)
+
+
+@dataclass(frozen=True, slots=True)
+class PerceptualAnchorMetrics:
+    """Zero-extra-model blink closure windows and head-turn saccade peaks from YuNet 5-pt faces."""
+
+    blink_windows_ms: tuple[tuple[int, int], ...]
+    saccade_peaks_ms: tuple[int, ...]
+    eye_contrast_series: tuple[tuple[int, float], ...]
+    yaw_velocity_series: tuple[tuple[int, float], ...]
+    frames_analyzed: int
+
+
+def _extract_yunet_landmarks(det: Any) -> tuple[float, ...] | None:
+    if det is None:
+        return None
+    raw_lm: Any = None
+    if hasattr(det, "landmarks"):
+        raw_lm = det.landmarks
+    elif isinstance(det, Mapping):
+        raw_lm = det.get("landmarks")
+    elif isinstance(det, Sequence) and not isinstance(det, str | bytes):
+        if len(det) >= 14:
+            raw_lm = det[4:14]
+        elif len(det) >= 6:
+            raw_lm = det
+    elif hasattr(det, "shape") and hasattr(det, "ravel"):
+        flat = det.ravel()
+        if len(flat) >= 14:
+            raw_lm = flat[4:14]
+        elif len(flat) >= 6:
+            raw_lm = flat
+    if raw_lm is None or len(raw_lm) < 6:
+        return None
+    coords = tuple(float(v) for v in raw_lm[:10])
+    if not all(math.isfinite(c) for c in coords[:6]):
+        return None
+    return coords
+
+
+def _det_at_ms(det: Any) -> int | None:
+    if hasattr(det, "at_ms"):
+        val = det.at_ms
+        return val if type(val) is int else None
+    if isinstance(det, Mapping) and type(det.get("at_ms")) is int:
+        return int(det["at_ms"])
+    return None
+
+
+def _det_area(det: Any) -> float:
+    if hasattr(det, "w") and hasattr(det, "h"):
+        return float(det.w) * float(det.h)
+    if isinstance(det, Mapping) and "w" in det and "h" in det:
+        return float(det["w"]) * float(det["h"])
+    return 1.0
+
+
+def extract_blink_and_saccade_anchors(
+    frames_gray: Sequence[NDArray[Any]],
+    detections: Sequence[Any],
+    *,
+    fps: float = 25.0,
+    blink_dip_ratio: float = 0.72,
+    saccade_vel_threshold: float = 1.8,
+    min_saccade_gap_ms: int = 250,
+    max_blink_ms: int = 600,
+) -> PerceptualAnchorMetrics:
+    """Measure eye-patch vertical contrast dips (blinks) and yaw velocity spikes (saccades).
+
+    Uses only grayscale frames and existing YuNet 5-point landmarks
+    ``(re_x, re_y, le_x, le_y, nose_x, nose_y, ...)`` — zero extra ML models.
+    """
+    import numpy as np
+
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"fps must be positive finite, got {fps!r}")
+    if not math.isfinite(blink_dip_ratio) or not (0.0 < blink_dip_ratio < 1.0):
+        raise ValueError(f"blink_dip_ratio must be in (0.0, 1.0), got {blink_dip_ratio!r}")
+    if not math.isfinite(saccade_vel_threshold) or saccade_vel_threshold <= 0.0:
+        raise ValueError(
+            f"saccade_vel_threshold must be positive finite, got {saccade_vel_threshold!r}"
+        )
+    if isinstance(min_saccade_gap_ms, bool) or min_saccade_gap_ms < 0:
+        raise ValueError(f"min_saccade_gap_ms must be >= 0, got {min_saccade_gap_ms!r}")
+    if isinstance(max_blink_ms, bool) or max_blink_ms <= 0:
+        raise ValueError(f"max_blink_ms must be positive, got {max_blink_ms!r}")
+
+    n_frames = len(frames_gray)
+    if n_frames == 0 or not detections:
+        return PerceptualAnchorMetrics((), (), (), (), n_frames)
+
+    frame_step_ms = max(1, int(round(1000.0 / fps)))
+
+    # Map detections onto frame indices (supports 1:1 aligned or sparse at_ms FaceDetectionFrame).
+    per_frame_det: list[tuple[int, Any] | None] = [None] * n_frames
+    if len(detections) == n_frames:
+        for idx, det in enumerate(detections):
+            if det is None:
+                continue
+            explicit_ms = _det_at_ms(det)
+            at_ms = explicit_ms if explicit_ms is not None else int(round(idx * 1000.0 / fps))
+            per_frame_det[idx] = (at_ms, det)
+    else:
+        best_area: list[float] = [-1.0] * n_frames
+        for det in detections:
+            explicit_ms = _det_at_ms(det)
+            if explicit_ms is None or explicit_ms < 0:
+                continue
+            f_idx = int(round(explicit_ms * fps / 1000.0))
+            if not (0 <= f_idx < n_frames):
+                continue
+            area = _det_area(det)
+            if area > best_area[f_idx]:
+                best_area[f_idx] = area
+                per_frame_det[f_idx] = (explicit_ms, det)
+
+    eye_series: list[tuple[int, float]] = []
+    yaw_samples: list[tuple[int, float]] = []
+    analyzed = 0
+
+    for idx, pair in enumerate(per_frame_det):
+        if pair is None:
+            continue
+        at_ms, det = pair
+        lm = _extract_yunet_landmarks(det)
+        if lm is None:
+            continue
+        re_x, re_y, le_x, le_y, nose_x = lm[0], lm[1], lm[2], lm[3], lm[4]
+        iod = math.hypot(le_x - re_x, le_y - re_y)
+        if iod < 4.0:
+            continue
+
+        frame = np.asarray(frames_gray[idx])
+        if frame.size == 0:
+            continue
+        if frame.ndim == 3:
+            gray_f = np.mean(frame.astype(np.float64), axis=2)
+        elif frame.ndim == 2:
+            gray_f = frame.astype(np.float64)
+        else:
+            continue
+        h, w = int(gray_f.shape[0]), int(gray_f.shape[1])
+        pw = max(3, int(round(0.24 * iod)))
+        ph = max(3, int(round(0.18 * iod)))
+
+        eye_contrasts: list[float] = []
+        for ex, ey in ((re_x, re_y), (le_x, le_y)):
+            x0 = max(0, int(round(ex)) - pw)
+            x1 = min(w, int(round(ex)) + pw + 1)
+            y0 = max(0, int(round(ey)) - ph)
+            y1 = min(h, int(round(ey)) + ph + 1)
+            if y1 - y0 >= 3 and x1 - x0 >= 2:
+                patch = gray_f[y0:y1, x0:x1]
+                v_grad = float(np.mean(np.abs(np.diff(patch, axis=0))))
+                v_std = float(np.std(np.mean(patch, axis=1)))
+                eye_contrasts.append(0.5 * v_grad + 0.5 * v_std)
+        if not eye_contrasts:
+            continue
+
+        analyzed += 1
+        eye_series.append((at_ms, round(sum(eye_contrasts) / len(eye_contrasts), 4)))
+        yaw = (nose_x - 0.5 * (re_x + le_x)) / iod
+        yaw_samples.append((at_ms, yaw))
+
+    # 1. Blink closure windows: contiguous vertical contrast dips below baseline * blink_dip_ratio.
+    blink_windows: list[tuple[int, int]] = []
+    if len(eye_series) >= 3:
+        vals = np.array([c for _, c in eye_series], dtype=np.float64)
+        baseline = float(np.percentile(vals, 70))
+        if baseline > 1e-6:
+            thresh = baseline * blink_dip_ratio
+            run_start: int | None = None
+            run_last: int = 0
+            max_gap = max(frame_step_ms * 2, 120)
+            for at_ms, contrast in eye_series:
+                if contrast <= thresh:
+                    if run_start is None:
+                        run_start = at_ms
+                        run_last = at_ms
+                    elif at_ms - run_last <= max_gap:
+                        run_last = at_ms
+                    else:
+                        end_ms = run_last + frame_step_ms
+                        if 0 < end_ms - run_start <= max_blink_ms:
+                            blink_windows.append((run_start, end_ms))
+                        run_start = at_ms
+                        run_last = at_ms
+                elif run_start is not None:
+                    end_ms = run_last + frame_step_ms
+                    if 0 < end_ms - run_start <= max_blink_ms:
+                        blink_windows.append((run_start, end_ms))
+                    run_start = None
+            if run_start is not None:
+                end_ms = run_last + frame_step_ms
+                if 0 < end_ms - run_start <= max_blink_ms:
+                    blink_windows.append((run_start, end_ms))
+
+    # 2. Head-turn saccades: nose-to-eye-midpoint normalized yaw velocity local maxima.
+    yaw_vel_series: list[tuple[int, float]] = []
+    max_dt_ms = max(500, frame_step_ms * 3)
+    for (ts0, yaw0), (ts1, yaw1) in pairwise(yaw_samples):
+        dt_ms = ts1 - ts0
+        if 0 < dt_ms <= max_dt_ms:
+            vel = abs(yaw1 - yaw0) / (dt_ms / 1000.0)
+            yaw_vel_series.append((ts1, round(vel, 4)))
+
+    raw_peaks: list[tuple[float, int]] = []
+    for k, (at_ms, vel) in enumerate(yaw_vel_series):
+        if vel < saccade_vel_threshold:
+            continue
+        prev_v = yaw_vel_series[k - 1][1] if k > 0 else -1.0
+        next_v = yaw_vel_series[k + 1][1] if k + 1 < len(yaw_vel_series) else -1.0
+        if vel >= prev_v and vel >= next_v:
+            raw_peaks.append((vel, at_ms))
+
+    # Non-maximum suppression within min_saccade_gap_ms (keep highest velocity peak).
+    raw_peaks.sort(key=lambda item: (-item[0], item[1]))
+    kept_peaks: list[int] = []
+    for _vel, peak_ms in raw_peaks:
+        if all(abs(peak_ms - existing) >= min_saccade_gap_ms for existing in kept_peaks):
+            kept_peaks.append(peak_ms)
+    kept_peaks.sort()
+
+    return PerceptualAnchorMetrics(
+        blink_windows_ms=tuple(blink_windows),
+        saccade_peaks_ms=tuple(kept_peaks),
+        eye_contrast_series=tuple(eye_series),
+        yaw_velocity_series=tuple(yaw_vel_series),
+        frames_analyzed=analyzed,
+    )
+
+
+def clamp_locked_crops_hysteresis(
+    locked_crops: Sequence[_CropT],
+    *,
+    frame_width: int,
+    frame_height: int | None = None,
+    shot_cuts_ms: Sequence[int] = (),
+    deadband_ratio: float = 0.04,
+    vertical_deadband_ratio: float = 0.04,
+    contiguous_gap_ms: int = 80,
+) -> tuple[_CropT, ...]:
+    """Clamp subtle intra-shot single-face drift via deadband hysteresis (<= 4.0 px RMS jitter).
+
+    Inside a continuous shot on the same ``active_track_id``, subtle horizontal/vertical face
+    drift smaller than ``deadband_ratio * frame_width`` (default 4%) locks cleanly to the shot's
+    held anchor instead of hunting frame-to-frame (fixing ``r08``'s 19.1 px jitter). Genuine
+    re-compositions exceeding the deadband, speaker switches, and shot cuts update immediately.
+    """
+    if isinstance(frame_width, bool) or frame_width <= 0:
+        raise ValueError(f"frame_width must be positive, got {frame_width!r}")
+    if frame_height is not None and (isinstance(frame_height, bool) or frame_height <= 0):
+        raise ValueError(f"frame_height must be positive, got {frame_height!r}")
+    if not math.isfinite(deadband_ratio) or deadband_ratio < 0.0:
+        raise ValueError(f"deadband_ratio must be finite and >= 0, got {deadband_ratio!r}")
+    if not math.isfinite(vertical_deadband_ratio) or vertical_deadband_ratio < 0.0:
+        raise ValueError(
+            f"vertical_deadband_ratio must be finite and >= 0, got {vertical_deadband_ratio!r}"
+        )
+    if isinstance(contiguous_gap_ms, bool) or contiguous_gap_ms < 0:
+        raise ValueError(f"contiguous_gap_ms must be >= 0, got {contiguous_gap_ms!r}")
+    if not locked_crops:
+        return ()
+
+    eff_h = frame_height if frame_height is not None else max(1, int(round(frame_width * 9 / 16)))
+    deadband_x = frame_width * deadband_ratio
+    deadband_y = eff_h * vertical_deadband_ratio
+    cuts = tuple(int(c) for c in shot_cuts_ms)
+
+    ordered = sorted(locked_crops, key=lambda c: (c.start_ms, c.end_ms))
+    result: list[_CropT] = []
+    held_x = 0
+    held_y = 0
+    held_h = 0
+    held_track: int | None = None
+    prev_end_ms: int | None = None
+
+    for crop in ordered:
+        same_shot = (
+            prev_end_ms is not None
+            and crop.active_track_id == held_track
+            and crop.face_height_px > 0
+            and held_h > 0
+            and abs(crop.start_ms - prev_end_ms) <= contiguous_gap_ms
+            and not any(abs(cut - prev_end_ms) <= contiguous_gap_ms for cut in cuts)
+        )
+        if not same_shot:
+            held_x = crop.focus_x_px
+            held_y = crop.face_center_y_px
+            held_h = crop.face_height_px
+            held_track = crop.active_track_id
+            result.append(crop)
+            prev_end_ms = crop.end_ms
+            continue
+
+        dx = abs(crop.focus_x_px - held_x)
+        dy = abs(crop.face_center_y_px - held_y)
+        if dx < deadband_x and dy < deadband_y:
+            new_h = (
+                held_h if abs(crop.face_height_px - held_h) < deadband_y else crop.face_height_px
+            )
+            if is_dataclass(crop) and not isinstance(crop, type):
+                clamped = cast(
+                    _CropT,
+                    replace(
+                        crop,
+                        focus_x_px=held_x,
+                        face_center_y_px=held_y,
+                        face_height_px=new_h,
+                    ),
+                )
+            else:
+                raise TypeError(
+                    f"clamp_locked_crops_hysteresis requires dataclass crop items, "
+                    f"got {type(crop).__name__}"
+                )
+            result.append(clamped)
+        else:
+            held_x = crop.focus_x_px
+            held_y = crop.face_center_y_px
+            held_h = crop.face_height_px
+            result.append(crop)
+        prev_end_ms = crop.end_ms
+
+    return tuple(result)
+
+
+def track_salient_non_face_roi(
+    frames_gray: Sequence[NDArray[Any]],
+    *,
+    target_aspect: float = 9.0 / 16.0,
+    fps: float = 25.0,
+    face_count: int = 0,
+    damping: float = 0.25,
+    deadband_ratio: float = 0.04,
+) -> tuple[FocusPoint, ...]:
+    """Track salient non-face ROI via spectral-residual + gradient energy + damped optical flow.
+
+    Strictly reserved for explicitly non-face shots (``face_count == 0``, e.g., product demos,
+    B-roll, or vlogs). Refuses to run when ``face_count > 0`` so it can NEVER act as a silent
+    fallback when face tracking fails on talking heads.
+    """
+    import cv2
+    import numpy as np
+
+    if isinstance(face_count, bool) or face_count != 0:
+        raise ValueError(
+            "track_salient_non_face_roi is strictly for explicitly non-face shots "
+            f"(face_count == 0); refusing silent fallback with face_count={face_count!r}"
+        )
+    if not math.isfinite(target_aspect) or target_aspect <= 0.0:
+        raise ValueError(f"target_aspect must be positive finite, got {target_aspect!r}")
+    if not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"fps must be positive finite, got {fps!r}")
+    if not math.isfinite(damping) or not (0.0 < damping <= 1.0):
+        raise ValueError(f"damping must be finite in (0.0, 1.0], got {damping!r}")
+    if not math.isfinite(deadband_ratio) or deadband_ratio < 0.0:
+        raise ValueError(f"deadband_ratio must be finite and >= 0, got {deadband_ratio!r}")
+    if not frames_gray:
+        return ()
+
+    points: list[FocusPoint] = []
+    prev_small_u8: NDArray[np.uint8] | None = None
+    smoothed_x = 0.0
+    smoothed_y = 0.0
+    held_x = 0.0
+
+    for idx, raw_frame in enumerate(frames_gray):
+        arr = np.asarray(raw_frame)
+        if arr.size == 0 or arr.ndim not in (2, 3):
+            raise ValueError(f"frames_gray[{idx}] must be a non-empty 2D/3D image array")
+        if arr.ndim == 3:
+            gray = cv2.cvtColor(arr.astype(np.uint8, copy=False), cv2.COLOR_BGR2GRAY)
+        else:
+            gray = arr.astype(np.uint8, copy=False)
+        height, width = int(gray.shape[0]), int(gray.shape[1])
+        if height < 4 or width < 4:
+            raise ValueError(f"frames_gray[{idx}] too small ({width}x{height})")
+
+        small_w = min(width, 160)
+        scale = small_w / float(width)
+        small_h = max(4, int(round(height * scale)))
+        small_u8: NDArray[np.uint8] = np.asarray(
+            cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+            if small_w < width
+            else gray,
+            dtype=np.uint8,
+        )
+        small_f = small_u8.astype(np.float32)
+
+        # 1. Hou & Zhang spectral-residual saliency (zero-VRAM pure FFT).
+        fft_img = np.fft.fft2(small_f)
+        log_amp = np.log(np.abs(fft_img) + 1e-6).astype(np.float32)
+        phase = np.angle(fft_img)
+        residual = log_amp - cv2.blur(log_amp, (3, 3))
+        sr_map = np.abs(np.fft.ifft2(np.exp(residual + 1j * phase))) ** 2
+        sr_smooth = cv2.GaussianBlur(sr_map.astype(np.float32), (5, 5), 0.0)
+        sr_max = float(sr_smooth.max())
+        sr_norm = sr_smooth / sr_max if sr_max > 1e-6 else np.zeros_like(sr_smooth)
+
+        # 2. Sobel gradient energy.
+        gx = cv2.Sobel(small_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(small_f, cv2.CV_32F, 0, 1, ksize=3)
+        grad_mag = np.hypot(gx, gy)
+        grad_max = float(grad_mag.max())
+        grad_norm = grad_mag / grad_max if grad_max > 1e-6 else np.zeros_like(grad_mag)
+
+        sal_map = 0.60 * sr_norm + 0.40 * grad_norm
+
+        # 3. Damped Farneback optical flow cue when consecutive frames share dimensions.
+        flow_dx_full = 0.0
+        if prev_small_u8 is not None and prev_small_u8.shape == small_u8.shape:
+            flow_buf = np.zeros((small_h, small_w, 2), dtype=np.float32)
+            flow = cv2.calcOpticalFlowFarneback(
+                prev_small_u8, small_u8, flow_buf, 0.5, 2, 9, 2, 5, 1.1, 0
+            )
+            flow_mag = np.hypot(flow[..., 0], flow[..., 1])
+            f_max = float(flow_mag.max())
+            if f_max > 0.5:
+                sal_map = 0.70 * sal_map + 0.30 * (flow_mag / f_max)
+                active_flow = flow_mag > (0.35 * f_max)
+                if bool(np.any(active_flow)):
+                    dx_vals = np.asarray(flow[..., 0][active_flow], dtype=np.float64)
+                    flow_dx_full = float(np.median(dx_vals)) / scale
+
+        # 4. Optimal crop window horizontal center for target_aspect.
+        crop_w_s = min(small_w, max(2, int(round(small_h * target_aspect))))
+        crop_w_full = min(width, max(2, int(round(height * target_aspect))))
+        half_crop_full = crop_w_full * 0.5
+        col_energy = sal_map.sum(axis=0, dtype=np.float64)
+        total_energy = float(col_energy.sum())
+
+        if total_energy <= 1e-6:
+            raw_cx = width * 0.5
+            raw_cy = height * 0.5
+        else:
+            csum = np.concatenate(([0.0], np.cumsum(col_energy)))
+            win_sums = csum[crop_w_s:] - csum[:-crop_w_s]
+            best_left_s = int(np.argmax(win_sums))
+            # Refine with energy-weighted centroid inside the winning crop window.
+            band = sal_map[:, best_left_s : best_left_s + crop_w_s]
+            band_sum = float(band.sum())
+            if band_sum > 1e-6:
+                xs_b = np.arange(best_left_s, best_left_s + crop_w_s, dtype=np.float64)
+                ys_b = np.arange(small_h, dtype=np.float64)
+                raw_cx_s = float(np.dot(band.sum(axis=0), xs_b) / band_sum)
+                raw_cy_s = float(np.dot(band.sum(axis=1), ys_b) / band_sum)
+            else:
+                raw_cx_s = best_left_s + crop_w_s * 0.5
+                raw_cy_s = small_h * 0.5
+            raw_cx = max(half_crop_full, min(width - half_crop_full, raw_cx_s / scale))
+            raw_cy = max(0.0, min(float(height - 1), raw_cy_s / scale))
+
+        if idx == 0:
+            smoothed_x = raw_cx
+            smoothed_y = raw_cy
+            held_x = raw_cx
+        else:
+            pred_x = max(
+                half_crop_full, min(width - half_crop_full, smoothed_x + 0.5 * flow_dx_full)
+            )
+            smoothed_x = pred_x + damping * (raw_cx - pred_x)
+            smoothed_y = smoothed_y + damping * (raw_cy - smoothed_y)
+            if abs(smoothed_x - held_x) >= width * deadband_ratio:
+                held_x = smoothed_x
+
+        at_ms = int(round(idx * 1000.0 / fps))
+        if points and at_ms <= points[-1].at_ms:
+            at_ms = points[-1].at_ms + 1
+        points.append(
+            FocusPoint(
+                at_ms=at_ms,
+                center_x=max(0, min(width - 1, int(round(held_x)))),
+                center_y=max(0, min(height - 1, int(round(smoothed_y)))),
+            )
+        )
+        prev_small_u8 = small_u8
+
+    return tuple(points)

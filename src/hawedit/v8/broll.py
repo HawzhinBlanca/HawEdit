@@ -68,12 +68,14 @@ __all__ = [
     "DEFAULT_LOCAL_VISION_MIN_SCORE",
     "BRollAsset",
     "BRollError",
+    "broll_asset_id",
     "cosine_similarity",
     "extract_kurdish_insight_callouts",
     "extract_kurdish_stat_interrupts",
     "extract_studio_visual_mood",
     "generate_bespoke_broll_image",
     "resolve_visual_cues_to_broll",
+    "scan_local_broll_vault",
     "search_local_broll",
     "search_pexels_broll",
     "search_pixabay_broll",
@@ -187,6 +189,7 @@ def write_asset_provenance(
     similarity: float = 1.0,
     verified_broll: bool = False,
     mirage_tags: Sequence[str] = (),
+    asset_id: str = "",
 ) -> Path:
     """Write a cryptographic ``.provenance.json`` sidecar for ``assert_asset_provenance``."""
     if not asset_path.is_file():
@@ -203,6 +206,8 @@ def write_asset_provenance(
         "source_url": source_url,
         "similarity": round(float(similarity), 4),
     }
+    if asset_id.strip():
+        payload["asset_id"] = asset_id.strip()
     if verified_broll:
         payload["verified_broll"] = True
     clean_tags = [str(t) for t in mirage_tags if isinstance(t, str) and t.strip()]
@@ -210,6 +215,78 @@ def write_asset_provenance(
         payload["mirage_tags"] = clean_tags
     write_text_atomic(sidecar, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     return sidecar
+
+
+def _asset_id_aliases(
+    asset_path: Path,
+    *,
+    provider: str = "",
+    external_id: str = "",
+    source_url: str = "",
+) -> set[str]:
+    """Return canonical + alias IDs for episode-level B-roll deduplication."""
+    aliases: set[str] = {asset_path.name, asset_path.stem, str(asset_path)}
+    if provider and external_id:
+        aliases.add(f"{provider}:{external_id}")
+    if source_url:
+        aliases.add(source_url)
+    prov = asset_path.with_name(f"{asset_path.name}.provenance.json")
+    if prov.is_file():
+        try:
+            doc = json.loads(prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                for key in ("asset_id", "source_url", "sha256"):
+                    val = str(doc.get(key) or "").strip()
+                    if val:
+                        aliases.add(val)
+        except (OSError, ValueError):
+            pass
+    return {a for a in aliases if a}
+
+
+def _is_asset_excluded(
+    asset_path: Path | None,
+    exclude_asset_ids: set[str] | frozenset[str],
+    *,
+    provider: str = "",
+    external_id: str = "",
+    source_url: str = "",
+) -> bool:
+    if not exclude_asset_ids:
+        return False
+    checks: set[str] = set()
+    if asset_path is not None:
+        checks.update(
+            _asset_id_aliases(
+                asset_path,
+                provider=provider,
+                external_id=external_id,
+                source_url=source_url,
+            )
+        )
+    else:
+        if provider and external_id:
+            checks.add(f"{provider}:{external_id}")
+        if source_url:
+            checks.add(source_url)
+    return bool(checks & exclude_asset_ids)
+
+
+def broll_asset_id(asset: BRollAsset | Path) -> str:
+    """Return the canonical episode-dedup asset identifier for a resolved B-roll asset."""
+    path = asset.path if isinstance(asset, BRollAsset) else Path(asset)
+    prov = path.with_name(f"{path.name}.provenance.json")
+    if prov.is_file():
+        try:
+            doc = json.loads(prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                for key in ("asset_id", "source_url", "sha256"):
+                    val = str(doc.get(key) or "").strip()
+                    if val:
+                        return val
+        except (OSError, ValueError):
+            pass
+    return path.stem
 
 
 def _provenance_lock_path(asset_path: Path) -> Path:
@@ -972,11 +1049,146 @@ def extract_kurdish_insight_callouts(
     return tuple(chosen)
 
 
+def _stage_local_broll_asset(
+    best_path: Path,
+    *,
+    query_en: str,
+    score: float,
+    cache_dir: Path | None,
+    provider: str = "local_broll_dir",
+) -> BRollAsset:
+    prov = best_path.with_name(f"{best_path.name}.provenance.json")
+    asset_path = best_path
+    if not prov.is_file():
+        target_cache = (cache_dir if cache_dir is not None else DEFAULT_BROLL_CACHE_DIR) / "local"
+        target_cache.mkdir(parents=True, exist_ok=True)
+        digest = sha256_file(best_path)[:16]
+        staged = target_cache / f"{best_path.stem}_{digest}{best_path.suffix.lower()}"
+        staged_prov = staged.with_name(f"{staged.name}.provenance.json")
+        if not staged.is_file() or not staged_prov.is_file():
+            with exclusive_file_lock(
+                target_cache / f".{staged.name}.lock",
+                label="local broll cache lock",
+                create_parent=True,
+                timeout_s=30.0,
+            ):
+                if not staged.is_file() or not staged_prov.is_file():
+                    _stage_file_atomic(best_path, staged)
+                    write_asset_provenance(
+                        staged,
+                        provider=provider,
+                        license_name="local_studio_commercial",
+                        query_en=query_en,
+                        similarity=score,
+                        asset_id=f"local:{best_path.stem}",
+                    )
+        asset_path = staged
+    return BRollAsset(
+        path=asset_path,
+        provider=provider,
+        license_name="local_studio_commercial",
+        query_en=query_en,
+        similarity=round(score, 4),
+        is_video=asset_path.suffix.lower() in _VIDEO_EXTS,
+    )
+
+
+def scan_local_broll_vault(
+    local_broll_dir: Path,
+    query_en: str = "",
+    *,
+    cache_dir: Path | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
+    tag_with_mirage: bool = False,
+    mirage_runner: Any = None,
+) -> tuple[BRollAsset, ...]:
+    """Scan a local studio B-roll vault, ranking local MP4/video clips ahead of stills & stock."""
+    if not local_broll_dir.is_dir():
+        return ()
+    q_tokens = set(_TOKEN_RE.findall(query_en.lower())) if query_en.strip() else set()
+
+    scored: list[tuple[float, bool, float, Path]] = []
+    for candidate in sorted(local_broll_dir.rglob("*")):
+        if not candidate.is_file():
+            continue
+        ext = candidate.suffix.lower()
+        if ext not in _IMAGE_EXTS and ext not in _VIDEO_EXTS:
+            continue
+        is_vid = ext in _VIDEO_EXTS
+        if _is_asset_excluded(
+            candidate,
+            exclude_asset_ids,
+            provider="local",
+            external_id=candidate.stem,
+        ):
+            continue
+
+        if not q_tokens:
+            overlap = 1.0
+        else:
+            c_tokens = set(_TOKEN_RE.findall(candidate.stem.lower().replace("_", " ")))
+            if candidate.parent != local_broll_dir:
+                c_tokens.update(_TOKEN_RE.findall(candidate.parent.name.lower().replace("_", " ")))
+            prov_sidecar = candidate.with_name(f"{candidate.name}.provenance.json")
+            mirage_tags: list[str] = []
+            if prov_sidecar.is_file():
+                try:
+                    pdoc = json.loads(prov_sidecar.read_text(encoding="utf-8"))
+                    if isinstance(pdoc, Mapping):
+                        if isinstance(pdoc.get("mirage_tags"), list):
+                            mirage_tags = [str(t) for t in pdoc["mirage_tags"] if str(t).strip()]
+                        pq = str(pdoc.get("query_en") or "").strip()
+                        if pq:
+                            c_tokens.update(_TOKEN_RE.findall(pq.lower()))
+                except (OSError, ValueError):
+                    mirage_tags = []
+            if not mirage_tags and tag_with_mirage:
+                from hawedit.v8.cactus_mirage import tag_local_broll_asset_with_mirage
+
+                mirage_tags = list(
+                    tag_local_broll_asset_with_mirage(
+                        candidate, persist_provenance=prov_sidecar.is_file(), runner=mirage_runner
+                    )
+                )
+            if mirage_tags:
+                c_tokens.update(_TOKEN_RE.findall(" ".join(mirage_tags).lower()))
+            if not c_tokens:
+                continue
+            overlap = len(q_tokens & c_tokens) / float(len(q_tokens))
+            if overlap < 0.25:
+                continue
+
+        # Local studio MP4s/videos receive a priority boost over static stills.
+        rank_score = overlap + (0.20 if is_vid else 0.0)
+        scored.append((rank_score, is_vid, overlap, candidate))
+
+    scored.sort(key=lambda item: (-item[0], -int(item[1]), -item[2], item[3].name))
+    assets: list[BRollAsset] = []
+    for _rank, _is_vid, overlap, cand in scored:
+        staged = _stage_local_broll_asset(
+            cand,
+            query_en=query_en or cand.stem.replace("_", " "),
+            score=overlap,
+            cache_dir=cache_dir,
+            provider="local_studio_vault",
+        )
+        if _is_asset_excluded(
+            staged.path,
+            exclude_asset_ids,
+            provider="local",
+            external_id=cand.stem,
+        ):
+            continue
+        assets.append(staged)
+    return tuple(assets)
+
+
 def search_local_broll(
     broll_dir: Path,
     query_en: str,
     *,
     cache_dir: Path | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
     tag_with_mirage: bool = False,
     mirage_runner: Any = None,
 ) -> BRollAsset | None:
@@ -994,6 +1206,13 @@ def search_local_broll(
             continue
         ext = candidate.suffix.lower()
         if ext not in _IMAGE_EXTS and ext not in _VIDEO_EXTS:
+            continue
+        if _is_asset_excluded(
+            candidate,
+            exclude_asset_ids,
+            provider="local",
+            external_id=candidate.stem,
+        ):
             continue
         c_tokens = set(_TOKEN_RE.findall(candidate.stem.lower().replace("_", " ")))
         prov_sidecar = candidate.with_name(f"{candidate.name}.provenance.json")
@@ -1024,38 +1243,12 @@ def search_local_broll(
 
     if best_path is None or best_score < 0.25:
         return None
-    prov = best_path.with_name(f"{best_path.name}.provenance.json")
-    asset_path = best_path
-    if not prov.is_file():
-        target_cache = (cache_dir if cache_dir is not None else DEFAULT_BROLL_CACHE_DIR) / "local"
-        target_cache.mkdir(parents=True, exist_ok=True)
-        digest = sha256_file(best_path)[:16]
-        staged = target_cache / f"{best_path.stem}_{digest}{best_path.suffix.lower()}"
-        staged_prov = staged.with_name(f"{staged.name}.provenance.json")
-        if not staged.is_file() or not staged_prov.is_file():
-            with exclusive_file_lock(
-                target_cache / f".{staged.name}.lock",
-                label="local broll cache lock",
-                create_parent=True,
-                timeout_s=30.0,
-            ):
-                if not staged.is_file() or not staged_prov.is_file():
-                    _stage_file_atomic(best_path, staged)
-                    write_asset_provenance(
-                        staged,
-                        provider="local_broll_dir",
-                        license_name="local_studio_commercial",
-                        query_en=query_en,
-                        similarity=best_score,
-                    )
-        asset_path = staged
-    return BRollAsset(
-        path=asset_path,
-        provider="local_broll_dir",
-        license_name="local_studio_commercial",
+    return _stage_local_broll_asset(
+        best_path,
         query_en=query_en,
-        similarity=round(best_score, 4),
-        is_video=asset_path.suffix.lower() in _VIDEO_EXTS,
+        score=best_score,
+        cache_dir=cache_dir,
+        provider="local_broll_dir",
     )
 
 
@@ -1241,12 +1434,13 @@ def _search_wikimedia_candidates(
     promote_first: bool = False,
     staging_dir: Path | None = None,
     transport: Transport | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
 ) -> list[BRollAsset]:
     """Fetch up to ``max_candidates`` commercial-safe, clutter-filtered Wikimedia Commons photos."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = _cache_key("wikimedia", query_en, layout)
     cached_asset = _find_cached_wikimedia(cache_dir, key)
-    if cached_asset is not None:
+    if cached_asset is not None and not _is_asset_excluded(cached_asset, exclude_asset_ids):
         return [
             BRollAsset(
                 path=cached_asset,
@@ -1321,6 +1515,14 @@ def _search_wikimedia_candidates(
             continue
         img_url = str(info.get("thumburl") or info.get("url") or "").strip()
         if not _is_allowed_https_url(img_url, exact=_WIKIMEDIA_ALLOWED_HOSTS):
+            continue
+        if _is_asset_excluded(
+            None,
+            exclude_asset_ids,
+            provider="wikimedia_commons",
+            external_id=title,
+            source_url=img_url,
+        ):
             continue
         try:
             img_status, img_bytes = tx(img_url, None, {})
@@ -1424,6 +1626,7 @@ def _promote_verified_stock_video_candidate(
     """Atomically promote a verified stock MP4 into permanent ``cache_dir`` under a lock."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     source_url = ""
+    asset_id = ""
     mirage_tags: list[str] = []
     cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
     if cand_prov.is_file():
@@ -1431,6 +1634,7 @@ def _promote_verified_stock_video_candidate(
             doc = json.loads(cand_prov.read_text(encoding="utf-8"))
             if isinstance(doc, Mapping):
                 source_url = str(doc.get("source_url") or "")
+                asset_id = str(doc.get("asset_id") or "")
                 raw_tags = doc.get("mirage_tags")
                 if isinstance(raw_tags, list):
                     mirage_tags = [str(t) for t in raw_tags if isinstance(t, str)]
@@ -1456,6 +1660,7 @@ def _promote_verified_stock_video_candidate(
                 similarity=asset.similarity,
                 verified_broll=True,
                 mirage_tags=mirage_tags,
+                asset_id=asset_id,
             )
         else:
             try:
@@ -1503,6 +1708,7 @@ def search_pexels_broll(
     api_key: str | None = None,
     staging_dir: Path | None = None,
     transport: Transport | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
 ) -> BRollAsset | None:
     """Fetch a commercial-safe HD vertical MP4 clip from Pexels when ``PEXELS_API_KEY`` is set."""
     resolved = api_key if api_key is not None else read_credential(PEXELS_API_KEY)
@@ -1512,23 +1718,26 @@ def search_pexels_broll(
     cache_dir.mkdir(parents=True, exist_ok=True)
     ck = _cache_key("pexels", query_en, layout)
     cached_mp4 = cache_dir / f"px_{ck}.mp4"
+    cache_excluded = False
     if (
         cached_mp4.is_file()
         and cached_mp4.with_name(f"{cached_mp4.name}.provenance.json").is_file()
     ):
-        return BRollAsset(
-            path=cached_mp4,
-            provider="pexels",
-            license_name="Pexels Commercial License",
-            query_en=query_en,
-            similarity=0.6,
-            is_video=True,
-        )
+        if not _is_asset_excluded(cached_mp4, exclude_asset_ids):
+            return BRollAsset(
+                path=cached_mp4,
+                provider="pexels",
+                license_name="Pexels Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
+        cache_excluded = True
 
     tx = transport or _default_binary_transport(25.0)
     orientation = "portrait" if layout == "broll_fullscreen" else "landscape"
     params = urllib.parse.urlencode(
-        {"query": query_en, "per_page": "4", "orientation": orientation}
+        {"query": query_en, "per_page": "6", "orientation": orientation}
     )
     status, raw = tx(f"https://api.pexels.com/videos/search?{params}", None, {"Authorization": key})
     if status != 200:
@@ -1538,6 +1747,11 @@ def search_pexels_broll(
     except (ValueError, AttributeError):
         return None
     for vid in videos:
+        vid_id = str(vid.get("id", "")).strip() if isinstance(vid, Mapping) else ""
+        if vid_id and _is_asset_excluded(
+            None, exclude_asset_ids, provider="pexels", external_id=vid_id
+        ):
+            continue
         files = vid.get("video_files", []) if isinstance(vid, Mapping) else []
         hd = sorted(
             (
@@ -1555,15 +1769,25 @@ def search_pexels_broll(
             link = str(candidate_file.get("link", "")).strip()
             if not _is_allowed_https_url(link, suffixes=_PEXELS_ALLOWED_HOST_SUFFIXES):
                 continue
+            if _is_asset_excluded(
+                None,
+                exclude_asset_ids,
+                provider="pexels",
+                external_id=vid_id,
+                source_url=link,
+            ):
+                continue
             try:
                 v_status, v_bytes = tx(link, None, {})
             except _BRollSizeLimitError:
                 continue
             if v_status != 200 or len(v_bytes) < 16_384:
                 continue
+            slot_key = f"{ck}_{vid_id}" if (cache_excluded and vid_id) else ck
+            ext_asset_id = f"pexels:{vid_id}" if vid_id else ""
             if staging_dir is not None:
                 staging_dir.mkdir(parents=True, exist_ok=True)
-                target_mp4 = staging_dir / f"px_{ck}.mp4"
+                target_mp4 = staging_dir / f"px_{slot_key}.mp4"
                 _write_bytes_atomic(target_mp4, v_bytes)
                 write_asset_provenance(
                     target_mp4,
@@ -1572,11 +1796,12 @@ def search_pexels_broll(
                     query_en=query_en,
                     source_url=link,
                     similarity=0.6,
+                    asset_id=ext_asset_id,
                 )
             else:
-                target_mp4 = cached_mp4
+                target_mp4 = cache_dir / f"px_{slot_key}.mp4"
                 with exclusive_file_lock(
-                    cache_dir / f".px_{ck}.lock",
+                    cache_dir / f".px_{slot_key}.lock",
                     label="pexels broll cache lock",
                     create_parent=True,
                     timeout_s=30.0,
@@ -1593,6 +1818,7 @@ def search_pexels_broll(
                             query_en=query_en,
                             source_url=link,
                             similarity=0.6,
+                            asset_id=ext_asset_id,
                         )
             return BRollAsset(
                 path=target_mp4,
@@ -1624,6 +1850,7 @@ def search_pixabay_broll(
     api_key: str | None = None,
     staging_dir: Path | None = None,
     transport: Transport | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
 ) -> BRollAsset | None:
     """Fetch a commercial-safe HD MP4 clip from Pixabay when ``PIXABAY_API_KEY`` is set."""
     resolved = api_key if api_key is not None else read_credential(PIXABAY_API_KEY)
@@ -1633,22 +1860,25 @@ def search_pixabay_broll(
     cache_dir.mkdir(parents=True, exist_ok=True)
     ck = _cache_key("pixabay", query_en, layout)
     cached_mp4 = cache_dir / f"pb_{ck}.mp4"
+    cache_excluded = False
     if (
         cached_mp4.is_file()
         and cached_mp4.with_name(f"{cached_mp4.name}.provenance.json").is_file()
     ):
-        return BRollAsset(
-            path=cached_mp4,
-            provider="pixabay",
-            license_name="Pixabay Commercial License",
-            query_en=query_en,
-            similarity=0.6,
-            is_video=True,
-        )
+        if not _is_asset_excluded(cached_mp4, exclude_asset_ids):
+            return BRollAsset(
+                path=cached_mp4,
+                provider="pixabay",
+                license_name="Pixabay Commercial License",
+                query_en=query_en,
+                similarity=0.6,
+                is_video=True,
+            )
+        cache_excluded = True
 
     tx = transport or _default_binary_transport(25.0)
     params = urllib.parse.urlencode(
-        {"key": key, "q": query_en, "video_type": "film", "per_page": "4", "safesearch": "true"}
+        {"key": key, "q": query_en, "video_type": "film", "per_page": "6", "safesearch": "true"}
     )
     status, raw = tx(f"https://pixabay.com/api/videos/?{params}", None, {})
     if status != 200:
@@ -1658,6 +1888,11 @@ def search_pixabay_broll(
     except (ValueError, AttributeError):
         return None
     for hit in hits:
+        hit_id = str(hit.get("id", "")).strip() if isinstance(hit, Mapping) else ""
+        if hit_id and _is_asset_excluded(
+            None, exclude_asset_ids, provider="pixabay", external_id=hit_id
+        ):
+            continue
         vids = hit.get("videos", {}) if isinstance(hit, Mapping) else {}
         if not isinstance(vids, Mapping):
             continue
@@ -1671,15 +1906,25 @@ def search_pixabay_broll(
                 link, suffixes=_PIXABAY_ALLOWED_HOST_SUFFIXES
             ):
                 continue
+            if _is_asset_excluded(
+                None,
+                exclude_asset_ids,
+                provider="pixabay",
+                external_id=hit_id,
+                source_url=link,
+            ):
+                continue
             try:
                 v_status, v_bytes = tx(link, None, {})
             except _BRollSizeLimitError:
                 continue
             if v_status != 200 or len(v_bytes) < 16_384:
                 continue
+            slot_key = f"{ck}_{hit_id}" if (cache_excluded and hit_id) else ck
+            ext_asset_id = f"pixabay:{hit_id}" if hit_id else ""
             if staging_dir is not None:
                 staging_dir.mkdir(parents=True, exist_ok=True)
-                target_mp4 = staging_dir / f"pb_{ck}.mp4"
+                target_mp4 = staging_dir / f"pb_{slot_key}.mp4"
                 _write_bytes_atomic(target_mp4, v_bytes)
                 write_asset_provenance(
                     target_mp4,
@@ -1688,11 +1933,12 @@ def search_pixabay_broll(
                     query_en=query_en,
                     source_url=link,
                     similarity=0.6,
+                    asset_id=ext_asset_id,
                 )
             else:
-                target_mp4 = cached_mp4
+                target_mp4 = cache_dir / f"pb_{slot_key}.mp4"
                 with exclusive_file_lock(
-                    cache_dir / f".pb_{ck}.lock",
+                    cache_dir / f".pb_{slot_key}.lock",
                     label="pixabay broll cache lock",
                     create_parent=True,
                     timeout_s=30.0,
@@ -1709,6 +1955,7 @@ def search_pixabay_broll(
                             query_en=query_en,
                             source_url=link,
                             similarity=0.6,
+                            asset_id=ext_asset_id,
                         )
             return BRollAsset(
                 path=target_mp4,
@@ -1893,6 +2140,8 @@ def resolve_visual_cues_to_broll(
     duration_ms: int,
     cache_dir: Path = DEFAULT_BROLL_CACHE_DIR,
     broll_dir: Path | None = None,
+    local_broll_dir: Path | None = None,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
     enable_web_stock: bool = True,
     enable_ai_images: bool = True,
     max_ai_images: int = 3,
@@ -1918,6 +2167,7 @@ def resolve_visual_cues_to_broll(
     stat_interrupts: list[VisualInterrupt] = []
     ai_generated = 0
     state_lock = threading.Lock()
+    claimed_asset_ids: set[str] = set(exclude_asset_ids)
     kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
 
     def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
@@ -2055,16 +2305,32 @@ def resolve_visual_cues_to_broll(
     ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
         cue_idx, cue, start_ms, end_ms = job
         asset: BRollAsset | None = None
-        if broll_dir is not None:
-            local_cand = search_local_broll(
-                broll_dir,
+        with state_lock:
+            current_excludes = frozenset(claimed_asset_ids)
+
+        # 1. Local studio B-roll vault (local_broll_dir ranked ahead of Pexels/Pixabay, MP4s first).
+        local_dirs: list[Path] = []
+        if local_broll_dir is not None:
+            local_dirs.append(local_broll_dir)
+        if broll_dir is not None and broll_dir not in local_dirs:
+            local_dirs.append(broll_dir)
+        for ldir in local_dirs:
+            if asset is not None:
+                break
+            vault_cands = scan_local_broll_vault(
+                ldir,
                 cue.query_en,
                 cache_dir=cache_dir,
+                exclude_asset_ids=current_excludes,
                 tag_with_mirage=verify_with_mirage,
                 mirage_runner=mirage_runner,
             )
-            if local_cand is not None:
-                asset = _verify_candidate(local_cand, cue.query_en)
+            for local_cand in vault_cands:
+                verified_local = _verify_candidate(local_cand, cue.query_en)
+                if verified_local is not None:
+                    asset = verified_local
+                    break
+
         if asset is None and enable_web_stock:
             cache_dir.mkdir(parents=True, exist_ok=True)
             px_key = _cache_key("pexels", cue.query_en, cue.layout)
@@ -2075,12 +2341,18 @@ def resolve_visual_cues_to_broll(
                     layout=cue.layout,
                     staging_dir=Path(px_tmp_str),
                     transport=transport,
+                    exclude_asset_ids=current_excludes,
                 )
                 if px is not None:
                     verified_px = _verify_candidate(px, cue.query_en)
                     if verified_px is not None:
+                        eff_px_key = (
+                            verified_px.path.stem[3:]
+                            if verified_px.path.stem.startswith("px_")
+                            else px_key
+                        )
                         asset = _promote_verified_pexels_candidate(
-                            verified_px, cache_dir=cache_dir, key=px_key
+                            verified_px, cache_dir=cache_dir, key=eff_px_key
                         )
             if asset is None:
                 pb_key = _cache_key("pixabay", cue.query_en, cue.layout)
@@ -2094,12 +2366,18 @@ def resolve_visual_cues_to_broll(
                         api_key=pixabay_api_key,
                         staging_dir=Path(pb_tmp_str),
                         transport=transport,
+                        exclude_asset_ids=current_excludes,
                     )
                     if pb is not None:
                         verified_pb = _verify_candidate(pb, cue.query_en)
                         if verified_pb is not None:
+                            eff_pb_key = (
+                                verified_pb.path.stem[3:]
+                                if verified_pb.path.stem.startswith("pb_")
+                                else pb_key
+                            )
                             asset = _promote_verified_pixabay_candidate(
-                                verified_pb, cache_dir=cache_dir, key=pb_key
+                                verified_pb, cache_dir=cache_dir, key=eff_pb_key
                             )
             if asset is None and (
                 verify_with_gemini or verify_with_local_vision or verify_with_mirage
@@ -2117,6 +2395,7 @@ def resolve_visual_cues_to_broll(
                         promote_first=False,
                         staging_dir=Path(wm_tmp_str),
                         transport=transport,
+                        exclude_asset_ids=current_excludes,
                     )
                     for wm in wm_cands:
                         verified = _verify_candidate(wm, cue.query_en)
@@ -2125,6 +2404,13 @@ def resolve_visual_cues_to_broll(
                                 verified, cache_dir=cache_dir, key=wm_key
                             )
                             break
+        if asset is not None:
+            with state_lock:
+                aliases = _asset_id_aliases(asset.path)
+                if aliases & claimed_asset_ids:
+                    asset = None
+                else:
+                    claimed_asset_ids.update(aliases)
         return cue_idx, cue, start_ms, end_ms, asset
 
     def _resolve_ai_only(
