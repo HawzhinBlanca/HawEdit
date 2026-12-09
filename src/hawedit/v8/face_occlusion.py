@@ -443,19 +443,21 @@ def audit_overlay_face_occlusion(
         face_boxes_ms=face_boxes_ms,
         split_screen_windows_ms=split_screen_windows_ms,
     )
-    if not faces:
-        return FaceOcclusionAuditResult(defects=(), max_face_overlap_ratio=0.0, passed=True)
 
     overlays: list[tuple[str, _RectSpan]] = []
+    hook_rect: _RectSpan | None = None
+    caption_rects: list[tuple[int, _RectSpan]] = []
     if hook_bbox_ms is not None:
         h_rect = _to_rect_span(
             hook_bbox_ms, duration_ms=dur, canvas_w=cw, canvas_h=ch, is_face=False
         )
         if h_rect is not None:
+            hook_rect = h_rect
             overlays.append(("hook", h_rect))
     for idx, c_box in enumerate(caption_bboxes_ms):
         c_rect = _to_rect_span(c_box, duration_ms=dur, canvas_w=cw, canvas_h=ch, is_face=False)
         if c_rect is not None:
+            caption_rects.append((idx, c_rect))
             overlays.append((f"caption#{idx}", c_rect))
     for idx, k_box in enumerate(card_bboxes_ms):
         k_rect = _to_rect_span(k_box, duration_ms=dur, canvas_w=cw, canvas_h=ch, is_face=False)
@@ -466,55 +468,73 @@ def audit_overlay_face_occlusion(
     max_ratio = 0.0
     threshold_ms = max(1, min_ov)
 
-    for label, ov in overlays:
-        overlapping_faces = [
-            fb for fb in faces if fb.end_ms > ov.start_ms and fb.start_ms < ov.end_ms
-        ]
-        if not overlapping_faces:
-            continue
-        pts: set[int] = {ov.start_ms, ov.end_ms}
-        for fb in overlapping_faces:
-            pts.add(max(ov.start_ms, fb.start_ms))
-            pts.add(min(ov.end_ms, fb.end_ms))
-        ordered_pts = sorted(pts)
-
-        seg_ioas: list[tuple[int, float]] = []
-        violating_ms = 0
-        peak_violating_ioa = 0.0
-        for t0, t1 in pairwise(ordered_pts):
-            seg_len = t1 - t0
-            if seg_len <= 0:
+    if faces:
+        for label, ov in overlays:
+            overlapping_faces = [
+                fb for fb in faces if fb.end_ms > ov.start_ms and fb.start_ms < ov.end_ms
+            ]
+            if not overlapping_faces:
                 continue
-            seg_peak = 0.0
+            pts: set[int] = {ov.start_ms, ov.end_ms}
             for fb in overlapping_faces:
-                if fb.start_ms <= t0 and fb.end_ms >= t1:
-                    val = _ioa(ov, fb)
-                    if val > seg_peak:
-                        seg_peak = val
-            if seg_peak > 0.0:
-                seg_ioas.append((seg_len, seg_peak))
-            if seg_peak > max_ioa:
-                violating_ms += seg_len
-                if seg_peak > peak_violating_ioa:
-                    peak_violating_ioa = seg_peak
+                pts.add(max(ov.start_ms, fb.start_ms))
+                pts.add(min(ov.end_ms, fb.end_ms))
+            ordered_pts = sorted(pts)
 
-        # Sustained IoA at or above level L for >= threshold_ms.
-        if seg_ioas:
-            for level in sorted({v for _, v in seg_ioas}, reverse=True):
-                dur_at_level = sum(d for d, v in seg_ioas if v >= level)
-                if dur_at_level >= threshold_ms:
-                    if level > max_ratio:
-                        max_ratio = level
-                    break
+            seg_ioas: list[tuple[int, float]] = []
+            violating_ms = 0
+            peak_violating_ioa = 0.0
+            for t0, t1 in pairwise(ordered_pts):
+                seg_len = t1 - t0
+                if seg_len <= 0:
+                    continue
+                seg_peak = 0.0
+                for fb in overlapping_faces:
+                    if fb.start_ms <= t0 and fb.end_ms >= t1:
+                        val = _ioa(ov, fb)
+                        if val > seg_peak:
+                            seg_peak = val
+                if seg_peak > 0.0:
+                    seg_ioas.append((seg_len, seg_peak))
+                if seg_peak > max_ioa:
+                    violating_ms += seg_len
+                    if seg_peak > peak_violating_ioa:
+                        peak_violating_ioa = seg_peak
 
-        if violating_ms >= threshold_ms:
-            if peak_violating_ioa > max_ratio:
-                max_ratio = peak_violating_ioa
-            defects.append(
-                f"overlay_face_overlap({label}): IoA={peak_violating_ioa:.3f} > "
-                f"{max_ioa:.2f} for {violating_ms}ms during {ov.start_ms}..{ov.end_ms}ms "
-                f"(y={ov.y0}..{ov.y1}px)"
-            )
+            # Sustained IoA at or above level L for >= threshold_ms.
+            if seg_ioas:
+                for level in sorted({v for _, v in seg_ioas}, reverse=True):
+                    dur_at_level = sum(d for d, v in seg_ioas if v >= level)
+                    if dur_at_level >= threshold_ms:
+                        if level > max_ratio:
+                            max_ratio = level
+                        break
+
+            if violating_ms >= threshold_ms:
+                if peak_violating_ioa > max_ratio:
+                    max_ratio = peak_violating_ioa
+                defects.append(
+                    f"overlay_face_overlap({label}): IoA={peak_violating_ioa:.3f} > "
+                    f"{max_ioa:.2f} for {violating_ms}ms during {ov.start_ms}..{ov.end_ms}ms "
+                    f"(y={ov.y0}..{ov.y1}px)"
+                )
+
+    # Audit hook-banner vs karaoke-caption collision (prevents c03 chest-hook over yellow pill).
+    if hook_rect is not None and caption_rects:
+        for c_idx, c_rect in caption_rects:
+            ov_ms = min(hook_rect.end_ms, c_rect.end_ms) - max(hook_rect.start_ms, c_rect.start_ms)
+            if ov_ms < threshold_ms:
+                continue
+            ix = min(hook_rect.x1, c_rect.x1) - max(hook_rect.x0, c_rect.x0)
+            iy = min(hook_rect.y1, c_rect.y1) - max(hook_rect.y0, c_rect.y0)
+            if ix > 0 and iy > 0:
+                defects.append(
+                    f"overlay_hook_caption_overlap(caption#{c_idx}): vertical_overlap={iy}px "
+                    f"for {ov_ms}ms during {max(hook_rect.start_ms, c_rect.start_ms)}.."
+                    f"{min(hook_rect.end_ms, c_rect.end_ms)}ms "
+                    f"(hook y={hook_rect.y0}..{hook_rect.y1}px, "
+                    f"caption y={c_rect.y0}..{c_rect.y1}px)"
+                )
 
     return FaceOcclusionAuditResult(
         defects=tuple(defects),

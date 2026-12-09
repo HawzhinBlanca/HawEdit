@@ -1772,7 +1772,7 @@ class _SkiaHarfBuzzShaper:
             raise ValueError("visual_interrupt text_ckb must not be empty")
         border_hex = (
             preset.interrupt_top_border_hex
-            if position in ("top", "upper_left")
+            if position in ("top", "upper_left", "upper_right")
             else preset.interrupt_chest_border_hex
         )
         border_rgb = _hex_to_rgb(border_hex)
@@ -1792,6 +1792,10 @@ class _SkiaHarfBuzzShaper:
                 b_left = 0.045 * float(width)
                 b_right = b_left + box_w
                 return b_left, b_right, (b_left + b_right) * 0.5
+            if position == "upper_right":
+                b_right = 0.955 * float(width)
+                b_left = max(0.045 * float(width), b_right - box_w)
+                return b_left, b_right, (b_left + b_right) * 0.5
             b_left = (width - box_w) * 0.5
             b_right = b_left + box_w
             if position in ("chest", "lower_chest") and b_right > right_edge_max:
@@ -1802,11 +1806,11 @@ class _SkiaHarfBuzzShaper:
             return b_left, b_right, (b_left + b_right) * 0.5
 
         def _vertical_top(box_h_val: float, structured: bool) -> float:
-            if position == "upper_left":
+            if position in ("upper_left", "upper_right"):
                 ul_top = (
                     (platform_top_y_px + shadow_pad_top)
                     if platform_profile != "generic"
-                    else (platform_top_y_px + 8.0)
+                    else max(8.0, 98.0 * (float(height) / 1920.0))
                 )
                 return max(8.0, min(float(height) - box_h_val - 16.0, ul_top))
             if position == "lower_chest":
@@ -1832,7 +1836,7 @@ class _SkiaHarfBuzzShaper:
         # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), VS, or Timeline
         if card.hero is not None and card.body_lines:
             is_structured = card.kind in ("checklist", "vs", "timeline")
-            if position == "upper_left":
+            if position in ("upper_left", "upper_right"):
                 max_w = max(80.0, 0.255 * float(width))
                 pad_x = min(18.0, max_w * 0.12)
                 pad_y = 11.0
@@ -2141,7 +2145,7 @@ class _SkiaHarfBuzzShaper:
         lines_text = list(card.body_lines)
         if not lines_text:
             raise ValueError("visual_interrupt text_ckb has no renderable content")
-        if position == "upper_left":
+        if position in ("upper_left", "upper_right"):
             max_w = max(80.0, 0.255 * float(width))
             pad_x, pad_y, size, min_sz = min(18.0, max_w * 0.12), 11.0, 28.0, 18.0
         elif position == "lower_chest":
@@ -2775,10 +2779,10 @@ def _normalize_visual_interrupts(
         cleaned = " ".join(text_ckb.strip().split())
         if not cleaned:
             raise ValueError("visual_interrupt text_ckb must not be empty")
-        if position not in ("top", "chest", "lower_chest", "upper_left"):
+        if position not in ("top", "chest", "lower_chest", "upper_left", "upper_right"):
             raise ValueError(
-                "visual_interrupt position must be 'top', 'chest', 'lower_chest', or "
-                f"'upper_left', got {position!r}"
+                "visual_interrupt position must be 'top', 'chest', 'lower_chest', "
+                f"'upper_left', or 'upper_right', got {position!r}"
             )
         eff_start = max(start_ms, VISUAL_INTERRUPT_MIN_START_MS)
         if end_ms <= eff_start:
@@ -2881,7 +2885,7 @@ def _draw_visual_interrupt(
     else:
         alpha = 1.0
 
-    corner_r = 16.0 if item.position in ("lower_chest", "upper_left") else 22.0
+    corner_r = 16.0 if item.position in ("lower_chest", "upper_left", "upper_right") else 22.0
     rrect = skia.RRect.MakeRectXY(
         skia.Rect.MakeLTRB(item.box_left, item.box_top, item.box_right, item.box_bottom),
         corner_r,
@@ -3379,6 +3383,7 @@ def _render_single_surface(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     platform_profile: PlatformProfile = "reels",
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
@@ -3392,19 +3397,49 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
+    hook = (
+        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
+        if hook_title_ckb and hook_title_ckb.strip()
+        else None
+    )
+    interrupt_layouts = [
+        shaper.layout_visual_interrupt(
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
+        )
+        for s, e, txt, pos in norm_interrupts
+    ]
+    hook_pad = int(round(36 * (height / 1920.0)))
     hook_box: tuple[int, int, int, int] | None = None
-    if hook_title_ckb and hook_title_ckb.strip():
+    if hook is not None:
         h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
         if h_end > 0:
-            h_top = max(0, int(round(hook_y_top_px)))
-            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            h_top = max(0, int(math.floor(hook.box_top)))
+            h_bot = min(height, int(math.ceil(hook.box_bottom)) + hook_pad)
             hook_box = (0, h_end, h_top, h_bot)
+    card_avoid_boxes: list[tuple[int, int, int, int]] = [
+        (
+            int(iv.start_ms),
+            int(iv.end_ms),
+            max(0, int(math.floor(iv.box_top)) - 12),
+            min(height, int(math.ceil(iv.box_bottom)) + 12),
+        )
+        for iv in interrupt_layouts
+        if iv.end_ms > iv.start_ms
+    ]
     cap_half = int(round(115 * (height / 1920.0)))
     hook_collides_default = (
         hook_box is not None
         and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
     )
-    if protected_boxes_ms or hook_collides_default:
+    if protected_boxes_ms or hook_collides_default or card_avoid_boxes or extra_avoid_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         eff_protected = (
@@ -3412,7 +3447,11 @@ def _render_single_surface(
             if (hook_collides_default and hook_box is not None)
             else protected_boxes_ms
         )
-        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        avoid_boxes: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *card_avoid_boxes,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box is not None and not hook_collides_default:
             avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
@@ -3444,25 +3483,6 @@ def _render_single_surface(
     layouts = [
         shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
-    ]
-    hook = (
-        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
-        if hook_title_ckb and hook_title_ckb.strip()
-        else None
-    )
-    interrupt_layouts = [
-        shaper.layout_visual_interrupt(
-            s,
-            e,
-            txt,
-            pos,
-            width=width,
-            height=height,
-            y_center_px=y_center_px,
-            preset=preset,
-            platform_profile=platform_profile,
-        )
-        for s, e, txt, pos in norm_interrupts
     ]
     bio_layout = (
         shaper.layout_speaker_bio(
@@ -3743,6 +3763,7 @@ def render_tiktok_overlay_video(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
     platform_profile: PlatformProfile = "reels",
     crop_to_active_band: bool = False,
@@ -3778,19 +3799,49 @@ def render_tiktok_overlay_video(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
+    hook = (
+        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
+        if hook_title_ckb and hook_title_ckb.strip()
+        else None
+    )
+    interrupt_layouts = [
+        shaper.layout_visual_interrupt(
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
+        )
+        for s, e, txt, pos in norm_interrupts
+    ]
+    hook_pad = int(round(36 * (height / 1920.0)))
     hook_box: tuple[int, int, int, int] | None = None
-    if hook_title_ckb and hook_title_ckb.strip():
+    if hook is not None:
         h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
         if h_end > 0:
-            h_top = max(0, int(round(hook_y_top_px)))
-            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            h_top = max(0, int(math.floor(hook.box_top)))
+            h_bot = min(height, int(math.ceil(hook.box_bottom)) + hook_pad)
             hook_box = (0, h_end, h_top, h_bot)
+    card_avoid_boxes: list[tuple[int, int, int, int]] = [
+        (
+            int(iv.start_ms),
+            int(iv.end_ms),
+            max(0, int(math.floor(iv.box_top)) - 12),
+            min(height, int(math.ceil(iv.box_bottom)) + 12),
+        )
+        for iv in interrupt_layouts
+        if iv.end_ms > iv.start_ms
+    ]
     cap_half = int(round(115 * (height / 1920.0)))
     hook_collides_default = (
         hook_box is not None
         and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
     )
-    if protected_boxes_ms or hook_collides_default:
+    if protected_boxes_ms or hook_collides_default or card_avoid_boxes or extra_avoid_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         eff_protected = (
@@ -3798,7 +3849,11 @@ def render_tiktok_overlay_video(
             if (hook_collides_default and hook_box is not None)
             else protected_boxes_ms
         )
-        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        avoid_boxes: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *card_avoid_boxes,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box is not None and not hook_collides_default:
             avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
@@ -3830,25 +3885,6 @@ def render_tiktok_overlay_video(
     layouts = [
         shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
-    ]
-    hook = (
-        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
-        if hook_title_ckb and hook_title_ckb.strip()
-        else None
-    )
-    interrupt_layouts = [
-        shaper.layout_visual_interrupt(
-            s,
-            e,
-            txt,
-            pos,
-            width=width,
-            height=height,
-            y_center_px=y_center_px,
-            preset=preset,
-            platform_profile=platform_profile,
-        )
-        for s, e, txt, pos in norm_interrupts
     ]
     bio_layout = (
         shaper.layout_speaker_bio(
@@ -4116,6 +4152,7 @@ def build_viral_tiktok_ass(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
@@ -4250,8 +4287,10 @@ def build_viral_tiktok_ass(
         e_ms = clamp(i_end)
         if e_ms <= s_ms:
             continue
-        style_name = "InterruptTop" if i_pos in ("top", "upper_left") else "InterruptChest"
-        int_accent = int_top_bgr if i_pos in ("top", "upper_left") else int_chest_bgr
+        style_name = (
+            "InterruptTop" if i_pos in ("top", "upper_left", "upper_right") else "InterruptChest"
+        )
+        int_accent = int_top_bgr if i_pos in ("top", "upper_left", "upper_right") else int_chest_bgr
         card = _parse_visual_interrupt_card(i_text)
         body_lines = tuple(
             cleaned
@@ -4349,7 +4388,7 @@ def build_viral_tiktok_ass(
         > 0
     )
     chunk_safe_ys: tuple[int, ...] = ()
-    if (protected_boxes_ms or hook_collides_ass) and active_chunks:
+    if (protected_boxes_ms or hook_collides_ass or extra_avoid_boxes_ms) and active_chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         clamped_spans = tuple(
@@ -4360,7 +4399,10 @@ def build_viral_tiktok_ass(
             if (hook_collides_ass and hook_box_ass is not None)
             else protected_boxes_ms
         )
-        ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        ass_avoid: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box_ass is not None and not hook_collides_ass:
             ass_avoid.append(hook_box_ass)
         chunk_safe_ys = resolve_chunk_safe_y_centers(

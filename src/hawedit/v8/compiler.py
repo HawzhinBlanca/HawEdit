@@ -1259,6 +1259,76 @@ def _platform_clamp_hook_y_top_px(
     return max(float(top_px) + pad, min(float(hook_y_top_px), max_lower))
 
 
+def _estimate_hook_banner_height_px(hook_text: str, canvas_h: int) -> int:
+    """Estimate Skia hook-banner height in canvas pixels from balanced line wrap count."""
+    tokens = hook_text.strip().split()
+    if not tokens:
+        return max(40, int(round(145.0 * (canvas_h / 1920.0))))
+    total_chars = sum(len(t) for t in tokens) + max(0, len(tokens) - 1)
+    max_single = 16 if len(tokens) >= 3 else 24
+    if total_chars <= max_single:
+        n_lines = 1
+    elif total_chars <= 38:
+        n_lines = 2
+    else:
+        n_lines = 3
+    base_h = 145.0 if n_lines == 1 else (228.0 if n_lines == 2 else 305.0)
+    return max(40, int(round(base_h * (canvas_h / 1920.0))))
+
+
+def _resolve_safe_hook_y_top_px(
+    raw_hook_y: float,
+    *,
+    hook_text: str,
+    caption_y_center_px: int,
+    face_boxes_ms: Sequence[tuple[int, int, int, int]],
+    platform_profile: PlatformProfile,
+    canvas_h: int,
+) -> float:
+    """Enforce >=36 px clearance above captions & >=24 px below chin; else use top safe band."""
+    scale_y = canvas_h / 1920.0
+    base_y = _platform_clamp_hook_y_top_px(raw_hook_y, platform_profile, canvas_h)
+    if base_y < float(canvas_h) * 0.45:
+        return base_y
+    hook_h = _estimate_hook_banner_height_px(hook_text, canvas_h)
+    cap_half = int(round(115.0 * scale_y))
+    min_clear = max(18, int(round(36.0 * scale_y)))
+    cap_top_y = caption_y_center_px - cap_half
+    max_y_above_cap = float(cap_top_y - min_clear - hook_h)
+    lifted_y = min(base_y, max_y_above_cap)
+    chin_y = max((int(fb[3]) for fb in face_boxes_ms if fb[1] > 0 and fb[0] < 2_400), default=0)
+    min_y_below_chin = float(chin_y) + 24.0 * scale_y
+    if lifted_y >= min_y_below_chin and lifted_y >= float(canvas_h) * 0.35:
+        return round(lifted_y, 1)
+    return round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * scale_y, 1)
+
+
+def _top_pip_broll_avoid_boxes(
+    b_roll: Sequence[BRollItem],
+    *,
+    canvas_w: int,
+    canvas_h: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+    """Return vertical avoid bands ``(start_ms, end_ms, y0, y1)`` for active ``top_pip`` B-roll."""
+    from hawedit.render import _top_pip_geometry
+
+    pad_px = max(12, int(round(24.0 * (canvas_h / 1920.0))))
+    out: list[tuple[int, int, int, int]] = []
+    for bi in b_roll:
+        if bi.position != "top_pip" or bi.duration_ms <= 0:
+            continue
+        _pw, pip_h, _pr, oy = _top_pip_geometry(bi, target_width=canvas_w, target_height=canvas_h)
+        out.append(
+            (
+                int(bi.start_ms),
+                int(bi.start_ms + bi.duration_ms),
+                max(0, int(oy) - pad_px),
+                min(canvas_h, int(oy + pip_h) + pad_px),
+            )
+        )
+    return tuple(out)
+
+
 def _sync_hook_title_for_repairs(hook_title: str, repairs: Sequence[WordRepair]) -> str:
     """Synchronize quoted hook banner text when a 1:1 ``remux-subs`` repair updates a word."""
     if not hook_title.strip() or not repairs:
@@ -1408,6 +1478,7 @@ class DefaultV8SubtitleRenderer:
         self._solo_face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
+        self._broll_avoid_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._hard_breaks_ms: tuple[int, ...] = ()
         self._cold_open_end_ms: int | None = None
         self._ffmpeg = ffmpeg
@@ -1530,6 +1601,12 @@ class DefaultV8SubtitleRenderer:
             (int(s), int(e), int(t), int(b)) for s, e, t, b in boxes_ms if e > s and b > t
         )
 
+    def set_broll_boxes(self, b_roll: Sequence[BRollItem]) -> None:
+        """Register active ``top_pip`` B-roll vertical bands so captions never overlap PiP."""
+        self._broll_avoid_boxes_ms = _top_pip_broll_avoid_boxes(
+            b_roll, canvas_w=self._width, canvas_h=self._height
+        )
+
     def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
         self._hard_breaks_ms = tuple(int(b) for b in breaks_ms if b > 0)
 
@@ -1584,6 +1661,7 @@ class DefaultV8SubtitleRenderer:
                 split_screen_windows_ms=self._split_screen_windows_ms,
                 protected_boxes_ms=self._protected_boxes_ms,
                 face_boxes_ms=self._face_boxes_ms,
+                extra_avoid_boxes_ms=self._broll_avoid_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
@@ -1661,12 +1739,14 @@ class DefaultV8SubtitleRenderer:
                 split_screen_windows_ms=self._split_screen_windows_ms,
                 protected_boxes_ms=self._protected_boxes_ms,
                 face_boxes_ms=self._face_boxes_ms,
+                extra_avoid_boxes_ms=self._broll_avoid_boxes_ms,
                 visual_interrupts=vis_interrupts,
                 ffmpeg=self._ffmpeg,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
                 end_card=self._end_card,
                 platform_profile=self._platform_profile,
+                crop_to_active_band=self._crop_to_active_band,
             )
         except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
             raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
@@ -3059,7 +3139,7 @@ def _extract_assembled_proxy_and_wav(
     ):
         span_pairs = tuple((int(sp.source_in_ms), int(sp.source_out_ms)) for sp in assembly_spans)
         try:
-            slice_proxy_spans_fast(episode_proxy, span_pairs, proxy_out_mp4, ffmpeg=ffmpeg)
+            slice_proxy_spans_fast(episode_proxy, assembly_spans, proxy_out_mp4, ffmpeg=ffmpeg)
         except EpisodeProxyError as exc:
             raise V8CompileError(f"Episode proxy fast span slice failed: {exc}") from exc
         if include_wav:
@@ -4890,6 +4970,51 @@ def _cfr_assembly_seam_cuts_ms(
     return tuple(sorted(set(seams)))
 
 
+def _snap_virtual_camera_crops_to_perceptual_anchors(
+    planned_crops: Sequence[LockedCropWindow],
+    *,
+    duration_ms: int,
+    hard_visual_cuts_ms: Sequence[int],
+    blink_windows_ms: Sequence[tuple[int, int]],
+    saccade_peaks_ms: Sequence[int],
+    guard_ms: int = 200,
+) -> tuple[LockedCropWindow, ...]:
+    """Snap ONLY virtual camera crop cuts onto blink/saccade anchors (never native cuts/seams)."""
+    if len(planned_crops) <= 1 or (not blink_windows_ms and not saccade_peaks_ms):
+        return tuple(planned_crops)
+    from hawedit.editorial_camera import snap_cuts_to_perceptual_anchors
+
+    hard_cuts = tuple(int(c) for c in hard_visual_cuts_ms if 0 < int(c) < duration_ms)
+    interior_cuts = [
+        c.start_ms
+        for c in planned_crops[1:]
+        if 0 < c.start_ms < duration_ms
+        and not any(abs(c.start_ms - hc) <= guard_ms for hc in hard_cuts)
+    ]
+    if not interior_cuts:
+        return tuple(planned_crops)
+    snapped_pts = snap_cuts_to_perceptual_anchors(
+        interior_cuts,
+        blink_windows_ms=blink_windows_ms,
+        saccade_peaks_ms=saccade_peaks_ms,
+        duration_ms=duration_ms,
+    )
+    shift_map = {
+        orig: snp
+        for orig, snp in zip(interior_cuts, snapped_pts, strict=True)
+        if orig != snp and not any(abs(snp - hc) <= guard_ms for hc in hard_cuts)
+    }
+    if not shift_map:
+        return tuple(planned_crops)
+    mut_crops = list(planned_crops)
+    for ci in range(1, len(mut_crops)):
+        new_t = shift_map.get(mut_crops[ci].start_ms)
+        if new_t is not None and mut_crops[ci - 1].start_ms < new_t < mut_crops[ci].end_ms:
+            mut_crops[ci - 1] = replace(mut_crops[ci - 1], end_ms=new_t)
+            mut_crops[ci] = replace(mut_crops[ci], start_ms=new_t)
+    return tuple(mut_crops)
+
+
 def _select_same_angle_seams_ms(
     semantic_cut_times_ms: Sequence[tuple[int, int]],
     *,
@@ -6368,45 +6493,32 @@ def compile_v8_clip(
             if pre_same_angle_seams:
                 sm_kwargs["same_angle_seams_ms"] = pre_same_angle_seams
             camera_plan_res, planned_crops = _plan_semi_markov_camera_for_clip(**sm_kwargs)
-            # Micro-Edit Tier 4: snap interior non-splice camera cuts onto blink-end / saccade
-            # anchors, then clamp intra-shot single-face drift via hysteresis deadband.
+            # Micro-Edit Tier 4: snap ONLY virtual camera cuts (never native studio camera cuts or
+            # span splices within +-200 ms) onto blink-end / saccade anchors, then clamp drift.
             if (
                 perceptual_anchors is not None
                 and (perceptual_anchors.blink_windows_ms or perceptual_anchors.saccade_peaks_ms)
                 and len(planned_crops) > 1
             ):
-                from hawedit.editorial_camera import snap_cuts_to_perceptual_anchors
-
-                seam_set_snap = frozenset(cfr_seam_cuts_ms)
-                interior_cuts = [
-                    c.start_ms
-                    for c in planned_crops[1:]
-                    if 0 < c.start_ms < effective_duration_ms
-                    and not any(abs(c.start_ms - sm) <= 120 for sm in seam_set_snap)
-                ]
-                if interior_cuts:
-                    snapped_pts = snap_cuts_to_perceptual_anchors(
-                        interior_cuts,
-                        blink_windows_ms=perceptual_anchors.blink_windows_ms,
-                        saccade_peaks_ms=perceptual_anchors.saccade_peaks_ms,
-                        duration_ms=effective_duration_ms,
+                hard_visual_cuts_snap = tuple(
+                    sorted(
+                        {
+                            *(
+                                int(c)
+                                for c in effective_shot_cuts
+                                if 0 < int(c) < effective_duration_ms
+                            ),
+                            *cfr_seam_cuts_ms,
+                        }
                     )
-                    shift_map = {
-                        orig: snp
-                        for orig, snp in zip(interior_cuts, snapped_pts, strict=True)
-                        if orig != snp
-                    }
-                    if shift_map:
-                        mut_crops = list(planned_crops)
-                        for ci in range(1, len(mut_crops)):
-                            new_t = shift_map.get(mut_crops[ci].start_ms)
-                            if (
-                                new_t is not None
-                                and mut_crops[ci - 1].start_ms < new_t < mut_crops[ci].end_ms
-                            ):
-                                mut_crops[ci - 1] = replace(mut_crops[ci - 1], end_ms=new_t)
-                                mut_crops[ci] = replace(mut_crops[ci], start_ms=new_t)
-                        planned_crops = tuple(mut_crops)
+                )
+                planned_crops = _snap_virtual_camera_crops_to_perceptual_anchors(
+                    planned_crops,
+                    duration_ms=effective_duration_ms,
+                    hard_visual_cuts_ms=hard_visual_cuts_snap,
+                    blink_windows_ms=perceptual_anchors.blink_windows_ms,
+                    saccade_peaks_ms=perceptual_anchors.saccade_peaks_ms,
+                )
             if planned_crops and prepared is not None:
                 from hawedit.reframe import clamp_locked_crops_hysteresis
 
@@ -6994,9 +7106,11 @@ def compile_v8_clip(
                             active_sub._hard_breaks_ms, split_timings, effective_duration_ms
                         )
                     )
-                if any(s < 2_400 and e > 0 for s, e, _, _ in split_windows):
+                forced_split_at_hook = any(s < 2_400 and e > 0 for s, e, _, _ in split_windows)
+                if forced_split_at_hook:
                     # Forced-split hook lands strictly in the top safe band (110 px at 1920p) above
                     # the top-pane speaker's forehead; never drop onto top/bottom-pane eyes.
+                    raw_hook_y_initial = SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX
                     active_sub.set_hook_y_top_px(
                         round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * (sub_canvas_h / 1920.0), 1)
                     )
@@ -7009,12 +7123,17 @@ def compile_v8_clip(
                         )
                         >= 0.22
                     ):
-                        raw_hook_y = 1030.0
+                        raw_hook_y_initial = 1030.0
                     else:
-                        raw_hook_y = 140.0
+                        raw_hook_y_initial = 140.0
                     active_sub.set_hook_y_top_px(
-                        _platform_clamp_hook_y_top_px(
-                            raw_hook_y, active_cfg.platform_profile, sub_canvas_h
+                        _resolve_safe_hook_y_top_px(
+                            raw_hook_y_initial,
+                            hook_text=semantic_hook_title_ckb or "",
+                            caption_y_center_px=active_sub._y_center_px,
+                            face_boxes_ms=active_sub._face_boxes_ms,
+                            platform_profile=active_cfg.platform_profile,
+                            canvas_h=sub_canvas_h,
                         )
                     )
 
@@ -7167,10 +7286,13 @@ def compile_v8_clip(
             )
 
         # Prefer V15 LLM Editorial Polish hook title, falling back to Story Architect's hook.
+        semantic_hook_candidate = (
+            semantic_hook_title_ckb.strip() if isinstance(semantic_hook_title_ckb, str) else ""
+        )
         chosen_hook_ckb = (
             editorial_polish_res.hook_title_ckb
             if editorial_polish_res is not None and editorial_polish_res.hook_title_ckb
-            else semantic_hook_title_ckb
+            else semantic_hook_candidate
         )
         chosen_hook_str = chosen_hook_ckb.strip() if isinstance(chosen_hook_ckb, str) else ""
         hook_script_ok = bool(chosen_hook_str) and (
@@ -7181,9 +7303,9 @@ def compile_v8_clip(
         hook_from_semantic = False
         if chosen_hook_str and hook_script_ok:
             hook_from_semantic = bool(
-                semantic_hook_title_ckb
-                and chosen_hook_str == semantic_hook_title_ckb.strip()
-                and not (editorial_polish_res is not None and editorial_polish_res.hook_title_ckb)
+                semantic_hook_candidate
+                and chosen_hook_str == semantic_hook_candidate
+                and not (editorial_polish_res is not None and editorial_polish_res.hook_synthesized)
             )
             script = DirectorScript(
                 clip_id=script.clip_id,
@@ -7744,6 +7866,11 @@ def compile_v8_clip(
                         for bi in active_broll_items
                         if bi.position == "fullscreen"
                     ),
+                    top_pip_broll_windows_ms=tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms)
+                        for bi in active_broll_items
+                        if bi.position == "top_pip"
+                    ),
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
                     platform_profile=active_cfg.platform_profile,
@@ -7903,6 +8030,11 @@ def compile_v8_clip(
                             for bi in active_broll_items
                             if bi.position == "fullscreen"
                         ),
+                        top_pip_broll_windows_ms=tuple(
+                            (bi.start_ms, bi.start_ms + bi.duration_ms)
+                            for bi in active_broll_items
+                            if bi.position == "top_pip"
+                        ),
                         hook_window_ms=hook_win_fb,
                         end_card_start_ms=ec_start_fb,
                         platform_profile=active_cfg.platform_profile,
@@ -7914,6 +8046,23 @@ def compile_v8_clip(
                     )
                     if fb_grounded:
                         effective_script = replace(effective_script, visual_interrupts=fb_grounded)
+            if active_cfg.show_cards and effective_script.visual_interrupts and active_broll_items:
+                top_pip_wins = tuple(
+                    (bi.start_ms, bi.start_ms + bi.duration_ms)
+                    for bi in active_broll_items
+                    if bi.position == "top_pip"
+                )
+                if top_pip_wins:
+                    no_pip_clash = tuple(
+                        vi
+                        for vi in effective_script.visual_interrupts
+                        if not (
+                            vi.position in ("top", "upper_left", "upper_right")
+                            and any(s < vi.end_ms and e > vi.start_ms for s, e in top_pip_wins)
+                        )
+                    )
+                    if no_pip_clash != effective_script.visual_interrupts:
+                        effective_script = replace(effective_script, visual_interrupts=no_pip_clash)
             polish_owns_hook = bool(
                 editorial_polish_res is not None
                 and editorial_polish_res.hook_synthesized
@@ -7936,10 +8085,34 @@ def compile_v8_clip(
                 preserve_curiosity_hook = bool(
                     cur_script_ok
                     and not is_weak_echo
-                    and (hook_from_semantic or not lang_profile.requires_arabic_script)
+                    and (
+                        hook_from_semantic
+                        or (
+                            bool(semantic_hook_candidate)
+                            and cur_hook_text == semantic_hook_candidate
+                        )
+                        or not lang_profile.requires_arabic_script
+                    )
                 )
                 if not preserve_curiosity_hook:
-                    if not lang_profile.requires_arabic_script:
+                    # Prefer valid non-echo Story Architect hook before _source_quote_hook fallback.
+                    sem_script_ok = bool(semantic_hook_candidate) and (
+                        _ARABIC_KURDISH_RE.search(semantic_hook_candidate) is not None
+                        if lang_profile.requires_arabic_script
+                        else True
+                    )
+                    sem_weak_echo = (
+                        is_echo_or_weak_hook(
+                            semantic_hook_candidate, repaired[:8], language=lang_profile.code
+                        )[0]
+                        if sem_script_ok
+                        else True
+                    )
+                    if sem_script_ok and not sem_weak_echo:
+                        effective_script = replace(
+                            effective_script, hook_title_ckb=semantic_hook_candidate
+                        )
+                    elif not lang_profile.requires_arabic_script:
                         if not cur_hook_text and active_cfg.show_hook_banner and repaired:
                             fallback_en = " ".join(w.w for w in repaired[:6]).strip()
                             effective_script = replace(effective_script, hook_title_ckb=fallback_en)
@@ -7967,6 +8140,37 @@ def compile_v8_clip(
                             raise ReelQualityError(
                                 f"No complete grounded Sorani headline for {clip_id}"
                             )
+            if isinstance(active_sub, DefaultV8SubtitleRenderer):
+                active_sub.set_broll_boxes(active_broll_items)
+                if (
+                    prepared is not None
+                    and active_cfg.show_hook_banner
+                    and effective_script.hook_title_ckb.strip()
+                    and not any(s < 2_400 and e > 0 for s, e, _, _ in active_split_windows)
+                ):
+                    raw_hy = (
+                        1030.0
+                        if (
+                            effective_locked_crops
+                            and effective_locked_crops[0].face_height_px > 0
+                            and (
+                                effective_locked_crops[0].face_height_px
+                                / float(prepared.source_height)
+                            )
+                            >= 0.22
+                        )
+                        else 140.0
+                    )
+                    active_sub.set_hook_y_top_px(
+                        _resolve_safe_hook_y_top_px(
+                            raw_hy,
+                            hook_text=effective_script.hook_title_ckb,
+                            caption_y_center_px=active_sub._y_center_px,
+                            face_boxes_ms=active_sub._face_boxes_ms,
+                            platform_profile=active_cfg.platform_profile,
+                            canvas_h=sub_canvas_h,
+                        )
+                    )
             # Route cut-to-cut punch_cut moves into native source-resolution crop_filter whenever
             # framing runs on the 0-based post-cut timeline (all semantic assembly & uncut clips),
             # keeping zoompan exclusively for rare supersampled slow_push moves (D-397).
@@ -8136,6 +8340,61 @@ def compile_v8_clip(
 
         grill_path = out_dir / f"{clip_id}.grill.json"
 
+        def _enrich_grill_telemetry(
+            rep: VideoGrillReport,
+            cur_script: DirectorScript | None,
+        ) -> VideoGrillReport:
+            micro_frags = (
+                sum(1 for sp in prepared.assembly_spans if sp.duration_ms < 1_100)
+                if (prepared is not None and prepared.assembly_spans)
+                else 0
+            )
+            active_cam_moves = (
+                sum(1 for m in cur_script.camera_moves if m.kind != "locked")
+                if cur_script is not None
+                else 0
+            )
+            moving_cam_ms = (
+                sum(m.end_ms - m.start_ms for m in cur_script.camera_moves if m.is_moving)
+                if cur_script is not None
+                else 0
+            )
+            moving_cam_pct = round(100.0 * moving_cam_ms / max(1, effective_duration_ms), 2)
+            vlm_used = visual_groundings.models_used if visual_groundings is not None else ()
+            if active_cfg.enable_mirage_qa and "cactus/mirage" not in vlm_used:
+                vlm_used = (*vlm_used, "cactus/mirage")
+            multi_rep_count = (
+                sum(1 for r in cur_script.word_repairs if r.op != "replace")
+                if cur_script is not None
+                else 0
+            )
+            sr_rep = (
+                active_rnd.last_speech_rescue_report
+                if isinstance(active_rnd, DefaultV8ClipRenderer)
+                else None
+            )
+            sr_lbl = sr_rep.action_taken if sr_rep is not None else None
+            eff_lut = active_cfg.lut_path or resolved_style.lut_path
+            lut_lbl = (
+                active_rnd.last_lut_applied
+                if isinstance(active_rnd, DefaultV8ClipRenderer)
+                else (eff_lut.name if eff_lut is not None else None)
+            )
+            return replace(
+                rep,
+                micro_fragment_count=micro_frags,
+                broll_count=len(active_broll_items),
+                visual_beat_count=len(active_broll_items)
+                + (len(cur_script.visual_interrupts) if cur_script is not None else 0),
+                active_camera_moves=active_cam_moves,
+                moving_camera_pct=moving_cam_pct,
+                vlm_models_used=vlm_used,
+                mirage_broll_rejections=mirage_broll_stats.get("rejected", 0),
+                multi_token_repairs_applied=multi_rep_count,
+                speech_rescue=sr_lbl,
+                lut_applied=lut_lbl,
+            )
+
         def _grill(
             cur_mp4: Path,
             cur_words: Sequence[Word] = (),
@@ -8183,11 +8442,75 @@ def compile_v8_clip(
                         hard_breaks_ms=sub_hard_breaks,
                     )
                 active_splits_ms = tuple((int(s), int(e)) for s, e, _, _ in active_split_windows)
-                grill_face_boxes: tuple[tuple[int, int, int, int], ...] = (
+                grill_face_boxes_y: tuple[tuple[int, int, int, int], ...] = (
                     active_sub._face_boxes_ms
                     if isinstance(active_sub, DefaultV8SubtitleRenderer)
                     else ()
                 )
+                # Build exact 2D solo face boxes (s, e, x0, y0, x1, y1) when crops are available
+                # so corner cards (upper_left/upper_right) are audited against real 2D geometry.
+                grill_face_boxes_2d: list[
+                    tuple[int, int, int, int] | tuple[int, int, int, int, int, int]
+                ] = []
+                if prepared is not None and effective_locked_crops:
+                    cw_g, ch_g = vertical_crop_size(
+                        prepared.source_width, prepared.source_height, sub_canvas_w, sub_canvas_h
+                    )
+                    for crop in effective_locked_crops:
+                        if crop.end_ms <= crop.start_ms or crop.face_height_px <= 0:
+                            continue
+                        fw_g, fh_g, top_g = vertical_framing(
+                            prepared.source_height,
+                            cw_g,
+                            ch_g,
+                            crop.face_center_y_px,
+                            crop.face_height_px,
+                        )
+                        if fh_g <= 0 or fw_g <= 0:
+                            continue
+                        left_g = max(
+                            0.0,
+                            min(
+                                float(crop.focus_x_px) - float(fw_g) * 0.5,
+                                float(prepared.source_width) - float(fw_g),
+                            ),
+                        )
+                        fcx_n = max(0.0, min(1.0, (float(crop.focus_x_px) - left_g) / float(fw_g)))
+                        fw_n = min(
+                            0.76, max(0.22, (0.72 * float(crop.face_height_px)) / float(fw_g))
+                        )
+                        fx0 = max(0, int(round((fcx_n - fw_n * 0.5) * sub_canvas_w)))
+                        fx1 = min(sub_canvas_w, int(round((fcx_n + fw_n * 0.5) * sub_canvas_w)))
+                        fy0 = max(
+                            0,
+                            int(
+                                round(
+                                    (
+                                        (crop.face_center_y_px - crop.face_height_px * 0.85 - top_g)
+                                        / float(fh_g)
+                                    )
+                                    * sub_canvas_h
+                                )
+                            ),
+                        )
+                        fy1 = min(
+                            sub_canvas_h,
+                            int(
+                                round(
+                                    (
+                                        (crop.face_center_y_px + crop.face_height_px * 0.65 - top_g)
+                                        / float(fh_g)
+                                    )
+                                    * sub_canvas_h
+                                )
+                            ),
+                        )
+                        if fx1 > fx0 and fy1 > fy0:
+                            grill_face_boxes_2d.append(
+                                (int(crop.start_ms), int(crop.end_ms), fx0, fy0, fx1, fy1)
+                            )
+                if not grill_face_boxes_2d:
+                    grill_face_boxes_2d.extend(grill_face_boxes_y)
                 grill_hook_bbox: tuple[int, int, int, int] | None = None
                 if (
                     active_cfg.show_hook_banner
@@ -8204,9 +8527,60 @@ def compile_v8_clip(
                         )
                     )
                     h_end = min(effective_duration_ms, 2_400)
-                    h_band = max(40, int(round(120.0 * (sub_canvas_h / 1920.0))))
+                    h_band = _estimate_hook_banner_height_px(
+                        cur_script.hook_title_ckb, sub_canvas_h
+                    )
                     if h_end > 0:
                         grill_hook_bbox = (0, h_end, h_y0, min(sub_canvas_h, h_y0 + h_band))
+                grill_card_bboxes: list[tuple[int, int, int, int, int, int]] = []
+                grill_card_avoid_y: list[tuple[int, int, int, int]] = []
+                if active_cfg.show_cards and cur_script is not None:
+                    card_h_px = max(40, int(round(145.0 * (sub_canvas_h / 1920.0))))
+                    top_plat_px, _ = _platform_safe_vertical_bounds_px(
+                        active_cfg.platform_profile, sub_canvas_h
+                    )
+                    ul_y0 = (
+                        top_plat_px + int(round(34.0 * (sub_canvas_h / 1920.0)))
+                        if active_cfg.platform_profile != "generic"
+                        else int(round(98.0 * (sub_canvas_h / 1920.0)))
+                    )
+                    for vi in cur_script.visual_interrupts:
+                        if vi.end_ms <= vi.start_ms:
+                            continue
+                        if vi.position == "upper_left":
+                            cx0 = int(round(0.045 * sub_canvas_w))
+                            cx1 = int(round(0.300 * sub_canvas_w))
+                            cy0 = ul_y0
+                        elif vi.position == "upper_right":
+                            cx0 = int(round(0.700 * sub_canvas_w))
+                            cx1 = int(round(0.955 * sub_canvas_w))
+                            cy0 = ul_y0
+                        elif vi.position in ("lower_chest", "chest"):
+                            cx0 = int(round(0.06 * sub_canvas_w))
+                            cx1 = int(round(0.84 * sub_canvas_w))
+                            cy0 = int(round(VISUAL_INTERRUPT_CHEST_Y_PX * (sub_canvas_h / 1920.0)))
+                        else:
+                            cx0 = int(round(0.08 * sub_canvas_w))
+                            cx1 = int(round(0.92 * sub_canvas_w))
+                            cy0 = max(
+                                ul_y0,
+                                int(round(VISUAL_INTERRUPT_TOP_Y_PX * (sub_canvas_h / 1920.0))),
+                            )
+                        cy1 = min(sub_canvas_h, cy0 + card_h_px)
+                        grill_card_bboxes.append(
+                            (int(vi.start_ms), int(vi.end_ms), cx0, max(0, cy0), cx1, cy1)
+                        )
+                        grill_card_avoid_y.append(
+                            (
+                                int(vi.start_ms),
+                                int(vi.end_ms),
+                                max(0, cy0 - 12),
+                                min(sub_canvas_h, cy1 + 12),
+                            )
+                        )
+                grill_broll_avoid_y = _top_pip_broll_avoid_boxes(
+                    active_broll_items, canvas_w=sub_canvas_w, canvas_h=sub_canvas_h
+                )
                 grill_cap_bboxes: list[tuple[int, int, int, int]] = []
                 if sub_chunks:
                     from hawedit.visual_saliency import resolve_chunk_safe_y_centers
@@ -8223,6 +8597,12 @@ def compile_v8_clip(
                         if isinstance(active_sub, DefaultV8SubtitleRenderer)
                         else ()
                     )
+                    cap_avoid = (
+                        *grill_face_boxes_y,
+                        *grill_card_avoid_y,
+                        *grill_broll_avoid_y,
+                        *((grill_hook_bbox,) if grill_hook_bbox is not None else ()),
+                    )
                     solved_cap_ys = resolve_chunk_safe_y_centers(
                         sub_chunks,
                         y_center_px=cap_base_y,
@@ -8236,7 +8616,7 @@ def compile_v8_clip(
                             )
                         ),
                         split_screen_windows_ms=active_splits_ms,
-                        avoid_boxes_ms=grill_face_boxes,
+                        avoid_boxes_ms=cap_avoid,
                         protected_boxes_ms=cap_prot,
                         platform_profile=active_cfg.platform_profile,
                     )
@@ -8251,24 +8631,6 @@ def compile_v8_clip(
                                     min(sub_canvas_h, int(cy_px) + cap_half),
                                 )
                             )
-                grill_card_bboxes: list[tuple[int, int, int, int]] = []
-                if active_cfg.show_cards and cur_script is not None:
-                    card_h_px = max(40, int(round(120.0 * (sub_canvas_h / 1920.0))))
-                    for vi in cur_script.visual_interrupts:
-                        if vi.end_ms <= vi.start_ms:
-                            continue
-                        if vi.position == "lower_chest":
-                            cy0 = int(round(VISUAL_INTERRUPT_CHEST_Y_PX * (sub_canvas_h / 1920.0)))
-                        else:
-                            cy0 = int(round(VISUAL_INTERRUPT_TOP_Y_PX * (sub_canvas_h / 1920.0)))
-                        grill_card_bboxes.append(
-                            (
-                                int(vi.start_ms),
-                                int(vi.end_ms),
-                                max(0, cy0),
-                                min(sub_canvas_h, cy0 + card_h_px),
-                            )
-                        )
                 report = grill_rendered_v8_video(
                     cur_mp4,
                     expected_duration_ms=effective_duration_ms,
@@ -8283,11 +8645,12 @@ def compile_v8_clip(
                     hook_bbox_ms=grill_hook_bbox,
                     caption_bboxes_ms=tuple(grill_cap_bboxes),
                     card_bboxes_ms=tuple(grill_card_bboxes),
-                    face_boxes_ms=grill_face_boxes,
+                    face_boxes_ms=tuple(grill_face_boxes_2d),
                     split_screen_windows_ms=active_splits_ms,
                 )
             else:
                 return None
+            report = _enrich_grill_telemetry(report, cur_script)
             write_text_atomic(
                 grill_path, json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n"
             )
@@ -8640,33 +9003,7 @@ def compile_v8_clip(
                 else (eff_brand_lut_meta.name if eff_brand_lut_meta is not None else None)
             )
             if grill_report is not None:
-                micro_frags = (
-                    sum(1 for sp in prepared.assembly_spans if sp.duration_ms < 1_100)
-                    if (prepared is not None and prepared.assembly_spans)
-                    else 0
-                )
-                active_cam_moves = sum(1 for m in script.camera_moves if m.kind != "locked")
-                moving_cam_ms = sum(
-                    m.end_ms - m.start_ms for m in script.camera_moves if m.is_moving
-                )
-                moving_cam_pct = round(100.0 * moving_cam_ms / max(1, effective_duration_ms), 2)
-                vlm_used = visual_groundings.models_used if visual_groundings is not None else ()
-                if active_cfg.enable_mirage_qa and "cactus/mirage" not in vlm_used:
-                    vlm_used = (*vlm_used, "cactus/mirage")
-                multi_rep_count = sum(1 for r in script.word_repairs if r.op != "replace")
-                grill_report = replace(
-                    grill_report,
-                    micro_fragment_count=micro_frags,
-                    broll_count=len(active_broll_items),
-                    visual_beat_count=len(active_broll_items) + len(script.visual_interrupts),
-                    active_camera_moves=active_cam_moves,
-                    moving_camera_pct=moving_cam_pct,
-                    vlm_models_used=vlm_used,
-                    mirage_broll_rejections=mirage_broll_stats.get("rejected", 0),
-                    multi_token_repairs_applied=multi_rep_count,
-                    speech_rescue=speech_rescue_label,
-                    lut_applied=lut_applied_label,
-                )
+                grill_report = _enrich_grill_telemetry(grill_report, script)
                 write_text_atomic(
                     grill_path,
                     json.dumps(grill_report.to_dict(), ensure_ascii=False, indent=2) + "\n",

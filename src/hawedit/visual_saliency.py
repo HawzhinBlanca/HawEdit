@@ -2127,6 +2127,7 @@ def solve_overlay_card_placements(
     canvas_height: int = 1920,
     split_windows_ms: Sequence[tuple[int, int]] = (),
     fullscreen_broll_windows_ms: Sequence[tuple[int, int]] = (),
+    top_pip_broll_windows_ms: Sequence[tuple[int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
     platform_profile: PlatformProfile = "reels",
@@ -2146,6 +2147,7 @@ def solve_overlay_card_placements(
 
     top_card_box, chest_card_box = _platform_card_zone_boxes(platform_profile)
     lower_chest_box, upper_left_box = _platform_compact_card_zone_boxes(platform_profile)
+    upper_right_box = (0.70, upper_left_box[1], 0.955, upper_left_box[3])
     ui_zones = PLATFORM_UI_EXCLUSIONS[platform_profile]
 
     placed: list[VisualInterrupt] = []
@@ -2192,6 +2194,7 @@ def solve_overlay_card_placements(
         chest_hazards: list[str] = []
         lower_chest_hazards: list[str] = []
         upper_left_hazards: list[str] = []
+        upper_right_hazards: list[str] = []
 
         for ui_zone in ui_zones:
             if _boxes_intersect(top_card_box, ui_zone.box):
@@ -2202,6 +2205,8 @@ def solve_overlay_card_placements(
                 lower_chest_hazards.append(f"platform_ui:{ui_zone.zone_id}")
             if _boxes_intersect(upper_left_box, ui_zone.box):
                 upper_left_hazards.append(f"platform_ui:{ui_zone.zone_id}")
+            if _boxes_intersect(upper_right_box, ui_zone.box):
+                upper_right_hazards.append(f"platform_ui:{ui_zone.zone_id}")
 
         if (
             hook_window_ms is not None
@@ -2210,14 +2215,22 @@ def solve_overlay_card_placements(
         ):
             top_hazards.append("hook_title_banner")
             upper_left_hazards.append("hook_title_banner")
+            upper_right_hazards.append("hook_title_banner")
+
+        if any(s < vi.end_ms and e > vi.start_ms for s, e in top_pip_broll_windows_ms):
+            top_hazards.append("top_pip_broll")
+            upper_left_hazards.append("top_pip_broll")
+            upper_right_hazards.append("top_pip_broll")
 
         if parse_card_wire(vi.text_ckb).kind in ("timeline", "vs"):
-            # Compact 25.5% upper_left corner badge is too narrow for Timeline rails / 2-col VS.
+            # Compact 25.5% corner badges are too narrow for Timeline rails / 2-col VS.
             upper_left_hazards.append("wide_structured_card_exceeds_corner_badge")
+            upper_right_hazards.append("wide_structured_card_exceeds_corner_badge")
 
         fully_covered_by_broll = any(
             s <= vi.start_ms and e >= vi.end_ms for s, e in fullscreen_broll_windows_ms
         )
+        prefer_upper_right = False
         if not fully_covered_by_broll:
             for reg in protected_regions:
                 if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
@@ -2232,6 +2245,8 @@ def solve_overlay_card_placements(
                     lower_chest_hazards.append(reg.region_id)
                 if _boxes_intersect(upper_left_box, reg.box):
                     upper_left_hazards.append(reg.region_id)
+                if _boxes_intersect(upper_right_box, reg.box):
+                    upper_right_hazards.append(reg.region_id)
 
             overlapping_profs = [
                 p for p in shot_profiles if p.start_ms < vi.end_ms and p.end_ms > vi.start_ms
@@ -2290,6 +2305,10 @@ def solve_overlay_card_placements(
                         lower_chest_hazards.append(face_tag)
                     if _boxes_intersect(upper_left_box, fbox):
                         upper_left_hazards.append(face_tag)
+                    if _boxes_intersect(upper_right_box, fbox):
+                        upper_right_hazards.append(face_tag)
+                    if fx0 < 0.35 and (1.0 - fx1) > fx0 + 0.04:
+                        prefer_upper_right = True
 
             is_closeup = any(
                 c.face_height_px > 0 and (c.face_height_px / src_h_f) >= _CLOSEUP_FACE_SHARE
@@ -2305,18 +2324,26 @@ def solve_overlay_card_placements(
                 chest_hazards.append("active_hand_gesture_chest")
                 lower_chest_hazards.append("active_hand_gesture_chest")
 
+        if prefer_upper_right and not upper_right_hazards:
+            upper_left_hazards.append("left_shifted_face_mirror")
+
         hazards_by_zone: dict[VisualInterruptPosition, list[str]] = {
             "top": top_hazards,
             "chest": chest_hazards,
             "lower_chest": lower_chest_hazards,
             "upper_left": upper_left_hazards,
+            "upper_right": upper_right_hazards,
         }
         req_pos: VisualInterruptPosition = vi.position
+        corner_order: tuple[VisualInterruptPosition, VisualInterruptPosition] = (
+            ("upper_right", "upper_left") if prefer_upper_right else ("upper_left", "upper_right")
+        )
         fallback_order_map: dict[VisualInterruptPosition, tuple[VisualInterruptPosition, ...]] = {
-            "top": ("chest", "lower_chest", "upper_left"),
-            "chest": ("top", "lower_chest", "upper_left"),
-            "lower_chest": ("chest", "top", "upper_left"),
-            "upper_left": ("top", "chest", "lower_chest"),
+            "top": ("chest", "lower_chest", *corner_order),
+            "chest": ("top", "lower_chest", *corner_order),
+            "lower_chest": ("chest", "top", *corner_order),
+            "upper_left": ("upper_right", "top", "chest", "lower_chest"),
+            "upper_right": ("upper_left", "top", "chest", "lower_chest"),
         }
 
         if not hazards_by_zone[req_pos]:
@@ -2359,7 +2386,13 @@ def solve_overlay_card_placements(
             else:
                 all_col = tuple(
                     sorted(
-                        set(top_hazards + chest_hazards + lower_chest_hazards + upper_left_hazards)
+                        set(
+                            top_hazards
+                            + chest_hazards
+                            + lower_chest_hazards
+                            + upper_left_hazards
+                            + upper_right_hazards
+                        )
                     )
                 )
                 decisions.append(

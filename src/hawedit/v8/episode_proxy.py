@@ -461,24 +461,56 @@ def build_or_load_episode_proxy(
 
 def slice_proxy_spans_fast(
     proxy: EpisodeMediaProxy,
-    spans: Sequence[tuple[int, int]],
+    spans: Sequence[tuple[int, int] | Any],
     dest_mp4: Path,
     *,
     ffmpeg: Path,
 ) -> Path:
-    """Assemble a clip tracking proxy directly from the fast 640p H.264 GOP-25 episode proxy."""
+    """Assemble a 0-frame-drift tracking proxy from the shared 640p H.264 episode proxy.
+
+    Accepts ``(start_ms, end_ms)`` pairs or :class:`hawedit.assembly.AssemblySpan` objects
+    (preserving ``video_head_freeze_ms`` / ``video_tail_freeze_ms`` ``tpad`` holds) and mirrors
+    ``render_clip``'s ``assembled_splice_filter`` + ``v=1:a=1`` ``concat`` segment duration
+    anchoring so cut timestamps match the 4K render to 0 frames.
+    """
+    from hawedit.assembly import (
+        AssemblySpan,
+        _needs_per_span_inputs,
+        _per_span_input_args,
+        assembled_splice_filter,
+        assembly_seek_args,
+    )
+    from hawedit.sentences import Sentence
+    from hawedit.transcripts import Word
+
     if not proxy.proxy_video_640p.is_file():
         raise EpisodeProxyError(f"Episode proxy video not found: {proxy.proxy_video_640p}")
     if not spans:
         raise ValueError("spans must contain at least one (start_ms, end_ms) interval")
-    clean_spans: list[tuple[int, int]] = []
+
+    norm_spans: list[AssemblySpan] = []
     for idx, item in enumerate(spans):
-        if len(item) != 2:
+        if isinstance(item, AssemblySpan):
+            norm_spans.append(item)
+            continue
+        if not isinstance(item, tuple | list) or len(item) != 2:
             raise ValueError(f"span[{idx}] must be a (start_ms, end_ms) pair, got {item!r}")
         s_ms, e_ms = item
         if type(s_ms) is not int or type(e_ms) is not int or s_ms < 0 or e_ms <= s_ms:
             raise ValueError(f"span[{idx}] has invalid bounds: ({s_ms!r}, {e_ms!r})")
-        clean_spans.append((s_ms, e_ms))
+        norm_spans.append(
+            AssemblySpan(
+                span_index=idx,
+                source_in_ms=s_ms,
+                source_out_ms=e_ms,
+                duration_ms=e_ms - s_ms,
+                sentences=(
+                    Sentence(
+                        words=(Word(w="_", start_ms=s_ms, end_ms=e_ms, conf=1.0),), complete=True
+                    ),
+                ),
+            )
+        )
 
     _assert_not_symlink_or_reparse(dest_mp4, "sliced proxy destination")
     dest_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -488,55 +520,67 @@ def slice_proxy_spans_fast(
     token = uuid.uuid4().hex[:12]
     tmp_out = dest_mp4.parent / f".{token}.slice.mp4"
 
-    cmd: list[str] = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error"]
-    if len(clean_spans) == 1:
-        s_ms, e_ms = clean_spans[0]
-        cmd.extend(
-            [
-                "-ss",
-                f"{s_ms / 1000.0:.3f}",
-                "-t",
-                f"{(e_ms - s_ms) / 1000.0:.3f}",
-                "-i",
-                str(proxy.proxy_video_640p),
-                "-vf",
-                f"fps={proxy.fps:g},setpts=PTS-STARTPTS",
-            ]
+    if _needs_per_span_inputs(norm_spans):
+        source_args, span_offsets = _per_span_input_args(norm_spans, proxy.proxy_video_640p)
+        v_splice = assembled_splice_filter(
+            norm_spans,
+            crossfade_ms=0,
+            input_offsets_ms=span_offsets,
+            fps=proxy.fps,
+            video_only=True,
         )
     else:
-        filter_parts: list[str] = []
-        concat_inputs: list[str] = []
-        for idx, (s_ms, e_ms) in enumerate(clean_spans):
-            cmd.extend(
-                [
-                    "-ss",
-                    f"{s_ms / 1000.0:.3f}",
-                    "-t",
-                    f"{(e_ms - s_ms) / 1000.0:.3f}",
-                    "-i",
-                    str(proxy.proxy_video_640p),
-                ]
-            )
-            filter_parts.append(f"[{idx}:v]setpts=PTS-STARTPTS[v{idx}]")
-            concat_inputs.append(f"[v{idx}]")
-        filter_complex = (
-            ";".join(filter_parts)
-            + f";{''.join(concat_inputs)}concat=n={len(clean_spans)}:v=1:a=0,"
-            + f"fps={proxy.fps:g}[vout]"
+        seek_args, seek_offset = assembly_seek_args(norm_spans)
+        source_args = [*seek_args, "-i", str(proxy.proxy_video_640p)]
+        v_splice = assembled_splice_filter(
+            norm_spans,
+            crossfade_ms=0,
+            input_offset_ms=seek_offset,
+            fps=proxy.fps,
+            video_only=True,
         )
-        cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
 
-    cmd.extend(
+    # Mirror render_clip's v=1:a=1 concat segment-end anchoring using zero-cost silent anchors
+    # so non-40ms-aligned spans never accumulate per-span frame truncation drift vs 4K render.
+    v_clauses = v_splice.split(";")[:-1]
+    a_anchors = [
+        (
+            "anullsrc=r=48000:cl=mono,"
+            f"atrim=duration={(sp.source_out_ms - sp.source_in_ms) / 1000.0:.3f},"
+            f"asetpts=PTS-STARTPTS[a{i}]"
+        )
+        for i, sp in enumerate(norm_spans)
+    ]
+    concat_in = "".join(f"[v{i}][a{i}]" for i in range(len(norm_spans)))
+    filter_complex = ";".join(
         [
-            *_proxy_encode_args(use_nvenc, gop),
-            "-an",
-            "-movflags",
-            "+faststart",
-            "-f",
-            "mp4",
-            str(tmp_out),
+            *v_clauses,
+            *a_anchors,
+            f"{concat_in}concat=n={len(norm_spans)}:v=1:a=1[v_concat][a_concat]",
+            "[a_concat]anullsink",
+            f"[v_concat]fps={proxy.fps:g}[vout]",
         ]
     )
+
+    cmd: list[str] = [
+        str(ffmpeg),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *source_args,
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        "[vout]",
+        *_proxy_encode_args(use_nvenc, gop),
+        "-an",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(tmp_out),
+    ]
 
     try:
         try:

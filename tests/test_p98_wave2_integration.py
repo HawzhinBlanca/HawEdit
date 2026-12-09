@@ -592,7 +592,12 @@ def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     src_mp4 = tmp_path / "source.mp4"
     src_mp4.write_bytes(b"fake-source")
     ass_path = tmp_path / "sub.ass"
-    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    ass_path.write_text(
+        "[Script Info]\nScriptType: v4.00+\n[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+        "Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,سڵاو\n",
+        encoding="utf-8",
+    )
     ov_mov = tmp_path / "ov.mov"
     ov_mov.write_bytes(b"fake-overlay")
     overlay_band_metadata_path(ov_mov).write_text(
@@ -986,7 +991,7 @@ def test_episode_proxy_mirage_cache_broll_dedup_and_nle_metadata(
         duration_ms=3_000,
         hwaccel_used="cuda",
     )
-    slice_calls: list[tuple[tuple[int, int], ...]] = []
+    slice_calls: list[tuple[Any, ...]] = []
 
     def _fake_slice(_prx: EpisodeMediaProxy, spans: Any, dest: Path, *, ffmpeg: Path) -> Path:
         _ = ffmpeg
@@ -1008,7 +1013,7 @@ def test_episode_proxy_mirage_cache_broll_dedup_and_nle_metadata(
         ffmpeg=Path("ffmpeg"),
         episode_proxy=proxy,
     )
-    assert slice_calls == [((0, 1_000), (1_500, 2_500))]
+    assert slice_calls == [spans]
     assert out_p.is_file() and out_w.is_file()
     with wave.open(str(out_w), "rb") as wf:
         assert wf.getframerate() == 16_000
@@ -1209,3 +1214,572 @@ def test_episode_proxy_mirage_cache_broll_dedup_and_nle_metadata(
     assert len(punches) == 1 and punches[0].scale_end == 1.15
     assert len(jl_offs) == 1 and jl_offs[0].offset_ms == -180
     assert lut_loaded == tmp_path / "brand_look.cube"
+
+
+def test_p0_proxy_slice_zero_frame_drift_and_tpad_freeze_parity(tmp_path: Path) -> None:
+    """Real FFmpeg proof: 5 non-40ms spans (+280ms tpad head freeze) match 4K to 0 frames."""
+    from hawedit.assembly import AssemblySpan, _per_span_input_args, assembled_splice_filter
+    from hawedit.captions import find_ffmpeg
+    from hawedit.sentences import Sentence
+    from hawedit.v8.episode_proxy import build_or_load_episode_proxy, slice_proxy_spans_fast
+
+    ff = find_ffmpeg()
+    assert ff is not None, "ffmpeg is required for real-FFmpeg proxy parity regression test"
+
+    # 12s 25fps source with alternating high-contrast colors every 1.0s so every splice/cut is sharp
+    src = tmp_path / "src_4k_sim.mp4"
+    color_parts = []
+    colors = (
+        "#101010",
+        "#e03030",
+        "#20b020",
+        "#2040e0",
+        "#e0d020",
+        "#c020c0",
+        "#20c0c0",
+        "#f0f0f0",
+        "#804010",
+        "#108080",
+        "#801080",
+        "#404040",
+    )
+    for i, col in enumerate(colors):
+        color_parts.append(f"color=c={col}:s=320x180:r=25:d=1[c{i}]")
+    cat = "".join(f"[c{i}]" for i in range(len(colors))) + f"concat=n={len(colors)}:v=1:a=0[v]"
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-filter_complex",
+            ";".join(color_parts) + ";" + cat,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=f=440:r=48000:d=12",
+            "-map",
+            "[v]",
+            "-map",
+            "0:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-g",
+            "25",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            str(src),
+        ],
+        check=True,
+    )
+
+    proxy = build_or_load_episode_proxy(
+        src, tmp_path / "proxy_cache", ffmpeg=ff, hwdecode="off", fps=25.0
+    )
+
+    # 5 adversarial non-40ms-aligned spans; span[1] carries a 280 ms tpad head freeze.
+    raw_spans = (
+        (1_010, 2_030, 0),
+        (3_010, 4_030, 280),
+        (5_010, 6_030, 0),
+        (7_010, 8_030, 0),
+        (9_010, 10_030, 0),
+    )
+    spans = tuple(
+        AssemblySpan(
+            span_index=idx,
+            source_in_ms=s,
+            source_out_ms=e,
+            duration_ms=e - s,
+            sentences=(Sentence(words=(Word("w", s, e, 1.0),), complete=True),),
+            video_head_freeze_ms=h_freeze,
+        )
+        for idx, (s, e, h_freeze) in enumerate(raw_spans)
+    )
+
+    # 1. Proxy slice via slice_proxy_spans_fast (preserving video_head_freeze_ms)
+    proxy_sliced = slice_proxy_spans_fast(proxy, spans, tmp_path / "proxy_sliced.mp4", ffmpeg=ff)
+
+    # 2. Exact render_clip 4K splice filter (v=1:a=1 + fps=25)
+    render_out = tmp_path / "render_4k_sim.mp4"
+    src_args, offs = _per_span_input_args(spans, src)
+    splice_fc = (
+        assembled_splice_filter(spans, crossfade_ms=0, input_offsets_ms=offs, fps=25.0)
+        + ";[a_concat]anullsink;[v_concat]fps=25[vout]"
+    )
+    subprocess.run(
+        [
+            str(ff),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *src_args,
+            "-filter_complex",
+            splice_fc,
+            "-map",
+            "[vout]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(render_out),
+        ],
+        check=True,
+    )
+
+    def _decode_gray_cuts(mp4: Path) -> tuple[int, list[int]]:
+        raw = subprocess.check_output(
+            [
+                str(ff),
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(mp4),
+                "-vf",
+                "scale=64:36,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ]
+        )
+        n_fr = len(raw) // (64 * 36)
+        arr = np.frombuffer(raw[: n_fr * 64 * 36], dtype=np.uint8).reshape(n_fr, 36, 64)
+        cuts: list[int] = []
+        for fi in range(1, n_fr):
+            mad = float(
+                np.mean(np.abs(arr[fi].astype(np.float32) - arr[fi - 1].astype(np.float32)))
+            )
+            if mad >= 12.0:
+                cuts.append(fi)
+        return n_fr, cuts
+
+    n_prx, cuts_prx = _decode_gray_cuts(proxy_sliced)
+    n_rnd, cuts_rnd = _decode_gray_cuts(render_out)
+    assert n_prx == n_rnd, f"frame drift: proxy={n_prx} vs render={n_rnd}"
+    assert cuts_prx == cuts_rnd, f"cut drift: proxy={cuts_prx} vs render={cuts_rnd}"
+
+
+def test_p0_tier4_blink_snap_locks_native_studio_cuts_and_snaps_virtual_cuts() -> None:
+    """Tier-4 perceptual snapping NEVER shifts native studio cuts/splices; only virtual cuts."""
+    from hawedit.v8.compiler import _snap_virtual_camera_crops_to_perceptual_anchors
+
+    crops = (
+        LockedCropWindow(0, 4_000, 960, 420, 240, active_track_id=1),
+        LockedCropWindow(4_000, 8_000, 500, 420, 240, active_track_id=2),  # native studio cut
+        LockedCropWindow(8_000, 12_000, 1400, 420, 240, active_track_id=1),  # span splice
+        LockedCropWindow(12_000, 15_850, 960, 420, 240, active_track_id=2),  # virtual cut
+        LockedCropWindow(15_850, 20_000, 600, 420, 240, active_track_id=1),  # near native 16000
+    )
+    snapped = _snap_virtual_camera_crops_to_perceptual_anchors(
+        crops,
+        duration_ms=20_000,
+        hard_visual_cuts_ms=(4_000, 8_000, 16_000),
+        blink_windows_ms=((3_960, 4_080), (11_980, 12_080)),
+        saccade_peaks_ms=(8_060, 15_920),
+        guard_ms=200,
+    )
+    # Native studio cut (4000) and span splice (8000) remain bit-exact locked!
+    assert snapped[1].start_ms == 4_000 and snapped[0].end_ms == 4_000
+    assert snapped[2].start_ms == 8_000 and snapped[1].end_ms == 8_000
+    # Virtual cut at 12000 (far from native cuts) snaps cleanly to blink-end 12080!
+    assert snapped[3].start_ms == 12_080 and snapped[2].end_ms == 12_080
+    # Boundary at 15850 (within 200ms of native 16000) stays untouched!
+    assert snapped[4].start_ms == 15_850 and snapped[3].end_ms == 15_850
+
+
+def test_p0_universal_pre_aac_limiter_on_all_audio_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ALL render_clip audio branches (music, sfx, complex speech-only, -af) end with -1.35dB."""
+    import hawedit.render as rnd_mod
+    from hawedit.render import PRE_AAC_TRUE_PEAK_LIMITER
+    from hawedit.v8.tiktok_subs import build_viral_tiktok_ass, pace_viral_captions
+
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"fake-src")
+    words = _kurdish_words()
+    clip = _make_stub_clip("lim-check", hashlib.sha256(src_mp4.read_bytes()).hexdigest(), words)
+    ass_path = tmp_path / "sub.ass"
+    ass_path.write_text(
+        build_viral_tiktok_ass(
+            pace_viral_captions(words, duration_ms=clip.out_ms),
+            clip_duration_ms=clip.out_ms,
+        ),
+        encoding="utf-8",
+    )
+    ov_mov = tmp_path / "ov.mov"
+    ov_mov.write_bytes(b"fake-ov")
+    music_wav = _write_wav(tmp_path / "music.wav", sr=48_000, ch=2, dur_s=2.0)
+    _write_provenance(music_wav)
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ffmpeg version 8.1.1\n", stderr="")
+        if "-buildconf" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="--enable-libass --enable-libharfbuzz\n", stderr=""
+            )
+        captured_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"encoded-mp4")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(rnd_mod, "assert_rtl_stack", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rnd_mod, "linked_libraries", lambda *_a, **_kw: frozenset())
+    monkeypatch.setattr(rnd_mod, "encoder_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(rnd_mod, "probe_duration_ms", lambda *_a, **_kw: clip.out_ms)
+    monkeypatch.setattr(rnd_mod, "frame_duration_ms", lambda *_a, **_kw: 40.0)
+    monkeypatch.setattr("hawedit.render.subprocess.run", _fake_run)
+
+    cases: list[tuple[str, dict[str, Any]]] = [
+        ("music", {"music_bed_path": music_wav}),
+        ("sfx", {"cinema_sfx_events_ms": (1_200,)}),
+        ("complex_speech_only", {"subtitle_overlay_path": ov_mov}),
+        ("simple_af_speech_only", {}),
+    ]
+    for name, extra_kw in cases:
+        captured_cmds.clear()
+        render_clip(
+            clip,
+            src_mp4,
+            ass_path,
+            FONTS_DIR,
+            tmp_path / f"out_{name}.mp4",
+            1920,
+            1080,
+            encoder=Encoder.X264,
+            ffmpeg=Path("ffmpeg"),
+            fps=25.0,
+            deliverable=False,
+            for_review=True,
+            hwdecode="off",
+            **extra_kw,
+        )
+        cmd = captured_cmds[-1]
+        if "-filter_complex" in cmd:
+            fc = cmd[cmd.index("-filter_complex") + 1]
+            assert f"{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]" in fc, (name, fc)
+        else:
+            af = cmd[cmd.index("-af") + 1]
+            assert af.endswith(PRE_AAC_TRUE_PEAK_LIMITER), (name, af)
+
+
+def test_p1_hook_caption_clearance_pip_card_avoidance_and_upper_right_mirror() -> None:
+    """4A hook-vs-caption clearance, 4B top_pip+card+caption separation, 4C upper_right mirror."""
+    from hawedit.v8.compiler import _estimate_hook_banner_height_px, _resolve_safe_hook_y_top_px
+    from hawedit.v8.face_occlusion import audit_overlay_face_occlusion
+    from hawedit.v8.schema import VisualInterrupt
+    from hawedit.v8.styles import resolve_client_style_preset
+    from hawedit.v8.tiktok_subs import (
+        _SkiaHarfBuzzShaper,
+        build_viral_tiktok_ass,
+        pace_viral_captions,
+    )
+    from hawedit.visual_saliency import solve_overlay_card_placements
+
+    # 4A. Close-up 2-line chest hook (raw 1030 px) lifts cleanly above caption top with >=36 px gap
+    #     and falls back to top safe band (110 px) when chin leaves no lower chest clearance.
+    hook_2line = "ئەچووم ئەو گۆرانییانەی زۆر حەزم لێ بوو"
+    hook_h = _estimate_hook_banner_height_px(hook_2line, 1920)
+    safe_chest_y = _resolve_safe_hook_y_top_px(
+        1030.0,
+        hook_text=hook_2line,
+        caption_y_center_px=1344,
+        face_boxes_ms=((0, 6_000, 140, 700),),
+        platform_profile="reels",
+        canvas_h=1920,
+    )
+    assert safe_chest_y + hook_h + 36 <= (1344 - 115)
+    assert safe_chest_y >= 700 + 24
+
+    tight_face_y = _resolve_safe_hook_y_top_px(
+        1030.0,
+        hook_text=hook_2line,
+        caption_y_center_px=1344,
+        face_boxes_ms=((0, 6_000, 140, 1020),),
+        platform_profile="reels",
+        canvas_h=1920,
+    )
+    assert tight_face_y == SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX
+
+    # audit_overlay_face_occlusion fails on hook-vs-caption collision and passes when cleared.
+    occ_clash = audit_overlay_face_occlusion(
+        duration_ms=4_000,
+        hook_bbox_ms=(0, 2_400, 1030, 1260),
+        caption_bboxes_ms=((400, 1_400, 1210, 1380),),
+    )
+    assert occ_clash.passed is False
+    assert any("overlay_hook_caption_overlap" in d for d in occ_clash.defects)
+
+    occ_clear = audit_overlay_face_occlusion(
+        duration_ms=4_000,
+        hook_bbox_ms=(0, 2_400, int(safe_chest_y), int(safe_chest_y) + hook_h),
+        caption_bboxes_ms=((400, 1_400, 1229, 1459),),
+    )
+    assert occ_clear.passed is True
+
+    # 4B. top_pip B-roll blocks top/upper_left/upper_right cards AND extra_avoid_boxes_ms keeps
+    #     escaped captions out of the top_pip vertical band [200..700].
+    vi_pip = VisualInterrupt(
+        start_ms=11_000, end_ms=13_500, text_ckb="1 | ئیشی سکرتێری", position="upper_left"
+    )
+    placed_pip, _ = solve_overlay_card_placements(
+        (vi_pip,),
+        (),
+        top_pip_broll_windows_ms=((10_000, 14_000),),
+        platform_profile="reels",
+    )
+    assert all(p.position not in ("top", "upper_left", "upper_right") for p in placed_pip)
+
+    chunks = pace_viral_captions(
+        (Word("دانانی", 11_000, 11_700, 0.99), Word("مەوعید", 11_750, 12_500, 0.99)),
+        duration_ms=15_000,
+    )
+    ass_avoid = build_viral_tiktok_ass(
+        chunks,
+        clip_duration_ms=15_000,
+        protected_boxes_ms=((10_000, 14_000, 1200, 1550),),
+        extra_avoid_boxes_ms=((10_000, 14_000, 200, 720),),
+        platform_profile="reels",
+    )
+    assert r"\pos(540," in ass_avoid
+    pos_y = int(ass_avoid.split(r"\pos(540,")[1].split(")")[0])
+    assert pos_y >= 720 + 90 or pos_y <= 200 - 90
+
+    # 4C. Left-shifted closeup face (fx0 < 0.35, ample right clearance) mirrors compact card to
+    #     'upper_right' (x = 0.70..0.955) with 0.0 face overlap!
+    left_face_crop = LockedCropWindow(
+        start_ms=5_000,
+        end_ms=12_000,
+        focus_x_px=210,
+        face_center_y_px=420,
+        face_height_px=340,
+        active_track_id=1,
+    )
+    closeup_prof = ShotVisualProfile(
+        start_ms=5_000,
+        end_ms=12_000,
+        shot_scale="closeup",
+        track_ids=(1,),
+        dual_active_banter=False,
+        hand_motion_energy=0.22,
+        safe_overlay_zone="top_pip",
+    )
+    vi_corner = VisualInterrupt(
+        start_ms=6_000, end_ms=9_000, text_ckb="20 دۆلار | سەبسکرایب", position="top"
+    )
+    placed_ur, _ = solve_overlay_card_placements(
+        (vi_corner,),
+        (),
+        shot_profiles=(closeup_prof,),
+        locked_crops=(left_face_crop,),
+        source_height=1080,
+        source_width=1920,
+        platform_profile="reels",
+    )
+    assert len(placed_ur) == 1 and placed_ur[0].position == "upper_right"
+    shaper = _SkiaHarfBuzzShaper(FONTS_DIR / "Vazirmatn.ttf")
+    lay_ur = shaper.layout_visual_interrupt(
+        6_000,
+        9_000,
+        "20 دۆلار | سەبسکرایب",
+        "upper_right",
+        width=1080,
+        height=1920,
+        y_center_px=1344,
+        preset=resolve_client_style_preset("viral_gold"),
+        platform_profile="reels",
+    )
+    assert lay_ur.box_right == pytest.approx(0.955 * 1080, abs=1.0)
+    assert lay_ur.box_left >= 0.69 * 1080
+    occ_ur = audit_overlay_face_occlusion(
+        duration_ms=12_000,
+        card_bboxes_ms=(
+            (
+                6_000,
+                9_000,
+                int(lay_ur.box_left),
+                int(lay_ur.box_top),
+                int(lay_ur.box_right),
+                int(lay_ur.box_bottom),
+            ),
+        ),
+        face_boxes_ms=((5_000, 12_000, 160, 180, 620, 740),),
+    )
+    assert occ_ur.passed is True
+    assert occ_ur.max_face_overlap_ratio == 0.0
+
+
+def test_p2_story_architect_hook_preserved_when_polish_not_synthesized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mirror c01/c03: polish echoes hook with hook_synthesized=False -> Story hook survives."""
+    import hawedit.v8.compiler as comp_mod
+    from hawedit.v8.editorial_polish import EditorialPolishResult
+
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"mp4-bytes")
+    words = _kurdish_words()
+    dur_ms = 6_000
+    prepared = _fake_prepared(tmp_path, words, dur_ms)
+    strong_hook = "نهێنی کۆنتڕۆڵکردنی بازاڕی ژیری دەستکرد"
+
+    monkeypatch.setattr(comp_mod, "_prepare_real_timeline", lambda **_kw: prepared)
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: type(
+            "_Sal",
+            (),
+            {
+                "protected_regions": (),
+                "reaction_spans": (),
+                "to_dict": lambda self: {
+                    "backends_used": ["yunet"],
+                    "protected_regions": [],
+                    "reaction_spans": [],
+                    "emphasis_peaks_ms": [],
+                },
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.editorial_polish.polish_clip_editorial_ckb",
+        lambda *_a, **_kw: EditorialPolishResult(
+            hook_title_ckb=strong_hook,
+            word_repairs=(),
+            insight_interrupts=(),
+            visual_cues=(),
+            hook_synthesized=False,
+        ),
+    )
+    monkeypatch.setattr(
+        comp_mod,
+        "create_director_brain",
+        lambda *_a, **_kw: type(
+            "_FakeGemDir",
+            (),
+            {
+                "direct_clip": lambda self, **_dk: DirectorScript(
+                    clip_id="hook-keep",
+                    hook_title_ckb="ئەمڕۆ باس لە داهاتووی زیرەکی",
+                ),
+            },
+        )(),
+    )
+    monkeypatch.setattr(
+        comp_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **kw: (kw["output_mp4"].write_bytes(b"mp4"), kw["output_mp4"])[1],
+    )
+    monkeypatch.setattr(
+        comp_mod.DefaultV8SubtitleRenderer,
+        "render_subtitles",
+        lambda _self, **kw: SubtitleArtifact(
+            engine="libass", ass_path=kw["out_dir"] / "s.ass", overlay_path=None, chunk_count=1
+        ),
+    )
+
+    res = compile_v8_clip(
+        source_mp4=src_mp4,
+        clip_id="hook-keep",
+        clip_in_ms=0,
+        clip_out_ms=dur_ms,
+        words=words,
+        out_dir=tmp_path / "out_hook",
+        semantic_hook_title_ckb=strong_hook,
+        config=V8CompileConfig(
+            director_backend="gemini",
+            sub_engine="libass",
+            show_hook_banner=True,
+            enable_asd=False,
+            enable_critique=False,
+            enable_grill=False,
+            enable_local_vlm=False,
+            enable_coherence_pass=False,
+            enable_broll=False,
+        ),
+    )
+    assert res.script.hook_title_ckb == strong_hook
+
+
+def test_p2_quarantined_grill_json_always_writes_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even when _enforce_grill raises ReelQualityError, .grill.json carries LUT & rescue fields."""
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"mp4")
+    words = _kurdish_words()
+    dur_ms = 6_000
+    rgb = np.full((8, 8, 3), 100, dtype=np.uint8)
+    brand_cube = generate_reinhard_match_cube_lut([rgb], [rgb], tmp_path / "q_look.cube")
+    _write_provenance(brand_cube)
+
+    class _StubDir:
+        def direct_clip(self, **_kw: Any) -> DirectorScript:
+            return DirectorScript(clip_id="q-tel", hook_title_ckb="داهاتووی زیرەکی دەستکرد")
+
+        def critique_clip(self, **_kw: Any) -> Any:
+            raise AssertionError("critique disabled")
+
+    class _StubSubs:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            p = kw["out_dir"] / "q.ass"
+            p.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(engine="libass", ass_path=p, overlay_path=None, chunk_count=1)
+
+    class _StubRnd:
+        def render_clip_media(self, **kw: Any) -> Path:
+            out_p: Path = kw["output_mp4"]
+            out_p.write_bytes(b"mp4")
+            return out_p
+
+    out_dir = tmp_path / "q_out"
+    with pytest.raises(ReelQualityError):
+        compile_v8_clip(
+            source_mp4=src_mp4,
+            clip_id="q-tel",
+            clip_in_ms=0,
+            clip_out_ms=dur_ms,
+            words=words,
+            out_dir=out_dir,
+            config=V8CompileConfig(
+                director_backend="offline",
+                sub_engine="libass",
+                enable_asd=False,
+                enable_critique=False,
+                enable_grill=True,
+                enable_local_vlm=False,
+                lut_path=brand_cube,
+            ),
+            director=_StubDir(),
+            subtitle_renderer=_StubSubs(),
+            clip_renderer=_StubRnd(),
+            video_griller=lambda p: VideoGrillReport(
+                mp4_path=p,
+                duration_ms=dur_ms,
+                fps=25.0,
+                frame_count=150,
+                cut_times_s=(2.0, 2.12),
+                double_cuts=((2.0, 2.12),),
+                trailing_cuts=(),
+                long_silences=(),
+                audio_flat_factor=0.0,
+                passed=False,
+                defects=("double_cuts: 1 pair(s) <= 0.35s",),
+            ),
+        )
+
+    grill_doc = json.loads((out_dir / "q-tel.grill.json").read_text(encoding="utf-8"))
+    assert grill_doc["passed"] is False
+    assert grill_doc["lut_applied"] == "q_look.cube"
+    assert "broll_count" in grill_doc and grill_doc["broll_count"] == 0
+    assert "speech_rescue" in grill_doc

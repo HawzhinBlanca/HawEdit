@@ -45,7 +45,7 @@ __all__ = [
 
 CutKind = Literal["filler", "silence", "tangent", "cold_open"]
 CameraMoveKind = Literal["locked", "punch_cut", "slow_push", "wide_release"]
-VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left"]
+VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left", "upper_right"]
 WordRepairOp = Literal["replace", "merge", "split", "delete"]
 
 _CUT_KINDS: Final[frozenset[str]] = frozenset({"filler", "silence", "tangent", "cold_open"})
@@ -54,7 +54,7 @@ _CAMERA_MOVE_KINDS: Final[frozenset[str]] = frozenset(
     {"locked", "punch_cut", "slow_push", "wide_release"}
 )
 _VISUAL_INTERRUPT_POSITIONS: Final[frozenset[str]] = frozenset(
-    {"top", "chest", "lower_chest", "upper_left"}
+    {"top", "chest", "lower_chest", "upper_left", "upper_right"}
 )
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _T = TypeVar("_T")

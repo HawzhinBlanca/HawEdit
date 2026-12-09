@@ -166,6 +166,8 @@ class RenderError(RuntimeError):
 # without clipping.
 DELIVERY_LUFS: Final = -14.0
 DELIVERY_TRUE_PEAK_DB: Final = -1.0
+# Pre-AAC ceiling leaves 0.35 dB headroom so lossy AAC inter-sample overshoot stays <= -1.0 dBTP.
+PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false"
 
 # 48 kHz stereo is what every target re-encodes to. Handing them 44.1 kHz buys one extra
 # resample for nothing.
@@ -3212,6 +3214,11 @@ def render_clip(
                 audio_cut_fade_filters(outer_span_ms, fade_in=True, fade_out=True)
             )
             speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
+            speech_af = (
+                f"{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}"
+                if speech_af
+                else PRE_AAC_TRUE_PEAK_LIMITER
+            )
 
             if has_music:
                 assert music_input_idx is not None
@@ -3225,7 +3232,7 @@ def render_clip(
                     f"[music_in][dia_sc]{sc_filter}[ducked_music];"
                     f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
                     f"[a_mixed]{speech_af},"
-                    f"alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false[a_out]"
+                    f"{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
                 )
             elif has_sfx and sfx_input_idx is not None:
                 a_chain = (
@@ -3233,10 +3240,10 @@ def render_clip(
                     f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
                     f"[dia_norm][sfx_st]amix=inputs=2:duration=first:"
                     f"dropout_transition=0:normalize=0,"
-                    f"alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false[a_out]"
+                    f"{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
                 )
             else:
-                a_chain = f"{a_in}{speech_af}[a_out]"
+                a_chain = f"{a_in}{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
 
             full_complex = f"{trim_prefix}{full_video};{logo_steps}{v_pb};{a_chain}"
             if len(full_complex) > 8_000:
@@ -3270,6 +3277,11 @@ def render_clip(
                 audio_cut_fade_filters(effective_duration_ms, fade_in=True, fade_out=True)
             )
             speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
+            speech_af = (
+                f"{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}"
+                if speech_af
+                else PRE_AAC_TRUE_PEAK_LIMITER
+            )
             vf_chain = ",".join(v_filters)
             if len(vf_chain) > 8_000:
                 filter_script = staging.with_suffix(".filtergraph.txt")
