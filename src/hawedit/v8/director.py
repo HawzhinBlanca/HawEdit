@@ -51,6 +51,11 @@ from hawedit.http_transport import (
 from hawedit.sentences import Sentence
 from hawedit.silence import KURDISH_FILLER_TOKENS
 from hawedit.transcripts import Word
+from hawedit.v8.lang_profile import (
+    LanguageProfile,
+    detect_transcript_language,
+    get_language_profile,
+)
 from hawedit.v8.schema import (
     CameraMove,
     CaptionBeat,
@@ -256,13 +261,15 @@ CRITIQUE_SYSTEM_PROMPT: Final[str] = (
     "4. SUBTITLE READABILITY: Flag any 4+ word chunks, text/overlays colliding with the speaker's "
     "face, hands, or platform UI margins, glyph ghosting, or poor contrast.\n"
     "5. VIRAL HOOK STRENGTH & STORY COMPLETENESS (`story_completeness`): Flag missing/unreadable "
-    "0-3 s hook title, mid-thought cutoffs, or incoherent jumps.\n\n"
+    "0-3 s hook title, verbatim opening-echo or conversational-filler hooks (copying the first "
+    "3-6 spoken words verbatim, or starting with `من مەبەستم`, `واتە`, `یانی`, `I mean`, or "
+    "`So basically`), flat/dangling fragments, mid-thought cutoffs, or incoherent jumps.\n\n"
     "Return ONLY valid JSON matching the CritiqueVerdict schema:\n"
     "- `approved`: true if all critical ship-stoppers pass (restrained camera >= 75% locked "
     "with zero sway, joined readable Kurdish RTL glyphs with core technical words accurate, "
     "zero clipped mid-word cuts or >= 0.6 s dead air, legible 1-2 word captions with zero face "
-    "overlap). Do NOT reject for fixed clip-boundary endings, verbatim source-grounded hook titles "
-    "(up to 10 words), numeral style ('2' vs 'دوو'), "
+    "overlap, and a genuine curiosity-gap hook title rather than a verbatim opening echo or flat "
+    "fragment). Do NOT reject for fixed clip-boundary endings, numeral style ('2' vs 'دوو'), "
     "minor spoken-dialect spelling variants, or brief natural breaths (< 0.4 s) that cannot be "
     "fixed by a DirectorScript patch.\n"
     "- `score`: float in `[0.0, 100.0]`.\n"
@@ -922,6 +929,73 @@ def _extract_grounded_card_candidates(words: Sequence[Word], duration_ms: int) -
     return [line for _, line in candidates[:6]]
 
 
+def _resolve_director_language_profile(language: str, words: Sequence[Word]) -> LanguageProfile:
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    key = language.strip().lower()
+    if key == "auto":
+        return get_language_profile(detect_transcript_language(words))
+    return get_language_profile(key)
+
+
+def _director_language_name(profile: LanguageProfile) -> str:
+    if profile.code == "en":
+        return "English"
+    if profile.code == "ar":
+        return "Arabic"
+    return "Central Kurdish (Sorani)"
+
+
+def _director_system_prompt_for_language(profile: LanguageProfile) -> str:
+    if profile.code == "ckb":
+        return DIRECTOR_SYSTEM_PROMPT
+    lang_name = _director_language_name(profile)
+    return (
+        f"You are the Lead Multimodal Creative Director for HawEdit V8, producing viral 9:16 "
+        f"{lang_name} short-form social reels.\n"
+        f"You receive the clip video proxy AND spoken audio alongside the word-indexed "
+        f"{lang_name} ASR transcript, source shot cuts, and editorial jump-cuts.\n\n"
+        "MANDATORY CREATIVE & TECHNICAL DIRECTIVES:\n"
+        "1. LISTEN TO THE AUDIO TO REPAIR ASR GARBLES (`word_repairs`): Emit strictly 1-to-1 "
+        "single-token repairs keyed by 0-based `word_index` with non-empty `repaired`.\n"
+        "2. DYNAMIC CUT-ALIGNED CAMERA MOTION (`camera_moves`, D-382/D-397/D-424): Base framing "
+        "is rock-steady `1.00x` with ZERO wobble; emit 4-6 crisp non-overlapping moves "
+        "(`scale_start`, `scale_end` in `[1.00, 1.18]`, moving time <= 38%).\n"
+        "3. SELECT VIRAL CAPTION POWER WORDS (`caption_beats`): Emit 4-10 highest-impact 1-word "
+        "semantic `power_word_index` highlights.\n"
+        "4. TIMELINE CUTS (`cuts`, `cold_open_span_ms`): Always emit `cuts: []` and "
+        "`cold_open_span_ms: null`.\n"
+        f"5. HOOK TITLE & CALLOUTS (`hook_title_ckb`, `visual_interrupts`): "
+        f"{profile.hook_instruction_block} Emit 1-3 grounded {lang_name} `visual_interrupts` "
+        "on clips >= 28 s (0 on clips < 28 s) spaced >= 9 s apart.\n\n"
+        "Respond with ONLY a single valid JSON object matching the exact schema."
+    )
+
+
+def _critique_system_prompt_for_language(profile: LanguageProfile) -> str:
+    if profile.code == "ckb":
+        return CRITIQUE_SYSTEM_PROMPT
+    lang_name = _director_language_name(profile)
+    fillers = ", ".join(f"`{t}`" for t in sorted(profile.filler_tokens)[:5])
+    return (
+        f"You are the Watch-Before-Ship Multimodal Quality Critic for HawEdit ({lang_name}).\n"
+        "Watch the rendered preview video and listen to its audio alongside the compiled "
+        "DirectorScript JSON and transcript. Audit ALL FIVE checks:\n"
+        "1. UNNECESSARY CAMERA MOTION & VISUAL VARIETY: Flag wobble, > 6 moves per 60 s, "
+        "> 38% moving time, scale > 1.18x, or misframed speaker.\n"
+        f"2. BROKEN {lang_name.upper()} TEXT: Flag garbled glyphs or major ASR errors.\n"
+        f"3. AWKWARD CUTS & FILLER CLEANLINESS: Flag unpruned crutches ({fillers}), clipped "
+        "mid-word syllables, or >= 0.6 s dead air.\n"
+        "4. SUBTITLE READABILITY: Flag 4+ word chunks, text/overlays colliding with faces or "
+        "platform UI margins, or poor contrast.\n"
+        "5. VIRAL HOOK STRENGTH & STORY COMPLETENESS: Flag missing/unreadable 0-3 s hook title, "
+        "verbatim opening-echo or conversational-filler hooks (`I mean`, `So basically`, etc.), "
+        "flat/dangling fragments, or mid-thought cutoffs.\n\n"
+        "Return ONLY valid JSON matching the CritiqueVerdict schema (`approved`, `score` in "
+        "`[0.0, 100.0]`, `issues`, `patch`)."
+    )
+
+
 def _format_director_user_prompt(
     *,
     clip_id: str,
@@ -931,7 +1005,11 @@ def _format_director_user_prompt(
     jump_cuts_ms: Sequence[tuple[int, int]],
     visual_context: Sequence[str] = (),
     show_cards: bool = True,
+    language: str = "ckb",
 ) -> str:
+    lang_profile = _resolve_director_language_profile(language, words)
+    lang_name = _director_language_name(lang_profile)
+    card_lang_label = "Sorani" if lang_profile.code == "ckb" else lang_name
     word_lines = "\n".join(
         f"[{idx}] {w.start_ms}..{w.end_ms}ms: {w.w}" for idx, w in enumerate(words)
     )
@@ -965,8 +1043,8 @@ def _format_director_user_prompt(
             else "- Pick 1-2 clearest spoken thesis/payoff moments in the body.\n"
         )
         cards_block = (
-            f"Grounded visual_interrupts (cards): emit 1-{max_cards} grounded Sorani cards "
-            f"(2200-3400 ms each, spaced >= 9000 ms, strictly inside "
+            f"Grounded visual_interrupts (cards): emit 1-{max_cards} grounded {card_lang_label} "
+            f"cards (2200-3400 ms each, spaced >= 9000 ms, strictly inside "
             f"[4200, {duration_ms - 2600}] ms; any digit in a stat card MUST appear verbatim "
             "in the spoken transcript below — NEVER invent numbers):\n"
             f"{cand_txt}\n"
@@ -980,7 +1058,7 @@ def _format_director_user_prompt(
         f"Candidate editorial jump-cuts: {jump_str}\n\n"
         f"{vis_block}"
         f"{cards_block}"
-        f"Word-indexed Central Kurdish (Sorani) ASR transcript ({len(words)} words):\n"
+        f"Word-indexed {lang_name} ASR transcript ({len(words)} words):\n"
         f"{word_lines}\n"
     )
 
@@ -1156,6 +1234,7 @@ class GeminiVideoDirector:
         video_proxy: Path | None = None,
         visual_context: Sequence[str] = (),
         show_cards: bool = True,
+        language: str = "ckb",
     ) -> DirectorScript:
         duration_ms = _validate_clip_inputs(
             clip_id=clip_id,
@@ -1163,6 +1242,7 @@ class GeminiVideoDirector:
             clip_out_ms=clip_out_ms,
             words=words,
         )
+        lang_profile = _resolve_director_language_profile(language, words)
         normalized_jumps = _normalize_jump_cuts(jump_cuts_ms)
         user_prompt = _format_director_user_prompt(
             clip_id=clip_id,
@@ -1172,6 +1252,7 @@ class GeminiVideoDirector:
             jump_cuts_ms=normalized_jumps,
             visual_context=visual_context,
             show_cards=show_cards,
+            language=lang_profile.code,
         )
         if video_proxy is not None:
             video_part = self._encode_inline_mp4(video_proxy, label="director proxy")
@@ -1187,7 +1268,7 @@ class GeminiVideoDirector:
                 video_part = self._encode_inline_mp4(built_proxy, label="director proxy")
 
         raw_text = self._call_generate_content(
-            system_prompt=DIRECTOR_SYSTEM_PROMPT,
+            system_prompt=_director_system_prompt_for_language(lang_profile),
             parts=[video_part, {"text": user_prompt}],
             response_schema=DIRECTOR_SCRIPT_SCHEMA,
         )
@@ -1207,9 +1288,11 @@ class GeminiVideoDirector:
         words: Sequence[Word],
         duration_ms: int | None = None,
         preview_mp4: Path | None = None,
+        language: str = "ckb",
     ) -> CritiqueVerdict:
         if not words:
             raise ValueError("words must be non-empty")
+        lang_profile = _resolve_director_language_profile(language, words)
         resolved_dur = _infer_duration_ms(duration_ms=duration_ms, script=script, words=words)
         user_prompt = _format_critique_user_prompt(
             clip_id=script.clip_id,
@@ -1229,7 +1312,7 @@ class GeminiVideoDirector:
                 preview_part = self._encode_inline_mp4(built_preview, label="critique preview")
 
         raw_text = self._call_generate_content(
-            system_prompt=CRITIQUE_SYSTEM_PROMPT,
+            system_prompt=_critique_system_prompt_for_language(lang_profile),
             parts=[preview_part, {"text": user_prompt}],
             response_schema=CRITIQUE_VERDICT_SCHEMA,
             model_id=self._fast_model,
@@ -1691,6 +1774,7 @@ class LocalOmniDirector:
         audio_wav: Path | None = None,
         visual_context: Sequence[str] = (),
         show_cards: bool = True,
+        language: str = "ckb",
     ) -> DirectorScript:
         duration_ms = _validate_clip_inputs(
             clip_id=clip_id,
@@ -1698,6 +1782,7 @@ class LocalOmniDirector:
             clip_out_ms=clip_out_ms,
             words=words,
         )
+        lang_profile = _resolve_director_language_profile(language, words)
         normalized_jumps = _normalize_jump_cuts(jump_cuts_ms)
         frames: tuple[bytes, ...] = ()
         audio_bytes: bytes | None = None
@@ -1737,9 +1822,10 @@ class LocalOmniDirector:
             jump_cuts_ms=normalized_jumps,
             visual_context=visual_context,
             show_cards=show_cards,
+            language=lang_profile.code,
         )
         raw_text = self._call_chat_completion(
-            system_prompt=DIRECTOR_SYSTEM_PROMPT,
+            system_prompt=_director_system_prompt_for_language(lang_profile),
             user_prompt=user_prompt,
             frames=frames,
             audio_bytes=audio_bytes,
@@ -1762,9 +1848,11 @@ class LocalOmniDirector:
         words: Sequence[Word],
         duration_ms: int | None = None,
         preview_mp4: Path | None = None,
+        language: str = "ckb",
     ) -> CritiqueVerdict:
         if not words:
             raise ValueError("words must be non-empty")
+        lang_profile = _resolve_director_language_profile(language, words)
         resolved_dur = _infer_duration_ms(duration_ms=duration_ms, script=script, words=words)
         frames: tuple[bytes, ...] = ()
         audio_bytes: bytes | None = None
@@ -1799,7 +1887,7 @@ class LocalOmniDirector:
             duration_ms=resolved_dur,
         )
         raw_text = self._call_chat_completion(
-            system_prompt=CRITIQUE_SYSTEM_PROMPT,
+            system_prompt=_critique_system_prompt_for_language(lang_profile),
             user_prompt=user_prompt,
             frames=frames,
             audio_bytes=audio_bytes,
@@ -1975,6 +2063,7 @@ class OfflineRestrainedDirector:
         jump_cuts_ms: Sequence[JumpCutInput] = (),
         audio_wav: Path | None = None,
         visual_context: Sequence[str] = (),
+        language: str = "ckb",
     ) -> DirectorScript:
         _ = (source_mp4, visual_context)
         duration_ms = _validate_clip_inputs(
@@ -1983,23 +2072,28 @@ class OfflineRestrainedDirector:
             clip_out_ms=clip_out_ms,
             words=words,
         )
+        lang_profile = _resolve_director_language_profile(language, words)
         resolved_wav = audio_wav if audio_wav is not None else self._default_audio_wav
 
-        # 1. Deterministic Sorani ASR orthography repair (strictly 1:1 token-preserving).
-        repaired_sentences, _ = repair_kurdish_asr_orthography(
-            [Sentence(words=tuple(words), complete=True)]
-        )
-        repaired_words = repaired_sentences[0].words
-        word_repairs = tuple(
-            WordRepair(
-                word_index=idx,
-                original=orig.w,
-                repaired=rep.w,
-                reason="deterministic Sorani ASR orthography repair",
+        # 1. Deterministic Sorani ASR orthography repair (strictly 1:1 token-preserving; ckb only).
+        if lang_profile.code == "ckb":
+            repaired_sentences, _ = repair_kurdish_asr_orthography(
+                [Sentence(words=tuple(words), complete=True)]
             )
-            for idx, (orig, rep) in enumerate(zip(words, repaired_words, strict=True))
-            if orig.w != rep.w
-        )
+            repaired_words = repaired_sentences[0].words
+            word_repairs = tuple(
+                WordRepair(
+                    word_index=idx,
+                    original=orig.w,
+                    repaired=rep.w,
+                    reason="deterministic Sorani ASR orthography repair",
+                )
+                for idx, (orig, rep) in enumerate(zip(words, repaired_words, strict=True))
+                if orig.w != rep.w
+            )
+        else:
+            repaired_words = tuple(words)
+            word_repairs = ()
 
         # 2. Silence & isolated conversational filler cuts strictly on word boundaries.
         cuts: list[CutRegion] = []
@@ -2022,11 +2116,21 @@ class OfflineRestrainedDirector:
                     derived_jump_cuts.append((cut_start, gap_ms))
 
         if self._emit_cuts:
+            filler_lex = (
+                KURDISH_FILLER_TOKENS
+                if lang_profile.code == "ckb"
+                else frozenset(
+                    t.lower() if not lang_profile.is_rtl else t
+                    for t in lang_profile.filler_tokens
+                    if " " not in t
+                )
+            )
             for idx, word in enumerate(words):
                 if idx < 2 or idx >= len(words) - 2:
                     continue
                 core = word.w.strip(_PUNCT_STRIP)
-                if core not in KURDISH_FILLER_TOKENS:
+                core_key = core.lower() if not lang_profile.is_rtl else core
+                if core_key not in filler_lex:
                     continue
                 prev_gap = word.start_ms - words[idx - 1].end_ms
                 next_gap = words[idx + 1].start_ms - word.end_ms
@@ -2522,9 +2626,11 @@ class OfflineRestrainedDirector:
         words: Sequence[Word],
         duration_ms: int | None = None,
         preview_mp4: Path | None = None,
+        language: str = "ckb",
     ) -> CritiqueVerdict:
         if not words:
             raise ValueError("words must be non-empty")
+        lang_profile = _resolve_director_language_profile(language, words)
         target_video = preview_mp4 if preview_mp4 is not None else rendered_mp4
         if not target_video.is_file() or target_video.stat().st_size == 0:
             raise DirectorUnavailable(f"Critique video missing or empty: {target_video}")
@@ -2555,27 +2661,32 @@ class OfflineRestrainedDirector:
             )
             patch["camera_moves"] = []
 
-        # Check 2: Broken Kurdish text (surviving deterministic Sorani ASR errors).
-        repaired_sentences, _ = repair_kurdish_asr_orthography(
-            [Sentence(words=tuple(words), complete=True)]
-        )
-        repaired_words = repaired_sentences[0].words
-        existing_repair_indices = {r.word_index for r in script.word_repairs}
-        missing_repairs = [
-            WordRepair(
-                word_index=idx,
-                original=orig.w,
-                repaired=rep.w,
-                reason="watch-before-ship deterministic Sorani ASR repair",
+        # Check 2: Broken Kurdish text (surviving deterministic Sorani ASR errors; ckb only).
+        if lang_profile.code == "ckb":
+            repaired_sentences, _ = repair_kurdish_asr_orthography(
+                [Sentence(words=tuple(words), complete=True)]
             )
-            for idx, (orig, rep) in enumerate(zip(words, repaired_words, strict=True))
-            if orig.w != rep.w and idx not in existing_repair_indices
-        ]
-        if missing_repairs:
-            issues.append(
-                f"broken_kurdish_text: {len(missing_repairs)} unrepaired Sorani ASR token(s)"
-            )
-            patch["word_repairs"] = [r.to_dict() for r in (*script.word_repairs, *missing_repairs)]
+            repaired_words = repaired_sentences[0].words
+            existing_repair_indices = {r.word_index for r in script.word_repairs}
+            missing_repairs = [
+                WordRepair(
+                    word_index=idx,
+                    original=orig.w,
+                    repaired=rep.w,
+                    reason="watch-before-ship deterministic Sorani ASR repair",
+                )
+                for idx, (orig, rep) in enumerate(zip(words, repaired_words, strict=True))
+                if orig.w != rep.w and idx not in existing_repair_indices
+            ]
+            if missing_repairs:
+                issues.append(
+                    f"broken_kurdish_text: {len(missing_repairs)} unrepaired Sorani ASR token(s)"
+                )
+                patch["word_repairs"] = [
+                    r.to_dict() for r in (*script.word_repairs, *missing_repairs)
+                ]
+        else:
+            repaired_words = tuple(words)
 
         # Check 3: Awkward mid-word cuts.
         clean_cuts: list[CutRegion] = []
@@ -2611,14 +2722,48 @@ class OfflineRestrainedDirector:
                     issues.append(f"subtitle_readability: 3-word beat `{text}` exceeds 14 chars")
 
         # Check 5: Viral hook strength (empty title is allowed when no source clause qualifies).
-        hook_words = [tok for tok in script.hook_title_ckb.split() if tok.strip(_PUNCT_STRIP)]
-        if 0 < len(hook_words) < 2:
-            issues.append("viral_hook_strength: hook_title_ckb is too short (< 2 words)")
-            fallback_tokens = [
-                w.w.strip(_PUNCT_STRIP) for w in repaired_words[:5] if w.w.strip(_PUNCT_STRIP)
-            ]
-            if len(fallback_tokens) >= 2:
-                patch["hook_title_ckb"] = " ".join(fallback_tokens)
+        hook_stripped = script.hook_title_ckb.strip()
+        if hook_stripped:
+            hook_words = [tok for tok in hook_stripped.split() if tok.strip(_PUNCT_STRIP)]
+            if len(hook_words) < 2:
+                issues.append("viral_hook_strength: hook_title_ckb is too short (< 2 words)")
+                fallback_tokens = [
+                    w.w.strip(_PUNCT_STRIP) for w in repaired_words[:5] if w.w.strip(_PUNCT_STRIP)
+                ]
+                if len(fallback_tokens) >= 2:
+                    patch["hook_title_ckb"] = " ".join(fallback_tokens)
+            else:
+                # Lazy import breaks cycle: editorial_polish -> director.
+                from hawedit.v8.editorial_polish import is_echo_or_weak_hook
+
+                # Only test verbatim opening-echo when the transcript extends past the opening;
+                # conversational prefixes and flat fragments are flagged at any length.
+                opening_window: Sequence[Word] = (
+                    repaired_words[:6] if len(repaired_words) >= 6 else ()
+                )
+                bad_hook, bad_reason = is_echo_or_weak_hook(
+                    hook_stripped, opening_window, language=lang_profile.code
+                )
+                if bad_hook:
+                    issues.append(f"viral_hook_strength: echo or weak hook ({bad_reason})")
+                    stop_set = (
+                        _KURDISH_STOP_WORDS
+                        if lang_profile.code == "ckb"
+                        else (lang_profile.filler_tokens | lang_profile.dangling_conjunctions)
+                    )
+                    body_tokens = [
+                        w.w.strip(_PUNCT_STRIP)
+                        for w in repaired_words[6:]
+                        if len(w.w.strip(_PUNCT_STRIP)) >= 3
+                        and (
+                            w.w.strip(_PUNCT_STRIP).lower()
+                            if not lang_profile.is_rtl
+                            else w.w.strip(_PUNCT_STRIP)
+                        )
+                        not in stop_set
+                    ]
+                    if len(body_tokens) >= 2:
+                        patch["hook_title_ckb"] = " ".join(body_tokens[:4])
 
         approved = len(issues) == 0
         score = max(0.0, round(100.0 - 18.0 * len(issues), 1))
@@ -2640,19 +2785,32 @@ def critique_rendered_clip(
     fps: float = 2.0,
     height: int = 480,
     ffmpeg: Path | None = None,
+    language: str = "ckb",
 ) -> CritiqueVerdict:
     """Build a 480p @ 2 fps preview of ``rendered_mp4`` and run Watch-Before-Ship critique."""
+
+    def _invoke(preview: Path | None) -> CritiqueVerdict:
+        if isinstance(brain, GeminiVideoDirector | LocalOmniDirector | OfflineRestrainedDirector):
+            return brain.critique_clip(
+                rendered_mp4=rendered_mp4,
+                script=script,
+                words=words,
+                preview_mp4=preview,
+                language=language,
+            )
+        return brain.critique_clip(
+            rendered_mp4=rendered_mp4,
+            script=script,
+            words=words,
+            preview_mp4=preview,
+        )
+
     # Offline and text-only local directors ignore preview_mp4 completely; skip the FFmpeg pass.
     if preview_out_mp4 is None and (
         isinstance(brain, OfflineRestrainedDirector)
         or (isinstance(brain, LocalOmniDirector) and not brain.supports_vision)
     ):
-        return brain.critique_clip(
-            rendered_mp4=rendered_mp4,
-            script=script,
-            words=words,
-            preview_mp4=None,
-        )
+        return _invoke(None)
     if preview_out_mp4 is not None:
         preview = build_critique_preview(
             rendered_mp4,
@@ -2661,12 +2819,7 @@ def critique_rendered_clip(
             height=height,
             ffmpeg=ffmpeg,
         )
-        return brain.critique_clip(
-            rendered_mp4=rendered_mp4,
-            script=script,
-            words=words,
-            preview_mp4=preview,
-        )
+        return _invoke(preview)
 
     with tempfile.TemporaryDirectory(prefix="hawedit-v8-critique-") as tmp_dir:
         preview = build_critique_preview(
@@ -2676,12 +2829,7 @@ def critique_rendered_clip(
             height=height,
             ffmpeg=ffmpeg,
         )
-        return brain.critique_clip(
-            rendered_mp4=rendered_mp4,
-            script=script,
-            words=words,
-            preview_mp4=preview,
-        )
+        return _invoke(preview)
 
 
 def create_director_brain(

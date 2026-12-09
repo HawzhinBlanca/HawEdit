@@ -20,6 +20,7 @@ __all__ = [
     "CAMERA_MOVE_STEP_MS",
     "CAPTION_MAX_SHORT_3_CHARS",
     "CAPTION_MAX_WORDS",
+    "PLATFORM_DURATION_BUDGETS",
     "SLOW_PUSH_EASE_OUT_MS",
     "STUDIO_GRADE_FILTER",
     "CameraMove",
@@ -37,6 +38,7 @@ __all__ = [
     "compile_restrained_camera_filter",
     "extract_native_punch_ins",
     "max_camera_moves_for_duration",
+    "resolve_platform_duration_budget",
     "snap_camera_moves_to_cuts",
     "validate_director_script",
 ]
@@ -74,6 +76,14 @@ STUDIO_GRADE_FILTER: Final[str] = (
     "eq=contrast=1.07:saturation=1.10:gamma=0.98:brightness=0.005,"
     "unsharp=5:5:0.42:5:5:0.0,vignette=PI/6.5:eval=init"
 )
+
+# Platform-calibrated reel duration budgets: (min_ms, target_ms, max_ms).
+PLATFORM_DURATION_BUDGETS: Final[dict[str, tuple[int, int, int]]] = {
+    "reels": (30_000, 46_000, 58_000),
+    "shorts": (28_000, 44_000, 58_000),
+    "tiktok": (30_000, 48_000, 60_000),
+    "generic": (30_000, 52_000, 68_000),
+}
 
 
 class DirectorScriptError(ValueError):
@@ -154,6 +164,38 @@ def max_camera_moves_for_duration(duration_ms: int) -> int:
     """Return the maximum permitted active camera moves for ``duration_ms`` (D-382)."""
     _req_int(duration_ms, "duration_ms", min_value=1)
     return max(2, math.ceil(duration_ms / CAMERA_MOVE_STEP_MS))
+
+
+def resolve_platform_duration_budget(
+    platform_profile: str,
+    *,
+    min_duration_ms: int | None = None,
+    max_duration_ms: int | None = None,
+) -> tuple[int, int, int]:
+    """Resolve ``(min_ms, target_ms, max_ms)`` for ``platform_profile`` with optional overrides."""
+    if not isinstance(platform_profile, str):
+        raise ValueError(f"Unsupported platform_profile {platform_profile!r}")
+    key = platform_profile.strip().lower()
+    if key not in PLATFORM_DURATION_BUDGETS:
+        raise ValueError(
+            f"Unsupported platform_profile {platform_profile!r}; "
+            f"choose one of {sorted(PLATFORM_DURATION_BUDGETS)}"
+        )
+    base_min, base_target, base_max = PLATFORM_DURATION_BUDGETS[key]
+    lo = (
+        _req_int(min_duration_ms, "min_duration_ms", min_value=1)
+        if min_duration_ms is not None
+        else base_min
+    )
+    hi = (
+        _req_int(max_duration_ms, "max_duration_ms", min_value=1)
+        if max_duration_ms is not None
+        else base_max
+    )
+    if lo > hi:
+        raise ValueError(f"min_duration_ms ({lo}) must be <= max_duration_ms ({hi})")
+    target = max(lo, min(hi, base_target))
+    return (lo, target, hi)
 
 
 @dataclass(frozen=True, slots=True)
