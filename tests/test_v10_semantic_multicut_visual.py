@@ -50,6 +50,7 @@ from hawedit.v8.visual_aware import (
     apply_visual_groundings_to_profiles,
     choreograph_cut_covers,
     compute_two_person_split_crops,
+    detect_true_camera_angle_cuts_ms,
     protect_visual_gestures_in_cuts,
 )
 
@@ -2959,3 +2960,58 @@ def test_ocr_stumble_restart_ignores_dropped_lookahead_tokens() -> None:
     )
     restored = _deterministic_clause_restore(words, rec)
     assert 0 in restored
+
+
+def test_tier1_true_camera_angle_cuts_separate_same_angle_seams_for_cut_covers() -> None:
+    """Tier 1: detect_true_camera_angle_cuts_ms separates real angle/scale cuts from same-angle
+    jump cuts even when proxy scene-diff fallback_shot_cuts_ms contains the jump-cut seams, and
+    choreograph_cut_covers prioritizes B-roll J-cut bridges + largest unmasked punch cuts."""
+    crops = (
+        LockedShotCrop(0, 4_000, 520, 380, 260, active_track_id=1),
+        # 4_000 ms: same-angle jump cut (dx=20 px < 14% of 1920, same face_height 260)
+        LockedShotCrop(4_000, 6_500, 540, 382, 260, active_track_id=1),
+        # 6_500 ms: TRUE angle cut (dx=860 px >= 14% of 1920)
+        LockedShotCrop(6_500, 9_000, 1_400, 380, 260, active_track_id=2),
+        # 9_000 ms: same-angle jump cut (dx=10 px, same scale)
+        LockedShotCrop(9_000, 11_500, 1_410, 380, 260, active_track_id=2),
+        # 11_500 ms: TRUE scale jump (face height 260 -> 420, dfh=38% >= 25%)
+        LockedShotCrop(11_500, 18_000, 1_410, 380, 420, active_track_id=2),
+    )
+    semantic_cuts = (
+        (4_000, 900),
+        (6_500, 600),
+        (9_000, 1_800),
+        (16_000, 350),
+    )
+    true_cuts = detect_true_camera_angle_cuts_ms(
+        crops,
+        source_width=1920,
+        source_height=1080,
+        fallback_shot_cuts_ms=(4_000, 9_000, 14_000),
+        semantic_cut_times_ms=semantic_cuts,
+    )
+    assert 6_500 in true_cuts
+    assert 11_500 in true_cuts
+    assert 14_000 in true_cuts  # non-seam studio cut preserved
+    assert 4_000 not in true_cuts  # same-angle jump cut never cancels itself
+    assert 9_000 not in true_cuts
+
+    profiles = (
+        ShotVisualProfile(0, 11_500, "medium", (1,), False, 0.05, "top_pip"),
+        ShotVisualProfile(11_500, 18_000, "closeup", (2,), False, 0.05, "top_pip"),
+    )
+    cues = (VisualCue(0, 2_400, "broll_fullscreen", "server room datacenter"),)
+    actions = choreograph_cut_covers(
+        semantic_cuts,
+        profiles,
+        cues,
+        {0: 4_300},
+        duration_ms=18_000,
+        existing_shot_cuts_ms=true_cuts,
+        max_punch_cuts=1,
+    )
+    by_at = {a.at_ms: a for a in actions}
+    assert by_at[4_000].kind == "broll_fullscreen"
+    assert 6_500 not in by_at  # real angle cut skipped
+    assert by_at[9_000].kind == "punch_cut"  # largest removed_ms=1800 wins 1 punch budget
+    assert 16_000 not in by_at  # smaller removed_ms=350 deferred under max_punch_cuts=1
