@@ -713,7 +713,44 @@ def extract_kurdish_stat_interrupts(
 
 
 _INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
-_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS
+_INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS | frozenset(
+    {
+        "بابەتی",
+        "بەشی",
+        "جۆری",
+        "شێوەی",
+        "ئاستی",
+        "کاتی",
+        "ناوی",
+        "خەڵکی",
+        "لایەنی",
+        "خۆمان",
+        "خۆم",
+        "خۆی",
+        "خۆت",
+        "ئەوەی",
+        "ئەمەی",
+        "نموونە",
+        "وا",
+        "لێ",
+        "پێ",
+        "تێ",
+        "دەر",
+        "هەڵ",
+        "ئاوا",
+        "کاکە",
+        "برا",
+        "جا",
+        "ئەڵێ",
+        "دەڵێ",
+        "وتی",
+        "وتم",
+        "بکات",
+        "بکا",
+        "بکەم",
+        "بکە",
+    }
+)
 _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
     {
         "با",
@@ -764,6 +801,14 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
         (lo, hi),
     ):
         raw_toks = [words[k].w.strip().strip(_STAT_STRIP) for k in range(s_k, e_k + 1)]
+        # Never slice into the middle of a preceding Sorani ezafe pair (e.g. 'خەڵکی | خۆمان').
+        if (
+            s_k > 0
+            and (words[s_k].start_ms - words[s_k - 1].end_ms) <= 280
+            and words[s_k - 1].w.strip().strip(_STAT_STRIP).endswith("ی")
+            and words[s_k - 1].w.strip().strip(_STAT_STRIP) not in _INSIGHT_WEAK_EDGE_CKB
+        ):
+            continue
         while raw_toks and raw_toks[0] in _INSIGHT_WEAK_EDGE_CKB:
             raw_toks.pop(0)
         while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:

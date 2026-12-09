@@ -304,6 +304,11 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     ("زمانی", "ئاسای"): ("زمانی", "ئاسایی"),
     # D-418: Colloquial Sorani loanword verb inflection repair (`لیمیت دەکە` -> `لیمیت دەکا`).
     ("لیمیت", "دەکە"): ("لیمیت", "دەکا"),
+    # Offline/deterministic spoken Sorani ASR boundary & stutter repairs (1:1 token parity).
+    ("دیقەت", "میاوە"): ("دیقەتم", "یاوە"),
+    ("ئەتوانی", "بوو"): ("ئەتوانێ", "بۆت"),
+    ("بوو", "پێشکەشکا"): ("بۆت", "پێشکەشکا"),
+    ("ئەژیری", "دەستکرد"): ("ژیری", "دەستکرد"),
     # D-381 / D-400: Restore spoken Kurdish 'یەک' / 'دوو' before measure/scale/noun collocates.
     **{(d, noun): ("یەک", noun) for d in ("1", "١", "۱") for noun in _SORANI_ONE_COLLOCATES},
     **{(d, noun): ("دوو", noun) for d in ("2", "٢", "۲") for noun in _SORANI_TWO_COLLOCATES},

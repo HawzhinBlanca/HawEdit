@@ -31,13 +31,12 @@ from hawedit.delivery import DeliveryError, build_edl, build_srt, parse_srt_time
 from hawedit.ingest import probe_duration_ms
 from hawedit.sentences import Sentence, UndeliverableOrder
 from hawedit.timeline import _marker, _rational_time, _time_range, serialize_otio
-from hawedit.transcripts import Word
 from hawedit.v8.blind_review import write_blind_review
 from hawedit.v8.compiler import LockedCropWindow, V8CompileResult, VideoGrillReport
 from hawedit.v8.dubbing import dub_reel
 from hawedit.v8.localization import translate_sidecar
 from hawedit.v8.media_settings import media_setting
-from hawedit.v8.tiktok_subs import pace_viral_captions
+from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
 
 __all__ = [
     "ClientDeliveryPack",
@@ -475,23 +474,7 @@ def _sentences_for_v8_srt(
         power_word_indices=power_indices,
         hard_breaks_ms=hard_breaks,
     )
-    return tuple(
-        Sentence(
-            words=tuple(
-                Word(
-                    w.text,
-                    chunk.start_ms if index == 0 else w.start_ms,
-                    chunk.end_ms
-                    if index == len(chunk.words) - 1
-                    else max((chunk.start_ms if index == 0 else w.start_ms) + 1, w.end_ms),
-                    result.repaired_words[w.index].conf,
-                )
-                for index, w in enumerate(chunk.words)
-            ),
-            complete=True,
-        )
-        for chunk in chunks
-    )
+    return chunks_to_srt_sentences(chunks, result.repaired_words)
 
 
 def write_social_handoff(

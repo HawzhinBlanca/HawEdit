@@ -71,6 +71,7 @@ from hawedit.v8.story_editor import (
     plan_local_block_multicut_stories,
     rank_local_source_spans,
     refine_story_pruning,
+    snap_story_bookends_with_llm,
     synthesize_cold_open_span,
     trim_recipe_to_max_duration,
     verify_story_meaning_preservation,
@@ -677,15 +678,68 @@ def _clean_token(token: str) -> str:
     return token.strip().strip(_PUNCT_STRIP)
 
 
+_OFFLINE_DANGLING_TAILS_CKB: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | frozenset(
+    {
+        "ئەڵێ",
+        "دەڵێ",
+        "ئەڵێت",
+        "دەڵێت",
+        "ئەڵێم",
+        "دەڵێم",
+        "ئەڵێن",
+        "دەڵێن",
+        "وتم",
+        "وتی",
+        "وتیان",
+        "گوتی",
+        "ئەیوت",
+        "بڵێ",
+        "بەشی",
+        "جۆری",
+        "شێوەی",
+        "بابەتی",
+        "ئاستی",
+        "هەموو",
+        "زۆر",
+        "کەمێک",
+        "تەنانەت",
+        "خۆم",
+        "جاری",
+        "هەندێ",
+        "هەندێک",
+        "بەو",
+        "لەو",
+        "بەم",
+        "لەم",
+    }
+)
+_OFFLINE_DANGLING_PAIRS_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "لەبەر ئەوەی",
+        "لەبەر ئەوە",
+        "هەر بۆیە",
+        "جاری وایە",
+        "بۆ نموونە",
+        "هەندێ جار",
+        "هەندێک جار",
+        "تۆ سەیرکە",
+        "من شەخسەن",
+    }
+)
+
+
 def _ends_with_dangling(sentence: Sentence) -> bool:
     if not sentence.words:
         return True
     last = _clean_token(sentence.words[-1].w)
-    if last in DANGLING_CONJUNCTIONS_CKB:
+    if last in _OFFLINE_DANGLING_TAILS_CKB:
         return True
     if len(sentence.words) >= 2:
-        pair = f"{_clean_token(sentence.words[-2].w)} {last}"
-        if pair in ("لەبەر ئەوەی", "لەبەر ئەوە", "هەر بۆیە"):
+        prev = _clean_token(sentence.words[-2].w)
+        if prev in {"ئەڵێ", "دەڵێ", "ئەڵێت", "دەڵێت", "وتی", "وتم", "گوتی"}:
+            return True
+        pair = f"{prev} {last}"
+        if pair in _OFFLINE_DANGLING_PAIRS_CKB:
             return True
     return False
 
@@ -830,7 +884,11 @@ def _score_span_heuristics(
         tags.append("stat-rich")
 
     # Penalize unresolved pronouns or continuation conjunctions at clip start.
-    if first_tok in _UNRESOLVED_OPENERS_CKB or first_two in ("لەبەر ئەوە", "لەبەر ئەوەی"):
+    if (
+        first_tok in _UNRESOLVED_OPENERS_CKB
+        or first_tok in {"هەرچیەک", "هەرچییەک", "بکە", "خۆ"}
+        or first_two in ("لەبەر ئەوە", "لەبەر ئەوەی")
+    ):
         hook_bonus -= 0.24
         tags.append("unresolved-opener")
     elif first_tok == "بەڵام" and not has_contrast:
@@ -1784,6 +1842,16 @@ def compile_v8_episode(
                     min_duration_ms=cfg.min_duration_ms,
                     reserve_ms=pre_co_reserve_ms,
                 )
+                if story_backend == "gemini" and not cfg.confidential and clip_compiler is None:
+                    verified_recipe = snap_story_bookends_with_llm(
+                        words,
+                        verified_recipe,
+                        backend=story_backend,
+                        max_duration_ms=cfg.max_duration_ms,
+                        min_duration_ms=cfg.min_duration_ms,
+                        model_id=cfg.fast_model,
+                        base_url=cfg.omni_url,
+                    )
                 if cfg.cold_open and verified_recipe.cold_open_span is None:
                     synth_co = synthesize_cold_open_span(words, verified_recipe)
                     if synth_co is not None:

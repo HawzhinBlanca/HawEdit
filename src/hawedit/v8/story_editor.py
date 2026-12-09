@@ -97,6 +97,7 @@ __all__ = [
     "plan_local_block_multicut_stories",
     "refine_story_pruning",
     "snap_cut_to_rms_valley",
+    "snap_story_bookends_with_llm",
     "synthesize_cold_open_span",
     "trim_recipe_to_max_duration",
     "verify_story_meaning_preservation",
@@ -2786,16 +2787,29 @@ _HOOK_VERB_PREFIXES = (
     "نا",
     "نە",
     "لێنە",
+    "لێنا",
     "پێنە",
+    "پێنا",
     "تێنە",
+    "تێنا",
     "تێئە",
     "تێدە",
     "لێئە",
     "لێدە",
     "پێئە",
     "پێدە",
+    "هەڵنە",
+    "هەڵنا",
     "هەڵئە",
     "هەڵدە",
+    "دەرنە",
+    "دەرنا",
+    "دەرئە",
+    "دەردە",
+    "دانە",
+    "دانا",
+    "دائە",
+    "دادە",
 )
 _HOOK_VERB_ENDINGS = (
     "کەم",
@@ -2856,6 +2870,29 @@ def _source_quote_hook(
         else None
     )
     wanted = terms(proposal) - _DANGLING_HOOK_WORDS
+    _bad_hook_starts = frozenset(
+        {
+            "بکە",
+            "بکەن",
+            "بکا",
+            "بکات",
+            "ئەکا",
+            "دەکا",
+            "ئەکات",
+            "دەکات",
+            "ئەکەم",
+            "دەکەم",
+            "بوو",
+            "بووە",
+            "هەیە",
+            "نییە",
+            "خۆ",
+            "بێ",
+            "بێت",
+            "هەرچیەک",
+            "هەرچییەک",
+        }
+    )
     edge_blocked = _DANGLING_HOOK_WORDS | _HOOK_FILLER
 
     def _has_stutter(tokens: Sequence[str]) -> bool:
@@ -2899,6 +2936,9 @@ def _source_quote_hook(
                     3 <= len(tokens) <= max_words
                     and len(phrase) <= max_chars
                     and first not in edge_blocked
+                    and first not in _bad_hook_starts
+                    and first not in _SORANI_QUOTATIVE_VERBS
+                    and not _is_kurdish_clause_closer(tokens[0])
                     and not first.isdecimal()
                     and not (
                         seg_start > 0
@@ -2921,9 +2961,13 @@ def _source_quote_hook(
             start = end + 1
         return found
 
-    candidates = scan(allow_verb_breaks=False, max_words=8, max_chars=58)
+    candidates = scan(allow_verb_breaks=False, max_words=6, max_chars=44)
+    if not candidates:
+        candidates = scan(allow_verb_breaks=False, max_words=8, max_chars=58)
     if not candidates:
         candidates = scan(allow_verb_breaks=False, max_words=12, max_chars=76)
+    if not candidates and len(words) > 12:
+        candidates = scan(allow_verb_breaks=True, max_words=6, max_chars=44)
     if not candidates and len(words) > 12:
         candidates = scan(allow_verb_breaks=True, max_words=8, max_chars=58)
     if not candidates and len(words) > 12:
@@ -3523,6 +3567,175 @@ def verify_story_meaning_preservation(
     )
 
 
+_BOOKEND_SNAP_SYSTEM_PROMPT: Final[str] = (
+    "You are a senior Sorani Kurdish broadcast editor performing a final bookend sanity check "
+    "on a viral short-form reel before rendering.\n"
+    "You will receive the clip's OPENING words (with preceding source words) and CLOSING words "
+    "(with following source words), each labeled [idx].\n"
+    "Rules:\n"
+    "1. OPENING (`opening_start_word_idx`): Keep CURRENT_START if it starts cleanly on an "
+    "intelligible Kurdish thought. If the first 1..6 words are an unintelligible ASR garble, "
+    "speaker stutter, or broken tail from a prior sentence, advance `opening_start_word_idx` "
+    "forward by +1..+8 words to the first clean, intelligible hook word.\n"
+    "2. CLOSING (`closing_end_word_idx`): The clip MUST end on a complete, resolved Sorani "
+    "Kurdish sentence or punchline — NEVER on a speech-introducing quotative verb ('ئەڵێ', "
+    "'دەڵێ', 'وتی', 'وتم'), NEVER mid-quote ('ئەڵێ نەبەخوا'), NEVER on an izafe noun head "
+    "('بەشی', 'جۆری'), and NEVER with a stray unfinished new-sentence opener tacked onto the end "
+    "(e.g. '...زانیارییان هەیە | خۆم جاری وایە', '...بوێ | من ماوەیەک زۆرە').\n"
+    "   - If the punchline finishes within +1..+14 following words, EXTEND `closing_end_word_idx` "
+    "forward to the exact closing verb/punchline word.\n"
+    "   - If a stray new sentence started at the tail, TRIM `closing_end_word_idx` back (-1..-12) "
+    "to the exact closing verb of the preceding finished sentence.\n"
+    "   - If CURRENT_END already lands on a clean finished sentence, keep CURRENT_END.\n"
+    "Return strict JSON matching the schema. Never invent indices outside the shown window."
+)
+
+_BOOKEND_SNAP_SCHEMA: Final[dict[str, Any]] = {
+    "type": "object",
+    "properties": {
+        "opening_start_word_idx": {"type": "integer"},
+        "closing_end_word_idx": {"type": "integer"},
+        "opening_reason": {"type": "string"},
+        "closing_reason": {"type": "string"},
+    },
+    "required": [
+        "opening_start_word_idx",
+        "closing_end_word_idx",
+        "opening_reason",
+        "closing_reason",
+    ],
+}
+
+
+def snap_story_bookends_with_llm(
+    words: Sequence[Word],
+    recipe: MultiCutStoryRecipe,
+    *,
+    backend: StoryBackend,
+    max_duration_ms: int,
+    min_duration_ms: int = 22_000,
+    model_id: str | None = None,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    transport: Transport | None = None,
+) -> MultiCutStoryRecipe:
+    """Fast thinkingBudget=0 bookend boundary snap for clean Sorani openings & punchline endings."""
+    if not words or not recipe.keep_spans:
+        return recipe
+    n_words = len(words)
+    first_sp = recipe.keep_spans[0]
+    last_sp = recipe.keep_spans[-1]
+    orig_start = first_sp.start_word_idx
+    orig_end = last_sp.end_word_idx
+    if orig_start < 0 or orig_end >= n_words or orig_start >= orig_end:
+        return recipe
+
+    open_lo = max(0, orig_start - 6)
+    open_hi = min(first_sp.end_word_idx, orig_start + 14)
+    close_lo = max(last_sp.start_word_idx, orig_end - 16)
+    close_hi = min(n_words - 1, orig_end + 14)
+
+    open_str = " ".join(f"[{i}]{words[i].w}" for i in range(open_lo, open_hi + 1))
+    close_str = " ".join(f"[{i}]{words[i].w}" for i in range(close_lo, close_hi + 1))
+    open_max = min(first_sp.end_word_idx - 3, orig_start + 8)
+    close_min = max(last_sp.start_word_idx + 4, orig_end - 12)
+    user_prompt = (
+        f"Story ID: {recipe.story_id}\n"
+        f"CURRENT_START: {orig_start} (allowed range: {orig_start}..{open_max})\n"
+        f"OPENING WINDOW:\n{open_str}\n\n"
+        f"CURRENT_END: {orig_end} (allowed range: {close_min}..{close_hi})\n"
+        f"CLOSING WINDOW:\n{close_str}\n"
+    )
+    try:
+        payload, _ = _call_structured_llm(
+            backend=backend,
+            system_prompt=_BOOKEND_SNAP_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            schema=_BOOKEND_SNAP_SCHEMA,
+            schema_name="hawedit_bookend_snap",
+            model_id=model_id,
+            default_gemini_model=DEFAULT_STORY_VERIFIER_MODEL,
+            api_key=api_key,
+            base_url=base_url,
+            transport=transport,
+            local_reasoning_effort="none",
+            gemini_thinking_budget=0,
+            gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
+        )
+    except StoryEditorError:
+        return recipe
+
+    raw_start = payload.get("opening_start_word_idx")
+    raw_end = payload.get("closing_end_word_idx")
+    new_start = orig_start
+    if (
+        type(raw_start) is int
+        and orig_start <= raw_start <= min(first_sp.end_word_idx - 3, orig_start + 8)
+        and raw_start < n_words
+    ):
+        new_start = raw_start
+
+    new_end = orig_end
+    if (
+        type(raw_end) is int
+        and max(last_sp.start_word_idx + 4, orig_end - 12) <= raw_end <= close_hi
+        and raw_end < n_words
+    ):
+        # Accept extension/trim only when it does not degrade a clean ending into an unclosed tail.
+        orig_clean = _is_clean_clause_end(words, orig_end, last_sp.start_word_idx)
+        cand_clean = _is_clean_clause_end(words, raw_end, last_sp.start_word_idx)
+        if cand_clean or not orig_clean:
+            new_end = raw_end
+
+    if new_start == orig_start and new_end == orig_end:
+        return recipe
+
+    if len(recipe.keep_spans) == 1:
+        if new_start >= new_end - 3:
+            return recipe
+        updated_spans: tuple[WordSpan, ...] = (WordSpan(new_start, new_end, first_sp.role),)
+    else:
+        updated_spans = (
+            WordSpan(new_start, first_sp.end_word_idx, first_sp.role),
+            *recipe.keep_spans[1:-1],
+            WordSpan(last_sp.start_word_idx, new_end, last_sp.role),
+        )
+
+    kept_set: set[int] = set()
+    for sp in updated_spans:
+        kept_set.update(range(sp.start_word_idx, sp.end_word_idx + 1))
+    updated_drops = tuple(
+        dr
+        for dr in recipe.drop_ranges
+        if all(wi in kept_set for wi in range(dr.start_word_idx, dr.end_word_idx + 1))
+    )
+    est_dur = _estimate_kept_duration_ms(words, updated_spans, updated_drops)
+    floor_ms = max(15_000, int(min_duration_ms * 0.72))
+    if est_dur < floor_ms or est_dur > max_duration_ms + 3_500:
+        return recipe
+
+    dropped_set: set[int] = set()
+    for dr in updated_drops:
+        dropped_set.update(range(dr.start_word_idx, dr.end_word_idx + 1))
+    updated_cues = tuple(
+        vc
+        for vc in recipe.visual_cues
+        if vc.anchor_word_idx in kept_set and vc.anchor_word_idx not in dropped_set
+    )
+    updated_co = recipe.cold_open_span
+    if updated_co is not None and not all(
+        wi in kept_set for wi in range(updated_co.start_word_idx, updated_co.end_word_idx + 1)
+    ):
+        updated_co = None
+    return replace(
+        recipe,
+        keep_spans=updated_spans,
+        drop_ranges=updated_drops,
+        visual_cues=updated_cues,
+        cold_open_span=updated_co,
+    )
+
+
 def _load_pcm16_mono_slice(
     audio_wav: Path, start_ms: int, end_ms: int
 ) -> tuple[Sequence[int], int, int] | None:
@@ -3749,72 +3962,176 @@ _WEAK_OPENING_TAILS: Final[frozenset[str]] = frozenset(
         "تەبعەن",
     }
 )
-_DANGLING_ENDING_TAILS: Final[frozenset[str]] = DANGLING_CONJUNCTIONS_CKB | frozenset(
+# Speech-introducing Sorani quotative verbs open a quote and NEVER close a clip on their own.
+_SORANI_QUOTATIVE_VERBS: Final[frozenset[str]] = frozenset(
     {
-        "و",
-        "بەس",
-        "جا",
-        "هتد",
-        "ئەمانە",
-        "ئەمانەیان",
-        "تۆ",
-        "من",
-        "ئەو",
-        "ئەم",
-        "ئەوان",
-        "فڵان",
-        "وردە",
-        "بەڵام",
-        "کە",
-        "بۆ",
-        "لە",
-        "بە",
-        "ئەگەر",
-        "ئیتر",
-        "ئەوی",
-        "جۆرە",
-        "شێوەیە",
-        "بابەتە",
-        "شتە",
-        "نازانم",
-        "یاخود",
-        "بەڵکو",
-        "چونکە",
-        "بۆیە",
-        "ئەوەی",
-        "ئەمەی",
-        "هێشتا",
-        "بتوانێت",
-        "ئەتوانێت",
-        "دەتوانێت",
-        "لەسەر",
-        "پێش",
-        "دوای",
-        "لەگەڵ",
-        "دەبێ",
-        "ئەبێ",
-        "ئێ",
-        "ئا",
-        "بۆنمە",
-        "هەموو",
-        "گشتی",
-        "تەواوی",
-        "تریش",
-        "ئەوەش",
-        "ئەمەش",
-        "ئەوانەش",
-        "دواتریش",
-        "پاشانیش",
-        *CKB_TRAILING_DISCOURSE_RESTARTS,
+        "ئەڵێ",
+        "دەڵێ",
+        "ئەڵێت",
+        "دەڵێت",
+        "ئەڵێم",
+        "دەڵێم",
+        "ئەڵێن",
+        "دەڵێن",
+        "ئەڵێین",
+        "دەڵێین",
+        "ئەڵێی",
+        "دەڵێی",
+        "وتم",
+        "وتی",
+        "وتیان",
+        "وتت",
+        "گوتی",
+        "گوتم",
+        "گوتیان",
+        "ئەیوت",
+        "دەیوت",
+        "ئەموت",
+        "دەموت",
+        "بڵێ",
+        "بڵێم",
+        "بڵێی",
+        "بڵێت",
+        "بڵێن",
+        "پرسی",
     }
 )
-_TRAILING_TURN_OPENERS: Final[frozenset[str]] = frozenset(
-    {"جا", "پێش", "باشە", "ئەی", "ئێستا", "کەواتە", "تایبەت", "بۆنمە", "ئیتر"}
+# Sorani two-word new-sentence starters that must never sit at the end of a clip.
+_INCOMPLETE_TAIL_BIGRAMS: Final[frozenset[tuple[str, str]]] = frozenset(
+    {
+        ("جاری", "وایە"),
+        ("بۆ", "نموونە"),
+        ("هەندێ", "جار"),
+        ("هەندێک", "جار"),
+        ("تۆ", "سەیرکە"),
+        ("من", "شەخسەن"),
+        ("ئەو", "کاتە"),
+        ("ماوەیەک", "زۆرە"),
+        ("ماوەیەکی", "زۆرە"),
+        ("ماوەیەکی", "زۆر"),
+        ("ساڵێک", "زۆرە"),
+        ("زۆر", "دەمێکە"),
+        ("پێش", "ئەوەی"),
+        ("دوای", "ئەوەی"),
+        ("کە", "شتێکە"),
+        ("کە", "شتێکی"),
+        ("کە", "ئەمە"),
+    }
 )
-_TRAILING_CATAPHORIC_VERBS: Final[frozenset[str]] = frozenset(
+_DANGLING_ENDING_TAILS: Final[frozenset[str]] = (
+    DANGLING_CONJUNCTIONS_CKB
+    | _SORANI_QUOTATIVE_VERBS
+    | frozenset(
+        {
+            "و",
+            "بەس",
+            "جا",
+            "هتد",
+            "ئەمانە",
+            "ئەمانەیان",
+            "تۆ",
+            "من",
+            "ئەو",
+            "ئەم",
+            "ئەوان",
+            "فڵان",
+            "وردە",
+            "بەڵام",
+            "کە",
+            "بۆ",
+            "لە",
+            "بە",
+            "ئەگەر",
+            "ئیتر",
+            "ئەوی",
+            "جۆرە",
+            "شێوەیە",
+            "بابەتە",
+            "شتە",
+            "نازانم",
+            "یاخود",
+            "بەڵکو",
+            "چونکە",
+            "بۆیە",
+            "ئەوەی",
+            "ئەمەی",
+            "هێشتا",
+            "بتوانێت",
+            "ئەتوانێت",
+            "دەتوانێت",
+            "لەسەر",
+            "پێش",
+            "دوای",
+            "لەگەڵ",
+            "دەبێ",
+            "ئەبێ",
+            "ئێ",
+            "ئا",
+            "بۆنمە",
+            "هەموو",
+            "گشتی",
+            "تەواوی",
+            "بەو",
+            "لەو",
+            "بەم",
+            "لەم",
+            "بەشی",
+            "جۆری",
+            "شێوەی",
+            "بابەتی",
+            "ئاستی",
+            "کاتی",
+            "ناوی",
+            "زۆر",
+            "کەمێک",
+            "چەند",
+            "چەندین",
+            "تەنانەت",
+            "بێجگە",
+            "یەکێک",
+            "هەندێ",
+            "هەندێک",
+            "جاری",
+            "خۆم",
+            "خۆی",
+            "خۆت",
+            "خۆمان",
+            "تریش",
+            "ئەوەش",
+            "ئەمەش",
+            "ئەوانەش",
+            "دواتریش",
+            "پاشانیش",
+            *CKB_TRAILING_DISCOURSE_RESTARTS,
+        }
+    )
+)
+_TRAILING_TURN_OPENERS: Final[frozenset[str]] = frozenset(
+    {
+        "جا",
+        "پێش",
+        "باشە",
+        "ئەی",
+        "ئێستا",
+        "کەواتە",
+        "تایبەت",
+        "بۆنمە",
+        "ئیتر",
+        "خۆم",
+        "جاری",
+        "هەندێ",
+        "هەندێک",
+        "بەڕاستی",
+        "مەسەلەن",
+        "سەیرکە",
+        "ئینجا",
+        "دواتر",
+    }
+)
+_TRAILING_CATAPHORIC_VERBS: Final[frozenset[str]] = _SORANI_QUOTATIVE_VERBS | frozenset(
     {"دەگەڕێتەوە", "ئەگەڕێتەوە", "پەیوەستە", "دەوەستێتە", "دەچێتەوە", "ئەچێتەوە"}
 )
-_NON_CLOSING_MODALS: Final[frozenset[str]] = frozenset(
+_NON_CLOSING_MODALS: Final[frozenset[str]] = _SORANI_QUOTATIVE_VERBS | frozenset(
     {"بتوانێت", "ئەتوانێت", "دەتوانێت", "بتوانم", "ئەتوانم", "دەتوانم", "دەبێ", "ئەبێ"}
 )
 _STRIP_PUNCT_FILLER: Final[str] = ".,،!؟?؛;:\"'«»()"
@@ -4284,6 +4601,12 @@ def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bo
         return False
     if idx > span_start:
         prev_tok = words[idx - 1].w.strip(_HOOK_EDGE)
+        # Unfinished 1-word quote immediately after a quotative verb ('ئەڵێ نەبەخوا').
+        if prev_tok in _SORANI_QUOTATIVE_VERBS:
+            return False
+        # Trailing new-sentence starter bigram ('خۆم جاری وایە', 'بۆ نموونە', 'هەندێ جار').
+        if (prev_tok, tok) in _INCOMPLETE_TAIL_BIGRAMS:
+            return False
         # Demonstrative + possessive noun ('ئەم ناوەڕۆکەم') or unclosed duration ('کە زۆر دەمێکە').
         if prev_tok in {"ئەم", "ئەو"} and tok.endswith(("ەم", "ەت", "ەمان", "ەتان")):
             return False
@@ -4436,9 +4759,19 @@ def synthesize_cold_open_span(
                 and words[surviving[start_pos + 2]].w.strip(_HOOK_EDGE) == "کە"
             ):
                 continue
-            # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...').
+            # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...') or 'ئەی ئای'.
             if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in (
                 _PREPOSITION_OBJECT_INTROS | frozenset({"ئەم", "ئەو", "لەم", "لەو", "بەم", "بەو"})
+            ):
+                continue
+            if (
+                s_tok == "ئای"
+                and s_idx > 0
+                and words[s_idx - 1].w.strip(_HOOK_EDGE)
+                in {
+                    "ئەی",
+                    "ئێی",
+                }
             ):
                 continue
             if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
@@ -4450,11 +4783,18 @@ def synthesize_cold_open_span(
                 and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
                 and _is_definite_or_explicit_subject(s_tok, hook_stems)
             )
+            prev_is_standalone_filler = (
+                s_idx > 0
+                and words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
+                and not (
+                    s_idx > 1 and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
+                )
+            )
             at_clause_start = (
                 s_idx == sp.start_word_idx
                 or s_idx == 0
                 or (s_idx - 1) in dropped
-                or words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in _COLD_OPEN_WEAK_STARTS
+                or prev_is_standalone_filler
                 or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
                 or _is_kurdish_clause_closer(words[s_idx - 1].w)
                 or smeared_pause_before
@@ -4567,9 +4907,29 @@ def _is_kurdish_clause_closer(raw_word: str) -> bool:
     is_possessive_noun = tok.endswith(("ەکەم", "ەکەی")) and not tok.endswith(
         ("دەکەم", "ئەکەم", "نەکەم", "بکەم", "دەکەی", "ئەکەی", "نەکەی", "بکەی")
     )
+    # Spoken Sorani ASR frequently fuses noun + light verb ('حسابەکەن', 'قسەئەکەم', 'دروستئەکات').
+    is_fused_light_verb = len(tok) >= 5 and tok.endswith(
+        (
+            "ئەکەم",
+            "ئەکەی",
+            "ئەکا",
+            "ئەکات",
+            "ئەکەن",
+            "ئەکەین",
+            "دەکەم",
+            "دەکەی",
+            "دەکا",
+            "دەکات",
+            "دەکەن",
+            "دەکەین",
+            "ەکەن",
+            "ەکەین",
+        )
+    )
     return (
         tok in _HOOK_PREDICATES
         or tok in _COPULA_PREDICATES_CKB
+        or is_fused_light_verb
         or (
             len(tok) >= 5
             and tok not in _DANGLING_ENDING_TAILS
@@ -5389,15 +5749,19 @@ def _snap_keep_spans_to_clause_bounds(
                     break
         else:
             tail_is_cataphoric = words[e].w.strip(_HOOK_EDGE) in _TRAILING_CATAPHORIC_VERBS
+            tail_is_unclosed = not _is_clean_clause_end(words, e, last.start_word_idx)
             for cut_cand in range(e - 1, max(last.start_word_idx + 8, e - 16) - 1, -1):
                 gap_after = words[cut_cand + 1].start_ms - words[cut_cand].end_ms
                 nxt_tok = words[cut_cand + 1].w.strip(_HOOK_EDGE)
-                min_gap = 60 if (tail_is_cataphoric and nxt_tok in _TRAILING_TURN_OPENERS) else 380
+                min_gap = (
+                    60
+                    if (tail_is_cataphoric and nxt_tok in _TRAILING_TURN_OPENERS)
+                    else (260 if tail_is_unclosed else 380)
+                )
                 if gap_after < min_gap:
                     continue
                 if not (
-                    _is_kurdish_clause_closer(words[cut_cand].w)
-                    or _closes_with_copula_complement(words, cut_cand, last.start_word_idx)
+                    _is_clean_clause_end(words, cut_cand, last.start_word_idx)
                     or (
                         tail_is_cataphoric
                         and nxt_tok in _TRAILING_TURN_OPENERS
@@ -5405,7 +5769,7 @@ def _snap_keep_spans_to_clause_bounds(
                     )
                 ):
                     continue
-                if nxt_tok in _TRAILING_TURN_OPENERS:
+                if nxt_tok in _TRAILING_TURN_OPENERS or (tail_is_unclosed and gap_after >= 260):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cut_cand, role=last.role
                     )
@@ -5460,8 +5824,7 @@ def _snap_keep_spans_to_clause_bounds(
     elif (
         n_words > 20
         and not trimmed_trailing_turn
-        and not _is_kurdish_clause_closer(words[e].w)
-        and not _closes_with_copula_complement(words, e, last.start_word_idx)
+        and not _is_clean_clause_end(words, e, last.start_word_idx)
     ):
         extended = False
         if e + 1 < n_words:
@@ -5478,9 +5841,7 @@ def _snap_keep_spans_to_clause_bounds(
                     or (gap_prev >= 320 and c_tok in _TRAILING_TURN_OPENERS)
                 ):
                     break
-                if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
-                    words, cand, last.start_word_idx
-                ):
+                if _is_clean_clause_end(words, cand, last.start_word_idx):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )
@@ -5492,9 +5853,7 @@ def _snap_keep_spans_to_clause_bounds(
                 c_tok = words[cand].w.strip(_HOOK_EDGE)
                 if c_tok in _TRAILING_CATAPHORIC_VERBS:
                     continue
-                if _is_kurdish_clause_closer(words[cand].w) or _closes_with_copula_complement(
-                    words, cand, last.start_word_idx
-                ):
+                if _is_clean_clause_end(words, cand, last.start_word_idx):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )

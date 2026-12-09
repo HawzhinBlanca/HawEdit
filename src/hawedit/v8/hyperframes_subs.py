@@ -653,6 +653,7 @@ def build_hyperframes_overlay_html(
         inactive_outline=inactive_outline,
         progress_hex=progress_hex,
         pill_border=pill_border,
+        hook_layout=html.escape(style.hook_layout, quote=True),
         y_center_px=y_center_px,
         duration_s=duration_s,
         fps=fps,
@@ -866,6 +867,43 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         justify-content: center;
         flex-shrink: 0;
         box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.34);
+      }}
+      #hook-card.hook-layout-editorial_ribbon {{
+        border-radius: 14px;
+        padding: 18px 28px 20px 32px;
+        border: 1.5px solid rgba(var(--accent-rgb), 0.45);
+        background: linear-gradient(135deg, rgba(11, 15, 24, 0.94), rgba(20, 26, 40, 0.90));
+      }}
+      #hook-card.hook-layout-editorial_ribbon #hook-rail {{
+        width: 9px;
+        border-radius: 5px;
+      }}
+      #hook-card.hook-layout-editorial_ribbon #hook-icon {{
+        display: none;
+      }}
+      #hook-card.hook-layout-kinetic_headline {{
+        background: transparent;
+        border: none;
+        box-shadow: none;
+        padding: 10px 24px 22px;
+        border-radius: 0;
+        overflow: visible;
+      }}
+      #hook-card.hook-layout-kinetic_headline #hook-rail,
+      #hook-card.hook-layout-kinetic_headline #hook-icon,
+      #hook-card.hook-layout-kinetic_headline #hook-sheen {{
+        display: none;
+      }}
+      #hook-card.hook-layout-kinetic_headline #hook-text {{
+        font-size: 62px;
+        -webkit-text-stroke: 2.5px rgba(8, 8, 12, 0.92);
+        paint-order: stroke fill;
+        text-shadow: 0 6px 24px rgba(0, 0, 0, 0.92), 0 2px 6px rgba(0, 0, 0, 0.95);
+      }}
+      #hook-card.hook-layout-kinetic_headline #hook-underline {{
+        height: 9px;
+        border-radius: 5px;
+        bottom: 4px;
       }}
       #hook-text {{
         color: #ffffff;
@@ -1415,7 +1453,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       <div id="cut-flash" class="clip" data-start="0" data-duration="{duration_s}"></div>
 
       <div id="hook-wrap" class="clip" data-start="0" data-duration="{duration_s}">
-        <div id="hook-card">
+        <div id="hook-card" class="hook-layout-{hook_layout}">
           <div id="hook-sheen" class="card-sheen"></div>
           <div id="hook-rail"></div>
           <div id="hook-icon" aria-hidden="true"></div>

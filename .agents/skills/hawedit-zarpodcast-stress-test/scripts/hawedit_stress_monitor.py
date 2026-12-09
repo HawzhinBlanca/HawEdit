@@ -358,6 +358,62 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
             and len(last_toks) >= 2
             and last_toks[-2] in sorani_bi_verb_precedents
         )
+        sorani_quotative_verbs = {
+            "ئەڵێ",
+            "دەڵێ",
+            "ئەڵێت",
+            "دەڵێت",
+            "ئەڵێم",
+            "دەڵێم",
+            "ئەڵێن",
+            "دەڵێن",
+            "ئەڵێین",
+            "دەڵێین",
+            "وتم",
+            "وتی",
+            "وتیان",
+            "گوتی",
+            "گوتم",
+            "ئەیوت",
+            "دەیوت",
+            "بڵێ",
+            "بڵێم",
+            "بڵێت",
+        }
+        sorani_incomplete_tail_heads = {
+            "بەشی",
+            "جۆری",
+            "شێوەی",
+            "ئاستی",
+            "هەموو",
+            "زۆر",
+            "کەمێک",
+            "تەنانەت",
+            "خۆم",
+            "جاری",
+            "هەندێ",
+            "هەندێک",
+        }
+        sorani_incomplete_tail_bigrams = {
+            ("جاری", "وایە"),
+            ("بۆ", "نموونە"),
+            ("هەندێ", "جار"),
+            ("هەندێک", "جار"),
+            ("تۆ", "سەیرکە"),
+            ("من", "شەخسەن"),
+            ("ماوەیەک", "زۆرە"),
+            ("ماوەیەکی", "زۆرە"),
+            ("زۆر", "دەمێکە"),
+            ("پێش", "ئەوەی"),
+            ("کە", "شتێکە"),
+            ("کە", "شتێکی"),
+        }
+        first_idx, first_toks = cue_tokens_list[0]
+        if first_toks and first_toks[0] == "ئای":
+            dangling.append(
+                f"first cue[{first_idx}] opens on severed loanword 'ئای' ('{' '.join(first_toks)}')"
+            )
+        all_tail_toks = [tok for _, toks in cue_tokens_list[-3:] for tok in toks]
         if (
             last_toks[-1] in _DANGLING_TRAILING_PREPOSITIONS_CKB
             and not is_sorani_bi_verb
@@ -365,6 +421,29 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
         ):
             dangling.append(
                 f"final cue[{last_idx}] ends on dangling trailing preposition "
+                f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
+            )
+        elif last_toks[-1] in sorani_quotative_verbs:
+            dangling.append(
+                f"final cue[{last_idx}] cuts off on speech-introducing quotative verb "
+                f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
+            )
+        elif len(all_tail_toks) >= 2 and all_tail_toks[-2] in sorani_quotative_verbs:
+            dangling.append(
+                f"final cue[{last_idx}] cuts off mid-quote right after quotative "
+                f"{all_tail_toks[-2]!r} ('{' '.join(all_tail_toks[-2:])}')"
+            )
+        elif (
+            len(all_tail_toks) >= 2
+            and (all_tail_toks[-2], all_tail_toks[-1]) in sorani_incomplete_tail_bigrams
+        ):
+            dangling.append(
+                f"final cue[{last_idx}] ends on unfinished new-sentence opener "
+                f"'{' '.join(all_tail_toks[-2:])}'"
+            )
+        elif last_toks[-1] in sorani_incomplete_tail_heads:
+            dangling.append(
+                f"final cue[{last_idx}] ends on dangling construct/izafe head "
                 f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
             )
     return dangling
@@ -668,8 +747,8 @@ def _check_bit_2_output_vertical(
     if vstream is None:
         issues.append("missing video stream")
     else:
-        if (width, height) != (1080, 1920):
-            issues.append(f"expected 1080x1920, got {width}x{height}")
+        if (width, height) not in {(1080, 1920), (2160, 3840)}:
+            issues.append(f"expected 1080x1920 or 2160x3840, got {width}x{height}")
         if vcodec != "h264":
             issues.append(f"expected h264 video codec, got {vcodec!r}")
     if astream is None:
@@ -691,7 +770,10 @@ def _check_bit_2_output_vertical(
             name="output_vertical_9_16",
             passed=passed,
             summary=(
-                f"1080x1920 {vcodec}/{acodec}, {duration_s:.2f}s ({file_bytes / 1_048_576:.1f} MiB)"
+                (
+                    f"{width}x{height} {vcodec}/{acodec}, "
+                    f"{duration_s:.2f}s ({file_bytes / 1_048_576:.1f} MiB)"
+                )
                 if passed and duration_s is not None
                 else "; ".join(issues)
             ),
@@ -921,6 +1003,32 @@ def _check_bit_4_story_context_closure(
         if (srt_path is not None and srt_path.is_file() and srt_path.stat().st_size > 0)
         else []
     )
+    bad_hook_starts = {
+        "بکە",
+        "بکەن",
+        "بکا",
+        "بکات",
+        "ئەکا",
+        "دەکا",
+        "ئەڵێ",
+        "دەڵێ",
+        "کە",
+        "و",
+        "وە",
+        "بەڵام",
+        "لە",
+        "بۆ",
+        "بە",
+        "خۆ",
+        "چونکە",
+    }
+    raw_hook = str(words_data.get("hook_title_ckb") or "").strip() if words_data else ""
+    if raw_hook:
+        hook_toks = [_clean_token(t) for t in raw_hook.split() if _clean_token(t)]
+        if hook_toks and hook_toks[0] in bad_hook_starts:
+            dangling_clauses.append(
+                f"hook_title_ckb starts on bare verb/fragment {hook_toks[0]!r} ({raw_hook!r})"
+            )
     eff_dur_s = out_dur_s if out_dur_s is not None else (words[-1].end_ms / 1000.0)
     cuts_per_min = _compute_cuts_per_min(words_data, grill_data, eff_dur_s)
 
@@ -1983,7 +2091,7 @@ def _check_bit_13_clean_base_and_pack(
             elif (
                 _parse_int(vstream.get("width")),
                 _parse_int(vstream.get("height")),
-            ) != (1080, 1920):
+            ) not in {(1080, 1920), (2160, 3840)}:
                 issues.append(
                     f".v8.clean.mp4 wrong geometry: {vstream.get('width')}x{vstream.get('height')}"
                 )

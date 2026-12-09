@@ -2109,3 +2109,276 @@ def test_stress_d_regressions_srt_preserves_lead_in_and_rejects_dangling_preposi
     le_yek = next(s for s in srt_sents if "لە یەک" in s.text)
     assert le_yek.end_ms - le_yek.start_ms >= 240
     assert le_yek.start_ms < 7364
+
+
+def test_true_ten_phase1_sorani_bookend_closure_and_llm_snap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Phase 1: quotatives, 1-word mid-quotes, trailing starters, and izafe heads are rejected."""
+    from hawedit.v8.story_editor import (
+        _BOOKEND_SNAP_SCHEMA,
+        MultiCutStoryRecipe,
+        WordSpan,
+        _is_clean_clause_end,
+        snap_story_bookends_with_llm,
+    )
+
+    # Gemini response_schema OpenAPI subset rejects 'additionalProperties' with HTTP 400.
+    assert "additionalProperties" not in _BOOKEND_SNAP_SCHEMA
+
+    # 1. Deterministic closure rules reject all 4 real PR #28 watched defects + 'بەو'.
+    cases = [
+        (["کە", "ئەچنە", "دەرەوە", "ئەڵێ"], False),  # quotative tail
+        (["ئەڵێ", "نەبەخوا"], False),  # 1-word mid-quote after quotative
+        (["ئەمە", "تەواو", "بوو", "خۆم", "جاری", "وایە"], False),  # new-sentence opener bigram
+        (["من", "ماوەیەک", "زۆرە"], False),  # temporal clause opener idiom
+        (["حساب", "ئەکەن", "کە", "شتێکە"], False),  # dangling relative clause tail
+        (["بە", "60", "سەنتەکەش", "حسابەکەن"], True),  # ASR-fused Sorani compound verb
+        (["هەموو", "و", "زۆر", "بەشی"], False),  # izafe noun head
+        (["دێت", "بەو"], False),  # prepositional clitic tail
+        (["لە", "کۆتاییدا", "بابەتەکە", "تەواو", "بوو"], True),  # finite verb closer
+    ]
+    for tokens, expected in cases:
+        ws = _make_words(tokens)
+        assert _is_clean_clause_end(ws, len(ws) - 1, 0) is expected, (tokens, expected)
+
+    # 2. snap_story_bookends_with_llm trims garbled opener + trailing 'خۆم جاری وایە' with budget=0.
+    story_tokens = [
+        "ئەمان",
+        "بەڵێ",
+        "تەنیشت",
+        "سەیرکە",
+        "بۆچی",
+        "ژیری",
+        "دەستکرد",
+        "لە",
+        "کوردی",
+        "تێناگات",
+        *[f"وشە{i}" for i in range(45)],
+        "ڕیسێرچێ",
+        "بکا",
+        "خۆم",
+        "جاری",
+        "وایە",
+    ]
+    story_words = tuple(Word(w, i * 450, i * 450 + 380, 0.95) for i, w in enumerate(story_tokens))
+    recipe = MultiCutStoryRecipe(
+        story_id="snap-test",
+        hook_title_ckb="بۆچی ژیری دەستکرد تێناگات؟",
+        keep_spans=(WordSpan(0, len(story_words) - 1, "hook"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="clear hook",
+        viral_score=88.0,
+    )
+    seen_budgets: list[int | None] = []
+
+    def _fake_snap_llm(**kw: Any) -> tuple[dict[str, Any], str]:
+        seen_budgets.append(kw.get("gemini_thinking_budget"))
+        return (
+            {
+                "opening_start_word_idx": 4,
+                "closing_end_word_idx": len(story_words) - 4,  # lands on 'بکا'
+                "reason": "skip garbled intro and drop trailing opener",
+            },
+            "gemini",
+        )
+
+    monkeypatch.setattr("hawedit.v8.story_editor._call_structured_llm", _fake_snap_llm)
+    snapped = snap_story_bookends_with_llm(
+        story_words,
+        recipe,
+        backend="gemini",
+        max_duration_ms=45_000,
+        min_duration_ms=18_000,
+    )
+    assert seen_budgets == [0]
+    assert snapped.keep_spans[0].start_word_idx == 4
+    assert story_words[snapped.keep_spans[0].end_word_idx].w == "بکا"
+
+
+def test_true_ten_phase2_offline_hooks_cards_and_sorani_repairs() -> None:
+    """Phase 2: offline hooks reject verb fragments, cards reject weak edges, ASR repairs run."""
+    from hawedit.v8.broll import _extract_clean_ckb_phrase
+    from hawedit.v8.editorial_polish import repair_kurdish_spoken_numbers_and_compounds
+    from hawedit.v8.episode import _ends_with_dangling
+    from hawedit.v8.story_editor import _source_quote_hook
+
+    # 1. _source_quote_hook rejects bare verb starter 'بکە خۆ لەوانەیە ئەکەم' and picks crisp quote.
+    words = (
+        Word("بکە", 0, 200, 0.9),
+        Word("خۆ", 220, 380, 0.9),
+        Word("لەوانەیە", 400, 750, 0.9),
+        Word("ئەکەم", 770, 1050, 0.9),
+        Word("ژیری", 1600, 1950, 0.95),
+        Word("دەستکرد", 1980, 2400, 0.95),
+        Word("کوردی", 2430, 2800, 0.95),
+        Word("تێناگات", 2830, 3300, 0.95),
+        Word("ئیتر", 3900, 4200, 0.95),
+    )
+    hook = _source_quote_hook("بکە خۆ لەوانەیە ئەکەم", words)
+    assert not hook.startswith("بکە")
+    assert hook == "ژیری دەستکرد کوردی تێناگات"
+
+    # 2. _extract_clean_ckb_phrase refuses slicing mid-izafe ('خەڵکی خۆمان'), 'بابەتی',
+    # or discourse/postverbal particles ('نموونە جگەرت وا لێ').
+    izafe_words = _make_words(["بۆ", "خەڵکی", "خۆمان", "تێبگات", "بۆ", "بابەتی"])
+    phrase = _extract_clean_ckb_phrase(izafe_words, 2)
+    assert phrase != ["خۆمان", "تێبگات", "بۆ", "بابەتی"]
+    assert not (phrase and phrase[-1] in {"بابەتی", "بۆ", "بەشی"})
+    particle_words = _make_words(["بۆ", "نموونە", "جگەرت", "وا", "لێ", "بکات"])
+    particle_phrase = _extract_clean_ckb_phrase(particle_words, 2)
+    assert not (particle_phrase and particle_phrase[0] == "نموونە")
+    assert not (particle_phrase and particle_phrase[-1] in {"لێ", "وا", "بکات"})
+
+    # 3. _ends_with_dangling rejects quotatives, 1-word mid-quotes, trailing starters, izafe heads.
+    for bad in (
+        ["ئەوە", "ئەڵێ"],
+        ["ئەڵێ", "نەبەخوا"],
+        ["تەواو", "جاری", "وایە"],
+        ["زۆر", "بەشی"],
+    ):
+        assert _ends_with_dangling(Sentence(words=_make_words(bad), complete=True)) is True
+
+    # 4. Deterministic offline Sorani repairs fix real ZarPodcast ASR garbles.
+    asr_words = _make_words(
+        ["ئەوەی", "دیقەت", "میاوە", "ئەتوانی", "بوو", "پێشکەشکا", "ئەژیری", "دەست", "کردا"]
+    )
+    comp_repairs = repair_kurdish_spoken_numbers_and_compounds(asr_words)
+    assert "دەستکردا" in {r.repaired for r in comp_repairs}
+    ortho_sents, ortho_n = repair_kurdish_asr_orthography(
+        (
+            Sentence(
+                words=_make_words(
+                    ["ئەوەی", "دیقەت", "میاوە", "ئەتوانی", "بوو", "پێشکەشکا", "ئەژیری", "دەستکرد"]
+                ),
+                complete=True,
+            ),
+        )
+    )
+    assert ortho_n >= 4
+    ortho_text = ortho_sents[0].text
+    assert "دیقەتم یاوە" in ortho_text
+    assert "ئەتوانێ بۆت پێشکەشکا" in ortho_text
+    assert "ژیری دەستکرد" in ortho_text
+
+
+def test_true_ten_phase3_distinct_hook_banner_layouts_skia_and_hyperframes() -> None:
+    """Phase 3: all 5 presets carry distinct validated hook_layout in Skia and HyperFrames."""
+    from hawedit.v8.styles import ClientStylePreset
+    from hawedit.v8.tiktok_subs import _draw_hook_title
+
+    assert get_client_style_preset("viral_gold").hook_layout == "pill_card"
+    assert get_client_style_preset("crimson_punch").hook_layout == "kinetic_headline"
+    assert get_client_style_preset("executive_cyan").hook_layout == "editorial_ribbon"
+    assert get_client_style_preset("luxury_minimal").hook_layout == "editorial_ribbon"
+    assert get_client_style_preset("broadcast_news").hook_layout == "editorial_ribbon"
+
+    # Backwards-compatible from_dict default + invalid hook_layout rejection.
+    base_dict = get_client_style_preset("executive_cyan").to_dict()
+    assert ClientStylePreset.from_dict(base_dict).hook_layout == "editorial_ribbon"
+    legacy = dict(base_dict)
+    legacy.pop("hook_layout", None)
+    assert ClientStylePreset.from_dict(legacy).hook_layout == "pill_card"
+    with pytest.raises(ValueError, match="hook_layout"):
+        ClientStylePreset.from_dict({**base_dict, "hook_layout": "unknown_layout"})
+
+    # HyperFrames parity: HTML includes hook-layout-<mode> class for all 3 modes.
+    for preset_name, expected_cls in (
+        ("viral_gold", "hook-layout-pill_card"),
+        ("executive_cyan", "hook-layout-editorial_ribbon"),
+        ("crimson_punch", "hook-layout-kinetic_headline"),
+    ):
+        html = build_hyperframes_overlay_html(
+            (),
+            duration_ms=5_000,
+            hook_title_ckb="بۆچی ژیری دەستکرد گرنگە؟",
+            style_preset=get_client_style_preset(preset_name),
+        )
+        assert expected_cls in html
+
+    # Skia pixel proof: all 3 layouts render non-blank AND visually distinct alpha masks.
+    skia = pytest.importorskip("skia")
+    shaper = _SkiaHarfBuzzShaper(_VAZIRMATN_TTF)
+    hook_lay = shaper.layout_hook_title("بۆچی ژیری دەستکرد گرنگە؟", width=1080)
+    rendered: dict[str, np.ndarray[Any, Any]] = {}
+    for preset_name in ("viral_gold", "executive_cyan", "crimson_punch"):
+        preset = get_client_style_preset(preset_name)
+        surf = skia.Surface(1080, 600)
+        canvas = surf.getCanvas()
+        canvas.clear(skia.Color4f(0, 0, 0, 0))
+        _draw_hook_title(skia, canvas, hook_lay, 1_000.0, preset)
+        arr = np.asarray(surf.makeImageSnapshot().toarray(), dtype=np.uint8)
+        assert int(arr[:, :, 3].max()) > 220
+        rendered[preset_name] = arr
+    assert not np.array_equal(rendered["viral_gold"], rendered["executive_cyan"])
+    assert not np.array_equal(rendered["viral_gold"], rendered["crimson_punch"])
+    assert not np.array_equal(rendered["executive_cyan"], rendered["crimson_punch"])
+
+
+def test_true_ten_phase4_post_compile_reexports_and_canonical_srt_sentences() -> None:
+    """Phase 4: compiler re-exports post_compile APIs and chunks_to_srt_sentences is canonical."""
+    from hawedit.v8 import compiler, post_compile
+    from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+
+    for name in (
+        "ExportMasterResult",
+        "RemuxSubsResult",
+        "export_v8_editorial_artifacts",
+        "remux_v8_clip_subtitles",
+        "export_v8_clip_master",
+        "parse_word_fix_specs",
+        "_safe_social_zip_member",
+    ):
+        assert getattr(compiler, name) is getattr(post_compile, name)
+
+    words = (
+        Word("سڵاو", 1_000, 1_300, 0.95),
+        Word("هاوڕێیان", 1_320, 1_750, 0.95),
+        Word("ئەمڕۆ", 2_200, 2_500, 0.95),
+        Word("باسێک", 2_520, 2_900, 0.95),
+    )
+    chunks = pace_viral_captions(words, duration_ms=3_500)
+    sents = chunks_to_srt_sentences(chunks, words)
+    assert len(sents) == len(chunks)
+    assert sents[0].start_ms == chunks[0].start_ms
+    assert sents[0].text == "سڵاو هاوڕێیان"
+    assert sents[-1].text == "ئەمڕۆ باسێک"
+
+
+def test_semi_markov_500ms_j_cut_overhang_absorbs_to_zero_intra_shot_jitter() -> None:
+    """Run 1 regression: 500 ms J/L-cut overhang inside a single shot must not cause crop jitter."""
+    from hawedit.v8.asd import measure_crop_stability
+    from hawedit.v8.compiler import LockedCropWindow, _absorb_crop_micro_slivers
+
+    # Exact geometry from Run 1 Shot 4: 500 ms J-cut overhang (30580..31080) + 3960 ms main shot.
+    shot_windows = (
+        LockedCropWindow(
+            start_ms=30_580,
+            end_ms=31_080,
+            focus_x_px=785,
+            face_center_y_px=769,
+            face_height_px=266,
+            active_track_id=5,
+        ),
+        LockedCropWindow(
+            start_ms=31_080,
+            end_ms=35_040,
+            focus_x_px=588,
+            face_center_y_px=744,
+            face_height_px=270,
+            active_track_id=5,
+        ),
+    )
+    # Without handle-aware floor (300ms default), 500ms sliver survived with 198.58px RMS jitter.
+    raw_jitter, _ = measure_crop_stability(shot_windows, source_height=2160)
+    assert raw_jitter > 190.0
+
+    # With handle_ms + 1 = 501 ms overhang floor, the 500 ms overhang merges cleanly -> 0.0 px.
+    absorbed = _absorb_crop_micro_slivers(shot_windows, min_sliver_ms=501)
+    assert len(absorbed) == 1
+    assert absorbed[0].start_ms == 30_580
+    assert absorbed[0].end_ms == 35_040
+    assert absorbed[0].focus_x_px == 588
+    fixed_jitter, _ = measure_crop_stability(absorbed, source_height=2160)
+    assert fixed_jitter == 0.0
