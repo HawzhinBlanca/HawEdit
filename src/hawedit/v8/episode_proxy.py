@@ -1,0 +1,563 @@
+"""Shared GPU-accelerated episode media proxy & 48 kHz audio cache (Track D).
+
+Decodes a long-form 4K/VP9 podcast episode ONCE into:
+1. ``episode_proxy_640p.mp4``: 640p H.264 CFR (GOP=25, ``+faststart``) for fast sequential
+   and keyframe-aligned reads across Mirage strip scans, face tracking, ASD, and saliency.
+2. ``episode_audio_48k.wav``: 48 kHz stereo PCM S16LE master audio for zero-redecode slicing.
+
+Strict fail-stop policy: explicit ``hwdecode="cuda"`` refuses CPU fallback; missing inputs,
+corrupt streams, or FFmpeg failures raise :class:`EpisodeProxyError` immediately.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat
+import subprocess
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Final, Literal
+
+from hawedit.atomic_fs import is_reparse_point, replace_atomic, write_text_atomic
+from hawedit.captions import ffprobe_for
+from hawedit.render import Encoder, encoder_available
+
+__all__ = [
+    "CUDA_HWDECODE_CODECS",
+    "EpisodeMediaProxy",
+    "EpisodeProxyError",
+    "build_or_load_episode_proxy",
+    "probe_cuda_hwdecode_supported",
+    "slice_proxy_spans_fast",
+]
+
+CUDA_HWDECODE_CODECS: Final[frozenset[str]] = frozenset({"vp9", "h264", "hevc", "av1"})
+_META_SCHEMA_VERSION: Final[int] = 1
+_PROBE_TIMEOUT_S: Final[float] = 30.0
+_ENCODE_TIMEOUT_S: Final[float] = 7_200.0
+_SLICE_TIMEOUT_S: Final[float] = 600.0
+
+
+class EpisodeProxyError(RuntimeError):
+    """Strict fail-stop error raised when episode proxy probing, building, or slicing fails."""
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeMediaProxy:
+    """Verified shared 640p H.264 proxy video and 48 kHz stereo WAV for one source episode."""
+
+    source_video: Path
+    proxy_video_640p: Path
+    episode_wav_48k: Path
+    source_width: int
+    source_height: int
+    proxy_width: int
+    proxy_height: int
+    fps: float
+    duration_ms: int
+    hwaccel_used: str
+
+    def __post_init__(self) -> None:
+        for name, val in (
+            ("source_width", self.source_width),
+            ("source_height", self.source_height),
+            ("proxy_width", self.proxy_width),
+            ("proxy_height", self.proxy_height),
+            ("duration_ms", self.duration_ms),
+        ):
+            if type(val) is not int or val <= 0:
+                raise ValueError(f"{name} must be a positive int, got {val!r}")
+        if (
+            isinstance(self.fps, bool)
+            or not isinstance(self.fps, int | float)
+            or not math.isfinite(self.fps)
+            or self.fps <= 0.0
+        ):
+            raise ValueError(f"fps must be a positive finite number, got {self.fps!r}")
+        if not isinstance(self.hwaccel_used, str) or not self.hwaccel_used.strip():
+            raise ValueError(f"hwaccel_used must be a non-empty string, got {self.hwaccel_used!r}")
+
+
+def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
+    if not os.path.lexists(path):
+        return
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise EpisodeProxyError(f"Cannot inspect {label} {path}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode) or is_reparse_point(st):
+        raise EpisodeProxyError(f"Refusing symlink/reparse {label}: {path}")
+
+
+def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
+    """Return True when ``ffmpeg -hwaccels`` lists ``cuda`` and ``codec_name`` is allowlisted."""
+    normalized = codec_name.strip().lower()
+    if normalized not in CUDA_HWDECODE_CODECS:
+        return False
+    try:
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-hwaccels"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    methods = {line.strip().lower() for line in proc.stdout.splitlines() if line.strip()}
+    return "cuda" in methods
+
+
+def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int, int]:
+    """Return ``(codec_name, width, height, duration_ms)`` using ffprobe beside ``ffmpeg``."""
+    ffprobe = ffprobe_for(ffmpeg)
+    if not ffprobe.exists():
+        raise EpisodeProxyError(f"ffprobe not found beside ffmpeg: {ffprobe}")
+    try:
+        proc = subprocess.run(
+            [
+                str(ffprobe),
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,duration:format=duration",
+                "-of",
+                "json",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise EpisodeProxyError(f"ffprobe failed on {video_path}: {exc}") from exc
+    if proc.returncode != 0:
+        raise EpisodeProxyError(
+            f"ffprobe exited {proc.returncode} on {video_path}: {proc.stderr[-300:]}"
+        )
+    try:
+        doc = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise EpisodeProxyError(f"ffprobe emitted invalid JSON for {video_path}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise EpisodeProxyError(f"ffprobe emitted non-object JSON for {video_path}")
+    streams = doc.get("streams")
+    if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+        raise EpisodeProxyError(f"No video stream found in {video_path}")
+    vstream = streams[0]
+    codec_name = str(vstream.get("codec_name") or "").strip().lower()
+    try:
+        width = int(vstream["width"])
+        height = int(vstream["height"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise EpisodeProxyError(f"Missing video dimensions in {video_path}") from exc
+    if width <= 0 or height <= 0:
+        raise EpisodeProxyError(f"Invalid video dimensions {width}x{height} in {video_path}")
+
+    raw_fmt = doc.get("format")
+    fmt: dict[str, Any] = raw_fmt if isinstance(raw_fmt, dict) else {}
+    duration_s: float | None = None
+    for raw in (fmt.get("duration"), vstream.get("duration")):
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if not text or text.lower() == "n/a":
+            continue
+        try:
+            val = float(text)
+        except ValueError:
+            continue
+        if math.isfinite(val) and val > 0.0:
+            duration_s = val
+            break
+    if duration_s is None:
+        raise EpisodeProxyError(f"ffprobe returned no valid duration for {video_path}")
+    duration_ms = max(1, int(round(duration_s * 1000.0)))
+    return codec_name, width, height, duration_ms
+
+
+def _load_cached_proxy(
+    *,
+    meta_path: Path,
+    source_video: Path,
+    proxy_path: Path,
+    wav_path: Path,
+    source_size: int,
+    source_mtime_ns: int,
+    target_height: int,
+    fps: float,
+    hwdecode: Literal["auto", "cuda", "off"],
+) -> EpisodeMediaProxy | None:
+    _assert_not_symlink_or_reparse(meta_path, "episode proxy sidecar")
+    _assert_not_symlink_or_reparse(proxy_path, "episode proxy video")
+    _assert_not_symlink_or_reparse(wav_path, "episode proxy wav")
+    if not (meta_path.is_file() and proxy_path.is_file() and wav_path.is_file()):
+        return None
+    if proxy_path.stat().st_size <= 0 or wav_path.stat().st_size <= 0:
+        return None
+    try:
+        saved = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(saved, dict):
+        return None
+    if (
+        saved.get("schema_version") != _META_SCHEMA_VERSION
+        or saved.get("source_size") != source_size
+        or saved.get("source_mtime_ns") != source_mtime_ns
+        or saved.get("target_height") != target_height
+        or not isinstance(saved.get("fps"), int | float)
+        or not math.isclose(float(saved["fps"]), fps, rel_tol=0.0, abs_tol=1e-6)
+    ):
+        return None
+    hwaccel_used = saved.get("hwaccel_used")
+    if not isinstance(hwaccel_used, str) or not hwaccel_used.strip():
+        return None
+    if hwdecode == "cuda" and hwaccel_used != "cuda":
+        return None
+    try:
+        return EpisodeMediaProxy(
+            source_video=source_video,
+            proxy_video_640p=proxy_path,
+            episode_wav_48k=wav_path,
+            source_width=int(saved["source_width"]),
+            source_height=int(saved["source_height"]),
+            proxy_width=int(saved["proxy_width"]),
+            proxy_height=int(saved["proxy_height"]),
+            fps=float(saved["fps"]),
+            duration_ms=int(saved["duration_ms"]),
+            hwaccel_used=hwaccel_used,
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _proxy_encode_args(use_nvenc: bool, gop: int) -> list[str]:
+    if use_nvenc:
+        return [
+            "-c:v",
+            Encoder.NVENC.value,
+            "-preset",
+            "p1",
+            "-rc",
+            "vbr",
+            "-cq",
+            "26",
+            "-b:v",
+            "0",
+            "-g",
+            str(gop),
+            "-bf",
+            "0",
+            "-pix_fmt",
+            "yuv420p",
+        ]
+    return [
+        "-c:v",
+        Encoder.X264.value,
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "24",
+        "-g",
+        str(gop),
+        "-keyint_min",
+        str(gop),
+        "-sc_threshold",
+        "0",
+        "-bf",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+
+
+def build_or_load_episode_proxy(
+    source_video: Path,
+    work_dir: Path,
+    *,
+    ffmpeg: Path,
+    target_height: int = 640,
+    fps: float = 25.0,
+    hwdecode: Literal["auto", "cuda", "off"] = "auto",
+) -> EpisodeMediaProxy:
+    """Build or load cached 640p H.264 GOP-25 proxy video and 48 kHz stereo PCM WAV."""
+    if not source_video.is_file():
+        raise EpisodeProxyError(f"Source video not found: {source_video}")
+    if type(target_height) is not int or target_height < 64 or target_height % 2 != 0:
+        raise ValueError(f"target_height must be an even int >= 64, got {target_height!r}")
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, int | float)
+        or not math.isfinite(fps)
+        or fps <= 0.0
+    ):
+        raise ValueError(f"fps must be a positive finite number, got {fps!r}")
+    if hwdecode not in ("auto", "cuda", "off"):
+        raise ValueError(f"hwdecode must be 'auto', 'cuda', or 'off', got {hwdecode!r}")
+
+    _assert_not_symlink_or_reparse(work_dir, "episode proxy work_dir")
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    src_stat = source_video.stat()
+    source_size = int(src_stat.st_size)
+    source_mtime_ns = int(src_stat.st_mtime_ns)
+    if source_size <= 0:
+        raise EpisodeProxyError(f"Source video is empty: {source_video}")
+
+    proxy_path = work_dir / f"episode_proxy_{target_height}p.mp4"
+    wav_path = work_dir / "episode_audio_48k.wav"
+    meta_path = work_dir / f"episode_proxy_{target_height}p.meta.json"
+
+    cached = _load_cached_proxy(
+        meta_path=meta_path,
+        source_video=source_video,
+        proxy_path=proxy_path,
+        wav_path=wav_path,
+        source_size=source_size,
+        source_mtime_ns=source_mtime_ns,
+        target_height=target_height,
+        fps=float(fps),
+        hwdecode=hwdecode,
+    )
+    if cached is not None:
+        return cached
+
+    codec_name, src_w, src_h, duration_ms = _probe_video_metadata(source_video, ffmpeg)
+    nvenc_ok = encoder_available(Encoder.NVENC, ffmpeg)
+    cuda_supported = probe_cuda_hwdecode_supported(ffmpeg, codec_name)
+
+    if hwdecode == "off":
+        use_cuda_decode = False
+    elif hwdecode == "cuda":
+        if not cuda_supported:
+            raise EpisodeProxyError(
+                f"CUDA hardware decode requested (hwdecode='cuda'), but codec={codec_name!r} "
+                f"or ffmpeg -hwaccels cuda is unsupported (zero silent CPU fallback)"
+            )
+        use_cuda_decode = True
+    else:
+        # Auto mode requires both allowlisted CUDA hwaccel and a working NVIDIA runtime probe
+        # so CPU-only CI runners whose static ffmpeg lists `cuda` never fail on libcuda.
+        use_cuda_decode = cuda_supported and nvenc_ok
+
+    hwaccel_used = "cuda" if use_cuda_decode else "cpu"
+    gop = max(1, int(round(float(fps))))
+    # Preserve aspect ratio, cap height at target_height, and force even width/height for yuv420p.
+    out_h = max(2, (min(src_h, target_height) // 2) * 2)
+    use_nvenc = nvenc_ok and src_w >= 160 and out_h >= 64
+    vf_expr = f"fps={float(fps):g},scale=-2:{out_h}"
+
+    token = uuid.uuid4().hex[:12]
+    tmp_proxy = work_dir / f".{token}.proxy.mp4"
+    tmp_wav = work_dir / f".{token}.audio.wav"
+    cmd: list[str] = [
+        str(ffmpeg),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *(("-hwaccel", "cuda") if use_cuda_decode else ()),
+        "-i",
+        str(source_video),
+        "-map",
+        "0:v:0",
+        "-vf",
+        vf_expr,
+        *_proxy_encode_args(use_nvenc, gop),
+        "-an",
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(tmp_proxy),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        str(tmp_wav),
+    ]
+
+    try:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=_ENCODE_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise EpisodeProxyError(f"Episode proxy ffmpeg failed: {exc}") from exc
+        if proc.returncode != 0:
+            raise EpisodeProxyError(
+                f"Episode proxy ffmpeg exited {proc.returncode} "
+                f"(hwaccel={hwaccel_used}): {proc.stderr[-400:]}"
+            )
+        if not tmp_proxy.is_file() or tmp_proxy.stat().st_size <= 0:
+            raise EpisodeProxyError(f"Episode proxy ffmpeg produced no video bytes: {tmp_proxy}")
+        if not tmp_wav.is_file() or tmp_wav.stat().st_size <= 44:
+            raise EpisodeProxyError(f"Episode proxy ffmpeg produced no audio bytes: {tmp_wav}")
+
+        _, proxy_w, proxy_h, _ = _probe_video_metadata(tmp_proxy, ffmpeg)
+        replace_atomic(tmp_proxy, proxy_path)
+        replace_atomic(tmp_wav, wav_path)
+    except BaseException:
+        tmp_proxy.unlink(missing_ok=True)
+        tmp_wav.unlink(missing_ok=True)
+        raise
+
+    meta_doc: dict[str, Any] = {
+        "schema_version": _META_SCHEMA_VERSION,
+        "source_video": str(source_video),
+        "source_size": source_size,
+        "source_mtime_ns": source_mtime_ns,
+        "target_height": target_height,
+        "fps": float(fps),
+        "source_width": src_w,
+        "source_height": src_h,
+        "proxy_width": proxy_w,
+        "proxy_height": proxy_h,
+        "duration_ms": duration_ms,
+        "hwaccel_used": hwaccel_used,
+    }
+    write_text_atomic(meta_path, json.dumps(meta_doc, ensure_ascii=False, indent=2) + "\n")
+
+    return EpisodeMediaProxy(
+        source_video=source_video,
+        proxy_video_640p=proxy_path,
+        episode_wav_48k=wav_path,
+        source_width=src_w,
+        source_height=src_h,
+        proxy_width=proxy_w,
+        proxy_height=proxy_h,
+        fps=float(fps),
+        duration_ms=duration_ms,
+        hwaccel_used=hwaccel_used,
+    )
+
+
+def slice_proxy_spans_fast(
+    proxy: EpisodeMediaProxy,
+    spans: Sequence[tuple[int, int]],
+    dest_mp4: Path,
+    *,
+    ffmpeg: Path,
+) -> Path:
+    """Assemble a clip tracking proxy directly from the fast 640p H.264 GOP-25 episode proxy."""
+    if not proxy.proxy_video_640p.is_file():
+        raise EpisodeProxyError(f"Episode proxy video not found: {proxy.proxy_video_640p}")
+    if not spans:
+        raise ValueError("spans must contain at least one (start_ms, end_ms) interval")
+    clean_spans: list[tuple[int, int]] = []
+    for idx, item in enumerate(spans):
+        if len(item) != 2:
+            raise ValueError(f"span[{idx}] must be a (start_ms, end_ms) pair, got {item!r}")
+        s_ms, e_ms = item
+        if type(s_ms) is not int or type(e_ms) is not int or s_ms < 0 or e_ms <= s_ms:
+            raise ValueError(f"span[{idx}] has invalid bounds: ({s_ms!r}, {e_ms!r})")
+        clean_spans.append((s_ms, e_ms))
+
+    _assert_not_symlink_or_reparse(dest_mp4, "sliced proxy destination")
+    dest_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    gop = max(1, int(round(proxy.fps)))
+    use_nvenc = proxy.hwaccel_used == "cuda" and encoder_available(Encoder.NVENC, ffmpeg)
+    token = uuid.uuid4().hex[:12]
+    tmp_out = dest_mp4.parent / f".{token}.slice.mp4"
+
+    cmd: list[str] = [str(ffmpeg), "-y", "-hide_banner", "-loglevel", "error"]
+    if len(clean_spans) == 1:
+        s_ms, e_ms = clean_spans[0]
+        cmd.extend(
+            [
+                "-ss",
+                f"{s_ms / 1000.0:.3f}",
+                "-t",
+                f"{(e_ms - s_ms) / 1000.0:.3f}",
+                "-i",
+                str(proxy.proxy_video_640p),
+                "-vf",
+                f"fps={proxy.fps:g},setpts=PTS-STARTPTS",
+            ]
+        )
+    else:
+        filter_parts: list[str] = []
+        concat_inputs: list[str] = []
+        for idx, (s_ms, e_ms) in enumerate(clean_spans):
+            cmd.extend(
+                [
+                    "-ss",
+                    f"{s_ms / 1000.0:.3f}",
+                    "-t",
+                    f"{(e_ms - s_ms) / 1000.0:.3f}",
+                    "-i",
+                    str(proxy.proxy_video_640p),
+                ]
+            )
+            filter_parts.append(f"[{idx}:v]setpts=PTS-STARTPTS[v{idx}]")
+            concat_inputs.append(f"[v{idx}]")
+        filter_complex = (
+            ";".join(filter_parts)
+            + f";{''.join(concat_inputs)}concat=n={len(clean_spans)}:v=1:a=0,"
+            + f"fps={proxy.fps:g}[vout]"
+        )
+        cmd.extend(["-filter_complex", filter_complex, "-map", "[vout]"])
+
+    cmd.extend(
+        [
+            *_proxy_encode_args(use_nvenc, gop),
+            "-an",
+            "-movflags",
+            "+faststart",
+            "-f",
+            "mp4",
+            str(tmp_out),
+        ]
+    )
+
+    try:
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=_SLICE_TIMEOUT_S,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise EpisodeProxyError(f"Failed to slice proxy spans: {exc}") from exc
+        if proc.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size <= 0:
+            raise EpisodeProxyError(
+                f"Proxy span slice failed (exit {proc.returncode}): {proc.stderr[-300:]}"
+            )
+        replace_atomic(tmp_out, dest_mp4)
+    except BaseException:
+        tmp_out.unlink(missing_ok=True)
+        raise
+
+    return dest_mp4

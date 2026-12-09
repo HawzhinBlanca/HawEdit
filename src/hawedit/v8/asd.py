@@ -17,7 +17,7 @@ import subprocess
 import threading
 import wave
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -64,6 +64,7 @@ __all__ = [
     "LockedCropLike",
     "LockedShotCrop",
     "compute_locked_shot_crops",
+    "cuda_onnx_available",
     "detect_exact_assembled_cuts_ms",
     "detect_exact_shot_cuts_ms",
     "locked_crops_to_focus_points",
@@ -620,6 +621,21 @@ def _load_onnx_session(
         return sess
 
 
+def cuda_onnx_available() -> bool:
+    """Return True when ``onnxruntime`` is importable and exposes ``CUDAExecutionProvider``."""
+    try:
+        ort = importlib.import_module("onnxruntime")
+    except ImportError:
+        return False
+    get_providers = getattr(ort, "get_available_providers", None)
+    if not callable(get_providers):
+        return False
+    try:
+        return "CUDAExecutionProvider" in set(get_providers())
+    except Exception:
+        return False
+
+
 def preflight_asd_onnx(
     path: Path | str,
     *,
@@ -719,6 +735,68 @@ def _score_with_light_asd_onnx(
     return tuple(item for item in out if item is not None)
 
 
+def _validate_gray_frame(frame: object, label: str) -> NDArray[np.uint8]:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 2 or frame.size == 0:
+        raise ActiveSpeakerError(f"Supplied gray frame ({label}) must be a non-empty 2D ndarray")
+    if frame.dtype != np.uint8:
+        raise ActiveSpeakerError(
+            f"Supplied gray frame ({label}) must have dtype uint8, got {frame.dtype}"
+        )
+    return frame
+
+
+def _normalize_supplied_gray_frames(
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]],
+    timestamps_ms: Sequence[int],
+    *,
+    frames_fps: float | None = None,
+) -> dict[int, NDArray[np.uint8]]:
+    """Resolve pre-decoded grayscale frames without re-opening the video file."""
+    fps = (
+        _req_float(frames_fps, "frames_fps", min_val=0.0, gt=True)
+        if frames_fps is not None
+        else None
+    )
+    unique_ts = sorted(set(timestamps_ms))
+    if isinstance(frames_gray, Mapping):
+        resolved: dict[int, NDArray[np.uint8]] = {}
+        for at_ms in unique_ts:
+            if at_ms not in frames_gray:
+                raise ActiveSpeakerError(
+                    f"Supplied frames_gray mapping is missing timestamp {at_ms} ms"
+                )
+            resolved[at_ms] = _validate_gray_frame(frames_gray[at_ms], f"at_ms={at_ms}")
+        return resolved
+    if isinstance(frames_gray, str | bytes) or not isinstance(frames_gray, Sequence):
+        raise TypeError(
+            "frames_gray must be a Sequence of 2D uint8 ndarrays or a {at_ms: ndarray} Mapping"
+        )
+    if not unique_ts:
+        return {}
+    if fps is not None:
+        resolved = {}
+        n_frames = len(frames_gray)
+        for at_ms in unique_ts:
+            idx = max(0, int(round(at_ms * fps / 1000.0)))
+            if idx >= n_frames:
+                raise ActiveSpeakerError(
+                    f"Supplied frames_gray has {n_frames} frames, insufficient for "
+                    f"{at_ms} ms at {fps:.2f} fps (index {idx})"
+                )
+            resolved[at_ms] = _validate_gray_frame(frames_gray[idx], f"index={idx}")
+        return resolved
+    if len(frames_gray) != len(unique_ts):
+        raise ActiveSpeakerError(
+            f"Supplied frames_gray sequence has {len(frames_gray)} frames for "
+            f"{len(unique_ts)} unique detection timestamps; pass frames_fps=... or a "
+            "{{at_ms: frame}} mapping"
+        )
+    return {
+        at_ms: _validate_gray_frame(frame, f"index={idx}")
+        for idx, (at_ms, frame) in enumerate(zip(unique_ts, frames_gray, strict=True))
+    }
+
+
 def score_active_speakers(
     video_path: Path | str,
     audio_wav_path: Path | str,
@@ -731,6 +809,8 @@ def score_active_speakers(
     max_lag_ms: int = DEFAULT_MAX_LAG_MS,
     speaking_threshold: float | None = None,
     min_speech_rms: float = DEFAULT_MIN_SPEECH_RMS,
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]] | None = None,
+    frames_fps: float | None = None,
 ) -> tuple[ActiveSpeakerScore, ...]:
     """Score per-face active speaking via ONNX Light-ASD or local mouth-ROI AV correlation."""
     if use_gpu is not None and type(use_gpu) is not bool:
@@ -749,7 +829,15 @@ def score_active_speakers(
         else None
     )
     audio_16k = _load_wav_mono_16k(Path(audio_wav_path))
-    gray_frames = _decode_gray_frames(Path(video_path), [d.at_ms for d in detections])
+    gray_frames = (
+        _normalize_supplied_gray_frames(
+            frames_gray,
+            [d.at_ms for d in detections],
+            frames_fps=frames_fps,
+        )
+        if frames_gray is not None
+        else _decode_gray_frames(Path(video_path), [d.at_ms for d in detections])
+    )
     if not detections:
         return ()
     if session is not None:
