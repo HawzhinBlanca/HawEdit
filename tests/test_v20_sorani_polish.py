@@ -400,7 +400,7 @@ def test_d415_polish_clip_editorial_defaults_to_gemini_hydrogen_and_90s_timeout(
 def test_polish_hook_uses_repaired_stems_and_normalizes_eastern_digits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Hook grounding matches repaired/stemmed Sorani tokens and normalizes Eastern digits."""
+    """Hook grounding uses repaired stems; mixed scripts normalize while pure Eastern stays."""
     from hawedit.v8 import editorial_polish as ep
 
     words = _make_words(
@@ -422,51 +422,53 @@ def test_polish_hook_uses_repaired_stems_and_normalizes_eastern_digits(
         ],
         step_ms=1_000,
     )
-    resp_bytes = json.dumps(
+
+    def _wrap_gemini(payload: dict[str, Any]) -> bytes:
+        return json.dumps(
+            {
+                "candidates": [
+                    {"content": {"parts": [{"text": json.dumps(payload, ensure_ascii=False)}]}}
+                ]
+            }
+        ).encode("utf-8")
+
+    mixed_bytes = _wrap_gemini(
         {
-            "candidates": [
+            "hook_title_ckb": "نهێنی چیتس: 100 ساڵ و ١ گرامی",
+            "word_repairs": [
+                {"word_index": 4, "original": "چیت", "repaired": "چیتس", "reason": "loanword"},
+                {"word_index": 5, "original": "سکۆدس", "repaired": "کۆدس", "reason": "loanword"},
+            ],
+            "insight_cards": [
                 {
-                    "content": {
-                        "parts": [
-                            {
-                                "text": json.dumps(
-                                    {
-                                        "hook_title_ckb": "نهێنی چیتس و گۆرانی لە ١٠٠ ساڵدا",
-                                        "word_repairs": [
-                                            {
-                                                "word_index": 4,
-                                                "original": "چیت",
-                                                "repaired": "چیتس",
-                                                "reason": "loanword",
-                                            },
-                                            {
-                                                "word_index": 5,
-                                                "original": "سکۆدس",
-                                                "repaired": "کۆدس",
-                                                "reason": "loanword",
-                                            },
-                                        ],
-                                        "insight_cards": [
-                                            {
-                                                "anchor_word_idx": 10,
-                                                "card_type": "stat",
-                                                "kicker_ckb": "ئاماری گرنگ",
-                                                "headline_ckb": "بەردێکی ١ گرامی بۆ سەیارە",
-                                                "stat_hero": "١٠٠ ساڵ",
-                                                "bullets_ckb": [],
-                                            }
-                                        ],
-                                        "visual_cues": [],
-                                    },
-                                    ensure_ascii=False,
-                                )
-                            }
-                        ]
-                    }
+                    "anchor_word_idx": 10,
+                    "card_type": "stat",
+                    "kicker_ckb": "ئاماری گرنگ",
+                    "headline_ckb": "بەردێکی ١ گرامی بۆ سەیارە",
+                    "stat_hero": "100 ساڵ",
+                    "bullets_ckb": [],
                 }
-            ]
+            ],
+            "visual_cues": [],
         }
-    ).encode("utf-8")
+    )
+    pure_eastern_bytes = _wrap_gemini(
+        {
+            "hook_title_ckb": "نهێنی ١٥٪ی گۆرانی لە ١٠٠ ساڵدا",
+            "word_repairs": [],
+            "insight_cards": [
+                {
+                    "anchor_word_idx": 10,
+                    "card_type": "vs",
+                    "kicker_ckb": "بەراورد",
+                    "headline_ckb": "",
+                    "stat_hero": "",
+                    "bullets_ckb": ["٢٠٪ کاری دەستی", "٨٠٪ ئۆتۆماتیکی"],
+                }
+            ],
+            "visual_cues": [],
+        }
+    )
 
     monkeypatch.setattr(ep, "read_credential", lambda _k: "test-key")
     res = polish_clip_editorial_ckb(
@@ -476,9 +478,23 @@ def test_polish_hook_uses_repaired_stems_and_normalizes_eastern_digits(
         current_hook_ckb="من مەبەستم دەنگەکەی بوو",
         include_cards=True,
         include_visual_cues=False,
-        transport=lambda _u, _b, _h: (200, resp_bytes),
+        transport=lambda _u, _b, _h: (200, mixed_bytes),
     )
     assert res.hook_synthesized is True
-    assert res.hook_title_ckb == "نهێنی چیتس و گۆرانی لە 100 ساڵدا"
+    assert res.hook_title_ckb == "نهێنی چیتس: 100 ساڵ و 1 گرامی"
     assert len(res.insight_interrupts) == 1
     assert res.insight_interrupts[0].text_ckb == "100 ساڵ | بەردێکی 1 گرامی بۆ سەیارە"
+
+    res_eastern = polish_clip_editorial_ckb(
+        words,
+        duration_ms=18_000,
+        backend="gemini",
+        include_cards=True,
+        include_visual_cues=False,
+        transport=lambda _u, _b, _h: (200, pure_eastern_bytes),
+    )
+    assert res_eastern.hook_synthesized is True
+    assert res_eastern.hook_title_ckb == "نهێنی ١٥٪ی گۆرانی لە ١٠٠ ساڵدا"
+    assert res_eastern.insight_interrupts[0].text_ckb == (
+        "VS:بەراورد | ٢٠٪ کاری دەستی ;; ٨٠٪ ئۆتۆماتیکی"
+    )

@@ -1264,7 +1264,7 @@ def test_d415_r6_symbolic_accent_color_normalization() -> None:
 
 
 def test_parse_director_script_strips_noop_repairs_and_normalizes_digits() -> None:
-    """Director JSON parser drops no-op repairs (orig==rep) and normalizes Eastern digits."""
+    """Director JSON parser drops no-op repairs, normalizes mixed digits, keeps pure Eastern."""
     from hawedit.v8.director import _parse_director_script_json
 
     words = (
@@ -1278,7 +1278,7 @@ def test_parse_director_script_strips_noop_repairs_and_normalizes_digits() -> No
     )
     payload = json.dumps(
         {
-            "hook_title_ckb": "بەردێکی ١ گرامی بۆ ١٠٠ ساڵ!",
+            "hook_title_ckb": "نهێنی ١٥٪ی بەردێکی ١٠٠ ساڵی!",
             "word_repairs": [
                 {"word_index": 0, "original": "تەناو", "repaired": "تەناو", "reason": "no-op"},
                 {"word_index": 1, "original": "فیزیای", "repaired": "فیزیایی", "reason": "ortho"},
@@ -1290,7 +1290,7 @@ def test_parse_director_script_strips_noop_repairs_and_normalizes_digits() -> No
                 {
                     "start_ms": 1_000,
                     "end_ms": 3_000,
-                    "text_ckb": "١٠٠ ساڵ | بەردێکی ١ گرامی",
+                    "text_ckb": "100 ساڵ | بەردێکی ١ گرامی",
                     "position": "top",
                 }
             ],
@@ -1300,7 +1300,7 @@ def test_parse_director_script_strips_noop_repairs_and_normalizes_digits() -> No
     script = _parse_director_script_json(
         payload, clip_id="noop-digit-norm", duration_ms=3_500, words=words
     )
-    assert script.hook_title_ckb == "بەردێکی 1 گرامی بۆ 100 ساڵ!"
+    assert script.hook_title_ckb == "نهێنی ١٥٪ی بەردێکی ١٠٠ ساڵی!"
     assert len(script.word_repairs) == 1
     assert script.word_repairs[0].word_index == 1
     assert script.visual_interrupts[0].text_ckb == "100 ساڵ | بەردێکی 1 گرامی"

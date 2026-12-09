@@ -1185,6 +1185,22 @@ def test_inflected_sorani_acronyms_idiom_and_proclitic_stutter_dedup() -> None:
     assert "لە لەندەن" in joined, b_texts
     assert any("وای لێدێت." in t for t in b_texts), b_texts
 
+    # Everyday 2-letter Sorani particle + verb/noun pairs must NEVER lose their first word.
+    for w1, w2 in (
+        ("نا", "نایەت"),
+        ("نا", "نایەم"),
+        ("با", "بایەخ"),
+        ("چی", "چییە"),
+        ("دە", "دەیەوێت"),
+        ("ما", "مایەوە"),
+    ):
+        pair_chunks = pace_viral_captions(
+            (Word(w1, 0, 220, 0.95), Word(w2, 240, 620, 0.95)),
+            duration_ms=900,
+        )
+        flat = [w.text for c in pair_chunks for w in c.words]
+        assert flat == [w1, w2], (w1, w2, flat)
+
 
 def test_render_tiktok_overlay_video_handles_windows_oserror_and_wait_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

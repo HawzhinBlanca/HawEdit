@@ -4598,7 +4598,7 @@ def _cold_open_has_broken_subject(words: Sequence[Word], cs: int) -> bool:
     if cs <= 0 or cs >= len(words):
         return False
     tok = words[cs].w.strip(_HOOK_EDGE)
-    if not tok or not tok.startswith(CKB_BARE_VERB_PREFIXES):
+    if not tok or tok == "ئەگەر" or not tok.startswith(CKB_BARE_VERB_PREFIXES):
         return False
     prev_idx = cs - 1
     if words[prev_idx].w.strip(_HOOK_EDGE) in CKB_SUBJECT_SKIP_FILLERS:
@@ -4622,7 +4622,11 @@ def _is_cold_open_weak_start(words: Sequence[Word], idx: int, end_idx: int) -> b
         nxt = words[idx + 1].w.strip(_HOOK_EDGE)
         if nxt.startswith("ئای"):
             return False
-    return True
+    return not (
+        tok == "ئەگەر"
+        and end_idx - idx >= 3
+        and _ends_on_unclosed_conditional(words, idx, end_idx) is None
+    )
 
 
 def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
@@ -4816,12 +4820,20 @@ def synthesize_cold_open_span(
             )
             # Only true standalone discourse fillers open a new clause after them — never
             # subordinators/demonstratives ('کە', 'ئەوە', 'بۆیە') which sit mid-clause.
+            # Exception: a conditional clause starting with 'ئەگەر' after causal/contrastive
+            # connectors ('چونکە', 'بۆیە', 'بەڵام') is self-contained.
+            prev_tok_clean = (
+                words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if s_idx > 0 else ""
+            )
             standalone_prev_fillers = _AUTO_PRUNE_FILLER_SINGLES | frozenset(
                 {"باشە", "ئینجا", "ئێستا", "جا", "کەواتە"}
             )
             prev_is_standalone_filler = (
                 s_idx > 0
-                and words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in standalone_prev_fillers
+                and (
+                    prev_tok_clean in standalone_prev_fillers
+                    or (s_tok == "ئەگەر" and prev_tok_clean in {"چونکە", "بۆیە", "بەڵام"})
+                )
                 and not (
                     s_idx > 1 and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
                 )

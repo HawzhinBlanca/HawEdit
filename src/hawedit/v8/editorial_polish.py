@@ -232,6 +232,8 @@ _POLISH_SYSTEM_PROMPT: Final[str] = (
 
 
 _DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]")
+_ASCII_DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9]")
+_EASTERN_DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0660-\u0669\u06F0-\u06F9]")
 _INSIGHT_FILLER_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "با",
@@ -296,6 +298,13 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
 )
 
 
+def _normalize_mixed_digits(text: str) -> str:
+    """Normalize Eastern/Persian digits -> ASCII only when both numeral scripts are mixed."""
+    if _ASCII_DIGIT_RE.search(text) is not None and _EASTERN_DIGIT_RE.search(text) is not None:
+        return text.translate(_ARABIC_TO_ASCII_DIGITS).replace("٪", "%")
+    return text
+
+
 def _clean_single_line(
     value: object,
     *,
@@ -303,12 +312,12 @@ def _clean_single_line(
     strip_wire_delims: bool = False,
     normalize_digits: bool = False,
 ) -> str:
-    """Collapse newlines/whitespace, strip uncovered checkmarks, and optionally normalize digits."""
+    """Collapse newlines/whitespace, strip uncovered checkmarks, and unify mixed numeral scripts."""
     raw = str(value or "")
     for ch in _UNSUPPORTED_DECORATIVE_CHARS:
         raw = raw.replace(ch, "")
     if normalize_digits:
-        raw = raw.translate(_ARABIC_TO_ASCII_DIGITS)
+        raw = _normalize_mixed_digits(raw)
     if strip_wire_delims:
         raw = raw.replace(";;", " ").replace("|", " ")
     collapsed = " ".join(raw.split())
@@ -1467,6 +1476,7 @@ def polish_clip_editorial_ckb(
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
                 card_toks = hl_toks
 
+            text_ckb = _normalize_mixed_digits(text_ckb)
             # Refuse duplicate or near-duplicate cards in the same reel.
             if card_toks and any(
                 len(card_toks & prev) / float(len(card_toks)) >= 0.75 for prev in accepted_card_toks

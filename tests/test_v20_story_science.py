@@ -629,6 +629,34 @@ def test_cold_open_subordinator_laughter_qa_tail_broll_and_pcm_frame_hardening(
     )
     assert synthesize_cold_open_span(bad_co_words, bad_rec) is None
 
+    # Conditional clause starting with 'ئەگەر' after causal 'چونکە' IS a valid cold-open.
+    cond_toks = [
+        "کۆمەڵگەی",
+        "کوردی",
+        "دابەش",
+        "دەبێت",
+        "چونکە",
+        "ئەگەر",
+        "قبووڵی",
+        "نەکەین",
+        "کارەساتە",
+        "بۆ",
+        "کۆمەڵگاکەمان",
+    ]
+    cond_words = [Word(t, i * 490, i * 490 + 450, 0.95) for i, t in enumerate(cond_toks)]
+    cond_rec = MultiCutStoryRecipe(
+        story_id="co-chwnka-agar",
+        hook_title_ckb="کارەساتە بۆ کۆمەڵگاکەمان",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, 10, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.95,
+    )
+    cond_co = synthesize_cold_open_span(cond_words, cond_rec)
+    assert cond_co is not None
+    assert cond_words[cond_co.start_word_idx].w == "ئەگەر"
+
     meta_quote_words = [
         Word("من", 0, 200, 0.95),
         Word("مەبەستم", 220, 600, 0.95),

@@ -247,6 +247,40 @@ _SUFFIX_DEDUP_STOPWORDS: Final[frozenset[str]] = frozenset(
         "ئەگەر",
     )
 )
+_STEM_ECHO_EXCLUDED_PARTICLES: Final[frozenset[str]] = frozenset(
+    _norm_phonological_dedup(tok)
+    for tok in (
+        "نا",
+        "با",
+        "چی",
+        "تا",
+        "ما",
+        "دا",
+        "جا",
+        "یا",
+        "دە",
+        "خۆ",
+        "بێ",
+        "لێ",
+        "پێ",
+        "تێ",
+    )
+)
+_STEM_ECHO_DEFINITE_SUFFIXES: Final[tuple[str, ...]] = (
+    "یەکە",
+    "یەکی",
+    "یەکان",
+    "یەکەم",
+    "یەکەت",
+    "یەکەی",
+    "ەکە",
+    "ەکی",
+    "ەکان",
+    "ەکەم",
+    "ەکەت",
+    "ەکەی",
+    "انە",
+)
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _ASS_BRACE_RE: Final = re.compile(r"[{}]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
@@ -537,8 +571,9 @@ def chunk_viral_kurdish_words(
                     len(norm_prev) >= 2
                     and prev_clean not in KURDISH_PROCLITICS
                     and norm_prev not in _SUFFIX_DEDUP_STOPWORDS
+                    and norm_prev not in _STEM_ECHO_EXCLUDED_PARTICLES
                     and norm_next.startswith(norm_prev)
-                    and norm_next[len(norm_prev) :].startswith(("یەک", "ەک", "یە", "انە"))
+                    and norm_next[len(norm_prev) :].startswith(_STEM_ECHO_DEFINITE_SUFFIXES)
                 ):
                     items[-1] = ViralCaptionWord(
                         prev.index,
