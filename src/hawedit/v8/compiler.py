@@ -1260,19 +1260,18 @@ def _platform_clamp_hook_y_top_px(
 
 
 def _estimate_hook_banner_height_px(hook_text: str, canvas_h: int) -> int:
-    """Estimate Skia hook-banner height in canvas pixels from balanced line wrap count."""
+    """Estimate Skia hook-banner height in canvas pixels matching ``_balance_hook_lines``.
+
+    ``layout_hook_title`` wraps to at most 2 balanced lines (measured on Vazirmatn at 1080x1920:
+    1-line ~106 px + border/shadow = 124 px; 2-line 181-186 px + border/shadow = 204 px).
+    """
     tokens = hook_text.strip().split()
     if not tokens:
-        return max(40, int(round(145.0 * (canvas_h / 1920.0))))
-    total_chars = sum(len(t) for t in tokens) + max(0, len(tokens) - 1)
+        return max(40, int(round(124.0 * (canvas_h / 1920.0))))
+    joined = " ".join(tokens)
     max_single = 16 if len(tokens) >= 3 else 24
-    if total_chars <= max_single:
-        n_lines = 1
-    elif total_chars <= 38:
-        n_lines = 2
-    else:
-        n_lines = 3
-    base_h = 145.0 if n_lines == 1 else (228.0 if n_lines == 2 else 305.0)
+    is_single_line = len(tokens) <= 2 or len(joined) <= max_single
+    base_h = 124.0 if is_single_line else 204.0
     return max(40, int(round(base_h * (canvas_h / 1920.0))))
 
 
@@ -1285,22 +1284,51 @@ def _resolve_safe_hook_y_top_px(
     platform_profile: PlatformProfile,
     canvas_h: int,
 ) -> float:
-    """Enforce >=36 px clearance above captions & >=24 px below chin; else use top safe band."""
+    """Pick the non-caption-overlapping hook Y slot with minimum face overlap (IoA)."""
     scale_y = canvas_h / 1920.0
     base_y = _platform_clamp_hook_y_top_px(raw_hook_y, platform_profile, canvas_h)
     if base_y < float(canvas_h) * 0.45:
         return base_y
     hook_h = _estimate_hook_banner_height_px(hook_text, canvas_h)
-    cap_half = int(round(115.0 * scale_y))
+    cap_half = int(round(95.0 * scale_y))
     min_clear = max(18, int(round(36.0 * scale_y)))
     cap_top_y = caption_y_center_px - cap_half
     max_y_above_cap = float(cap_top_y - min_clear - hook_h)
-    lifted_y = min(base_y, max_y_above_cap)
-    chin_y = max((int(fb[3]) for fb in face_boxes_ms if fb[1] > 0 and fb[0] < 2_400), default=0)
-    min_y_below_chin = float(chin_y) + 24.0 * scale_y
-    if lifted_y >= min_y_below_chin and lifted_y >= float(canvas_h) * 0.35:
-        return round(lifted_y, 1)
-    return round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * scale_y, 1)
+    top_safe_y = round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * scale_y, 1)
+
+    opening_faces = [
+        (int(fb[2]), int(fb[3]))
+        for fb in face_boxes_ms
+        if fb[1] > 0 and fb[0] < 2_400 and fb[3] > fb[2]
+    ]
+    chest_preferred = min(base_y, max_y_above_cap)
+    candidates: list[float] = []
+    if chest_preferred >= top_safe_y:
+        candidates.append(round(chest_preferred, 1))
+    if opening_faces:
+        chin_y = max(f1 for _, f1 in opening_faces)
+        below_chin = round(float(chin_y) + 24.0 * scale_y, 1)
+        if top_safe_y <= below_chin <= max_y_above_cap and below_chin not in candidates:
+            candidates.append(below_chin)
+    if top_safe_y not in candidates:
+        candidates.append(top_safe_y)
+
+    def _max_face_ioa(cand_y: float) -> float:
+        if not opening_faces:
+            return 0.0
+        h0, h1 = cand_y, cand_y + float(hook_h)
+        peak = 0.0
+        for f0, f1 in opening_faces:
+            ov = min(h1, float(f1)) - max(h0, float(f0))
+            if ov > 0.0:
+                ioa = ov / float(max(1, f1 - f0))
+                if ioa > peak:
+                    peak = ioa
+        return peak
+
+    target_pref = max(top_safe_y, chest_preferred)
+    best_y = min(candidates, key=lambda cy: (_max_face_ioa(cy), abs(cy - target_pref)))
+    return round(best_y, 1)
 
 
 def _top_pip_broll_avoid_boxes(

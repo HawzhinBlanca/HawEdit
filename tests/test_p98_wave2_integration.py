@@ -1486,22 +1486,27 @@ def test_p1_hook_caption_clearance_pip_card_avoidance_and_upper_right_mirror() -
     )
     from hawedit.visual_saliency import solve_overlay_card_placements
 
-    # 4A. Close-up 2-line chest hook (raw 1030 px) lifts cleanly above caption top with >=36 px gap
-    #     and falls back to top safe band (110 px) when chin leaves no lower chest clearance.
-    hook_2line = "ئەچووم ئەو گۆرانییانەی زۆر حەزم لێ بوو"
+    # 4A. Close-up 2-line chest hook (including 42-char R2 hooks) estimates true Skia height
+    #     (~204 px, NOT 305 px), picks chest with >=36 px caption clearance & 0 face IoA on
+    #     hairline close-ups (y=130..830), and picks top safe band (110 px) only when top has
+    #     strictly lower face IoA (e.g. face sitting lower at y=340..1080).
+    hook_2line = "بۆچی مۆدێلە بەهێزەکانی AI سنووردار دەکرێن؟"
     hook_h = _estimate_hook_banner_height_px(hook_2line, 1920)
+    assert hook_h == 204
+    assert _estimate_hook_banner_height_px("داهاتووی زیرەکی", 1920) == 124
     safe_chest_y = _resolve_safe_hook_y_top_px(
         1030.0,
         hook_text=hook_2line,
         caption_y_center_px=1344,
-        face_boxes_ms=((0, 6_000, 140, 700),),
+        face_boxes_ms=((0, 6_000, 130, 830),),
         platform_profile="reels",
         canvas_h=1920,
     )
-    assert safe_chest_y + hook_h + 36 <= (1344 - 115)
-    assert safe_chest_y >= 700 + 24
+    assert safe_chest_y + hook_h + 36 <= (1344 - 95)
+    assert safe_chest_y >= 830 + 24
 
-    tight_face_y = _resolve_safe_hook_y_top_px(
+    # Huge close-up filling 140..1020 still prefers chest (IoA ~0.01) over forehead 110 (IoA ~0.20).
+    huge_face_y = _resolve_safe_hook_y_top_px(
         1030.0,
         hook_text=hook_2line,
         caption_y_center_px=1344,
@@ -1509,7 +1514,18 @@ def test_p1_hook_caption_clearance_pip_card_avoidance_and_upper_right_mirror() -
         platform_profile="reels",
         canvas_h=1920,
     )
-    assert tight_face_y == SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX
+    assert huge_face_y > 900.0
+
+    # Face sitting lower (340..1080): top safe band (110..314) has 0.0 face IoA -> wins cleanly!
+    low_face_y = _resolve_safe_hook_y_top_px(
+        1030.0,
+        hook_text=hook_2line,
+        caption_y_center_px=1344,
+        face_boxes_ms=((0, 6_000, 340, 1080),),
+        platform_profile="reels",
+        canvas_h=1920,
+    )
+    assert low_face_y == SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX
 
     # audit_overlay_face_occlusion fails on hook-vs-caption collision and passes when cleared.
     occ_clash = audit_overlay_face_occlusion(
