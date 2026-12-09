@@ -2444,6 +2444,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         $('editorCoverStatus').textContent = '';
         $('editorNleStatus').textContent = '';
         $('editorMasterStatus').textContent = '';
+        $('exportMaster1080Btn').disabled = false;
+        $('exportMaster4kBtn').disabled = false;
         try {
           const data = await api(
             '/api/jobs/' +
@@ -2461,6 +2463,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           switchEditorTab('captions');
           $('editorHookInput').value = data.hook_title_ckb || clip.hook_title_ckb || '';
           $('editorReviseBtn').disabled = !data.can_remux_subs;
+          $('exportMaster1080Btn').disabled = false;
+          $('exportMaster4kBtn').disabled = false;
           $('editorWordHint').textContent = data.can_remux_subs
             ? 'کرتە لە هەر وشەیەک بکە بۆ چاککردنی ١:١، پاشان دوگمەی نوێکردنەوە دابگرە.'
             : 'ئەم بڕگەیە .v8.clean.mp4 ی نییە (بە --pro یان --keep-clean-base دروستی بکە).';

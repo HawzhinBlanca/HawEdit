@@ -55,7 +55,7 @@ def test_sample_cover_candidates_and_smart_extract_v8_cover_png(
     def _fake_run(cmd: list[str], **_kw: Any) -> Any:
         ss_idx = cmd.index("-ss")
         seen_ss.append(cmd[ss_idx + 1])
-        out_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 24)
+        Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 24)
         return type("_P", (), {"returncode": 0, "stderr": ""})()
 
     monkeypatch.setattr("hawedit.v8.delivery_pack.subprocess.run", _fake_run)

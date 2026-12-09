@@ -400,16 +400,19 @@ def _probe_collection_fps(clips: Sequence[CollectionClipRef]) -> float:
                 pass
         try:
             import cv2
-
-            cap = cv2.VideoCapture(str(clip.mp4_path))
-            try:
-                probed = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-            finally:
-                cap.release()
-            if math.isfinite(probed) and 1.0 < probed <= 240.0:
-                return probed
-        except Exception:
-            pass
+        except ImportError:
+            continue
+        cap = cv2.VideoCapture(str(clip.mp4_path))
+        try:
+            if not cap.isOpened():
+                continue
+            probed = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        except (cv2.error, OSError, TypeError, ValueError):
+            continue
+        finally:
+            cap.release()
+        if math.isfinite(probed) and 1.0 < probed <= 240.0:
+            return probed
     return 25.0
 
 

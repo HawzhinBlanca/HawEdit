@@ -195,6 +195,15 @@ def _req_str(args: Mapping[str, Any], key: str) -> str:
     return val.strip()
 
 
+def _opt_str(args: Mapping[str, Any], key: str) -> str | None:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Tool argument {key!r} must be a non-empty string, got {val!r}")
+    return val.strip()
+
+
 def _opt_bool(args: Mapping[str, Any], key: str, default: bool) -> bool:
     if key not in args or args[key] is None:
         return default
@@ -207,20 +216,16 @@ def _opt_bool(args: Mapping[str, Any], key: str, default: bool) -> bool:
 def _tool_doctor(args: Mapping[str, Any]) -> dict[str, Any]:
     from hawedit.v8.doctor import run_v8_doctor
 
-    raw_wd = args.get("work_dir")
-    if raw_wd is not None and not isinstance(raw_wd, str):
-        raise ValueError(f"Tool argument 'work_dir' must be a string, got {raw_wd!r}")
-    wd = Path(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else None
-    raw_omni = args.get("omni_url")
-    omni: str | None = None
-    if raw_omni is not None:
-        if not isinstance(raw_omni, str) or not raw_omni.strip():
-            raise ValueError(
-                f"Tool argument 'omni_url' must be a non-empty string, got {raw_omni!r}"
-            )
-        omni = validate_local_endpoint_url(
-            raw_omni.strip(), label="hawedit_doctor.omni_url", require_loopback=True
+    wd_raw = _opt_str(args, "work_dir")
+    wd = Path(wd_raw) if wd_raw is not None else None
+    raw_omni = _opt_str(args, "omni_url")
+    omni = (
+        validate_local_endpoint_url(
+            raw_omni, label="hawedit_doctor.omni_url", require_loopback=True
         )
+        if raw_omni is not None
+        else None
+    )
     live = _opt_bool(args, "live_check", False)
     return run_v8_doctor(work_dir=wd, omni_url=omni, live_check=live).to_dict()
 
@@ -319,7 +324,8 @@ def _tool_export_nle(args: Mapping[str, Any]) -> dict[str, Any]:
 
     target = Path(_req_str(args, "clip_target"))
     fmt = _req_str(args, "format")
-    out_dir = Path(args["out_dir"]) if isinstance(args.get("out_dir"), str) else None
+    out_dir_raw = _opt_str(args, "out_dir")
+    out_dir = Path(out_dir_raw) if out_dir_raw is not None else None
     write_draft = _opt_bool(args, "write_capcut_draft", False)
     if fmt == "all":
         res_all = export_all_nle_projects(target, out_dir=out_dir, write_capcut_draft=write_draft)
@@ -340,7 +346,7 @@ def _tool_clone_style(args: Mapping[str, Any]) -> dict[str, Any]:
     ref = Path(_req_str(args, "reference_mp4"))
     name = _req_str(args, "name")
     out_zip = Path(_req_str(args, "out_zip"))
-    backend_raw = str(args.get("backend", "offline-cv"))
+    backend_raw = _opt_str(args, "backend") or "offline-cv"
     if backend_raw not in ("offline-cv", "gemini", "local-omni"):
         raise ValueError(f"Unsupported backend: {backend_raw!r}")
     return clone_style_from_video(
@@ -358,10 +364,11 @@ def _tool_build_collections(args: Mapping[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(raw_dirs, list)
         or not raw_dirs
-        or not all(isinstance(d, str) for d in raw_dirs)
+        or not all(isinstance(d, str) and d.strip() for d in raw_dirs)
     ):
         raise ValueError("clip_dirs must be a non-empty list of directory paths")
-    out_path = Path(args["out_path"]) if isinstance(args.get("out_path"), str) else None
+    out_path_raw = _opt_str(args, "out_path")
+    out_path = Path(out_path_raw) if out_path_raw is not None else None
     raw_min = args.get("min_cluster_size", 2)
     if isinstance(raw_min, bool) or not isinstance(raw_min, int):
         raise ValueError(f"min_cluster_size must be an integer, got {raw_min!r}")
@@ -387,29 +394,26 @@ def _tool_compile_episode(args: Mapping[str, Any]) -> dict[str, Any]:
 
     src = Path(_req_str(args, "source_mp4"))
     out_dir = Path(_req_str(args, "out_dir"))
-    tr = Path(args["transcript_path"]) if isinstance(args.get("transcript_path"), str) else None
+    tr_raw = _opt_str(args, "transcript_path")
+    tr = Path(tr_raw) if tr_raw is not None else None
     pro = _opt_bool(args, "pro", False)
     no_local_vlm = _opt_bool(args, "no_local_vlm", False)
-    director_val = str(args.get("director", "offline"))
+    director_val = _opt_str(args, "director") or "offline"
     if director_val not in ("offline", "gemini", "local-omni"):
         raise ValueError(f"Unsupported director: {director_val!r}")
-    platform_val = str(args.get("platform_profile", "reels"))
+    platform_val = _opt_str(args, "platform_profile") or "reels"
     if platform_val not in ("reels", "tiktok", "shorts", "generic"):
         raise ValueError(f"Unsupported platform_profile: {platform_val!r}")
     raw_max = args.get("max_clips", 3)
     if isinstance(raw_max, bool) or not isinstance(raw_max, int) or not 1 <= raw_max <= 10:
         raise ValueError(f"max_clips must be an integer in [1, 10], got {raw_max!r}")
 
-    style_preset = (
-        args["style_preset"].strip()
-        if isinstance(args.get("style_preset"), str) and args["style_preset"].strip()
-        else "viral_gold"
-    )
+    style_preset = _opt_str(args, "style_preset") or "viral_gold"
     registered_pack_name: str | None = None
     prev_custom = None
-    raw_pack = args.get("style_pack")
-    if isinstance(raw_pack, str) and raw_pack.strip():
-        loaded = load_style_pack_zip(Path(raw_pack.strip()))
+    raw_pack = _opt_str(args, "style_pack")
+    if raw_pack is not None:
+        loaded = load_style_pack_zip(Path(raw_pack))
         prev_custom = _CUSTOM_STYLE_PRESETS.get(loaded.name)
         register_custom_style_preset(loaded)
         registered_pack_name = loaded.name

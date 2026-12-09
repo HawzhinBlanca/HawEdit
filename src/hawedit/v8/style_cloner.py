@@ -20,6 +20,7 @@ from typing import Any, Final, Literal
 import cv2
 import numpy as np
 
+from hawedit.atomic_fs import replace_atomic
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -314,7 +315,7 @@ def clone_style_from_video(
                 ),
             )
             zf.writestr("preview.png", preview_bytes)
-        staged.replace(out_zip)
+        replace_atomic(staged, out_zip)
     finally:
         staged.unlink(missing_ok=True)
 
@@ -346,7 +347,13 @@ def load_style_pack_zip(pack_zip: Path) -> ClientStylePreset:
                     )
             if "preset.json" not in zf.namelist():
                 raise StyleClonerError(f"Style pack {pack_zip.name} missing preset.json")
-            raw_preset = json.loads(zf.read("preset.json").decode("utf-8"))
+            with zf.open("preset.json", "r") as stream:
+                raw_bytes = stream.read(_MAX_STYLEPACK_MEMBER_BYTES + 1)
+            if len(raw_bytes) > _MAX_STYLEPACK_MEMBER_BYTES:
+                raise StyleClonerError(
+                    f"Style pack member preset.json exceeds {_MAX_STYLEPACK_MEMBER_BYTES} bytes"
+                )
+            raw_preset = json.loads(raw_bytes.decode("utf-8"))
     except (zipfile.BadZipFile, OSError, ValueError) as exc:
         if isinstance(exc, StyleClonerError):
             raise

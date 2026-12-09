@@ -732,3 +732,349 @@ def test_finding6_12_13_14_failstop_kurdish_clustering_otio_and_fast_paths(
         sents, metrics, idxs[0], idxs[-1], min_duration_ms=20_000, max_duration_ms=36_000
     )
     assert fast_score <= ref_score + 1e-4
+
+
+def test_round7_bounded_windows_env_caps_128_and_strips_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Round-7 #1: _bounded_windows_environment satisfies native_process under >128 shell vars."""
+    import os
+
+    from hawedit import bounded_audit_io, native_process
+
+    bloated = {f"MSYS_EXTRA_{i}": f"val_{i}" for i in range(180)}
+    bloated.update(
+        {
+            "SystemRoot": r"C:\Windows",
+            "PATH": r"C:\Windows\System32",
+            "TEMP": r"C:\Temp",
+            "GEMINI_API_KEY": "super-secret-key",
+            "BASH_FUNC_bad%%": "() {\n echo multiline\n}",
+        }
+    )
+    monkeypatch.setattr(os, "environ", bloated)
+    env = bounded_audit_io._bounded_windows_environment()
+    assert 1 <= len(env) <= 128
+    assert env.get("SystemRoot") == r"C:\Windows"
+    assert "GEMINI_API_KEY" not in env
+    assert "BASH_FUNC_bad%%" not in env
+    block = native_process._environment(env)
+    assert "SystemRoot=C:\\Windows" in block
+
+
+def test_round7_reframe_read_frame_at_ms_exact_sequential_index() -> None:
+    """Round-7 #2: _read_frame_at_ms advances delta+1 grabs so sequential reads never lag by 1."""
+    from types import SimpleNamespace
+
+    from hawedit.reframe import _read_frame_at_ms
+
+    class _FakeCap:
+        def __init__(self) -> None:
+            self.pos = 0  # next frame index to read/grab (matches OpenCV CAP_PROP_POS_FRAMES)
+            self.grabbed = -1
+            self.seeks = 0
+
+        def set(self, prop: int, val: float) -> bool:
+            if prop == 0:  # POS_MSEC
+                self.pos = int(round(val * 25.0 / 1000.0))
+                self.seeks += 1
+            return True
+
+        def get(self, prop: int) -> float:
+            return float(self.pos) if prop == 1 else 0.0
+
+        def read(self) -> tuple[bool, int]:
+            self.grabbed = self.pos
+            self.pos += 1
+            return True, self.grabbed
+
+        def grab(self) -> bool:
+            self.grabbed = self.pos
+            self.pos += 1
+            return True
+
+        def retrieve(self) -> tuple[bool, int]:
+            return True, self.grabbed
+
+    fake_cv2 = SimpleNamespace(CAP_PROP_POS_MSEC=0, CAP_PROP_POS_FRAMES=1)
+    cap = _FakeCap()
+    cur = -1
+    for target_idx in (0, 1, 2, 5, 10, 11):
+        ok, frame_idx, cur = _read_frame_at_ms(fake_cv2, cap, target_idx * 40.0, 25.0, cur)
+        assert ok is True
+        assert frame_idx == target_idx
+        assert cur == target_idx + 1
+    assert cap.seeks == 1  # only the initial frame seeked; all subsequent hops used grab()
+
+
+def test_round7_subprocess_mirage_runner_concurrency_stderr_restart_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-7 #3: _SubprocessMirageRunner serializes calls, drains stderr, restarts, times out."""
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    from hawedit.v8 import cactus_mirage
+
+    stub_worker = """
+import json, sys, time
+print(json.dumps({"ready": True}), flush=True)
+for raw in sys.stdin:
+    req = json.loads(raw)
+    op = req.get("op")
+    if op == "spam_stderr":
+        sys.stderr.write("W" * 131072 + "\\n")
+        sys.stderr.flush()
+        print(json.dumps({"id": req["id"], "ok": True}), flush=True)
+    elif op == "crash":
+        sys.stderr.write("intentional-crash\\n")
+        sys.stderr.flush()
+        sys.exit(2)
+    elif op == "hang":
+        time.sleep(5.0)
+    else:
+        time.sleep(0.01)
+        print(json.dumps({"id": req["id"], "ok": True}), flush=True)
+"""
+    monkeypatch.setattr(cactus_mirage, "_MIRAGE_WORKER_CODE", stub_worker)
+    weights = tmp_path / "mirage.cact"
+    weights.write_bytes(b"weights")
+    runner = cactus_mirage._SubprocessMirageRunner(
+        Path(sys.executable), weights, None, call_timeout_s=0.6
+    )
+    try:
+        # 1. 128 KiB stderr burst must never deadlock the worker.
+        resp_spam = runner._call({"op": "spam_stderr", "id": 99})
+        assert resp_spam == {"id": 99, "ok": True}
+
+        # 2. 8 concurrent threads must each receive their exact matching response ID.
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(runner._call, {"op": "echo", "id": idx}) for idx in range(8)]
+            results = [f.result() for f in futs]
+        assert [r["id"] for r in results] == list(range(8))
+
+        # 3. Worker crash raises CactusMirageError cleanly, then auto-restarts on next call.
+        with pytest.raises(cactus_mirage.CactusMirageError, match="intentional-crash"):
+            runner._call({"op": "crash", "id": 100})
+        assert runner._call({"op": "echo", "id": 101}) == {"id": 101, "ok": True}
+
+        # 4. Hung worker triggers timeout cleanly and terminates child.
+        with pytest.raises(cactus_mirage.CactusMirageError, match="timed out"):
+            runner._call({"op": "hang", "id": 102})
+    finally:
+        runner.close()
+
+
+def test_round7_web_clip_lock_isolation_eviction_guard_and_ui_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-7 #4/#6: clip mutations do not block on _exec_lock, lock eviction safe, UI resets."""
+    from hawedit import web
+    from hawedit.studio_ui import DASHBOARD_HTML
+
+    # 1. Studio UI resets both master-export buttons inside loadClipEditor.
+    loader_pos = DASHBOARD_HTML.index("async function loadClipEditor(")
+    loader_slice = DASHBOARD_HTML[loader_pos : loader_pos + 1800]
+    assert "$('exportMaster1080Btn').disabled = false;" in loader_slice
+    assert "$('exportMaster4kBtn').disabled = false;" in loader_slice
+
+    # 2. _remove_job_locked defers popping active _save_locks/_persisted_seq until persist finishes.
+    mgr = web.JobManager(jobs_dir=tmp_path / "jobs", create_dir=True)
+    jid = "job-evict-r7"
+    lock_a = mgr._job_save_lock(jid)
+    with mgr._save_locks_guard:
+        mgr._persisting_counts[jid] = 1
+        mgr._persisted_seq[jid] = 7
+    with mgr._lock:
+        mgr._remove_job_locked(jid)
+    assert mgr._save_locks.get(jid) is lock_a
+    assert mgr._persisted_seq.get(jid) == 7
+    assert jid in mgr._retired_save_jobs
+    # A stale seq=3 snapshot must be skipped while seq=7 is still recorded.
+    mgr._persist_job_snapshot(jid, '{"stale": true}', seq=3)
+    assert not (tmp_path / "jobs" / jid / "job.json").exists()
+    # Release the simulated in-flight count so the final persist triggers retired cleanup.
+    with mgr._save_locks_guard:
+        mgr._persisting_counts[jid] = 0
+    mgr._persist_job_snapshot(jid, '{"fresh": true}', seq=8)
+    assert (tmp_path / "jobs" / jid / "job.json").is_file()
+    # Once remaining count hits 0 for a retired job, lock/seq are cleaned up.
+    assert jid not in mgr._save_locks
+    assert jid not in mgr._persisted_seq
+
+    # 3. _handle_v8_clip_cover runs even while JOB_MANAGER._exec_lock is held and rejects zip-slip.
+    job_id = "job-cover-r7"
+    clip_id = "clip-01"
+    job_dir = tmp_path / "jobs" / job_id
+    job_dir.mkdir(parents=True)
+    mp4 = job_dir / f"{clip_id}.v8.mp4"
+    mp4.write_bytes(b"mp4-bytes")
+    social_zip = job_dir / f"{clip_id}.v8.social.zip"
+    with zipfile.ZipFile(social_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("../escape.txt", b"bad")
+    report_doc = {
+        "job_id": job_id,
+        "v8_episode": {"clips": {clip_id: {"mp4": mp4.name}}},
+    }
+    (job_dir / "report.json").write_text(json.dumps(report_doc), encoding="utf-8")
+
+    monkeypatch.setattr(web, "JOB_MANAGER", mgr)
+    monkeypatch.setattr(
+        "hawedit.v8.delivery_pack.extract_v8_cover_png",
+        lambda _m, out, **_kw: Path(out).write_bytes(b"\x89PNG\r\n\x1a\n1234") or Path(out),
+    )
+
+    replies: list[tuple[int, dict[str, Any]]] = []
+    handler = web.HawEditWebHandler.__new__(web.HawEditWebHandler)
+    monkeypatch.setattr(handler, "_read_json", lambda: {"at_seconds": 0.5})
+    monkeypatch.setattr(handler, "_json_reply", lambda st, body: replies.append((st, body)))
+
+    # Hold _exec_lock on main thread and invoke _handle_v8_clip_cover on a worker thread:
+    # if _handle_v8_clip_cover still touched _exec_lock, this join would deadlock/timeout!
+    with mgr._exec_lock:
+        t = threading.Thread(target=handler._handle_v8_clip_cover, args=(job_id, clip_id))
+        t.start()
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "_handle_v8_clip_cover deadlocked waiting on _exec_lock"
+    assert replies and replies[-1][0] == 422
+    assert "unsafe member path" in replies[-1][1]["error"]
+
+
+def test_round7_style_cloner_nle_dubbing_and_mcp_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round-7 #4/#5/#9: stylepack read cap, FCPXML clamping/XML-safe, dubbing script, MCP args."""
+    import tempfile
+    import xml.etree.ElementTree as ET
+
+    from hawedit.mcp_server import dispatch_mcp_message
+    from hawedit.v8 import dubbing, style_cloner
+    from hawedit.v8.nle_export import (
+        NLEExportError,
+        _build_fcpxml,
+        _ClipNLEModel,
+        _SubtitleCue,
+        export_nle_project,
+    )
+
+    # 1. Style pack zip enforces actual decompressed byte limit even when header is spoofed.
+    pack = tmp_path / "bomb.stylepack.zip"
+    with zipfile.ZipFile(pack, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("preset.json", json.dumps({"pad": "A" * 512}))
+    monkeypatch.setattr(style_cloner, "_MAX_STYLEPACK_MEMBER_BYTES", 128)
+    with pytest.raises(style_cloner.StyleClonerError, match="exceeds 128 bytes"):
+        style_cloner.load_style_pack_zip(pack)
+
+    # 2. FCPXML strips XML 1.0 control chars, uses exact 23.976 timebase, clamps boundary markers.
+    dummy_mp4 = tmp_path / "clip.v8.mp4"
+    dummy_mp4.write_bytes(b"mp4")
+    model = _ClipNLEModel(
+        clip_id="c\x071",
+        media_path=dummy_mp4,
+        duration_ms=4_000,
+        fps=23.976,
+        width=1080,
+        height=1920,
+        hook_title_ckb="سڵاو\x00کوردی",
+        segments_ms=((0, 2_000), (2_000, 4_000)),
+        cues=(_SubtitleCue(1, 4_000, 4_500, "تێست\x08"),),
+    )
+    fcpxml = _build_fcpxml(model)
+    root = ET.fromstring(fcpxml)
+    fmt = root.find(".//resources/format")
+    assert fmt is not None and fmt.attrib["frameDuration"] == "1001/24000s"
+    clips = root.findall(".//spine/asset-clip")
+    last_clip = clips[-1]
+    clip_start = int(last_clip.attrib["start"].rstrip("s").split("/")[0])
+    clip_dur = int(last_clip.attrib["duration"].rstrip("s").split("/")[0])
+    mk = last_clip.find("marker")
+    assert mk is not None and mk.attrib["value"] == "تێست"
+    mk_start = int(mk.attrib["start"].rstrip("s").split("/")[0])
+    mk_dur = int(mk.attrib["duration"].rstrip("s").split("/")[0])
+    assert clip_start <= mk_start < clip_start + clip_dur
+    assert mk_start + mk_dur <= clip_start + clip_dur
+
+    # 3. CapCut draft writer refuses reparse-point root.
+    (tmp_path / "clip.words.json").write_text(
+        json.dumps(
+            {
+                "clip_id": "clip",
+                "duration_ms": 2000,
+                "fps": 25.0,
+                "width": 1080,
+                "height": 1920,
+                "words": [{"w": "سڵاو", "start_ms": 100, "end_ms": 500, "conf": 0.99}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    bad_root = tmp_path / "capcut_root"
+    bad_root.mkdir()
+    monkeypatch.setattr("hawedit.v8.nle_export.is_reparse_point", lambda _st: True)
+    with pytest.raises(NLEExportError, match="symlink/reparse"):
+        export_nle_project(
+            dummy_mp4, fmt="capcut", write_capcut_draft=True, capcut_drafts_root=bad_root
+        )
+
+    # 4. Dubbing lock lives in user-private dir (not shared /tmp) & uses -filter_complex_script.
+    lock_p = dubbing._user_private_gpu_lock_path()
+    assert not lock_p.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
+
+    dub_movie = tmp_path / "dub.mp4"
+    dub_movie.write_bytes(b"mp4")
+    dub_srt = tmp_path / "dub.en.srt"
+    dub_srt.write_text("1\n00:00:00,100 --> 00:00:01,100\nHello world\n", encoding="utf-8")
+    seen_cmds: list[list[str]] = []
+
+    def _fake_dub_exec(cmd: list[str], **_kw: Any) -> Any:
+        seen_cmds.append(list(cmd))
+        if len(seen_cmds) == 1:
+            req_p = Path(cmd[-1])
+            cue_wav = req_p.parent / "cue-0.wav"
+            with wave.open(str(cue_wav), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 8000)
+            return None
+        Path(cmd[-1]).write_bytes(b"dubbed-mp4")
+        return None
+
+    monkeypatch.setattr(dubbing, "find_ffmpeg", lambda: tmp_path / "ffmpeg")
+    monkeypatch.setattr(dubbing, "probe_duration_ms", lambda *_: 2000)
+    monkeypatch.setattr(dubbing.subprocess, "run", _fake_dub_exec)
+    out_dub = dubbing.dub_reel(dub_movie, dub_srt, "en", worker=tmp_path / "py", weights=tmp_path)
+    assert out_dub.is_file() and out_dub.read_bytes() == b"dubbed-mp4"
+    assert len(seen_cmds) == 2
+    assert "-filter_complex_script" in seen_cmds[1]
+    assert "-filter_complex" not in seen_cmds[1]
+
+    # 5. MCP rejects empty/non-string optional path & style args instead of coercing to CWD/default.
+    for tool_name, bad_args in (
+        ("hawedit_export_nle", {"clip_target": "x.v8.mp4", "format": "premiere", "out_dir": ""}),
+        ("hawedit_export_nle", {"clip_target": "x.v8.mp4", "format": "premiere", "out_dir": 123}),
+        ("hawedit_build_collections", {"clip_dirs": [""]}),
+        ("hawedit_build_collections", {"clip_dirs": ["d"], "out_path": ""}),
+        (
+            "hawedit_compile_episode",
+            {"source_mp4": "a.mp4", "out_dir": "out", "transcript_path": ""},
+        ),
+        (
+            "hawedit_compile_episode",
+            {"source_mp4": "a.mp4", "out_dir": "out", "style_preset": 42},
+        ),
+        (
+            "hawedit_compile_episode",
+            {"source_mp4": "a.mp4", "out_dir": "out", "style_pack": ""},
+        ),
+    ):
+        resp = dispatch_mcp_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": bad_args},
+            }
+        )
+        assert resp is not None and resp["result"]["isError"] is True, (tool_name, bad_args)

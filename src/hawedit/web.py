@@ -12,7 +12,6 @@ import json
 import math
 import os
 import re
-import shutil
 import socket
 import socketserver
 import stat
@@ -828,7 +827,9 @@ class JobManager:
         self._exec_lock = threading.Lock()
         self._save_locks_guard = threading.Lock()
         self._save_locks: dict[str, threading.Lock] = {}
+        self._clip_locks: dict[tuple[str, str], threading.Lock] = {}
         self._persisting_counts: dict[str, int] = {}
+        self._retired_save_jobs: set[str] = set()
         self._persist_seq: dict[str, int] = {}
         self._persisted_seq: dict[str, int] = {}
         self._jobs: dict[str, JobInfo] = {}
@@ -889,6 +890,16 @@ class JobManager:
                 self._save_locks[job_id] = lock
             return lock
 
+    def _clip_mutation_lock(self, job_id: str, clip_id: str) -> threading.Lock:
+        """Per-(job, clip) lock for Studio editor edits, independent of _exec_lock."""
+        key = (job_id, clip_id)
+        with self._save_locks_guard:
+            lock = self._clip_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._clip_locks[key] = lock
+            return lock
+
     def _snapshot_job_locked(self, job: JobInfo) -> tuple[str, str, int]:
         """Serialize ``job`` while ``self._lock`` is held so disk writes happen lock-free."""
         stages = self._stages.get(job.job_id)
@@ -923,6 +934,12 @@ class JobManager:
                 remaining = self._persisting_counts.get(job_id, 1) - 1
                 if remaining <= 0:
                     self._persisting_counts.pop(job_id, None)
+                    if job_id in self._retired_save_jobs:
+                        save_lock = self._save_locks.get(job_id)
+                        if save_lock is None or not save_lock.locked():
+                            self._save_locks.pop(job_id, None)
+                            self._persisted_seq.pop(job_id, None)
+                            self._retired_save_jobs.discard(job_id)
                 else:
                     self._persisting_counts[job_id] = remaining
 
@@ -940,8 +957,18 @@ class JobManager:
         self._stages.pop(job_id, None)
         self._persist_seq.pop(job_id, None)
         with self._save_locks_guard:
-            self._save_locks.pop(job_id, None)
-            self._persisted_seq.pop(job_id, None)
+            save_lock = self._save_locks.get(job_id)
+            if self._persisting_counts.get(job_id, 0) > 0 or (
+                save_lock is not None and save_lock.locked()
+            ):
+                self._retired_save_jobs.add(job_id)
+            else:
+                self._save_locks.pop(job_id, None)
+                self._persisted_seq.pop(job_id, None)
+                self._retired_save_jobs.discard(job_id)
+            for clip_key in [k for k in self._clip_locks if k[0] == job_id]:
+                if not self._clip_locks[clip_key].locked():
+                    self._clip_locks.pop(clip_key, None)
         self._cond.notify_all()
 
     def _fail_job_safely(self, job_id: str, error_msg: str) -> None:
@@ -3121,7 +3148,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         )
 
         try:
-            with JOB_MANAGER._exec_lock:
+            with JOB_MANAGER._clip_mutation_lock(job_id, clip_id):
                 if broll_swaps_opt is not None:
                     cur_w, cur_h = 1080, 1920
                     w_p = mp4_path.parent / f"{clip_id}.words.json"
@@ -3274,7 +3301,7 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         from hawedit.v8.compiler import ReelQualityError, V8CompileError, export_v8_clip_master
 
         try:
-            with JOB_MANAGER._exec_lock:
+            with JOB_MANAGER._clip_mutation_lock(job_id, clip_id):
                 res = export_v8_clip_master(
                     mp4_path,
                     width=width,
@@ -3382,14 +3409,16 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
         staged_cover = mp4_path.parent / f".cov_{uuid.uuid4().hex[:8]}.png"
         staged_zip = mp4_path.parent / f".soc_{uuid.uuid4().hex[:8]}.zip"
+        max_social_zip_bytes = 256 * 1024 * 1024
         try:
-            with JOB_MANAGER._exec_lock:
+            with JOB_MANAGER._clip_mutation_lock(job_id, clip_id):
                 extract_v8_cover_png(mp4_path, staged_cover, at_seconds=at_seconds)
                 cover_bytes = staged_cover.read_bytes()
                 cover_sha = hashlib.sha256(cover_bytes).hexdigest()
-                # Stage .v8.social.zip via 1 MiB streaming BEFORE replacing live cover.png.
+                # Stage .v8.social.zip via bounded 1 MiB streaming BEFORE replacing live cover.png.
                 zip_ready = False
                 if social_zip.is_file():
+                    total_zip_bytes = len(cover_bytes)
                     with (
                         zipfile.ZipFile(social_zip, "r") as zin,
                         zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout,
@@ -3397,11 +3426,29 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
                         for info in zin.infolist():
                             if info.filename == "cover.png":
                                 continue
+                            if ".." in Path(info.filename).parts or info.filename.startswith(
+                                ("/", "\\")
+                            ):
+                                raise DeliveryPackError(
+                                    f"Refusing unsafe member path in social zip: {info.filename}"
+                                )
+                            dst_info = zipfile.ZipInfo(
+                                filename=info.filename, date_time=info.date_time
+                            )
+                            dst_info.compress_type = info.compress_type
+                            dst_info.external_attr = info.external_attr
+                            dst_info.flag_bits = info.flag_bits & ~0x8
                             with (
                                 zin.open(info, "r") as src_stream,
-                                zout.open(info, "w") as dst_stream,
+                                zout.open(dst_info, "w") as dst_stream,
                             ):
-                                shutil.copyfileobj(src_stream, dst_stream, 1024 * 1024)
+                                while chunk := src_stream.read(1024 * 1024):
+                                    total_zip_bytes += len(chunk)
+                                    if total_zip_bytes > max_social_zip_bytes:
+                                        raise DeliveryPackError(
+                                            f"Social zip exceeds {max_social_zip_bytes} byte cap"
+                                        )
+                                    dst_stream.write(chunk)
                         zout.writestr("cover.png", cover_bytes)
                     zip_ready = True
                 if zip_ready:
@@ -3466,12 +3513,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
         from hawedit.v8.nle_export import NLEExportError, export_nle_project
 
         try:
-            nle_res = export_nle_project(
-                mp4_path,
-                fmt=raw_fmt,
-                out_dir=mp4_path.parent,
-                write_capcut_draft=write_draft,
-            )
+            with JOB_MANAGER._clip_mutation_lock(job_id, clip_id):
+                nle_res = export_nle_project(
+                    mp4_path,
+                    fmt=raw_fmt,
+                    out_dir=mp4_path.parent,
+                    write_capcut_draft=write_draft,
+                )
         except (NLEExportError, OSError, ValueError) as exc:
             self._json_reply(422, {"error": str(exc)})
             return

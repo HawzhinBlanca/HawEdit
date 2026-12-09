@@ -18,6 +18,65 @@ _MAX_OUTPUT = 16 * 1024**2
 _CLEANUP_SECONDS = 5
 _UNCERTAIN: list[object] = []
 _WINDOWS_CAPTURE_LOCK = threading.Lock()
+_WINDOWS_ENV_MAX_KEYS = 128
+_WINDOWS_ENV_MAX_UTF16_BYTES = 65534
+# Explicit Windows launcher allowlist: keeps child env under native_process's 128-key/64 KiB
+# bounds under Git Bash/IDE shells and prevents leaking ambient API keys or multiline BASH_FUNC_*.
+_WINDOWS_ENV_ALLOWLIST: tuple[str, ...] = (
+    "systemroot",
+    "windir",
+    "comspec",
+    "path",
+    "pathext",
+    "systemdrive",
+    "temp",
+    "tmp",
+    "userprofile",
+    "localappdata",
+    "appdata",
+    "programdata",
+    "homedrive",
+    "homepath",
+    "username",
+    "computername",
+    "os",
+    "number_of_processors",
+    "processor_architecture",
+    "pythonutf8",
+    "pythonioencoding",
+    "pythonpath",
+    "pythonhome",
+    "virtual_env",
+    "no_proxy",
+    "wslenv",
+    "wsl_utf8",
+)
+
+
+def _bounded_windows_environment() -> dict[str, str]:
+    """Build an explicit bounded Windows environment accepted by ``native_process``."""
+    safe_by_fold: dict[str, tuple[str, str]] = {}
+    for name, value in os.environ.items():
+        if not name or "=" in name:
+            continue
+        if any(ord(c) < 32 or ord(c) == 127 for c in name + value):
+            continue
+        safe_by_fold.setdefault(name.casefold(), (name, value))
+    env: dict[str, str] = {}
+    used_bytes = 2  # trailing NUL terminator in UTF-16-LE block
+    for fold_key in _WINDOWS_ENV_ALLOWLIST:
+        if len(env) >= _WINDOWS_ENV_MAX_KEYS:
+            break
+        pair = safe_by_fold.get(fold_key)
+        if pair is None:
+            continue
+        name, value = pair
+        entry_bytes = len(f"{name}={value}\0".encode("utf-16-le"))
+        if used_bytes + entry_bytes > _WINDOWS_ENV_MAX_UTF16_BYTES:
+            continue
+        env[name] = value
+        used_bytes += entry_bytes
+    return env
 
 
 class AuditCaptureError(RuntimeError):
@@ -73,7 +132,7 @@ def _windows_capture(
         return run_native(
             [str(executable), *command[1:]],
             cwd=Path.cwd(),
-            environment=dict(os.environ),
+            environment=_bounded_windows_environment(),
             expected_executable_sha256=digest.hexdigest(),
             input_bytes=b"",
             timeout_seconds=remaining,

@@ -479,11 +479,7 @@ def _read_frame_at_ms(
         target = max(0, int(round(at_ms * fps / 1000.0)))
         if 0 <= cur_frame <= target and (target - cur_frame) <= 60:
             delta = target - cur_frame
-            if delta == 0:
-                ok = bool(capture.grab())
-                ok, frame = capture.retrieve() if ok else (False, None)
-                return bool(ok), frame, cur_frame + 1
-            for _ in range(delta):
+            for _ in range(delta + 1):
                 if not capture.grab():
                     return False, None, cur_frame
                 cur_frame += 1

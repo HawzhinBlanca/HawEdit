@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import wave
 from array import array
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -2496,7 +2497,9 @@ class WslOmniAsrProducer:
                 request["fused_checkpoint"] = self._wsl_path(self.fused_checkpoint)
                 request["model_identity"] = expected_identity
             payload = json.dumps(request, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
-            staged_req = request_path.with_name(f".{request_path.name}.{os.getpid()}.tmp")
+            staged_req = request_path.with_name(
+                f".{request_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            )
             try:
                 staged_req.write_text(payload, encoding="utf-8", newline="\n")
                 try:

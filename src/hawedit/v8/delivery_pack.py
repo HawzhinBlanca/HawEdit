@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import replace_atomic, write_text_atomic
 from hawedit.captions import find_ffmpeg
 from hawedit.delivery import DeliveryError, build_edl, build_srt, parse_srt_times
 from hawedit.ingest import probe_duration_ms
@@ -445,7 +445,7 @@ def extract_v8_cover_png(
         if proc.returncode != 0 or not staged_png.is_file() or staged_png.stat().st_size == 0:
             err = proc.stderr.strip()[:400]
             raise DeliveryPackError(f"FFmpeg cover PNG extraction failed for {mp4_path}: {err}")
-        staged_png.replace(output_png_path)
+        replace_atomic(staged_png, output_png_path)
     finally:
         staged_png.unlink(missing_ok=True)
     return output_png_path
@@ -690,14 +690,14 @@ def write_client_delivery_pack(
     measured_lufs = (
         loudness_lufs
         if loudness_lufs is not None
-        else (grill.loudness_lufs if grill is not None else None)
+        else (getattr(grill, "loudness_lufs", None) if grill is not None else None)
     )
     measured_tp = (
         true_peak_dbtp
         if true_peak_dbtp is not None
-        else (grill.audio_true_peak_dbtp if grill is not None else None)
+        else (getattr(grill, "audio_true_peak_dbtp", None) if grill is not None else None)
     )
-    measured_lra = grill.lra_lu if grill is not None else None
+    measured_lra = getattr(grill, "lra_lu", None) if grill is not None else None
     if measured_lufs is None and cover_extractor is None and duration_ms > 0:
         from hawedit.render import RenderError, measure_audio_loudness
 
