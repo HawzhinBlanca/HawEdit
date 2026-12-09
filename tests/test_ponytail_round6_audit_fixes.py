@@ -1043,7 +1043,7 @@ def test_round7_style_cloner_nle_dubbing_and_mcp_hardening(
 
     monkeypatch.setattr(dubbing, "find_ffmpeg", lambda: tmp_path / "ffmpeg")
     monkeypatch.setattr(dubbing, "probe_duration_ms", lambda *_: 2000)
-    monkeypatch.setattr(dubbing.subprocess, "run", _fake_dub_exec)
+    monkeypatch.setattr("hawedit.v8.dubbing.subprocess.run", _fake_dub_exec)
     out_dub = dubbing.dub_reel(dub_movie, dub_srt, "en", worker=tmp_path / "py", weights=tmp_path)
     assert out_dub.is_file() and out_dub.read_bytes() == b"dubbed-mp4"
     assert len(seen_cmds) == 2
