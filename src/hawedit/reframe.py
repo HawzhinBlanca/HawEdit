@@ -455,6 +455,57 @@ def _select_active_cluster_center(
     return None
 
 
+def _probe_capture_fps(cv2: Any, capture: Any) -> float:
+    prop_fps = getattr(cv2, "CAP_PROP_FPS", None)
+    if prop_fps is None or not hasattr(capture, "get"):
+        return 0.0
+    try:
+        fps = float(capture.get(prop_fps) or 0.0)
+    except Exception:
+        return 0.0
+    return fps if (math.isfinite(fps) and 1.0 <= fps <= 240.0) else 0.0
+
+
+def _read_frame_at_ms(
+    cv2: Any,
+    capture: Any,
+    at_ms: float,
+    fps: float,
+    cur_frame: int,
+) -> tuple[bool, Any, int]:
+    """Read frame at ``at_ms``, advancing via cheap ``grab()`` instead of keyframe re-seeking."""
+    can_grab = fps > 0.0 and hasattr(capture, "grab") and hasattr(capture, "retrieve")
+    if can_grab:
+        target = max(0, int(round(at_ms * fps / 1000.0)))
+        if 0 <= cur_frame <= target and (target - cur_frame) <= 60:
+            delta = target - cur_frame
+            if delta == 0:
+                ok = bool(capture.grab())
+                ok, frame = capture.retrieve() if ok else (False, None)
+                return bool(ok), frame, cur_frame + 1
+            for _ in range(delta):
+                if not capture.grab():
+                    return False, None, cur_frame
+                cur_frame += 1
+            ok, frame = capture.retrieve()
+            return bool(ok), frame, cur_frame
+        capture.set(cv2.CAP_PROP_POS_MSEC, at_ms)
+        ok, frame = capture.read()
+        pos_prop = getattr(cv2, "CAP_PROP_POS_FRAMES", None)
+        next_idx = target + 1
+        if pos_prop is not None and hasattr(capture, "get"):
+            try:
+                reported = int(round(float(capture.get(pos_prop) or 0.0)))
+                if reported > 0:
+                    next_idx = reported
+            except Exception:
+                pass
+        return bool(ok), frame, next_idx
+    capture.set(cv2.CAP_PROP_POS_MSEC, at_ms)
+    ok, frame = capture.read()
+    return bool(ok), frame, -1
+
+
 def _detect_haar_faces(
     cv2: Any,
     frontal: Any,
@@ -686,6 +737,8 @@ class OpenCvFaceTracker:
         legacy_prev: int | None = None
 
         try:
+            src_fps = _probe_capture_fps(cv2, capture)
+            cur_frame = -1
             at = float(in_ms)
             while at < out_ms:
                 at_int = round(at)
@@ -700,8 +753,7 @@ class OpenCvFaceTracker:
                     prev_gray = None
                     tracker = None
                     legacy_prev = None
-                capture.set(cv2.CAP_PROP_POS_MSEC, at)
-                ok, frame = capture.read()
+                ok, frame, cur_frame = _read_frame_at_ms(cv2, capture, at, src_fps, cur_frame)
                 if not ok:
                     break
                 height, width = frame.shape[:2]
@@ -1042,16 +1094,10 @@ class MotionSpeakerTracker:
             ]
 
         try:
+            src_fps = _probe_capture_fps(cv2, capture)
+            cur_frame = -1
             at = float(in_ms)
             while at < out_ms:
-                capture.set(cv2.CAP_PROP_POS_MSEC, at)
-                ok, frame = capture.read()
-                if not ok:
-                    break
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                width = gray.shape[1]
-                height = gray.shape[0]
-
                 at_int = int(round(at))
                 if at_int >= out_ms:
                     break
@@ -1059,6 +1105,25 @@ class MotionSpeakerTracker:
                     at_int = previous_at + 1
                     if at_int >= out_ms:
                         break
+
+                # Skip decoding frames completely outside any active diarization turn
+                # (keep one lead-in step before turn start so mouth-motion diff has prev_gray).
+                active = [
+                    turn for turn in overlapping_turns if turn.start_ms <= at_int < turn.end_ms
+                ]
+                if not active and not any(
+                    turn.start_ms - step_ms <= at_int < turn.end_ms for turn in overlapping_turns
+                ):
+                    prev_gray = None
+                    at += step_ms
+                    continue
+
+                ok, frame, cur_frame = _read_frame_at_ms(cv2, capture, at, src_fps, cur_frame)
+                if not ok:
+                    break
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                width = gray.shape[1]
+                height = gray.shape[0]
 
                 # Reset scene-local cache across shot cuts: identity across cuts requires
                 # fresh evidence rather than remembered coordinates, and prev_gray must be reset
@@ -1072,9 +1137,6 @@ class MotionSpeakerTracker:
                     last_known_center = None
                     prev_gray = None
 
-                active = [
-                    turn for turn in overlapping_turns if turn.start_ms <= at_int < turn.end_ms
-                ]
                 if not active:
                     prev_gray = gray
                     at += step_ms
@@ -1606,6 +1668,8 @@ def detect_motion_focus_points(
     frame_height = 0
 
     try:
+        src_fps = _probe_capture_fps(cv2, capture)
+        cur_frame = -1
         at = float(in_ms)
         while at < out_ms:
             at_int = round(at)
@@ -1615,8 +1679,7 @@ def detect_motion_focus_points(
                 at_int = previous_at + 1
                 if at_int >= out_ms:
                     break
-            capture.set(cv2.CAP_PROP_POS_MSEC, at)
-            ok, frame = capture.read()
+            ok, frame, cur_frame = _read_frame_at_ms(cv2, capture, at, src_fps, cur_frame)
             if not ok or frame is None:
                 break
             height, width = frame.shape[:2]

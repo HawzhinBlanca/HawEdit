@@ -3305,17 +3305,29 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    if protected_boxes_ms:
+    hook_box: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+        if h_end > 0:
+            h_top = max(0, int(round(hook_y_top_px)))
+            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            hook_box = (0, h_end, h_top, h_bot)
+    cap_half = int(round(115 * (height / 1920.0)))
+    hook_collides_default = (
+        hook_box is not None
+        and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
+    )
+    if protected_boxes_ms or hook_collides_default:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        eff_protected = (
+            (*protected_boxes_ms, hook_box)
+            if (hook_collides_default and hook_box is not None)
+            else protected_boxes_ms
+        )
         avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end = (
-                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
-            )
-            if h_end > 0:
-                h_top = max(0, int(round(hook_y_top_px)))
-                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
+        if hook_box is not None and not hook_collides_default:
+            avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -3323,7 +3335,7 @@ def _render_single_surface(
             duration_ms=duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_protected,
             avoid_boxes_ms=avoid_boxes,
             platform_profile=platform_profile,
         )
@@ -3563,17 +3575,29 @@ def render_tiktok_overlay_video(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
-    if protected_boxes_ms:
+    hook_box: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
+        if h_end > 0:
+            h_top = max(0, int(round(hook_y_top_px)))
+            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            hook_box = (0, h_end, h_top, h_bot)
+    cap_half = int(round(115 * (height / 1920.0)))
+    hook_collides_default = (
+        hook_box is not None
+        and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
+    )
+    if protected_boxes_ms or hook_collides_default:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
+        eff_protected = (
+            (*protected_boxes_ms, hook_box)
+            if (hook_collides_default and hook_box is not None)
+            else protected_boxes_ms
+        )
         avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end = (
-                min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
-            )
-            if h_end > 0:
-                h_top = max(0, int(round(hook_y_top_px)))
-                avoid_boxes.append((0, h_end, h_top, min(height, h_top + 180)))
+        if hook_box is not None and not hook_collides_default:
+            avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
             chunks,
             y_center_px=y_center_px,
@@ -3581,7 +3605,7 @@ def render_tiktok_overlay_video(
             duration_ms=duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_protected,
             avoid_boxes_ms=avoid_boxes,
             platform_profile=platform_profile,
         )
@@ -4047,23 +4071,39 @@ def build_viral_tiktok_ass(
         for chunk in chunks
         if (c_end := clamp(chunk.end_ms)) > (c_start := clamp(chunk.start_ms))
     ]
+    hook_box_ass: tuple[int, int, int, int] | None = None
+    if hook_title_ckb and hook_title_ckb.strip():
+        h_end_ass = (
+            min(HOOK_DURATION_MS, clip_duration_ms)
+            if clip_duration_ms is not None
+            else HOOK_DURATION_MS
+        )
+        if h_end_ass > 0:
+            h_top_ass = max(0, int(effective_hook_margin))
+            h_bot_ass = min(play_res_y, h_top_ass + int(round(180 * (play_res_y / 1920.0))))
+            hook_box_ass = (0, h_end_ass, h_top_ass, h_bot_ass)
+    ass_cap_half = int(round(115 * (play_res_y / 1920.0)))
+    hook_collides_ass = (
+        hook_box_ass is not None
+        and min(default_ass_y + ass_cap_half, hook_box_ass[3])
+        - max(default_ass_y - ass_cap_half, hook_box_ass[2])
+        > 0
+    )
     chunk_safe_ys: tuple[int, ...] = ()
-    if protected_boxes_ms and active_chunks:
+    if (protected_boxes_ms or hook_collides_ass) and active_chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         clamped_spans = tuple(
             _ClampedChunkSpan(start_ms=c_start, end_ms=c_end) for _, c_start, c_end in active_chunks
         )
+        eff_ass_protected = (
+            (*protected_boxes_ms, hook_box_ass)
+            if (hook_collides_ass and hook_box_ass is not None)
+            else protected_boxes_ms
+        )
         ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
-        if hook_title_ckb and hook_title_ckb.strip():
-            h_end_ass = (
-                min(HOOK_DURATION_MS, clip_duration_ms)
-                if clip_duration_ms is not None
-                else HOOK_DURATION_MS
-            )
-            if h_end_ass > 0:
-                h_top_ass = max(0, int(round(hook_y_top_px)))
-                ass_avoid.append((0, h_end_ass, h_top_ass, min(play_res_y, h_top_ass + 180)))
+        if hook_box_ass is not None and not hook_collides_ass:
+            ass_avoid.append(hook_box_ass)
         chunk_safe_ys = resolve_chunk_safe_y_centers(
             clamped_spans,
             y_center_px=default_ass_y,
@@ -4071,7 +4111,7 @@ def build_viral_tiktok_ass(
             duration_ms=clip_duration_ms,
             has_end_card=norm_end_card is not None,
             split_screen_windows_ms=split_screen_windows_ms,
-            protected_boxes_ms=protected_boxes_ms,
+            protected_boxes_ms=eff_ass_protected,
             avoid_boxes_ms=ass_avoid,
             platform_profile=platform_profile,
         )

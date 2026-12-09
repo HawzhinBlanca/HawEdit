@@ -2053,10 +2053,11 @@ def build_broll_overlay_clause(
                 f"{rounded_alpha}"
             )
         else:
+            # Compute software rounded-corner geq alpha ONCE on the single still before looping.
             prep_core = (
-                f"loop=loop=-1:size=2,"
                 f"scale={pip_w}:{pip_h}:force_original_aspect_ratio=increase,"
-                f"crop={pip_w}:{pip_h},{rounded_alpha}"
+                f"crop={pip_w}:{pip_h},{rounded_alpha},"
+                "loop=loop=-1:size=2"
             )
         broll_prep = (
             f"[{input_idx}:v]{prep_core},setpts=PTS-STARTPTS+{b_st_s:.3f}/TB{fade_chain}"

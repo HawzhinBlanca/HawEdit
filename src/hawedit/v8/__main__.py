@@ -938,52 +938,106 @@ def _default_hawedit_bom_manifest(
     profile: Any,
 ) -> Any:
     import hashlib
+    import importlib.metadata
 
+    from hawedit.captions import _default_fonts_dir, find_ffmpeg
     from hawedit.gpu_scheduler import BomAsset, ReleaseBomManifest
+    from hawedit.wsl_setup import package_digest
 
-    def _id_sha(label: str) -> str:
+    def _dist_info(pkg: str, fallback_ver: str) -> tuple[str, str]:
+        try:
+            dist = importlib.metadata.distribution(pkg)
+            ver = dist.version
+            meta_bytes = (dist.read_text("RECORD") or dist.read_text("METADATA") or ver).encode(
+                "utf-8"
+            )
+            return ver, hashlib.sha256(meta_bytes).hexdigest()
+        except importlib.metadata.PackageNotFoundError:
+            return fallback_ver, hashlib.sha256(f"{pkg}:{fallback_ver}".encode()).hexdigest()
+
+    def _file_or_label_sha(path: Path | None, label: str) -> str:
+        if path is not None and path.is_file():
+            with path.open("rb") as fh:
+                return hashlib.file_digest(fh, "sha256").hexdigest()
         return hashlib.sha256(label.encode("utf-8")).hexdigest()
 
+    hawedit_ver, _ = _dist_info("hawedit", "0.1.0")
+    hawedit_sha = package_digest(Path(__file__).resolve().parents[1])
+    hb_ver, hb_sha = _dist_info("uharfbuzz", "pinned")
+    skia_ver, skia_sha = _dist_info("skia-python", "pinned")
+    klpt_ver, klpt_sha = _dist_info("klpt", "0.1.7")
+    ft_ver, ft_sha = _dist_info("fonttools", "pinned")
+
+    font_path: Path | None = None
+    try:
+        font_dir = _default_fonts_dir()
+        for cand in sorted(font_dir.glob("Vazirmatn*.ttf")):
+            font_path = cand
+            break
+    except Exception:
+        font_path = None
+    ffmpeg_bin = find_ffmpeg()
+
     return ReleaseBomManifest(
-        release_id="hawedit-vnext",
+        release_id=f"hawedit-{hawedit_ver}",
         profile=profile,
         assets=(
             BomAsset(
                 name="hawedit",
-                version="1.1.0",
+                version=hawedit_ver,
                 category="code",
                 license_spdx="Apache-2.0",
-                sha256=_id_sha("code:hawedit:1.1.0"),
-                source_commit="hawedit-vnext",
+                sha256=hawedit_sha,
+                source_commit=f"hawedit-{hawedit_ver}",
                 training_data_cleared=True,
                 redistribution_profile="redistributed-software",
             ),
             BomAsset(
                 name="uharfbuzz",
-                version="pinned",
+                version=hb_ver,
                 category="code",
                 license_spdx="Apache-2.0",
-                sha256=_id_sha("code:uharfbuzz:pinned"),
-                source_commit="pyproject-pin",
+                sha256=hb_sha,
+                source_commit=f"uharfbuzz-{hb_ver}",
                 training_data_cleared=True,
                 redistribution_profile="redistributed-software",
             ),
             BomAsset(
                 name="skia-python",
-                version="pinned",
+                version=skia_ver,
                 category="code",
                 license_spdx="BSD-3-Clause",
-                sha256=_id_sha("code:skia-python:pinned"),
-                source_commit="pyproject-pin",
+                sha256=skia_sha,
+                source_commit=f"skia-python-{skia_ver}",
                 training_data_cleared=True,
                 redistribution_profile="redistributed-software",
+            ),
+            BomAsset(
+                name="fonttools",
+                version=ft_ver,
+                category="code",
+                license_spdx="MIT",
+                sha256=ft_sha,
+                source_commit=f"fonttools-{ft_ver}",
+                training_data_cleared=True,
+                redistribution_profile="redistributed-software",
+            ),
+            BomAsset(
+                name="klpt",
+                version=klpt_ver,
+                category="code",
+                license_spdx="CC-BY-SA-4.0",
+                sha256=klpt_sha,
+                source_commit=f"klpt-{klpt_ver}",
+                training_data_cleared=True,
+                redistribution_profile="studio-installation",
             ),
             BomAsset(
                 name="vazirmatn-font",
                 version="33.003",
                 category="fonts",
                 license_spdx="OFL-1.1",
-                sha256=_id_sha("fonts:vazirmatn:33.003"),
+                sha256=_file_or_label_sha(font_path, "fonts:vazirmatn:33.003"),
                 source_commit="v33.003",
                 training_data_cleared=True,
                 redistribution_profile="studio-installation",
@@ -993,7 +1047,7 @@ def _default_hawedit_bom_manifest(
                 version="7.1",
                 category="codecs",
                 license_spdx="LGPL-2.1-or-later",
-                sha256=_id_sha("codecs:ffmpeg:7.1"),
+                sha256=_file_or_label_sha(ffmpeg_bin, "codecs:ffmpeg:7.1"),
                 source_commit="ffmpeg-7.1",
                 training_data_cleared=True,
                 redistribution_profile="studio-installation",

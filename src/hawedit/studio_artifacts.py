@@ -373,6 +373,8 @@ def byte_range(value: str | None, size: int) -> tuple[int, int] | None:
     match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", value.strip())
     if match is None or not any(match.groups()):
         return None
+    if size <= 0:
+        raise UnsatisfiableRange
     first, last = match.groups()
     if not first:
         suffix = int(last)

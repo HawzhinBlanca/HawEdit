@@ -1366,30 +1366,36 @@ def _safe_nonneg_int(value: object) -> int:
     return 0
 
 
-def _promote_verified_pexels_candidate(
+def _promote_verified_stock_video_candidate(
     asset: BRollAsset,
     *,
     cache_dir: Path,
     key: str,
+    prefix: str,
+    lock_label: str,
 ) -> BRollAsset:
-    """Atomically promote a verified Pexels MP4 into permanent ``cache_dir`` under a lock."""
+    """Atomically promote a verified stock MP4 into permanent ``cache_dir`` under a lock."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     source_url = ""
+    mirage_tags: list[str] = []
     cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
     if cand_prov.is_file():
         try:
             doc = json.loads(cand_prov.read_text(encoding="utf-8"))
             if isinstance(doc, Mapping):
                 source_url = str(doc.get("source_url") or "")
+                raw_tags = doc.get("mirage_tags")
+                if isinstance(raw_tags, list):
+                    mirage_tags = [str(t) for t in raw_tags if isinstance(t, str)]
         except (OSError, ValueError):
             pass
-    promoted = cache_dir / f"px_{key}.mp4"
+    promoted = cache_dir / f"{prefix}_{key}.mp4"
     promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
     if asset.path == promoted and promoted_prov.is_file():
         return asset
     with exclusive_file_lock(
-        cache_dir / f".px_{key}.lock",
-        label="pexels broll cache lock",
+        cache_dir / f".{prefix}_{key}.lock",
+        label=lock_label,
         create_parent=True,
         timeout_s=30.0,
     ):
@@ -1403,6 +1409,14 @@ def _promote_verified_pexels_candidate(
                 source_url=source_url,
                 similarity=asset.similarity,
             )
+            pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+            if isinstance(pdoc, dict):
+                pdoc["verified_broll"] = True
+                if mirage_tags:
+                    pdoc["mirage_tags"] = mirage_tags
+                write_text_atomic(
+                    promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                )
     return BRollAsset(
         path=promoted,
         provider=asset.provider,
@@ -1410,6 +1424,17 @@ def _promote_verified_pexels_candidate(
         query_en=asset.query_en,
         similarity=asset.similarity,
         is_video=True,
+    )
+
+
+def _promote_verified_pexels_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    return _promote_verified_stock_video_candidate(
+        asset, cache_dir=cache_dir, key=key, prefix="px", lock_label="pexels broll cache lock"
     )
 
 
@@ -1529,44 +1554,8 @@ def _promote_verified_pixabay_candidate(
     cache_dir: Path,
     key: str,
 ) -> BRollAsset:
-    """Atomically promote a verified Pixabay MP4 into permanent ``cache_dir`` under a lock."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    source_url = ""
-    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
-    if cand_prov.is_file():
-        try:
-            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
-            if isinstance(doc, Mapping):
-                source_url = str(doc.get("source_url") or "")
-        except (OSError, ValueError):
-            pass
-    promoted = cache_dir / f"pb_{key}.mp4"
-    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
-    if asset.path == promoted and promoted_prov.is_file():
-        return asset
-    with exclusive_file_lock(
-        cache_dir / f".pb_{key}.lock",
-        label="pixabay broll cache lock",
-        create_parent=True,
-        timeout_s=30.0,
-    ):
-        if not (promoted.is_file() and promoted_prov.is_file()):
-            _stage_file_atomic(asset.path, promoted)
-            write_asset_provenance(
-                promoted,
-                provider=asset.provider,
-                license_name=asset.license_name,
-                query_en=asset.query_en,
-                source_url=source_url,
-                similarity=asset.similarity,
-            )
-    return BRollAsset(
-        path=promoted,
-        provider=asset.provider,
-        license_name=asset.license_name,
-        query_en=asset.query_en,
-        similarity=asset.similarity,
-        is_video=True,
+    return _promote_verified_stock_video_candidate(
+        asset, cache_dir=cache_dir, key=key, prefix="pb", lock_label="pixabay broll cache lock"
     )
 
 
@@ -1675,6 +1664,60 @@ def search_pixabay_broll(
     return None
 
 
+def _promote_verified_ai_candidate(
+    asset: BRollAsset,
+    *,
+    cache_dir: Path,
+    key: str,
+) -> BRollAsset:
+    """Atomically promote a Mirage-verified generated PNG into permanent ``cache_dir``."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    promoted = cache_dir / f"nb_{key}.png"
+    promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
+    if asset.path == promoted and promoted_prov.is_file():
+        return asset
+    mirage_tags: list[str] = []
+    cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
+    if cand_prov.is_file():
+        try:
+            doc = json.loads(cand_prov.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping) and isinstance(doc.get("mirage_tags"), list):
+                mirage_tags = [str(t) for t in doc["mirage_tags"] if isinstance(t, str)]
+        except (OSError, ValueError):
+            pass
+    with exclusive_file_lock(
+        cache_dir / f".nb_{key}.lock",
+        label="gemini broll cache lock",
+        create_parent=True,
+        timeout_s=60.0,
+    ):
+        if not (promoted.is_file() and promoted_prov.is_file()):
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
+                provider=asset.provider,
+                license_name=asset.license_name,
+                query_en=asset.query_en,
+                similarity=asset.similarity,
+            )
+            pdoc = json.loads(promoted_prov.read_text(encoding="utf-8"))
+            if isinstance(pdoc, dict):
+                pdoc["verified_broll"] = True
+                if mirage_tags:
+                    pdoc["mirage_tags"] = mirage_tags
+                write_text_atomic(
+                    promoted_prov, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
+                )
+    return BRollAsset(
+        path=promoted,
+        provider=asset.provider,
+        license_name=asset.license_name,
+        query_en=asset.query_en,
+        similarity=asset.similarity,
+        is_video=False,
+    )
+
+
 def generate_bespoke_broll_image(
     query_en: str,
     cache_dir: Path,
@@ -1683,6 +1726,7 @@ def generate_bespoke_broll_image(
     studio_mood: str = "",
     api_key: str | None = None,
     model_id: str = DEFAULT_IMAGE_GEN_MODEL,
+    staging_dir: Path | None = None,
     transport: Transport | None = None,
 ) -> BRollAsset | None:
     """Generate a studio-palette-matched editorial still via ``gemini-nano-banana-2.1``."""
@@ -1731,26 +1775,39 @@ def generate_bespoke_broll_image(
             inline = part.get("inlineData") if isinstance(part, Mapping) else None
             if isinstance(inline, Mapping) and inline.get("data"):
                 img_bytes = base64.b64decode(str(inline["data"]))
-                with exclusive_file_lock(
-                    cache_dir / f".nb_{ck}.lock",
-                    label="gemini broll cache lock",
-                    create_parent=True,
-                    timeout_s=60.0,
-                ):
-                    if not (
-                        cached_png.is_file()
-                        and cached_png.with_name(f"{cached_png.name}.provenance.json").is_file()
+                if staging_dir is not None:
+                    staging_dir.mkdir(parents=True, exist_ok=True)
+                    target_png = staging_dir / f"nb_{ck}.png"
+                    _write_bytes_atomic(target_png, img_bytes)
+                    write_asset_provenance(
+                        target_png,
+                        provider=model_id,
+                        license_name="Google Gemini Generated Commercial",
+                        query_en=query_en,
+                        similarity=0.95,
+                    )
+                else:
+                    target_png = cached_png
+                    with exclusive_file_lock(
+                        cache_dir / f".nb_{ck}.lock",
+                        label="gemini broll cache lock",
+                        create_parent=True,
+                        timeout_s=60.0,
                     ):
-                        _write_bytes_atomic(cached_png, img_bytes)
-                        write_asset_provenance(
-                            cached_png,
-                            provider=model_id,
-                            license_name="Google Gemini Generated Commercial",
-                            query_en=query_en,
-                            similarity=0.95,
-                        )
+                        if not (
+                            target_png.is_file()
+                            and target_png.with_name(f"{target_png.name}.provenance.json").is_file()
+                        ):
+                            _write_bytes_atomic(target_png, img_bytes)
+                            write_asset_provenance(
+                                target_png,
+                                provider=model_id,
+                                license_name="Google Gemini Generated Commercial",
+                                query_en=query_en,
+                                similarity=0.95,
+                            )
                 return BRollAsset(
-                    path=cached_png,
+                    path=target_png,
                     provider=model_id,
                     license_name="Google Gemini Generated Commercial",
                     query_en=query_en,
@@ -1811,18 +1868,40 @@ def resolve_visual_cues_to_broll(
                 mirage_stats["approved"] = mirage_stats.get("approved", 0) + 1
             prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
             if prov_p.is_file() and verdict.detected_tags:
-                try:
+                with exclusive_file_lock(
+                    prov_p.with_name(f".{prov_p.name}.lock"),
+                    label="broll provenance lock",
+                    create_parent=True,
+                    timeout_s=30.0,
+                ):
                     pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
                     if isinstance(pdoc, dict) and not pdoc.get("mirage_tags"):
                         pdoc["mirage_tags"] = list(verdict.detected_tags)
                         write_text_atomic(
                             prov_p, json.dumps(pdoc, ensure_ascii=False, indent=2) + "\n"
                         )
-                except (OSError, ValueError):
-                    pass
         return True
 
+    def _is_already_verified_cache_hit(cand: BRollAsset) -> bool:
+        try:
+            if cand.path.parent.resolve() != cache_dir.resolve():
+                return False
+        except OSError:
+            return False
+        prov_p = cand.path.with_name(f"{cand.path.name}.provenance.json")
+        if not prov_p.is_file():
+            return False
+        try:
+            pdoc = json.loads(prov_p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(pdoc, Mapping) or not pdoc.get("verified_broll"):
+            return False
+        return not (verify_with_mirage and not pdoc.get("mirage_tags"))
+
     def _verify_candidate(cand: BRollAsset, query_en: str) -> BRollAsset | None:
+        if _is_already_verified_cache_hit(cand):
+            return cand
         if not _mirage_check(cand, query_en):
             return None
         if verify_with_gemini:
@@ -1986,28 +2065,44 @@ def resolve_visual_cues_to_broll(
     ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
         cue_idx, cue, start_ms, end_ms, _ = job
         asset: BRollAsset | None = None
-        ai_cand = generate_bespoke_broll_image(
-            cue.query_en,
-            cache_dir,
-            layout=cue.layout,
-            studio_mood=studio_mood,
-            api_key=api_key,
-            transport=transport,
-        )
-        if ai_cand is not None:
-            if _mirage_check(ai_cand, cue.query_en):
-                asset = ai_cand
-            else:
-                ai_retry = generate_bespoke_broll_image(
-                    f"{cue.query_en}, pure cinematic photograph without text or letters",
-                    cache_dir,
-                    layout=cue.layout,
-                    studio_mood=studio_mood,
-                    api_key=api_key,
-                    transport=transport,
-                )
-                if ai_retry is not None and _mirage_check(ai_retry, cue.query_en):
-                    asset = ai_retry
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        clean_mood = " ".join(studio_mood.split()).strip()
+        nb_key = _cache_key(DEFAULT_IMAGE_GEN_MODEL, cue.query_en, cue.layout, mood=clean_mood)
+        with tempfile.TemporaryDirectory(dir=cache_dir, prefix=f".nb-{nb_key}-") as nb_tmp_str:
+            nb_stage = Path(nb_tmp_str)
+            ai_cand = generate_bespoke_broll_image(
+                cue.query_en,
+                cache_dir,
+                layout=cue.layout,
+                studio_mood=studio_mood,
+                api_key=api_key,
+                staging_dir=nb_stage,
+                transport=transport,
+            )
+            if ai_cand is not None:
+                if _is_already_verified_cache_hit(ai_cand) or _mirage_check(ai_cand, cue.query_en):
+                    asset = _promote_verified_ai_candidate(ai_cand, cache_dir=cache_dir, key=nb_key)
+                else:
+                    retry_q = f"{cue.query_en}, pure cinematic photograph without text or letters"
+                    retry_key = _cache_key(
+                        DEFAULT_IMAGE_GEN_MODEL, retry_q, cue.layout, mood=clean_mood
+                    )
+                    ai_retry = generate_bespoke_broll_image(
+                        retry_q,
+                        cache_dir,
+                        layout=cue.layout,
+                        studio_mood=studio_mood,
+                        api_key=api_key,
+                        staging_dir=nb_stage,
+                        transport=transport,
+                    )
+                    if ai_retry is not None and (
+                        _is_already_verified_cache_hit(ai_retry)
+                        or _mirage_check(ai_retry, cue.query_en)
+                    ):
+                        asset = _promote_verified_ai_candidate(
+                            ai_retry, cache_dir=cache_dir, key=retry_key
+                        )
         return cue_idx, cue, start_ms, end_ms, asset
 
     # 2a. Phase 1: resolve local/stock cues concurrently in bounded worker pool.

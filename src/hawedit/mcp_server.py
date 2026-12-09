@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import IO, Any, Final
 
 from hawedit.cli import use_utf8_streams
+from hawedit.http_transport import validate_local_endpoint_url
 
 __all__ = [
     "MCP_PROTOCOL_VERSION",
@@ -194,12 +195,33 @@ def _req_str(args: Mapping[str, Any], key: str) -> str:
     return val.strip()
 
 
+def _opt_bool(args: Mapping[str, Any], key: str, default: bool) -> bool:
+    if key not in args or args[key] is None:
+        return default
+    val = args[key]
+    if type(val) is not bool:
+        raise ValueError(f"Tool argument {key!r} must be a boolean, got {val!r}")
+    return val
+
+
 def _tool_doctor(args: Mapping[str, Any]) -> dict[str, Any]:
     from hawedit.v8.doctor import run_v8_doctor
 
-    wd = Path(args["work_dir"]) if isinstance(args.get("work_dir"), str) else None
-    omni = str(args["omni_url"]) if isinstance(args.get("omni_url"), str) else None
-    live = bool(args.get("live_check", False))
+    raw_wd = args.get("work_dir")
+    if raw_wd is not None and not isinstance(raw_wd, str):
+        raise ValueError(f"Tool argument 'work_dir' must be a string, got {raw_wd!r}")
+    wd = Path(raw_wd) if isinstance(raw_wd, str) and raw_wd.strip() else None
+    raw_omni = args.get("omni_url")
+    omni: str | None = None
+    if raw_omni is not None:
+        if not isinstance(raw_omni, str) or not raw_omni.strip():
+            raise ValueError(
+                f"Tool argument 'omni_url' must be a non-empty string, got {raw_omni!r}"
+            )
+        omni = validate_local_endpoint_url(
+            raw_omni.strip(), label="hawedit_doctor.omni_url", require_loopback=True
+        )
+    live = _opt_bool(args, "live_check", False)
     return run_v8_doctor(work_dir=wd, omni_url=omni, live_check=live).to_dict()
 
 
@@ -265,14 +287,23 @@ def _tool_remux_subs(args: Mapping[str, Any]) -> dict[str, Any]:
             )
         )
     hook_raw = args.get("hook_title_ckb")
-    hook_override = str(hook_raw) if isinstance(hook_raw, str) else None
-    cov_raw = args.get("cover_at_seconds")
-    cov_at = (
-        float(cov_raw)
-        if isinstance(cov_raw, int | float) and not isinstance(cov_raw, bool)
-        else None
-    )
-    enable_grill = bool(args.get("enable_grill", True))
+    if hook_raw is not None and not isinstance(hook_raw, str):
+        raise ValueError(f"hook_title_ckb must be a string, got {hook_raw!r}")
+    hook_override = hook_raw if isinstance(hook_raw, str) else None
+    cov_at: float | None = None
+    if "cover_at_seconds" in args and args["cover_at_seconds"] is not None:
+        cov_raw = args["cover_at_seconds"]
+        if (
+            isinstance(cov_raw, bool)
+            or not isinstance(cov_raw, int | float)
+            or not math.isfinite(float(cov_raw))
+            or float(cov_raw) < 0.0
+        ):
+            raise ValueError(
+                f"cover_at_seconds must be a non-negative finite number, got {cov_raw!r}"
+            )
+        cov_at = float(cov_raw)
+    enable_grill = _opt_bool(args, "enable_grill", True)
     res = remux_v8_clip_subtitles(
         target,
         repairs,
@@ -289,7 +320,7 @@ def _tool_export_nle(args: Mapping[str, Any]) -> dict[str, Any]:
     target = Path(_req_str(args, "clip_target"))
     fmt = _req_str(args, "format")
     out_dir = Path(args["out_dir"]) if isinstance(args.get("out_dir"), str) else None
-    write_draft = bool(args.get("write_capcut_draft", False))
+    write_draft = _opt_bool(args, "write_capcut_draft", False)
     if fmt == "all":
         res_all = export_all_nle_projects(target, out_dir=out_dir, write_capcut_draft=write_draft)
         return {"exports": [r.to_dict() for r in res_all]}
@@ -357,8 +388,8 @@ def _tool_compile_episode(args: Mapping[str, Any]) -> dict[str, Any]:
     src = Path(_req_str(args, "source_mp4"))
     out_dir = Path(_req_str(args, "out_dir"))
     tr = Path(args["transcript_path"]) if isinstance(args.get("transcript_path"), str) else None
-    pro = bool(args.get("pro", False))
-    no_local_vlm = bool(args.get("no_local_vlm", False))
+    pro = _opt_bool(args, "pro", False)
+    no_local_vlm = _opt_bool(args, "no_local_vlm", False)
     director_val = str(args.get("director", "offline"))
     if director_val not in ("offline", "gemini", "local-omni"):
         raise ValueError(f"Unsupported director: {director_val!r}")
@@ -405,6 +436,12 @@ def _tool_compile_episode(args: Mapping[str, Any]) -> dict[str, Any]:
                 _CUSTOM_STYLE_PRESETS.pop(registered_pack_name, None)
             else:
                 _CUSTOM_STYLE_PRESETS[registered_pack_name] = prev_custom
+
+
+_TOOL_ALLOWED_KEYS: Final[dict[str, frozenset[str]]] = {
+    str(t["name"]): frozenset(t.get("inputSchema", {}).get("properties", {}).keys())
+    for t in TOOL_DEFINITIONS
+}
 
 
 _TOOL_HANDLERS: Final[dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]]] = {
@@ -459,6 +496,11 @@ def dispatch_mcp_message(msg: Mapping[str, Any]) -> dict[str, Any] | None:
         if not isinstance(raw_args, Mapping):
             return _jsonrpc_error(req_id, -32602, "Tool arguments must be an object")
         try:
+            unknown_keys = sorted(
+                str(k) for k in raw_args if k not in _TOOL_ALLOWED_KEYS.get(tool_name, frozenset())
+            )
+            if unknown_keys:
+                raise ValueError(f"Unknown argument(s) for {tool_name}: {', '.join(unknown_keys)}")
             # Keep stdout strictly reserved for JSON-RPC 2.0 frames even if a tool logs to stdout.
             with contextlib.redirect_stdout(sys.stderr):
                 payload = _TOOL_HANDLERS[tool_name](raw_args)

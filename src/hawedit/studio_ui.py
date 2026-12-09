@@ -1442,9 +1442,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           ? 'پشکنینی هەمان داواکاری'
           : 'دروستکردنی بڕگەکان';
       }
-      async function api(path, options = {}) {
+      async function api(path, options = {}, timeoutMs = 30000) {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 30000);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
           const response = await fetch(path, {
             ...options,
@@ -2501,6 +2501,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         }
       }
       async function applyCoverUpdate(jobId, clip, atSeconds) {
+        const epoch = state.previewEpoch;
         $('editorCoverStatus').textContent = 'نوێکردنەوەی کەڤەر…';
         try {
           const res = await api(
@@ -2515,6 +2516,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               body: JSON.stringify({ at_seconds: atSeconds }),
             },
           );
+          if (epoch !== state.previewEpoch) return;
           if (typeof res.cover_url === 'string' && res.cover_url.startsWith('/api/')) {
             clip.cover_url = res.cover_url;
             $('clipCoverImg').src = res.cover_url;
@@ -2528,11 +2530,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           }
           $('editorCoverStatus').textContent = 'کەڤەر بە سەرکەوتوویی نوێ کرایەوە ✓';
         } catch (err) {
-          $('editorCoverStatus').textContent = 'هەڵە: ' + err.message;
+          if (epoch === state.previewEpoch) {
+            $('editorCoverStatus').textContent = 'هەڵە: ' + err.message;
+          }
         }
       }
       async function applySubtitleRevision() {
         if (!state.job || !state.clip || !state.editorState) return;
+        const epoch = state.previewEpoch;
         const jobId = state.job.job_id;
         const clip = state.clip;
         const repairs = Array.from(state.editorPendingRepairs.values());
@@ -2579,7 +2584,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(body),
             },
+            300000,
           );
+          if (epoch !== state.previewEpoch) return;
           clip.hook_title_ckb = res.hook_title_ckb;
           clip.headline = res.hook_title_ckb;
           clip.grill_passed = res.grill_passed;
@@ -2613,6 +2620,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             }
           }
           state.editorPendingRepairs = new Map();
+          state.editorPendingBrollSwaps = new Map();
+          state.editorState.show_cards = showCardsNow;
+          state.editorState.disabled_card_indices = [...disCardsNow];
           state.editorState.hook_title_ckb = res.hook_title_ckb;
           state.editorState.revision = res.revision;
           renderEditorWords();
@@ -2631,21 +2641,31 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             (res.revision || 1);
           $('editorReviseStatus').textContent =
             'وەشانی rev ' + res.revision + ' پشتڕاست کرایەوە (' + res.elapsed_s + 's) ✓';
+          if (body.broll_swaps) {
+            await loadClipEditor(jobId, clip, epoch);
+          }
         } catch (err) {
-          $('editorReviseStatus').textContent = 'هەڵە: ' + err.message;
+          if (epoch === state.previewEpoch) {
+            $('editorReviseStatus').textContent = 'هەڵە: ' + err.message;
+          }
         } finally {
-          $('editorReviseBtn').disabled = !state.editorState?.can_remux_subs;
+          if (epoch === state.previewEpoch) {
+            $('editorReviseBtn').disabled = !state.editorState?.can_remux_subs;
+          }
         }
       }
       async function triggerNleExport(fmt) {
         if (!state.job || !state.clip) return;
+        const epoch = state.previewEpoch;
+        const jobId = state.job.job_id;
+        const clip = state.clip;
         $('editorNleStatus').textContent = 'دروستکردنی پرۆژەی ' + fmt + '…';
         try {
           const res = await api(
             '/api/jobs/' +
-              encodeURIComponent(state.job.job_id) +
+              encodeURIComponent(jobId) +
               '/clips/' +
-              encodeURIComponent(state.clip.clip_id) +
+              encodeURIComponent(clip.clip_id) +
               '/export-nle',
             {
               method: 'POST',
@@ -2653,6 +2673,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               body: JSON.stringify({ format: fmt }),
             },
           );
+          if (epoch !== state.previewEpoch) return;
           const statusEl = $('editorNleStatus');
           statusEl.replaceChildren(
             document.createTextNode(
@@ -2666,11 +2687,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           );
           if (typeof res.download_url === 'string' && res.download_url.startsWith('/api/')) {
             if (typeof res.artifact_kind === 'string' && res.artifact_kind) {
-              if (!state.clip.download_urls || typeof state.clip.download_urls !== 'object') {
-                state.clip.download_urls = {};
+              if (!clip.download_urls || typeof clip.download_urls !== 'object') {
+                clip.download_urls = {};
               }
-              state.clip.download_urls[res.artifact_kind] = res.download_url;
-              renderClipDownloads(state.clip);
+              clip.download_urls[res.artifact_kind] = res.download_url;
+              renderClipDownloads(clip);
             }
             const link = document.createElement('a');
             link.href = res.download_url;
@@ -2680,7 +2701,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             link.click();
           }
         } catch (err) {
-          $('editorNleStatus').textContent = 'هەڵە: ' + err.message;
+          if (epoch === state.previewEpoch) {
+            $('editorNleStatus').textContent = 'هەڵە: ' + err.message;
+          }
         }
       }
       $('editorTabCaptions').addEventListener('click', () => switchEditorTab('captions'));
@@ -2724,8 +2747,11 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       $('coverLightboxClose').addEventListener('click', () => $('coverLightbox').close());
       async function triggerMasterExport(resolution) {
         if (!state.job || !state.clip || !state.editorState) return;
+        const epoch = state.previewEpoch;
         const jobId = state.job.job_id;
         const clip = state.clip;
+        $('exportMaster1080Btn').disabled = true;
+        $('exportMaster4kBtn').disabled = true;
         $('editorMasterStatus').textContent =
           'ڕێندەرکردنی ماستەر (' + resolution + ') بێ دووبارەکردنەوەی LLM…';
         const body = {
@@ -2741,12 +2767,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           const words = state.editorState.words || [];
           const repairs = [];
           for (const [idx, rep] of state.editorPendingRepairs.entries()) {
-            const orig = words[idx] ? String(words[idx].w || '') : '';
-            if (orig && rep && orig !== rep) {
+            const repText =
+              typeof rep === 'string'
+                ? rep.trim()
+                : String(rep?.repaired || '').trim();
+            const repOrig =
+              typeof rep === 'object' && rep && typeof rep.original === 'string'
+                ? rep.original.trim()
+                : '';
+            const orig = repOrig || (words[idx] ? String(words[idx].w || '').trim() : '');
+            if (orig && repText && orig !== repText) {
               repairs.push({
                 word_index: idx,
                 original: orig,
-                repaired: rep,
+                repaired: repText,
                 reason: 'studio_edit',
               });
             }
@@ -2768,7 +2802,9 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(body),
             },
+            300000,
           );
+          if (epoch !== state.previewEpoch) return;
           if (typeof res.preview_url === 'string' && res.preview_url.startsWith('/api/')) {
             $('player').src = res.preview_url;
             $('player').load();
@@ -2777,11 +2813,20 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
             clip.cover_url = res.cover_url;
             $('clipCoverImg').src = res.cover_url;
           }
+          state.editorPendingRepairs = new Map();
+          state.editorPendingBrollSwaps = new Map();
           $('editorMasterStatus').textContent =
             'ماستەر ئامادەیە (' + res.width + '×' + res.height + ' · rev ' + res.revision + ') ✓';
-          await loadClipEditor(jobId, clip, state.previewEpoch);
+          await loadClipEditor(jobId, clip, epoch);
         } catch (err) {
-          $('editorMasterStatus').textContent = 'هەڵە: ' + err.message;
+          if (epoch === state.previewEpoch) {
+            $('editorMasterStatus').textContent = 'هەڵە: ' + err.message;
+          }
+        } finally {
+          if (epoch === state.previewEpoch) {
+            $('exportMaster1080Btn').disabled = false;
+            $('exportMaster4kBtn').disabled = false;
+          }
         }
       }
       $('exportMaster1080Btn').addEventListener('click', () => triggerMasterExport('1080p'));

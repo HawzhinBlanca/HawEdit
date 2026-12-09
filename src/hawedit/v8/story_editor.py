@@ -1696,10 +1696,31 @@ def compute_block_visual_motion(
         raw_scores: list[float] = [0.0] * len(raw_spans)
         sampled_indices = list(range(0, len(raw_spans), step))
 
+        cur_frame = -1
+
         def _read_gray(frame_idx: int) -> Any | None:
+            nonlocal cur_frame
             clamped = max(0, min(total_frames - 1, frame_idx))
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
-            ok, bgr = cap.read()
+            # Advance sequentially via grab() across nearby targets (<=90 frames) so consecutive
+            # in-block samples (t0 -> t1 -> t2) skip redundant 4K keyframe GOP seeks.
+            if 0 <= cur_frame <= clamped and (clamped - cur_frame) <= 90:
+                delta = clamped - cur_frame
+                if delta == 0:
+                    ok = cap.grab()
+                    ok, bgr = cap.retrieve() if ok else (False, None)
+                    cur_frame += 1
+                else:
+                    ok = True
+                    for _ in range(delta):
+                        if not cap.grab():
+                            ok = False
+                            break
+                        cur_frame += 1
+                    ok, bgr = cap.retrieve() if ok else (False, None)
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, float(clamped))
+                ok, bgr = cap.read()
+                cur_frame = clamped + 1
             if not ok or bgr is None:
                 return None
             small = cv2.resize(bgr, (160, 90), interpolation=cv2.INTER_AREA)
@@ -2257,7 +2278,6 @@ def plan_local_block_multicut_stories(
             windows_to_scan.append((ws, we, 1))
 
     raw_stories: list[Any] = []
-    last_window_err: StoryEditorError | None = None
     for ws, we, ask_n in windows_to_scan:
         win_dom = "\n".join(dom_lines[ws:we])
         win_dur_s = (blocks[we - 1].end_ms - blocks[ws].start_ms) / 1000.0
@@ -2277,32 +2297,24 @@ def plan_local_block_multicut_stories(
             "never pad filler and never cut off a rich story early).\n\n"
             f"TRANSCRIPT DOM:\n{win_dom}\n"
         )
-        try:
-            payload, _ = _call_structured_llm(
-                backend="local-omni",
-                system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
-                user_prompt=user_prompt,
-                schema={},
-                schema_name="hawedit_dom_block_multicut",
-                model_id=model_id,
-                default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
-                api_key=None,
-                base_url=base_url,
-                transport=transport,
-                local_reasoning_effort=reasoning_effort,
-                local_max_tokens=6144 if reasoning_effort != "none" else 4096,
-            )
-            win_items = payload.get("stories")
-            if isinstance(win_items, list):
-                raw_stories.extend(win_items)
-        except StoryEditorError as exc:
-            last_window_err = exc
-            if len(windows_to_scan) == 1:
-                raise
-            continue
+        payload, _ = _call_structured_llm(
+            backend="local-omni",
+            system_prompt=_BLOCK_MULTICUT_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            schema={},
+            schema_name="hawedit_dom_block_multicut",
+            model_id=model_id,
+            default_gemini_model=DEFAULT_STORY_ARCHITECT_MODEL,
+            api_key=None,
+            base_url=base_url,
+            transport=transport,
+            local_reasoning_effort=reasoning_effort,
+            local_max_tokens=6144 if reasoning_effort != "none" else 4096,
+        )
+        win_items = payload.get("stories")
+        if isinstance(win_items, list):
+            raw_stories.extend(win_items)
     if not raw_stories:
-        if last_window_err is not None:
-            raise last_window_err
         raise StoryEditorError("Local DOM block planner returned zero stories")
 
     parsed: list[MultiCutStoryRecipe] = []
@@ -3646,24 +3658,21 @@ def snap_story_bookends_with_llm(
         f"CURRENT_END: {orig_end} (allowed range: {close_min}..{close_hi})\n"
         f"CLOSING WINDOW:\n{close_str}\n"
     )
-    try:
-        payload, _ = _call_structured_llm(
-            backend=backend,
-            system_prompt=_BOOKEND_SNAP_SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            schema=_BOOKEND_SNAP_SCHEMA,
-            schema_name="hawedit_bookend_snap",
-            model_id=model_id,
-            default_gemini_model=DEFAULT_STORY_VERIFIER_MODEL,
-            api_key=api_key,
-            base_url=base_url,
-            transport=transport,
-            local_reasoning_effort="none",
-            gemini_thinking_budget=0,
-            gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
-        )
-    except StoryEditorError:
-        return recipe
+    payload, _ = _call_structured_llm(
+        backend=backend,
+        system_prompt=_BOOKEND_SNAP_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        schema=_BOOKEND_SNAP_SCHEMA,
+        schema_name="hawedit_bookend_snap",
+        model_id=model_id,
+        default_gemini_model=DEFAULT_STORY_VERIFIER_MODEL,
+        api_key=api_key,
+        base_url=base_url,
+        transport=transport,
+        local_reasoning_effort="none",
+        gemini_thinking_budget=0,
+        gemini_timeout_s=DEFAULT_GEMINI_TEXT_TIMEOUT_S,
+    )
 
     raw_start = payload.get("opening_start_word_idx")
     raw_end = payload.get("closing_end_word_idx")
@@ -6279,6 +6288,10 @@ def compile_story_to_assembly_spans(
         if recipe.cold_open_span is not None
         else effective_keep_spans
     )
+    if cut_picker_mode != "stock" and audio_wav is None:
+        raise StoryEditorError(
+            f"cut_picker_mode={cut_picker_mode!r} requires audio_wav for RMS valley snapping"
+        )
     pcm_chunks: list[tuple[int, int, Sequence[int], int]] = []
     if audio_wav is not None:
         span_starts = [
@@ -6320,10 +6333,13 @@ def compile_story_to_assembly_spans(
                     merged_windows.append((ws, we))
             for ws, we in merged_windows:
                 loaded = _load_pcm16_mono_slice(audio_wav, ws, we)
-                if loaded is not None:
-                    c_samples, c_sr, c_off = loaded
-                    c_end = c_off + (len(c_samples) * 1000) // max(1, c_sr)
-                    pcm_chunks.append((c_off, c_end, c_samples, c_sr))
+                if loaded is None:
+                    raise StoryEditorError(
+                        f"Failed to load PCM audio slice [{ws}, {we}] ms from {audio_wav}"
+                    )
+                c_samples, c_sr, c_off = loaded
+                c_end = c_off + (len(c_samples) * 1000) // max(1, c_sr)
+                pcm_chunks.append((c_off, c_end, c_samples, c_sr))
     max_source_ms = (
         source_duration_ms
         if source_duration_ms is not None

@@ -222,10 +222,9 @@ def _bounded_text(raw: str, limit: int = 200) -> str:
 
 
 def _normalize_models_url(raw_url: str) -> str:
-    clean = raw_url.strip().rstrip("/")
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Invalid Omni URL: {raw_url!r}")
+    from hawedit.http_transport import validate_local_endpoint_url
+
+    clean = validate_local_endpoint_url(raw_url, label="doctor.omni_url", require_loopback=False)
     if clean.endswith("/models"):
         return clean
     if clean.endswith("/v1"):

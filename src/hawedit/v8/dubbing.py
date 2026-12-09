@@ -129,6 +129,7 @@ def dub_reel(
         ):
             subprocess.run(
                 [str(worker), "-I", str(Path(__file__).with_name("voice_worker.py")), str(request)],
+                stdout=subprocess.DEVNULL,
                 check=True,
                 timeout=dub_timeout,
             )
@@ -187,7 +188,7 @@ def dub_reel(
                 str(staged),
             ]
         )
-        subprocess.run(cmd, check=True, timeout=600)
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, check=True, timeout=600)
         staged.replace(output)
     return output
 

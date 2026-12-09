@@ -41,6 +41,7 @@ from hawedit.normalize import normalize_sorani
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.render import (
     BRollItem,
+    Encoder,
     Reframe,
     assert_asset_provenance,
     deliverable_video_args,
@@ -209,6 +210,7 @@ _FLAT_FACTOR_RE: Final[re.Pattern[str]] = re.compile(
 _PEAK_LEVEL_DB_RE: Final[re.Pattern[str]] = re.compile(
     r"Peak level dB:\s*(-?[0-9]+(?:\.[0-9]+)?)", re.IGNORECASE
 )
+_LOUDNORM_I_RE: Final[re.Pattern[str]] = re.compile(r'"input_i"\s*:\s*"?(-?[0-9]+(?:\.[0-9]+)?)"?')
 _LOUDNORM_LRA_RE: Final[re.Pattern[str]] = re.compile(
     r'"input_lra"\s*:\s*"?(-?[0-9]+(?:\.[0-9]+)?)"?'
 )
@@ -536,6 +538,7 @@ class VideoGrillReport:
     subtitle_max_cps: float | None = None
     subtitle_min_cue_ms: int | None = None
     vmaf_score: float | None = None
+    loudness_lufs: float | None = None
     audio_true_peak_dbtp: float | None = None
     micro_fragment_count: int = 0
     broll_count: int = 0
@@ -568,6 +571,7 @@ class VideoGrillReport:
             "subtitle_max_cps": self.subtitle_max_cps,
             "subtitle_min_cue_ms": self.subtitle_min_cue_ms,
             "vmaf_score": self.vmaf_score,
+            "loudness_lufs": self.loudness_lufs,
             "audio_true_peak_dbtp": self.audio_true_peak_dbtp,
             "micro_fragment_count": self.micro_fragment_count,
             "broll_count": self.broll_count,
@@ -1944,7 +1948,7 @@ class DefaultV8ClipRenderer:
         """Supply native source-resolution cut-to-cut punch-ins (D-397, zero zoompan)."""
         self._native_punch_ins = tuple((int(at), float(sc)) for at, sc in punch_ins)
 
-    def render_clip_media(
+    def _prepare_render_context(
         self,
         *,
         source_mp4: Path,
@@ -1952,284 +1956,28 @@ class DefaultV8ClipRenderer:
         clip_out_ms: int,
         script: DirectorScript,
         words: Sequence[Word],
-        camera_filter: str,
-        camera_jump_cuts_ms: tuple[int, ...],
-        subtitles: SubtitleArtifact,
-        locked_crops: tuple[LockedCropWindow, ...],
-        output_mp4: Path,
-        config: V8CompileConfig,
-    ) -> Path:
-        _ = camera_jump_cuts_ms
-        if subtitles.ass_path is None:
-            raise V8CompileError("DefaultV8ClipRenderer requires subtitles.ass_path for §4.3 audit")
-        binary = _resolve_ffmpeg(config.ffmpeg)
-        fonts_dir = _resolve_fonts_dir(config.fonts_dir)
-        encoder = resolve_encoder(config.encoder, binary)
-
-        raw_text = " ".join(w.w for w in words)
-        media_sha256 = cached_file_sha256(source_mp4)
-        clip_obj = Clip(
-            clip_id=script.clip_id,
-            media_id=_safe_clip_media_id(source_mp4.stem),
-            media_sha256=media_sha256,
-            in_ms=clip_in_ms,
-            out_ms=clip_out_ms,
-            discovery_path=DiscoveryPath.VERBAL,
-            boundary=Boundary(
-                anchor_in_ms=clip_in_ms,
-                anchor_out_ms=clip_out_ms,
-                final_in_ms=clip_in_ms,
-                final_out_ms=clip_out_ms,
-                in_extended_by=None,
-                out_extended_by=None,
-                sentence_complete=True,
-                confidence=1.0,
-            ),
-            transcript=ClipTranscript(
-                raw_ckb=raw_text,
-                norm_ckb=normalize_sorani(raw_text),
-                en_aux=None,
-                words=tuple(words),
-                asr=AsrProvenance(canonical="omniASR_LLM_7B_v2"),
-            ),
-            editorial=Editorial(
-                hook_score=0.85,
-                self_contained=True,
-                meaning_fidelity=1.0,
-                misleading_edit_risk=0.0,
-                cultural_landing=0.85,
-                narrative_role="v8_director",
-                judge="gemini-4-carbon",
-            ),
-            output=Output(
-                title_ckb=script.hook_title_ckb or script.clip_id,
-                description_ckb=script.hook_title_ckb or script.clip_id,
-                crop_target="active_speaker_locked",
-                caption_style=f"tiktok_{subtitles.engine}",
-                durations=(clip_out_ms - clip_in_ms,),
-            ),
-            qc=Qc(auto_pass=True),
-            provenance=Provenance.current(),
-        )
-
-        # Build zero-skew hold-and-step focus points + per-shot face boxes from LockedCropWindow
-        # via locked_crops_to_render_inputs (D-387: x, y, w, h all switch on the exact same frame).
-        shot_crops = tuple(
-            LockedShotCrop(
-                start_ms=crop.start_ms,
-                end_ms=crop.end_ms,
-                focus_x_px=crop.focus_x_px,
-                face_center_y_px=crop.face_center_y_px,
-                face_height_px=crop.face_height_px,
-                active_track_id=crop.active_track_id,
-            )
-            for crop in locked_crops
-        )
-        focus_points, per_shot_boxes = locked_crops_to_render_inputs(
-            shot_crops, clip_in_ms=clip_in_ms
-        )
-
-        if config.enable_asd and (
-            not focus_points or not any(crop.face_height_px > 0 for crop in locked_crops)
-        ):
-            raise V8CompileError(
-                "Active speaker face tracking requested (enable_asd=True) but zero tracked "
-                "face crops were supplied (strict fail-stop: refusing STATIC_CENTRE fallback)"
-            )
-        reframe_mode = Reframe.FACE_TRACKED if focus_points else Reframe.STATIC_CENTRE
-        resolved_style = get_client_style_preset(
-            config.style_preset, accent_hex_override=config.brand_accent_hex
-        )
-        brand_kit = (
-            BrandKit(
-                progress_bar=ProgressBarConfig(
-                    enabled=True,
-                    color=resolved_style.progress_bar_hex or _DEFAULT_PROGRESS_BAR_COLOR,
-                    height_px=6,
-                    position="top",
-                )
-            )
-            if (config.progress_bar and subtitles.engine != "hyperframes")
-            else None
-        )
-
-        # Keep raw multi-cut dialogue seams studio-clean (never fire whoosh noise over speech
-        # splices); reserve subtle air-whooshes for camera jump-cuts and B-roll reveals (D-425).
-        sfx_events_ms = tuple(sorted({int(t) for t in camera_jump_cuts_ms if t > 0}))
-        broll_sfx_events_ms = tuple(
-            sorted({int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0})
-        )
-        pop_events_ms = tuple(
-            sorted(
-                {
-                    *(
-                        (int(vi.start_ms) for vi in script.visual_interrupts if vi.start_ms > 0)
-                        if config.show_cards
-                        else ()
-                    ),
-                }
-            )
-        )
-        riser_events_ms: tuple[int, ...] = ()
-        if self._assembly_spans:
-            co_acc = 0
-            for sp in self._assembly_spans:
-                if sp.role == "cold_open":
-                    co_acc += sp.duration_ms
-                else:
-                    if co_acc > 0:
-                        riser_events_ms = (co_acc,)
-                    break
-        speech_intervals = tuple((int(w.start_ms), int(w.end_ms)) for w in words)
-
-        from hawedit.sound_design import resolve_mood_music_stem
-
-        resolved_music_stem = config.music_stem_path or resolve_mood_music_stem(
-            config.music_stem_dir, config.music_mood
-        )
-
-        seamless_wav_path: Path | None = None
-        if (
-            config.seamless_audio_splice
-            and self._assembly_spans is not None
-            and len(self._assembly_spans) > 1
-        ):
-            from hawedit.audio_craft import AudioCraftError, assemble_seamless_dialogue_wav
-
-            seamless_candidate = output_mp4.with_name(f".{script.clip_id}.seamless.wav")
-            try:
-                seamless_wav_path = assemble_seamless_dialogue_wav(
-                    source_mp4,
-                    self._assembly_spans,
-                    seamless_candidate,
-                    ffmpeg=binary,
-                )
-            except AudioCraftError as exc:
-                raise V8CompileError(f"Seamless dialogue audio assembly failed: {exc}") from exc
-
-        try:
-            if (
-                config.keep_clean_base
-                and subtitles.engine != "libass"
-                and subtitles.overlay_path is not None
-                and config.crf_override is None
-            ):
-                clean_base_path = output_mp4.with_name(f"{script.clip_id}.v8.clean.mp4")
-                if clean_base_path.is_file():
-                    clean_base_path.unlink()
-                render_clip(
-                    clip_obj,
-                    source_mp4,
-                    subtitles.ass_path,
-                    fonts_dir,
-                    clean_base_path,
-                    self._source_width,
-                    self._source_height,
-                    encoder=encoder,
-                    crf=14,
-                    focus_points=tuple(focus_points),
-                    ffmpeg=binary,
-                    reframe=reframe_mode,
-                    punch_ins=self._native_punch_ins,
-                    fps=config.fps,
-                    deliverable=config.deliverable,
-                    speech_chain=True,
-                    two_pass_loudness=config.deliverable,
-                    silence_plan=self._silence_plan if self._assembly_spans is None else None,
-                    for_review=True,
-                    assembly_spans=self._assembly_spans,
-                    assembly_crossfade_ms=self._assembly_crossfade_ms,
-                    seamless_audio_wav=seamless_wav_path,
-                    b_roll=self._b_roll,
-                    split_screen_windows=self._split_screen_windows,
-                    brand_kit=brand_kit,
-                    per_shot_boxes=tuple(per_shot_boxes),
-                    cinema_motion=camera_filter or None,
-                    cinema_sfx_events_ms=sfx_events_ms,
-                    cinema_broll_events_ms=broll_sfx_events_ms,
-                    cinema_pop_events_ms=pop_events_ms,
-                    cinema_riser_events_ms=riser_events_ms,
-                    cinema_music_mood=config.music_mood,
-                    cinema_music_stem_path=resolved_music_stem,
-                    cinema_speech_intervals_ms=speech_intervals,
-                    subtitle_overlay_path=None,
-                    burn_subtitles=False,
-                    target_width=config.width,
-                    target_height=config.height,
-                )
-                return composite_subtitle_overlay_onto_clean_base(
-                    clean_base_path,
-                    subtitles.overlay_path,
-                    output_mp4,
-                    encoder=config.encoder,
-                    crf=20,
-                    fps=config.fps,
-                    deliverable=config.deliverable,
-                    ffmpeg=binary,
-                )
-
-            render_clip(
-                clip_obj,
-                source_mp4,
-                subtitles.ass_path,
-                fonts_dir,
-                output_mp4,
-                self._source_width,
-                self._source_height,
-                encoder=encoder,
-                crf=config.crf_override if config.crf_override is not None else 20,
-                focus_points=tuple(focus_points),
-                ffmpeg=binary,
-                reframe=reframe_mode,
-                punch_ins=self._native_punch_ins,
-                fps=config.fps,
-                deliverable=config.deliverable,
-                speech_chain=True,
-                two_pass_loudness=config.deliverable,
-                silence_plan=self._silence_plan if self._assembly_spans is None else None,
-                for_review=True,
-                assembly_spans=self._assembly_spans,
-                assembly_crossfade_ms=self._assembly_crossfade_ms,
-                seamless_audio_wav=seamless_wav_path,
-                b_roll=self._b_roll,
-                split_screen_windows=self._split_screen_windows,
-                brand_kit=brand_kit,
-                per_shot_boxes=tuple(per_shot_boxes),
-                cinema_motion=camera_filter or None,
-                cinema_sfx_events_ms=sfx_events_ms,
-                cinema_broll_events_ms=broll_sfx_events_ms,
-                cinema_pop_events_ms=pop_events_ms,
-                cinema_riser_events_ms=riser_events_ms,
-                cinema_music_mood=config.music_mood,
-                cinema_music_stem_path=resolved_music_stem,
-                cinema_speech_intervals_ms=speech_intervals,
-                subtitle_overlay_path=(
-                    subtitles.overlay_path if subtitles.engine != "libass" else None
-                ),
-                target_width=config.width,
-                target_height=config.height,
-            )
-            return output_mp4
-        finally:
-            if seamless_wav_path is not None:
-                seamless_wav_path.unlink(missing_ok=True)
-
-    def render_clean_base_media(
-        self,
-        *,
-        source_mp4: Path,
-        clip_in_ms: int,
-        clip_out_ms: int,
-        script: DirectorScript,
-        words: Sequence[Word],
-        camera_filter: str,
         camera_jump_cuts_ms: tuple[int, ...],
         locked_crops: tuple[LockedCropWindow, ...],
-        clean_base_mp4: Path,
+        out_anchor_mp4: Path,
         config: V8CompileConfig,
-        sub_engine: SubtitleEngine = "skia",
-    ) -> Path:
-        """Render subtitle-free clean base MP4 so subtitle overlay rendering can overlap (D-425)."""
+        sub_engine: SubtitleEngine,
+    ) -> tuple[
+        Path,
+        Path,
+        Encoder,
+        Clip,
+        tuple[tuple[int, int], ...],
+        tuple[tuple[int, int, int | None, int | None], ...],
+        Reframe,
+        BrandKit | None,
+        tuple[int, ...],
+        tuple[int, ...],
+        tuple[int, ...],
+        tuple[int, ...],
+        tuple[tuple[int, int], ...],
+        Path | None,
+        Path | None,
+    ]:
         binary = _resolve_ffmpeg(config.ffmpeg)
         fonts_dir = _resolve_fonts_dir(config.fonts_dir)
         encoder = resolve_encoder(config.encoder, binary)
@@ -2279,6 +2027,8 @@ class DefaultV8ClipRenderer:
             qc=Qc(auto_pass=True),
             provenance=Provenance.current(),
         )
+        # Build zero-skew hold-and-step focus points + per-shot face boxes from LockedCropWindow
+        # via locked_crops_to_render_inputs (D-387: x, y, w, h all switch on the exact same frame).
         shot_crops = tuple(
             LockedShotCrop(
                 start_ms=crop.start_ms,
@@ -2316,6 +2066,8 @@ class DefaultV8ClipRenderer:
             if (config.progress_bar and sub_engine != "hyperframes")
             else None
         )
+        # Keep raw multi-cut dialogue seams studio-clean (never fire whoosh noise over speech
+        # splices); reserve subtle air-whooshes for camera jump-cuts and B-roll reveals (D-425).
         sfx_events_ms = tuple(sorted({int(t) for t in camera_jump_cuts_ms if t > 0}))
         broll_sfx_events_ms = tuple(
             sorted({int(bi.start_ms) for bi in self._b_roll if bi.start_ms > 0})
@@ -2356,7 +2108,7 @@ class DefaultV8ClipRenderer:
         ):
             from hawedit.audio_craft import AudioCraftError, assemble_seamless_dialogue_wav
 
-            seamless_candidate = clean_base_mp4.with_name(f".{script.clip_id}.seamless.wav")
+            seamless_candidate = out_anchor_mp4.with_name(f".{script.clip_id}.seamless.wav")
             try:
                 seamless_wav_path = assemble_seamless_dialogue_wav(
                     source_mp4,
@@ -2366,7 +2118,220 @@ class DefaultV8ClipRenderer:
                 )
             except AudioCraftError as exc:
                 raise V8CompileError(f"Seamless dialogue audio assembly failed: {exc}") from exc
+        return (
+            binary,
+            fonts_dir,
+            encoder,
+            clip_obj,
+            tuple(focus_points),
+            tuple(per_shot_boxes),
+            reframe_mode,
+            brand_kit,
+            sfx_events_ms,
+            broll_sfx_events_ms,
+            pop_events_ms,
+            riser_events_ms,
+            speech_intervals,
+            resolved_music_stem,
+            seamless_wav_path,
+        )
 
+    def render_clip_media(
+        self,
+        *,
+        source_mp4: Path,
+        clip_in_ms: int,
+        clip_out_ms: int,
+        script: DirectorScript,
+        words: Sequence[Word],
+        camera_filter: str,
+        camera_jump_cuts_ms: tuple[int, ...],
+        subtitles: SubtitleArtifact,
+        locked_crops: tuple[LockedCropWindow, ...],
+        output_mp4: Path,
+        config: V8CompileConfig,
+    ) -> Path:
+        if subtitles.ass_path is None:
+            raise V8CompileError("DefaultV8ClipRenderer requires subtitles.ass_path for §4.3 audit")
+        (
+            binary,
+            fonts_dir,
+            encoder,
+            clip_obj,
+            focus_points,
+            per_shot_boxes,
+            reframe_mode,
+            brand_kit,
+            sfx_events_ms,
+            broll_sfx_events_ms,
+            pop_events_ms,
+            riser_events_ms,
+            speech_intervals,
+            resolved_music_stem,
+            seamless_wav_path,
+        ) = self._prepare_render_context(
+            source_mp4=source_mp4,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            script=script,
+            words=words,
+            camera_jump_cuts_ms=camera_jump_cuts_ms,
+            locked_crops=locked_crops,
+            out_anchor_mp4=output_mp4,
+            config=config,
+            sub_engine=subtitles.engine,
+        )
+        try:
+            if (
+                config.keep_clean_base
+                and subtitles.engine != "libass"
+                and subtitles.overlay_path is not None
+                and config.crf_override is None
+            ):
+                clean_base_path = output_mp4.with_name(f"{script.clip_id}.v8.clean.mp4")
+                if clean_base_path.is_file():
+                    clean_base_path.unlink()
+                render_clip(
+                    clip_obj,
+                    source_mp4,
+                    subtitles.ass_path,
+                    fonts_dir,
+                    clean_base_path,
+                    self._source_width,
+                    self._source_height,
+                    encoder=encoder,
+                    crf=14,
+                    focus_points=focus_points,
+                    ffmpeg=binary,
+                    reframe=reframe_mode,
+                    punch_ins=self._native_punch_ins,
+                    fps=config.fps,
+                    deliverable=config.deliverable,
+                    speech_chain=True,
+                    two_pass_loudness=config.deliverable,
+                    silence_plan=self._silence_plan if self._assembly_spans is None else None,
+                    for_review=True,
+                    assembly_spans=self._assembly_spans,
+                    assembly_crossfade_ms=self._assembly_crossfade_ms,
+                    seamless_audio_wav=seamless_wav_path,
+                    b_roll=self._b_roll,
+                    split_screen_windows=self._split_screen_windows,
+                    brand_kit=brand_kit,
+                    per_shot_boxes=per_shot_boxes,
+                    cinema_motion=camera_filter or None,
+                    cinema_sfx_events_ms=sfx_events_ms,
+                    cinema_broll_events_ms=broll_sfx_events_ms,
+                    cinema_pop_events_ms=pop_events_ms,
+                    cinema_riser_events_ms=riser_events_ms,
+                    cinema_music_mood=config.music_mood,
+                    cinema_music_stem_path=resolved_music_stem,
+                    cinema_speech_intervals_ms=speech_intervals,
+                    subtitle_overlay_path=None,
+                    burn_subtitles=False,
+                    target_width=config.width,
+                    target_height=config.height,
+                )
+                return composite_subtitle_overlay_onto_clean_base(
+                    clean_base_path,
+                    subtitles.overlay_path,
+                    output_mp4,
+                    encoder=config.encoder,
+                    crf=20,
+                    fps=config.fps,
+                    deliverable=config.deliverable,
+                    ffmpeg=binary,
+                )
+
+            render_clip(
+                clip_obj,
+                source_mp4,
+                subtitles.ass_path,
+                fonts_dir,
+                output_mp4,
+                self._source_width,
+                self._source_height,
+                encoder=encoder,
+                crf=config.crf_override if config.crf_override is not None else 20,
+                focus_points=focus_points,
+                ffmpeg=binary,
+                reframe=reframe_mode,
+                punch_ins=self._native_punch_ins,
+                fps=config.fps,
+                deliverable=config.deliverable,
+                speech_chain=True,
+                two_pass_loudness=config.deliverable,
+                silence_plan=self._silence_plan if self._assembly_spans is None else None,
+                for_review=True,
+                assembly_spans=self._assembly_spans,
+                assembly_crossfade_ms=self._assembly_crossfade_ms,
+                seamless_audio_wav=seamless_wav_path,
+                b_roll=self._b_roll,
+                split_screen_windows=self._split_screen_windows,
+                brand_kit=brand_kit,
+                per_shot_boxes=per_shot_boxes,
+                cinema_motion=camera_filter or None,
+                cinema_sfx_events_ms=sfx_events_ms,
+                cinema_broll_events_ms=broll_sfx_events_ms,
+                cinema_pop_events_ms=pop_events_ms,
+                cinema_riser_events_ms=riser_events_ms,
+                cinema_music_mood=config.music_mood,
+                cinema_music_stem_path=resolved_music_stem,
+                cinema_speech_intervals_ms=speech_intervals,
+                subtitle_overlay_path=(
+                    subtitles.overlay_path if subtitles.engine != "libass" else None
+                ),
+                target_width=config.width,
+                target_height=config.height,
+            )
+            return output_mp4
+        finally:
+            if seamless_wav_path is not None:
+                seamless_wav_path.unlink(missing_ok=True)
+
+    def render_clean_base_media(
+        self,
+        *,
+        source_mp4: Path,
+        clip_in_ms: int,
+        clip_out_ms: int,
+        script: DirectorScript,
+        words: Sequence[Word],
+        camera_filter: str,
+        camera_jump_cuts_ms: tuple[int, ...],
+        locked_crops: tuple[LockedCropWindow, ...],
+        clean_base_mp4: Path,
+        config: V8CompileConfig,
+        sub_engine: SubtitleEngine = "skia",
+    ) -> Path:
+        """Render subtitle-free clean base MP4 so subtitle overlay rendering can overlap (D-425)."""
+        (
+            binary,
+            fonts_dir,
+            encoder,
+            clip_obj,
+            focus_points,
+            per_shot_boxes,
+            reframe_mode,
+            brand_kit,
+            sfx_events_ms,
+            broll_sfx_events_ms,
+            pop_events_ms,
+            riser_events_ms,
+            speech_intervals,
+            resolved_music_stem,
+            seamless_wav_path,
+        ) = self._prepare_render_context(
+            source_mp4=source_mp4,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            script=script,
+            words=words,
+            camera_jump_cuts_ms=camera_jump_cuts_ms,
+            locked_crops=locked_crops,
+            out_anchor_mp4=clean_base_mp4,
+            config=config,
+            sub_engine=sub_engine,
+        )
         dummy_ass = clean_base_mp4.with_name(f".{script.clip_id}.base.ass")
         if not dummy_ass.is_file():
             dummy_ass.write_text("[Script Info]\n", encoding="utf-8")
@@ -2383,7 +2348,7 @@ class DefaultV8ClipRenderer:
                 self._source_height,
                 encoder=encoder,
                 crf=14 if config.deliverable else 22,
-                focus_points=tuple(focus_points),
+                focus_points=focus_points,
                 ffmpeg=binary,
                 reframe=reframe_mode,
                 punch_ins=self._native_punch_ins,
@@ -2399,7 +2364,7 @@ class DefaultV8ClipRenderer:
                 b_roll=self._b_roll,
                 split_screen_windows=self._split_screen_windows,
                 brand_kit=brand_kit,
-                per_shot_boxes=tuple(per_shot_boxes),
+                per_shot_boxes=per_shot_boxes,
                 cinema_motion=camera_filter or None,
                 cinema_sfx_events_ms=sfx_events_ms,
                 cinema_broll_events_ms=broll_sfx_events_ms,
@@ -2729,8 +2694,9 @@ def _extract_assembled_proxy_and_wav(
     ffmpeg: Path,
     width: int = 640,
     fps: float = 25.0,
+    include_wav: bool = True,
 ) -> tuple[Path, Path]:
-    """Extract a spliced tracking proxy + 16 kHz WAV matching exact semantic assembly spans."""
+    """Extract a spliced tracking proxy + optional 16 kHz WAV matching semantic assembly spans."""
     from hawedit.assembly import (
         _needs_per_span_inputs,
         _per_span_input_args,
@@ -2749,42 +2715,54 @@ def _extract_assembled_proxy_and_wav(
         splice = assembled_splice_filter(
             assembly_spans, crossfade_ms=24, input_offset_ms=seek_offset
         )
-    fc = f"{splice};[v_concat]fps={fps:g},scale={width}:-2[v_out];[a_concat]aresample=16000[a_out]"
+    if include_wav:
+        fc = (
+            f"{splice};[v_concat]fps={fps:g},scale={width}:-2[v_out];"
+            "[a_concat]aresample=16000[a_out]"
+        )
+    else:
+        fc = f"{splice};[v_concat]fps={fps:g},scale={width}:-2[v_out];[a_concat]anullsink"
     dur_s = sum(sp.duration_ms for sp in assembly_spans) / 1000.0
+    cmd = [
+        str(ffmpeg),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        *source_args,
+        "-filter_complex",
+        fc,
+        "-map",
+        "[v_out]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-pix_fmt",
+        "yuv420p",
+        "-an",
+        "-y",
+        str(proxy_out_mp4),
+    ]
+    if include_wav:
+        cmd.extend(
+            [
+                "-map",
+                "[a_out]",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                "-vn",
+                "-y",
+                str(wav_out),
+            ]
+        )
     proc = subprocess.run(
-        [
-            str(ffmpeg),
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            *source_args,
-            "-filter_complex",
-            fc,
-            "-map",
-            "[v_out]",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-crf",
-            "26",
-            "-pix_fmt",
-            "yuv420p",
-            "-an",
-            "-y",
-            str(proxy_out_mp4),
-            "-map",
-            "[a_out]",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "-vn",
-            "-y",
-            str(wav_out),
-        ],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -2796,8 +2774,7 @@ def _extract_assembled_proxy_and_wav(
         proc.returncode != 0
         or not proxy_out_mp4.is_file()
         or proxy_out_mp4.stat().st_size == 0
-        or not wav_out.is_file()
-        or wav_out.stat().st_size == 0
+        or (include_wav and (not wav_out.is_file() or wav_out.stat().st_size == 0))
     ):
         raise V8CompileError(
             f"Failed to extract assembled semantic proxy/WAV: {proc.stderr.strip()[:400]}"
@@ -3249,6 +3226,7 @@ def _prepare_real_timeline(
                     ffmpeg=binary,
                     width=640,
                     fps=25.0,
+                    include_wav=False,
                 )
                 if re_proxy.is_file() and re_proxy.stat().st_size > 0:
                     os.replace(re_proxy, proxy_mp4)
@@ -4020,6 +3998,7 @@ def grill_rendered_v8_video(
     flat_factors: list[float] = []
     peak_levels_db: list[float] = []
     lra_lu: float | None = None
+    loudness_lufs: float | None = None
     for line in a_stderr.splitlines():
         if (m_start := _SILENCE_START_RE.search(line)) is not None:
             open_start = float(m_start.group(1))
@@ -4035,6 +4014,10 @@ def grill_rendered_v8_video(
                 flat_factors.append(float(raw_ff))
         if (m_peak := _PEAK_LEVEL_DB_RE.search(line)) is not None:
             peak_levels_db.append(float(m_peak.group(1)))
+    if (m_lufs := _LOUDNORM_I_RE.search(a_stderr)) is not None:
+        val_lufs = float(m_lufs.group(1))
+        if math.isfinite(val_lufs):
+            loudness_lufs = round(val_lufs, 2)
     if (m_lra := _LOUDNORM_LRA_RE.search(a_stderr)) is not None:
         val_lra = float(m_lra.group(1))
         if math.isfinite(val_lra):
@@ -4149,6 +4132,7 @@ def grill_rendered_v8_video(
         subtitle_max_cps=subtitle_max_cps,
         subtitle_min_cue_ms=subtitle_min_cue_ms,
         vmaf_score=vmaf_score,
+        loudness_lufs=loudness_lufs,
         audio_true_peak_dbtp=audio_true_peak_dbtp,
     )
 
@@ -5282,8 +5266,10 @@ def compile_v8_clip(
 
         # Canonical 1080x1920 overlay coordinates for Skia/HyperFrames so draft 480x854 runs
         # compute identical safe-zone / card / hook placement as 1080p & 4K masters (D-425).
-        sub_canvas_w = 1080 if active_cfg.sub_engine != "libass" else active_cfg.width
-        sub_canvas_h = 1920 if active_cfg.sub_engine != "libass" else active_cfg.height
+        # Keep subtitle typography & ASS PlayRes authored on the canonical 1080x1920 virtual canvas
+        # so libass scales proportionally to 480p drafts and 4K masters without shrinking/clipping.
+        sub_canvas_w = 1080
+        sub_canvas_h = 1920
         active_sub: V8SubtitleRendererProtocol = (
             subtitle_renderer
             if subtitle_renderer is not None

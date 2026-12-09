@@ -1889,7 +1889,6 @@ def assemble_seamless_dialogue_wav(
             local_handle_ms = (2 * local_half) * 1000.0 / sample_rate
             left_cut_ms = tail_cut_idx * 1000.0 / sample_rate
             right_cut_ms = right_pre * 1000.0 / sample_rate
-            orig_head = tail_buf[0].copy()
             blended = blend_audio_splice(
                 tail_buf,
                 right_buf,
@@ -1906,14 +1905,9 @@ def assemble_seamless_dialogue_wav(
             if tail_buf.ndim == 1:
                 tail_buf = tail_buf[:, np.newaxis]
             # If uniform gain_guard scaled tail_buf outside the splice ramp, propagate that
-            # same linear gain to already-flushed pieces so keep_start never sees a gain step.
-            if (
-                pieces
-                and blended.gain_guard_applied
-                and blended.applied_gain_db < 0.0
-                and float(np.max(np.abs(orig_head))) > 1e-6
-                and float(np.max(np.abs(tail_buf[0] - orig_head))) > 1e-6
-            ):
+            # same linear gain to already-flushed pieces unconditionally (even if tail_buf[0]
+            # sits in a quiet breath) so keep_start never sees a gain step.
+            if pieces and blended.gain_guard_applied and blended.applied_gain_db < 0.0:
                 scale_lin = 10.0 ** (blended.applied_gain_db / 20.0)
                 pieces = [p * scale_lin for p in pieces]
             tail_cut_idx += right_span_n

@@ -3986,11 +3986,8 @@ def _render_episode_single_clip(
     if first_frame_gate and subject_tracker is not None:
 
         def _validate_first_frame(cand_ms: int, _reason: str | None) -> bool:
-            try:
-                ok, _pt = probe_first_frame_face(source, cand_ms)
-                return ok
-            except Exception:
-                return False
+            ok, _pt = probe_first_frame_face(source, cand_ms)
+            return ok
 
         first_frame_validator = _validate_first_frame
 
@@ -5995,11 +5992,8 @@ def _run_pipeline_impl(
     if first_frame_gate and subject_tracker is not None:
 
         def _validate_first_frame(cand_ms: int, _reason: str | None) -> bool:
-            try:
-                ok, _pt = probe_first_frame_face(source, cand_ms)
-                return ok
-            except Exception:
-                return False
+            ok, _pt = probe_first_frame_face(source, cand_ms)
+            return ok
 
         first_frame_validator = _validate_first_frame
 

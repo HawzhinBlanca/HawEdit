@@ -209,7 +209,23 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         raise NLEExportError(f"Word manifest {words_path} contains no words")
 
     try:
-        max_word_end = max(int(w["end_ms"]) for w in raw_words if isinstance(w, Mapping))
+        max_word_end = 0
+        has_word_mapping = False
+        for w in raw_words:
+            if not isinstance(w, Mapping):
+                continue
+            has_word_mapping = True
+            ws_raw = w["start_ms"]
+            we_raw = w["end_ms"]
+            if isinstance(ws_raw, bool) or isinstance(we_raw, bool):
+                raise TypeError("word timestamps must be integers, not bool")
+            ws_i = int(ws_raw)
+            we_i = int(we_raw)
+            if ws_i < 0 or we_i < ws_i:
+                raise ValueError(f"invalid word span [{ws_i}, {we_i}]")
+            max_word_end = max(max_word_end, we_i)
+        if not has_word_mapping:
+            raise ValueError("words list contains no mapping entries")
     except (KeyError, TypeError, ValueError) as exc:
         raise NLEExportError(f"Malformed word timing in {words_path}: {exc}") from exc
 
@@ -287,12 +303,6 @@ def _file_uri(path: Path, *, fcp7_localhost: bool = False) -> str:
 
 def _ms_to_frames(ms: int, fps: float) -> int:
     return max(0, round((ms / 1000.0) * fps))
-
-
-def _rational_time_str(ms: int, fps: float) -> str:
-    tb = max(1, round(fps))
-    frames = _ms_to_frames(ms, float(tb))
-    return f"{frames}/{tb}s"
 
 
 def detect_local_capcut_drafts_root() -> Path | None:

@@ -992,13 +992,91 @@ def discover_viral_arcs_offline(
         except StoryContextGraphError:
             ctx_graph = None
 
+    # Precompute O(n) sentence prefix tables so scoring all (i, j) spans runs in O(1) per span.
+    excite_pref = [0.0] * (n + 1)
+    burst_pref = [0] * (n + 1)
+    z_pref = [0.0] * (n + 1)
+    z2_pref = [0.0] * (n + 1)
+    word_count_pref = [0] * (n + 1)
+    num_pref = [0] * (n + 1)
+    payoff_pref = [0] * (n + 1)
+    stat_pref = [0] * (n + 1)
+    sent_clean_tokens: list[tuple[str, ...]] = []
+    sent_opening_meta: list[tuple[float, tuple[str, ...]]] = []
+
+    for idx_s, sent in enumerate(sentences):
+        m = metrics[idx_s]
+        excite_pref[idx_s + 1] = excite_pref[idx_s] + m.excitement_score
+        burst_pref[idx_s + 1] = burst_pref[idx_s] + m.peak_burst_count
+        z_pref[idx_s + 1] = z_pref[idx_s] + m.rms_z
+        z2_pref[idx_s + 1] = z2_pref[idx_s] + (m.rms_z * m.rms_z)
+        word_count_pref[idx_s + 1] = word_count_pref[idx_s] + len(sent.words)
+
+        cleaned = tuple(_clean_token(w.w) for w in sent.words)
+        sent_clean_tokens.append(cleaned)
+        s_txt = sent.text
+        has_num_s = bool(_DIGIT_RE.search(s_txt)) or any(t in _NUMBER_WORDS_CKB for t in cleaned)
+        num_pref[idx_s + 1] = num_pref[idx_s] + (1 if has_num_s else 0)
+        has_payoff_s = any(p in s_txt for p in _PAYOFF_MARKERS_CKB)
+        payoff_pref[idx_s + 1] = payoff_pref[idx_s] + (1 if has_payoff_s else 0)
+        has_stat_s = any(
+            t in ("سەتا", "سەدا", "لەسەدا", "لەسەتا") or t.endswith("%") for t in cleaned
+        )
+        stat_pref[idx_s + 1] = stat_pref[idx_s] + (1 if has_stat_s else 0)
+
+        opening_text = s_txt.strip()
+        opening_tokens = [t for t in cleaned[:8] if t]
+        first_tok = opening_tokens[0] if opening_tokens else ""
+        first_two = " ".join(opening_tokens[:2])
+        o_tags: list[str] = []
+        o_bonus = 0.0
+        if (
+            "؟" in opening_text
+            or "?" in opening_text
+            or any(tok in _QUESTION_WORDS_CKB for tok in opening_tokens[:6])
+        ):
+            o_bonus += 0.18
+            o_tags.append("question-hook")
+        opening_window = " ".join(opening_tokens)
+        has_contrast = any(mk in opening_window for mk in _CONTRAST_HOOK_MARKERS_CKB)
+        if has_contrast:
+            o_bonus += 0.14
+            o_tags.append("contrast-hook")
+        if m.pause_before_ms >= 600:
+            o_bonus += 0.06
+            o_tags.append("topic-reset")
+        if any(
+            meta in opening_window
+            for meta in ("پێش پۆدکاست", "ئەڵقەکانی پێشوو", "بۆ من ئەم پۆدکاست", "بۆ من ئەم پۆست")
+        ):
+            o_bonus -= 0.28
+            o_tags.append("meta-intro-opener")
+        if (
+            first_tok in _UNRESOLVED_OPENERS_CKB
+            or first_tok in {"هەرچیەک", "هەرچییەک", "بکە", "خۆ"}
+            or first_two in ("لەبەر ئەوە", "لەبەر ئەوەی")
+        ):
+            o_bonus -= 0.24
+            o_tags.append("unresolved-opener")
+        elif first_tok == "بەڵام" and not has_contrast:
+            o_bonus -= 0.08
+            o_tags.append("mid-argument-opener")
+        sent_opening_meta.append((o_bonus, tuple(o_tags)))
+
+    target_ms = min(max_duration_ms, max(min_duration_ms, 45_000))
+    half_win = max(15_000.0, (max_duration_ms - min_duration_ms) / 2.0)
+
     candidates: list[tuple[float, int, int, tuple[int, ...], str]] = []
     for i in range(n):
         s_start = sentences[i]
         if not s_start.complete:
             continue
         start_ms = s_start.start_ms
+        base_bonus, base_tags = sent_opening_meta[i]
+        peak_excite = metrics[i].excitement_score
         for j in range(i, n):
+            if j > i and metrics[j].excitement_score > peak_excite:
+                peak_excite = metrics[j].excitement_score
             s_end = sentences[j]
             span_ms = s_end.end_ms - start_ms
             if span_ms > max_duration_ms:
@@ -1007,13 +1085,63 @@ def discover_viral_arcs_offline(
                 continue
             if not s_end.complete or _ends_with_dangling(s_end):
                 continue
-            score, reason = _score_span_heuristics(
-                sentences,
-                metrics,
-                i,
-                j,
-                min_duration_ms=min_duration_ms,
-                max_duration_ms=max_duration_ms,
+
+            span_n = j - i + 1
+            span_s = max(1.0, span_ms / 1000.0)
+            mean_excite = (excite_pref[j + 1] - excite_pref[i]) / span_n
+            total_bursts = burst_pref[j + 1] - burst_pref[i]
+            burst_density = min(1.0, total_bursts / max(2.5, span_s / 8.0))
+            if span_n >= 2:
+                mean_z = (z_pref[j + 1] - z_pref[i]) / span_n
+                var_z = max(0.0, (z2_pref[j + 1] - z2_pref[i]) / span_n - (mean_z * mean_z))
+                energy_variance = min(1.0, math.sqrt(var_z) / 1.4)
+            else:
+                energy_variance = min(0.55, 0.55 * burst_density)
+            acoustic_score = (
+                0.30 * mean_excite
+                + 0.16 * energy_variance
+                + 0.14 * burst_density
+                + 0.10 * peak_excite
+            )
+
+            hook_bonus = base_bonus
+            tags = list(base_tags)
+            if (num_pref[j + 1] - num_pref[i]) > 0:
+                hook_bonus += 0.10
+                tags.append("concrete-numbers")
+            second_half_start = i + max(0, span_n // 2)
+            if (payoff_pref[j + 1] - payoff_pref[second_half_start]) > 0:
+                hook_bonus += 0.07
+                tags.append("payoff-arc")
+            # Match body_tokens[:-2] stat-rich bonus exactly in O(1).
+            has_stat_body = False
+            if (stat_pref[j + 1] - stat_pref[i]) > 0:
+                end_toks = sent_clean_tokens[j]
+                if len(end_toks) >= 2:
+                    has_stat_body = (stat_pref[j] - stat_pref[i]) > 0 or any(
+                        t in ("سەتا", "سەدا", "لەسەدا", "لەسەتا") or t.endswith("%")
+                        for t in end_toks[:-2]
+                    )
+                else:
+                    body_toks = [t for k in range(i, j + 1) for t in sent_clean_tokens[k]]
+                    has_stat_body = any(
+                        t in ("سەتا", "سەدا", "لەسەدا", "لەسەتا") or t.endswith("%")
+                        for t in body_toks[:-2]
+                    )
+            if has_stat_body:
+                hook_bonus += 0.14
+                tags.append("stat-rich")
+
+            dur_bonus = 0.08 * max(0.0, 1.0 - abs(span_ms - target_ms) / half_win)
+            total_words = word_count_pref[j + 1] - word_count_pref[i]
+            wps = total_words / span_s
+            pace_bonus = 0.05 if 1.8 <= wps <= 4.5 else (-0.15 if wps < 1.0 else 0.0)
+            score = round(max(0.0, acoustic_score + hook_bonus + dur_bonus + pace_bonus), 4)
+            tag_str = "+".join(tags) if tags else "clean-opener"
+            reason = (
+                f"acoustic={acoustic_score:.2f} (excite={mean_excite:.2f}, "
+                f"var={energy_variance:.2f}, bursts={total_bursts}), "
+                f"hook={tag_str}, {span_s:.1f}s, s{i}..s{j}"
             )
             if ctx_graph is not None:
                 sel_nids = [f"s_{k}" for k in range(i, j + 1) if f"s_{k}" in valid_ctx_ids]

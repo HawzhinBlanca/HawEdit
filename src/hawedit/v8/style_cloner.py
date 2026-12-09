@@ -245,15 +245,15 @@ def clone_style_from_video(
     """Clone visual subtitle/accent style from ``reference_mp4`` into a portable ``.zip`` pack."""
     if backend not in ("offline-cv", "gemini", "local-omni"):
         raise StyleClonerError(f"Unsupported style cloner backend: {backend!r}")
+    if backend != "offline-cv":
+        raise StyleClonerError(
+            f"Style cloner backend {backend!r} requires explicit VLM transport; use 'offline-cv'"
+        )
     slug = _SAFE_SLUG_RE.sub("_", name.strip().lower()).strip("_")
     if not slug:
         raise StyleClonerError(f"Style pack name must contain alphanumeric characters: {name!r}")
 
     frames = _sample_reference_frames(reference_mp4)
-    if backend != "offline-cv":
-        raise StyleClonerError(
-            f"Style cloner backend {backend!r} requires explicit VLM transport; use 'offline-cv'"
-        )
     active_hex, power_hex, allow_moves, max_scale = _extract_palette_offline_cv(frames)
 
     active_hex = validate_hex_color(active_hex, field_name="active_pill_hex")
