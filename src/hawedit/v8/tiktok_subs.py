@@ -1976,6 +1976,8 @@ class _SkiaHarfBuzzShaper:
 
         def _horizontal_bounds(inner_w: float, pad_x_val: float) -> tuple[float, float, float]:
             box_w = min(max_w, inner_w + 2.0 * pad_x_val)
+            if position in ("upper_left", "upper_right"):
+                box_w = min(max_w, max(box_w, 0.240 * float(width)))
             if position == "upper_left":
                 b_left = 0.045 * float(width)
                 b_right = b_left + box_w
@@ -2025,12 +2027,12 @@ class _SkiaHarfBuzzShaper:
         if card.hero is not None and card.body_lines:
             is_structured = card.kind in ("checklist", "vs", "timeline")
             if position in ("upper_left", "upper_right"):
-                max_w = max(80.0, 0.255 * float(width))
-                pad_x = min(18.0, max_w * 0.12)
-                pad_y = 11.0
-                hero_sz = 30.0 if is_structured else 38.0
-                label_sz = 22.0 if is_structured else 24.0
-                min_hero, min_lbl = 18.0, 16.0
+                max_w = max(80.0, 0.260 * float(width))
+                pad_x = min(20.0, max_w * 0.12)
+                pad_y = 12.0
+                hero_sz = 34.0 if is_structured else 42.0
+                label_sz = 25.0 if is_structured else 28.0
+                min_hero, min_lbl = 20.0, 18.0
                 div_gap_top, div_h, div_gap_bot = 6.0, 2.5, 7.0
             elif position == "lower_chest":
                 max_w = max(
@@ -2334,8 +2336,8 @@ class _SkiaHarfBuzzShaper:
         if not lines_text:
             raise ValueError("visual_interrupt text_ckb has no renderable content")
         if position in ("upper_left", "upper_right"):
-            max_w = max(80.0, 0.255 * float(width))
-            pad_x, pad_y, size, min_sz = min(18.0, max_w * 0.12), 11.0, 28.0, 18.0
+            max_w = max(80.0, 0.260 * float(width))
+            pad_x, pad_y, size, min_sz = min(20.0, max_w * 0.12), 12.0, 31.0, 20.0
         elif position == "lower_chest":
             max_w = max(
                 120.0,
@@ -3962,6 +3964,7 @@ def render_tiktok_overlay_video(
     ffmpeg: Path | None = None,
     platform_profile: PlatformProfile = "reels",
     crop_to_active_band: bool = False,
+    resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
     if duration_ms <= 0 or fps <= 0.0 or not math.isfinite(fps) or width <= 0 or height <= 0:
@@ -4081,6 +4084,19 @@ def render_tiktok_overlay_video(
         shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
+    if resolved_caption_bboxes_out is not None:
+        resolved_caption_bboxes_out.clear()
+        cap_half_px = max(32, int(round(65.0 * (height / 1920.0))))
+        for c, chunk_y in zip(chunks, chunk_y_centers, strict=True):
+            if c.end_ms > c.start_ms:
+                resolved_caption_bboxes_out.append(
+                    (
+                        int(c.start_ms),
+                        int(c.end_ms),
+                        max(0, int(chunk_y) - cap_half_px),
+                        min(height, int(chunk_y) + cap_half_px),
+                    )
+                )
     bio_layout = (
         shaper.layout_speaker_bio(
             norm_bio[0], norm_bio[1], width=width, height=height, y_center_px=y_center_px
@@ -4360,6 +4376,7 @@ def build_viral_tiktok_ass(
     speaker_bio: tuple[str, str | None] | None = None,
     end_card: tuple[str, str | None, str | None] | None = None,
     platform_profile: PlatformProfile = "reels",
+    resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
 ) -> str:
     """Zero-dependency ``libass`` viral TikTok subtitle fallback (0.00 px ghosting)."""
     if clip_in_ms < 0:
@@ -4619,6 +4636,9 @@ def build_viral_tiktok_ass(
             platform_profile=platform_profile,
         )
 
+    if resolved_caption_bboxes_out is not None:
+        resolved_caption_bboxes_out.clear()
+    ass_half_h = max(32, int(round(65.0 * (play_res_y / 1920.0))))
     for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):
         if _in_split(c_start, c_end):
             if c_idx < len(chunk_safe_ys):
@@ -4641,11 +4661,23 @@ def build_viral_tiktok_ass(
                     platform_top_px=ass_top_px,
                     platform_bot_px=ass_bot_px,
                 )
+            resolved_cy = split_y
             pos_tag = rf"\an5\pos({play_res_x // 2},{split_y})"
         elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:
+            resolved_cy = chunk_safe_ys[c_idx]
             pos_tag = rf"\an5\pos({play_res_x // 2},{chunk_safe_ys[c_idx]})"
         else:
+            resolved_cy = default_ass_y
             pos_tag = ""
+        if resolved_caption_bboxes_out is not None and c_end > c_start:
+            resolved_caption_bboxes_out.append(
+                (
+                    int(c_start),
+                    int(c_end),
+                    max(0, int(resolved_cy) - ass_half_h),
+                    min(play_res_y, int(resolved_cy) + ass_half_h),
+                )
+            )
         if len(chunk.words) == 1:
             w = chunk.words[0]
             accent = (

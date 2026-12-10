@@ -328,6 +328,9 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
         "کاریگەری",
         "پرسیار",
         "وەڵام",
+        "مێژوو",
+        "گۆڕانکاری",
+        "داهێنان",
     }
 )
 _CKB_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"چۆن", "بۆچی", "کێ", "کام", "ئایا"})
@@ -1873,6 +1876,16 @@ def polish_clip_editorial_ckb(
                     and any(m in kicker for m in ("ئامار", "ژمارە", "ڕێژە"))
                 ):
                     kicker = "خاڵی سەرەکی"
+                if profile.code == "ckb" and not stat_hero and kicker == "خاڵی سەرەکی":
+                    from hawedit.v8.broll import _derive_kurdish_insight_kicker
+
+                    topical = _derive_kurdish_insight_kicker(
+                        [t.strip(_STRIP_EDGE) for t in headline.split() if t.strip(_STRIP_EDGE)]
+                    )
+                    if topical != "خاڵی سەرەکی" and not any(
+                        m in topical for m in ("ئامار", "ژمارە", "ڕێژە")
+                    ):
+                        kicker = topical
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
                 card_toks = hl_toks
 

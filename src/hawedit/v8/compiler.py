@@ -333,6 +333,7 @@ class SubtitleArtifact:
     overlay_path: Path | None = None
     chunk_count: int = 0
     chunks: tuple[ViralCaptionChunk, ...] = ()
+    caption_bboxes_ms: tuple[tuple[int, int, int, int], ...] = ()
 
     def __post_init__(self) -> None:
         if self.engine not in _SUBTITLE_ENGINES:
@@ -1828,6 +1829,7 @@ class DefaultV8SubtitleRenderer:
             else ()
         )
         eff_hook_title = (script.hook_title_ckb or None) if self._show_hook_banner else None
+        rendered_caption_bboxes: list[tuple[int, int, int, int]] = []
         try:
             chunks = pace_viral_captions(
                 words,
@@ -1853,6 +1855,7 @@ class DefaultV8SubtitleRenderer:
                 speaker_bio=self._speaker_bio,
                 end_card=self._end_card,
                 platform_profile=self._platform_profile,
+                resolved_caption_bboxes_out=rendered_caption_bboxes,
             )
         except (TikTokSubtitleError, ValueError) as exc:
             raise V8CompileError(f"Viral subtitle chunking/ASS build failed: {exc}") from exc
@@ -1869,6 +1872,7 @@ class DefaultV8SubtitleRenderer:
                 overlay_path=None,
                 chunk_count=len(chunks),
                 chunks=chunks,
+                caption_bboxes_ms=tuple(rendered_caption_bboxes),
             )
 
         font_path = fonts_dir / "Vazirmatn.ttf"
@@ -1909,6 +1913,7 @@ class DefaultV8SubtitleRenderer:
                 overlay_path=overlay_path,
                 chunk_count=len(chunks),
                 chunks=chunks,
+                caption_bboxes_ms=tuple(rendered_caption_bboxes),
             )
         try:
             render_tiktok_overlay_video(
@@ -1933,6 +1938,7 @@ class DefaultV8SubtitleRenderer:
                 end_card=self._end_card,
                 platform_profile=self._platform_profile,
                 crop_to_active_band=self._crop_to_active_band,
+                resolved_caption_bboxes_out=rendered_caption_bboxes,
             )
         except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
             raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
@@ -1943,6 +1949,7 @@ class DefaultV8SubtitleRenderer:
             overlay_path=overlay_path,
             chunk_count=len(chunks),
             chunks=chunks,
+            caption_bboxes_ms=tuple(rendered_caption_bboxes),
         )
 
 
@@ -4645,9 +4652,11 @@ def measure_audio_seam_clicks_db(
         # 1 LSB floor prevents division by zero across silent/DC baselines.
         baseline = max(float(np.median(base_diffs)), 1.0)
         click_db = max(0.0, 20.0 * math.log10(seam_peak / baseline)) if seam_peak > 0.0 else 0.0
-        # Report true isolated step-impulse click dB (impulse_ratio >= 6.0); smooth pause-to-speech
-        # onsets report 0.0 dB instead of inflating telemetry to 25-34 dB.
-        true_impulse_db = click_db if impulse_ratio >= 6.0 else 0.0
+        # Report true isolated step-impulse click dB (impulse_ratio >= 6.0 and jump above noise
+        # floor); quiet 1-LSB digital-silence steps report 0.0 dB instead of inflating to 25 dB.
+        true_impulse_db = (
+            click_db if (impulse_ratio >= 6.0 and seam_peak > _SEAM_CLICK_MIN_JUMP) else 0.0
+        )
         if max_click_db is None or true_impulse_db > max_click_db:
             max_click_db = true_impulse_db
         if (
@@ -5860,6 +5869,86 @@ def _absorb_crop_micro_slivers(
     return items
 
 
+def _merge_short_camera_shots(
+    plan: Any,
+    *,
+    min_shot_ms: int = 1_000,
+    protected_windows_ms: Sequence[tuple[int, int]] = (),
+) -> Any:
+    """Merge opening or interior ``< min_shot_ms`` flash shots into their adjacent neighbor."""
+    if plan.duration_ms < 2 * min_shot_ms or len(plan.shots) < 2:
+        return plan
+    protected = {(int(s), int(e)) for s, e in protected_windows_ms if int(e) > int(s)}
+    shots = list(plan.shots)
+    logs = list(plan.decision_log)
+    has_aligned_logs = len(logs) == len(shots)
+    changed = False
+    while len(shots) >= 2:
+        short_idx = next(
+            (
+                i
+                for i, sh in enumerate(shots)
+                if sh.duration_ms < min_shot_ms
+                and (int(sh.start_ms), int(sh.end_ms)) not in protected
+            ),
+            None,
+        )
+        if short_idx is None:
+            break
+        changed = True
+        if short_idx == 0:
+            nxt = shots[1]
+            merged_rationale = f"merged opening <{min_shot_ms}ms flash into {nxt.camera_id}"
+            shots[1] = replace(
+                nxt,
+                start_ms=0,
+                cut_type="initial",
+                av_offset_ms=0,
+                handle_ms=0,
+                rationale=merged_rationale,
+            )
+            if has_aligned_logs:
+                logs[1] = replace(
+                    logs[1],
+                    start_ms=0,
+                    cut_type="initial",
+                    av_offset_ms=0,
+                    handle_ms=0,
+                    rationale=merged_rationale,
+                )
+            shots.pop(0)
+            if has_aligned_logs:
+                logs.pop(0)
+        else:
+            prev = shots[short_idx - 1]
+            cur = shots[short_idx]
+            shots[short_idx - 1] = replace(
+                prev,
+                end_ms=cur.end_ms,
+                reaction_captured=prev.reaction_captured or cur.reaction_captured,
+            )
+            if has_aligned_logs:
+                logs[short_idx - 1] = replace(logs[short_idx - 1], end_ms=cur.end_ms)
+            shots.pop(short_idx)
+            if has_aligned_logs:
+                logs.pop(short_idx)
+    if not changed:
+        return plan
+    reindexed_shots = tuple(replace(sh, shot_index=idx) for idx, sh in enumerate(shots))
+    reindexed_logs = (
+        tuple(replace(lg, shot_index=idx) for idx, lg in enumerate(logs))
+        if has_aligned_logs
+        else plan.decision_log
+    )
+    return replace(
+        plan,
+        shots=reindexed_shots,
+        decision_log=reindexed_logs,
+        l_cut_count=sum(1 for sh in reindexed_shots if sh.cut_type == "l_cut"),
+        j_cut_count=sum(1 for sh in reindexed_shots if sh.cut_type == "j_cut"),
+    )
+
+
 def _plan_semi_markov_camera_for_clip(
     *,
     duration_ms: int,
@@ -6242,6 +6331,8 @@ def _plan_semi_markov_camera_for_clip(
         )
     except EditorialCameraError as exc:
         raise V8CompileError(f"Semi-Markov camera planning failed: {exc}") from exc
+
+    plan = _merge_short_camera_shots(plan, min_shot_ms=1_000, protected_windows_ms=split_windows_ms)
 
     planned_crops: list[LockedCropWindow] = []
     for shot_idx, shot in enumerate(plan.shots):
@@ -7541,6 +7632,7 @@ def compile_v8_clip(
                             saliency_timeline.protected_regions,
                             canvas_height=sub_canvas_h,
                             default_duration_ms=effective_duration_ms,
+                            exclude_passive_desk_props=True,
                         )
                     )
                 active_sub.set_split_screen_windows(split_timings)
@@ -8329,6 +8421,25 @@ def compile_v8_clip(
                     if has_active_end_card
                     else None
                 )
+                cap_band_y_card = (
+                    active_sub._y_center_px
+                    if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                    else _platform_default_y_center_px(active_cfg.platform_profile, sub_canvas_h)
+                )
+                cap_band_half_card = max(32, int(round(115.0 * (sub_canvas_h / 1920.0))))
+                card_caption_avoid_boxes: tuple[tuple[int, int, int, int], ...] = (
+                    (
+                        0,
+                        effective_duration_ms,
+                        max(0, cap_band_y_card - cap_band_half_card),
+                        min(sub_canvas_h, cap_band_y_card + cap_band_half_card),
+                    ),
+                )
+                all_broll_wins = tuple(
+                    (bi.start_ms, bi.start_ms + bi.duration_ms)
+                    for bi in active_broll_items
+                    if bi.duration_ms > 0
+                )
                 placed_vis, _ = solve_overlay_card_placements(
                     effective_script.visual_interrupts,
                     saliency_timeline.protected_regions if saliency_timeline is not None else (),
@@ -8349,6 +8460,8 @@ def compile_v8_clip(
                         for bi in active_broll_items
                         if bi.position == "top_pip"
                     ),
+                    blocked_broll_windows_ms=all_broll_wins,
+                    caption_avoid_boxes_ms=card_caption_avoid_boxes,
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
                     platform_profile=active_cfg.platform_profile,
@@ -8520,6 +8633,14 @@ def compile_v8_clip(
                     ec_start_fb = (
                         max(0, effective_duration_ms - END_CARD_DURATION_MS) if has_ec_fb else None
                     )
+                    fb_cap_y = (
+                        active_sub._y_center_px
+                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                        else _platform_default_y_center_px(
+                            active_cfg.platform_profile, sub_canvas_h
+                        )
+                    )
+                    fb_cap_half = max(32, int(round(115.0 * (sub_canvas_h / 1920.0))))
                     fb_placed, _ = solve_overlay_card_placements(
                         fb_solo,
                         saliency_timeline.protected_regions
@@ -8541,6 +8662,19 @@ def compile_v8_clip(
                             (bi.start_ms, bi.start_ms + bi.duration_ms)
                             for bi in active_broll_items
                             if bi.position == "top_pip"
+                        ),
+                        blocked_broll_windows_ms=tuple(
+                            (bi.start_ms, bi.start_ms + bi.duration_ms)
+                            for bi in active_broll_items
+                            if bi.duration_ms > 0
+                        ),
+                        caption_avoid_boxes_ms=(
+                            (
+                                0,
+                                effective_duration_ms,
+                                max(0, fb_cap_y - fb_cap_half),
+                                min(sub_canvas_h, fb_cap_y + fb_cap_half),
+                            ),
                         ),
                         hook_window_ms=hook_win_fb,
                         end_card_start_ms=ec_start_fb,
@@ -9120,10 +9254,10 @@ def compile_v8_clip(
                             continue
                         if vi.position == "upper_left":
                             cx0 = int(round(0.045 * sub_canvas_w))
-                            cx1 = int(round(0.300 * sub_canvas_w))
+                            cx1 = int(round(0.305 * sub_canvas_w))
                             cy0 = ul_y0
                         elif vi.position == "upper_right":
-                            cx0 = int(round(0.700 * sub_canvas_w))
+                            cx0 = int(round(0.695 * sub_canvas_w))
                             cx1 = int(round(0.955 * sub_canvas_w))
                             cy0 = ul_y0
                         elif vi.position in ("lower_chest", "chest"):
@@ -9153,7 +9287,10 @@ def compile_v8_clip(
                     active_broll_items, canvas_w=sub_canvas_w, canvas_h=sub_canvas_h
                 )
                 grill_cap_bboxes: list[tuple[int, int, int, int]] = []
-                if sub_chunks:
+                if cur_subs is not None and cur_subs.caption_bboxes_ms:
+                    # Audit the exact rendered overlay coordinates (0 px drift vs Skia/ASS).
+                    grill_cap_bboxes = list(cur_subs.caption_bboxes_ms)
+                elif sub_chunks:
                     from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
                     cap_base_y = (

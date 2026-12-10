@@ -35,6 +35,7 @@ import hmac
 import importlib
 import math
 import os
+import re
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -1701,6 +1702,39 @@ def analyze_visual_saliency(
     )
 
 
+_PASSIVE_PODCAST_DESK_PROP_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "laptop",
+        "table",
+        "desk",
+        "tablet",
+        "food",
+        "plate",
+        "dish",
+        "bowl",
+        "drink",
+        "cup",
+        "mug",
+        "bottle",
+        "glass",
+        "microphone",
+        "mic",
+        "chair",
+        "book",
+        "paper",
+    }
+)
+_PASSIVE_PROP_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9]+")
+
+
+def _is_passive_desk_prop_region(reg: ProtectedContentRegion) -> bool:
+    """True when a Mirage TABLE_OBJECT/DEMONSTRATION box is a passive lower-frame desk prop."""
+    if reg.kind not in (ProtectedRegionKind.TABLE_OBJECT, ProtectedRegionKind.DEMONSTRATION):
+        return False
+    tokens = set(_PASSIVE_PROP_TOKEN_RE.findall(f"{reg.region_id} {reg.description}".lower()))
+    return bool(tokens & _PASSIVE_PODCAST_DESK_PROP_TOKENS)
+
+
 def project_regions_to_vertical_boxes(
     regions: Sequence[ProtectedContentRegion],
     *,
@@ -1712,6 +1746,7 @@ def project_regions_to_vertical_boxes(
         ProtectedRegionKind.TABLE_OBJECT,
     ),
     default_duration_ms: int | None = None,
+    exclude_passive_desk_props: bool = False,
 ) -> tuple[tuple[int, int, int, int], ...]:
     """Project normalized regions into ``(start_ms, end_ms, top_px, bot_px)`` boxes."""
     if canvas_height <= 0:
@@ -1720,6 +1755,8 @@ def project_regions_to_vertical_boxes(
     boxes: list[tuple[int, int, int, int]] = []
     for reg in regions:
         if reg.kind not in allowed:
+            continue
+        if exclude_passive_desk_props and _is_passive_desk_prop_region(reg):
             continue
         s_ms = 0 if reg.start_ms is None else int(reg.start_ms)
         if reg.end_ms is not None:
@@ -1941,7 +1978,7 @@ def _platform_compact_card_zone_boxes(
     upper_left_y1 = min(bot_y0, top_y1 + 0.095)
     return (
         (0.06, lower_chest_y0, lower_chest_x1, lower_chest_y1),
-        (0.045, upper_left_y0, 0.30, upper_left_y1),
+        (0.045, upper_left_y0, 0.305, upper_left_y1),
     )
 
 
@@ -2108,7 +2145,12 @@ def resolve_chunk_safe_y_centers(
             if clamped not in candidates:
                 candidates.append(clamped)
 
-        best_y = min(candidates, key=lambda cy: _band_overlap(cy, all_obstacles))
+        # Strict priority: a soft protected box can NEVER shove a caption into overlap with a
+        # face or HookTitle banner (`active_avoid`). Stable min preserves candidate order on ties.
+        best_y = min(
+            candidates,
+            key=lambda cy: (_band_overlap(cy, active_avoid), _band_overlap(cy, active_obs)),
+        )
         held_y = best_y if best_y != safe_default_y else None
         resolved.append(best_y)
 
@@ -2128,6 +2170,8 @@ def solve_overlay_card_placements(
     split_windows_ms: Sequence[tuple[int, int]] = (),
     fullscreen_broll_windows_ms: Sequence[tuple[int, int]] = (),
     top_pip_broll_windows_ms: Sequence[tuple[int, int]] = (),
+    blocked_broll_windows_ms: Sequence[tuple[int, int]] = (),
+    caption_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
     platform_profile: PlatformProfile = "reels",
@@ -2147,7 +2191,7 @@ def solve_overlay_card_placements(
 
     top_card_box, chest_card_box = _platform_card_zone_boxes(platform_profile)
     lower_chest_box, upper_left_box = _platform_compact_card_zone_boxes(platform_profile)
-    upper_right_box = (0.70, upper_left_box[1], 0.955, upper_left_box[3])
+    upper_right_box = (0.695, upper_left_box[1], 0.955, upper_left_box[3])
     ui_zones = PLATFORM_UI_EXCLUSIONS[platform_profile]
 
     placed: list[VisualInterrupt] = []
@@ -2172,6 +2216,20 @@ def solve_overlay_card_placements(
                     action="suppressed",
                     reason="split_screen_active",
                     colliding_regions=("split_screen",),
+                )
+            )
+            continue
+
+        if any(s < vi.end_ms and e > vi.start_ms for s, e in blocked_broll_windows_ms):
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=vi.position,
+                    final_position=None,
+                    action="suppressed",
+                    reason="broll_active",
+                    colliding_regions=("broll",),
                 )
             )
             continue
@@ -2221,6 +2279,19 @@ def solve_overlay_card_placements(
             top_hazards.append("top_pip_broll")
             upper_left_hazards.append("top_pip_broll")
             upper_right_hazards.append("top_pip_broll")
+
+        if caption_avoid_boxes_ms and canvas_height > 0:
+            ch_y0_px = chest_card_box[1] * float(canvas_height)
+            ch_y1_px = chest_card_box[3] * float(canvas_height)
+            lc_y0_px = lower_chest_box[1] * float(canvas_height)
+            lc_y1_px = lower_chest_box[3] * float(canvas_height)
+            for cs, ce, cy0, cy1 in caption_avoid_boxes_ms:
+                if ce <= vi.start_ms or cs >= vi.end_ms or cy1 <= cy0:
+                    continue
+                if min(ch_y1_px, float(cy1)) > max(ch_y0_px, float(cy0)):
+                    chest_hazards.append("active_caption_band")
+                if min(lc_y1_px, float(cy1)) > max(lc_y0_px, float(cy0)):
+                    lower_chest_hazards.append("active_caption_band")
 
         parsed_card = parse_card_wire(vi.text_ckb)
         is_compact_vs = (

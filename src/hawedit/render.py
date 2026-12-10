@@ -175,6 +175,16 @@ PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-1.50dB:attack=5:release=50:a
 # resample for nothing.
 DELIVERY_AUDIO_RATE: Final = 48_000
 DELIVERY_AUDIO_BITRATE: Final = "192k"
+# Disable FFmpeg native aacenc twoloop Intensity Stereo / PNS / auto M-S stereo coupling, which
+# can inject +3 dB single-channel MDCT spikes on near-mono amix transients past alimiter.
+DELIVERY_AAC_ENCODER_ARGS: Final[tuple[str, ...]] = (
+    "-aac_is",
+    "0",
+    "-aac_pns",
+    "0",
+    "-aac_ms",
+    "0",
+)
 _MIN_ASSEMBLY_SEAM_FADE_MS: Final = 12
 
 # Task T3.2 / D-264 / D-360 / D-364: Native speech conditioning and broadcast mastering chain.
@@ -3390,6 +3400,7 @@ def render_clip(
                         "aac",
                         "-b:a",
                         DELIVERY_AUDIO_BITRATE,
+                        *DELIVERY_AAC_ENCODER_ARGS,
                         "-ar",
                         str(DELIVERY_AUDIO_RATE),
                         "-ac",

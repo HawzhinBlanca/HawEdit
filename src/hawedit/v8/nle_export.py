@@ -321,11 +321,22 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
             pass
 
     raw_cuts = meta.get("seam_cuts_ms")
+    raw_meta_jl = meta.get("nle_jl_cut_offsets_ms")
+    jl_cut_pts: set[int] = set()
+    if isinstance(raw_meta_jl, list):
+        for entry in raw_meta_jl:
+            if isinstance(entry, Mapping):
+                cm = entry.get("cut_ms")
+                if isinstance(cm, int) and not isinstance(cm, bool) and 0 < cm < duration_ms:
+                    jl_cut_pts.add(int(cm))
     cut_pts = sorted(
         {
-            int(c)
-            for c in (raw_cuts if isinstance(raw_cuts, list) else ())
-            if isinstance(c, int) and not isinstance(c, bool) and 0 < c < duration_ms
+            *(
+                int(c)
+                for c in (raw_cuts if isinstance(raw_cuts, list) else ())
+                if isinstance(c, int) and not isinstance(c, bool) and 0 < c < duration_ms
+            ),
+            *jl_cut_pts,
         }
     )
     bounds = [0, *cut_pts, duration_ms]
@@ -342,7 +353,6 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         if isinstance(raw_meta_punches, list) and raw_meta_punches
         else ()
     )
-    raw_meta_jl = meta.get("nle_jl_cut_offsets_ms")
     meta_jl = (
         _normalize_jl_cut_offsets(raw_meta_jl, segments)
         if isinstance(raw_meta_jl, list) and raw_meta_jl

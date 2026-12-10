@@ -1039,6 +1039,52 @@ _INSIGHT_NOTE_CUES_CKB: Final[frozenset[str]] = frozenset(
 )
 
 
+_INSIGHT_HISTORY_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "جاران",
+        "شریت",
+        "شریتەکە",
+        "شریتەکەیان",
+        "فیلم",
+        "فیلمەکە",
+        "فیلمە",
+        "کۆن",
+        "کۆنەکانا",
+        "سەردەم",
+        "سەردەمی",
+        "مێژوو",
+        "پێشتر",
+    }
+)
+_INSIGHT_SHIFT_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "شۆڕش",
+        "شۆڕشی",
+        "ئایفۆن",
+        "ژیری",
+        "دەستکرد",
+        "کوردی",
+        "زمانی",
+        "دیجیتاڵ",
+        "ئینتەرنێت",
+        "تەکنەلۆجیا",
+        "وەرگێڕان",
+        "پیشە",
+    }
+)
+_INSIGHT_CRAFT_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "دروستکەی",
+        "کەت",
+        "کەتەکەش",
+        "مۆنتاژ",
+        "مەقەست",
+        "مەقاست",
+        "داهێنان",
+    }
+)
+
+
 def _derive_kurdish_insight_kicker(phrase_tokens: Sequence[str]) -> str:
     """Derive a topic-appropriate Sorani kicker instead of repeating 'خاڵی سەرەکی'."""
     tok_set = set(phrase_tokens)
@@ -1054,6 +1100,12 @@ def _derive_kurdish_insight_kicker(phrase_tokens: Sequence[str]) -> str:
         return "هۆکاری سەرەکی"
     if tok_set & _INSIGHT_SOLUTION_CUES_CKB:
         return "چارەسەر"
+    if tok_set & _INSIGHT_HISTORY_CUES_CKB:
+        return "مێژوو"
+    if tok_set & _INSIGHT_SHIFT_CUES_CKB:
+        return "گۆڕانکاری"
+    if tok_set & _INSIGHT_CRAFT_CUES_CKB:
+        return "داهێنان"
     if tok_set & _INSIGHT_NOTE_CUES_CKB:
         return "تێبینی گرنگ"
     return "خاڵی سەرەکی"

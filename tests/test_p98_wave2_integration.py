@@ -2571,3 +2571,425 @@ def test_s2_compiler_episode_wiring_limiter_dedup_hooks_and_proxy_failstop(
                 enable_local_vlm=False,
             ),
         )
+
+
+def test_r5_mirage_prop_filter_avoid_priority_and_grill_caption_sync() -> None:
+    """R5 Catch #1: filter passive desk props, never shove captions onto faces/hooks, sync Grill."""
+    from hawedit.shot_plan import ProtectedContentRegion, ProtectedRegionKind
+    from hawedit.v8.compiler import SubtitleArtifact
+    from hawedit.v8.tiktok_subs import build_viral_tiktok_ass, pace_viral_captions
+    from hawedit.visual_saliency import (
+        project_regions_to_vertical_boxes,
+        resolve_chunk_safe_y_centers,
+    )
+
+    regions = (
+        ProtectedContentRegion(
+            region_id="mirage_9_6_laptop",
+            kind=ProtectedRegionKind.DEMONSTRATION,
+            box=(0.04, 0.71, 0.94, 0.99),
+            importance=0.75,
+            description="Mirage detected laptop",
+            start_ms=0,
+            end_ms=5_000,
+        ),
+        ProtectedContentRegion(
+            region_id="mirage_2_2_food",
+            kind=ProtectedRegionKind.TABLE_OBJECT,
+            box=(0.25, 0.55, 0.55, 0.72),
+            importance=0.75,
+            description="Mirage detected food",
+            start_ms=0,
+            end_ms=5_000,
+        ),
+        ProtectedContentRegion(
+            region_id="mirage_2_7_plate",
+            kind=ProtectedRegionKind.TABLE_OBJECT,
+            box=(0.02, 0.70, 0.96, 0.99),
+            importance=0.75,
+            description="Mirage detected plate",
+            start_ms=0,
+            end_ms=5_000,
+        ),
+        ProtectedContentRegion(
+            region_id="slide_chart_0",
+            kind=ProtectedRegionKind.GRAPHIC_OR_CHART,
+            box=(0.08, 0.68, 0.92, 0.92),
+            importance=0.95,
+            description="Burned-in chart graphic",
+            start_ms=0,
+            end_ms=5_000,
+        ),
+    )
+    filtered = project_regions_to_vertical_boxes(
+        regions, canvas_height=1920, exclude_passive_desk_props=True
+    )
+    assert len(filtered) == 1
+    assert filtered[0] == (0, 5_000, int(round(0.68 * 1920)), int(round(0.92 * 1920)))
+
+    # Strict avoid priority: even when a real bottom chart collides with safe_default_y=1420,
+    # if faces+hook occupy the upper canvas, caption stays at safe_default_y (0 face/hook overlap)
+    # instead of shoving onto the speaker's chin or hook banner!
+    chunk = pace_viral_captions(
+        (Word("سڵاو", 1_000, 2_200, 0.99),),
+        duration_ms=5_000,
+    )[0]
+    avoid_faces_and_hook = (
+        (0, 5_000, 200, 960),  # face + top zone
+        (0, 2_400, 980, 1_240),  # hook banner
+    )
+    ys = resolve_chunk_safe_y_centers(
+        (chunk,),
+        y_center_px=1_420,
+        height=1_920,
+        duration_ms=5_000,
+        has_end_card=False,
+        protected_boxes_ms=((0, 5_000, 1_300, 1_900),),
+        avoid_boxes_ms=avoid_faces_and_hook,
+        platform_profile="reels",
+    )
+    assert len(ys) == 1
+    cy = ys[0]
+    # Must have 0 overlap with face (200..960) and hook (980..1240).
+    for _, _, a_top, a_bot in avoid_faces_and_hook:
+        assert min(cy + 115, a_bot) <= max(cy - 115, a_top)
+
+    # build_viral_tiktok_ass exports exact caption_bboxes_ms for SubtitleArtifact/Grill sync.
+    recorded: list[tuple[int, int, int, int]] = []
+    ass = build_viral_tiktok_ass(
+        (chunk,),
+        clip_duration_ms=5_000,
+        resolved_caption_bboxes_out=recorded,
+    )
+    assert "سڵاو" in ass
+    assert len(recorded) == 1
+    assert recorded[0][0] == 1_000 and recorded[0][1] == 2_200
+    art = SubtitleArtifact(
+        engine="libass",
+        ass_path=Path("stub.ass"),
+        chunk_count=1,
+        chunks=(chunk,),
+        caption_bboxes_ms=tuple(recorded),
+    )
+    assert art.caption_bboxes_ms == tuple(recorded)
+
+
+def test_r5_aac_encoder_flags_and_episode_over_nomination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5 Catch #2/#3: AAC anti-spike flags on render_clip & 12-story buffer for max_clips=8."""
+    import hawedit.render as render_mod
+    from hawedit.render import DELIVERY_AAC_ENCODER_ARGS, Encoder, render_clip
+    from hawedit.v8 import episode as ep_mod
+    from hawedit.v8.episode import V8EpisodeConfig, compile_v8_episode
+    from hawedit.v8.story_editor import StoryEditorError
+
+    assert DELIVERY_AAC_ENCODER_ARGS == ("-aac_is", "0", "-aac_pns", "0", "-aac_ms", "0")
+
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    ass_path = tmp_path / "s.ass"
+    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    ov_mov = tmp_path / "ov.mov"
+    ov_mov.write_bytes(b"fake-ov")
+    clip = _make_stub_clip(
+        "aac-flags", hashlib.sha256(src_mp4.read_bytes()).hexdigest(), _kurdish_words()
+    )
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ffmpeg version 8.1.1\n", stderr="")
+        if "-buildconf" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="--enable-libass --enable-libharfbuzz\n", stderr=""
+            )
+        captured_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"\x00\x00\x00\x18ftypmp42out")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(render_mod, "assert_rtl_stack", lambda *_a, **_kw: None)
+    monkeypatch.setattr(render_mod, "linked_libraries", lambda *_a, **_kw: frozenset())
+    monkeypatch.setattr(render_mod, "encoder_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(render_mod, "frame_duration_ms", lambda *_a, **_kw: 40.0)
+    monkeypatch.setattr(render_mod, "probe_duration_ms", lambda *_a, **_kw: clip.out_ms)
+    monkeypatch.setattr("hawedit.render.subprocess.run", _fake_run)
+
+    render_clip(
+        clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "out.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        hwdecode="off",
+    )
+    assert captured_cmds
+    cmd_str = " ".join(captured_cmds[-1])
+    assert "-c:a aac -b:a 192k -aac_is 0 -aac_pns 0 -aac_ms 0" in cmd_str
+
+    # Episode over-nomination buffer: max_clips=8 with overgenerate_candidates=True requests 12!
+    seen_max_stories: list[int] = []
+    words = [Word(f"وشە{i}", i * 500, i * 500 + 420, 0.98) for i in range(60)]
+    tx_path = tmp_path / "ep8.words.json"
+    tx_path.write_text(
+        json.dumps([{"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in words]),
+        encoding="utf-8",
+    )
+
+    def _fake_plan(*_a: Any, **kw: Any) -> Any:
+        seen_max_stories.append(int(kw["max_stories"]))
+        raise StoryEditorError("stop_after_capture")
+
+    monkeypatch.setattr(ep_mod, "plan_episode_multicut_stories", _fake_plan)
+    monkeypatch.setattr(ep_mod, "_build_episode_pulse_annotations", lambda **_kw: ())
+    monkeypatch.setattr(ep_mod, "probe_duration_ms", lambda *_a, **_kw: 30_000)
+    ep_wav = _write_wav(tmp_path / "ep8.wav", sr=16_000, ch=1, dur_s=1.0)
+    with pytest.raises(ep_mod.V8EpisodeError, match="stop_after_capture"):
+        compile_v8_episode(
+            src_mp4,
+            tmp_path / "ep8_out",
+            transcript_path=tx_path,
+            audio_wav_path=ep_wav,
+            config=V8EpisodeConfig(
+                director="gemini",
+                sub_engine="libass",
+                max_clips=8,
+                overgenerate_candidates=True,
+                enable_local_vlm=False,
+            ),
+            clip_compiler=lambda **_kw: None,  # type: ignore[arg-type]
+        )
+    assert seen_max_stories == [12]
+
+
+def test_r5_short_shot_merge_broll_card_exclusion_kickers_seam_and_nle_jl(
+    tmp_path: Path,
+) -> None:
+    """R5 Catch #4/#5: <1s shot merge, Bit 4 arc, B-roll/caption card block, kickers, seam, NLE."""
+    import importlib.util
+
+    from hawedit.editorial_camera import (
+        CameraDecisionRecord,
+        CameraPlanResult,
+        PlannedCameraShot,
+    )
+    from hawedit.v8.broll import _derive_kurdish_insight_kicker
+    from hawedit.v8.compiler import (
+        _SEAM_CLICK_MIN_JUMP,
+        _merge_short_camera_shots,
+        measure_audio_seam_clicks_db,
+    )
+    from hawedit.v8.nle_export import _load_clip_nle_model
+    from hawedit.v8.schema import VisualInterrupt
+    from hawedit.visual_saliency import (
+        _platform_compact_card_zone_boxes,
+        solve_overlay_card_placements,
+    )
+
+    # 1. Opening <1000ms flash shot (r06 0..360ms) merges cleanly into shot#1 keeping log aligned.
+    sh0 = PlannedCameraShot(
+        shot_index=0,
+        camera_id="cam_1",
+        track_id="track_1",
+        scale="closeup",
+        start_ms=0,
+        end_ms=360,
+        eyeline_dir="right",
+        is_reverse_angle=False,
+        cut_type="initial",
+        av_offset_ms=0,
+        handle_ms=0,
+        active_speaker_track_id="track_1",
+        reaction_captured=False,
+        rationale="opening flash",
+    )
+    sh1 = PlannedCameraShot(
+        shot_index=1,
+        camera_id="cam_2",
+        track_id="track_2",
+        scale="medium",
+        start_ms=360,
+        end_ms=2_120,
+        eyeline_dir="right",
+        is_reverse_angle=True,
+        cut_type="straight",
+        av_offset_ms=0,
+        handle_ms=0,
+        active_speaker_track_id="track_2",
+        reaction_captured=False,
+        rationale="straight cut",
+    )
+    sh2 = PlannedCameraShot(
+        shot_index=2,
+        camera_id="cam_3",
+        track_id="track_3",
+        scale="closeup",
+        start_ms=2_120,
+        end_ms=4_400,
+        eyeline_dir="left",
+        is_reverse_angle=True,
+        cut_type="j_cut",
+        av_offset_ms=-300,
+        handle_ms=300,
+        active_speaker_track_id="track_3",
+        reaction_captured=True,
+        rationale="j-cut",
+    )
+    logs = tuple(
+        CameraDecisionRecord(
+            shot_index=s.shot_index,
+            start_ms=s.start_ms,
+            end_ms=s.end_ms,
+            chosen_camera_id=s.camera_id,
+            chosen_track_id=s.track_id,
+            chosen_scale=s.scale,
+            cut_type=s.cut_type,
+            av_offset_ms=s.av_offset_ms,
+            handle_ms=s.handle_ms,
+            shot_score=1.0,
+            transition_score=0.0,
+            feasible_alternatives=(),
+            rationale=s.rationale,
+        )
+        for s in (sh0, sh1, sh2)
+    )
+    plan = CameraPlanResult(
+        duration_ms=4_400,
+        shots=(sh0, sh1, sh2),
+        baseline_speaker_locked_shots=(sh0, sh1, sh2),
+        decision_log=logs,
+        pruned_options=(),
+        total_score=10.0,
+        baseline_score=8.0,
+        l_cut_count=0,
+        j_cut_count=1,
+        reaction_coverage_ms=1_000,
+        baseline_reaction_coverage_ms=0,
+        eyeline_violation_count=0,
+        allow_anticipatory_cuts=True,
+        use_reaction_evidence=True,
+    )
+    merged = _merge_short_camera_shots(plan, min_shot_ms=1_000)
+    assert len(merged.shots) == 2
+    assert len(merged.decision_log) == 2
+    assert merged.shots[0].start_ms == 0 and merged.shots[0].end_ms == 2_120
+    assert merged.shots[0].cut_type == "initial" and merged.shots[0].camera_id == "cam_2"
+    assert min(s.duration_ms for s in merged.shots) >= 1_000
+    assert merged.j_cut_count == 1
+
+    # 2. Card vs active fullscreen B-roll suppression & active caption vertical-band avoidance.
+    vi_broll = VisualInterrupt(12_200, 15_000, "1 | پیشەی وەرگێڕان", "chest")
+    placed_br, dec_br = solve_overlay_card_placements(
+        (vi_broll,),
+        (),
+        blocked_broll_windows_ms=((12_787, 15_387),),
+    )
+    assert placed_br == ()
+    assert dec_br[0].action == "suppressed" and dec_br[0].reason == "broll_active"
+
+    vi_cap = VisualInterrupt(8_000, 10_500, "ڕاستی | پیشەی وەرگێڕان", "chest")
+    placed_cap, dec_cap = solve_overlay_card_placements(
+        (vi_cap,),
+        (),
+        caption_avoid_boxes_ms=((8_000, 10_500, 920, 1_240),),
+    )
+    assert len(placed_cap) == 1
+    assert placed_cap[0].position != "chest"
+    assert dec_cap[0].action == "relocated"
+
+    # Compact upper_left corner zone widened to 26% (min 24%) while clearing [0.32, 0.68] faces.
+    _, ul_box = _platform_compact_card_zone_boxes("reels")
+    assert ul_box[0] == pytest.approx(0.045)
+    assert ul_box[2] == pytest.approx(0.305)
+    assert ul_box[2] < 0.32
+
+    # 3. Topical Sorani kickers replace generic 'خاڵی سەرەکی' on real podcast phrases.
+    assert _derive_kurdish_insight_kicker(["جاران", "پێویست", "بوو"]) == "مێژوو"
+    assert _derive_kurdish_insight_kicker(["دروستکەی", "کەتەکەش"]) == "داهێنان"
+    assert _derive_kurdish_insight_kicker(["شۆڕشی", "مۆبایل"]) == "گۆڕانکاری"
+    assert _derive_kurdish_insight_kicker(["کەسێکی", "گەورە"]) == "خاڵی سەرەکی"
+
+    # 4. Quiet sub-threshold step (seam_peak <= _SEAM_CLICK_MIN_JUMP) reports 0.0 dB telemetry.
+    sr = 48_000
+    pcm = np.zeros(sr * 2, dtype=np.int16)
+    small_jump = int(_SEAM_CLICK_MIN_JUMP * 0.25)
+    pcm[sr] = small_jump
+    db_quiet, def_quiet = measure_audio_seam_clicks_db(pcm, sr, (1_000,))
+    assert db_quiet == 0.0 and def_quiet == ()
+
+    # 5. NLE auto-load unions seam_cuts_ms WITH camera/split nle_jl_cut_offsets_ms boundaries!
+    mp4 = tmp_path / "r09-mc.v8.mp4"
+    mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    wjson = tmp_path / "r09-mc.words.json"
+    wjson.write_text(
+        json.dumps(
+            {
+                "clip_id": "r09-mc",
+                "duration_ms": 30_000,
+                "fps": 25.0,
+                "width": 1080,
+                "height": 1920,
+                "seam_cuts_ms": [6_662, 13_417],
+                "nle_jl_cut_offsets_ms": [
+                    {"cut_ms": 4_100, "offset_ms": -500},
+                    {"cut_ms": 6_020, "offset_ms": 600},
+                    {"cut_ms": 24_500, "offset_ms": -300},
+                    {"cut_ms": 26_500, "offset_ms": 360},
+                ],
+                "words": [{"w": "سڵاو", "start_ms": 0, "end_ms": 500, "conf": 0.99}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    model = _load_clip_nle_model(mp4)
+    assert len(model.jl_cut_offsets_by_seg) == 4
+    assert {off for _, off in model.jl_cut_offsets_by_seg} == {-500, 600, -300, 360}
+
+    # 6. Bit 4 monitor allows complete 'لە <X> بۆ <Y>' arcs while rejecting bare 'لە' fragments.
+    mon_path = (
+        Path(__file__).resolve().parents[1]
+        / ".agents"
+        / "skills"
+        / "hawedit-zarpodcast-stress-test"
+        / "scripts"
+        / "hawedit_stress_monitor.py"
+    )
+    if mon_path.is_file():
+        import sys
+
+        spec = importlib.util.spec_from_file_location("_stress_mon_r5", mon_path)
+        assert spec is not None and spec.loader is not None
+        mon_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mon_mod
+        try:
+            spec.loader.exec_module(mon_mod)
+            sample_words = [
+                Word("کاتێک", 0, 400, 0.99),
+                Word("شریتەکە", 420, 900, 0.99),
+                Word("بە", 920, 1_100, 0.99),
+                Word("مەقەست", 1_120, 1_600, 0.99),
+                Word("دەبڕدرا.", 1_620, 2_200, 0.99),
+            ]
+            res_arc = mon_mod._check_bit_4_story_context_closure(
+                "r06",
+                sample_words,
+                words_data={"hook_title_ckb": "لە بڕینی شریتەوە بۆ شۆڕشی مۆبایل!"},
+            )
+            assert res_arc.passed is True
+            res_frag = mon_mod._check_bit_4_story_context_closure(
+                "r06-bad",
+                sample_words,
+                words_data={"hook_title_ckb": "لە سەر ئەم بابەتە گرنگە"},
+            )
+            assert res_frag.passed is False
+        finally:
+            sys.modules.pop(spec.name, None)

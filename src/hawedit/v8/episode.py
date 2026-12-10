@@ -1968,7 +1968,14 @@ def compile_v8_episode(
             and words
         ):
             prosody_peaks = extract_prosody_highlight_peaks(resolved_wav_path, words)
-        plan_count = cfg.max_clips + 2 if cfg.overgenerate_candidates else cfg.max_clips
+        if cfg.overgenerate_candidates:
+            plan_count = (
+                min(16, max(cfg.max_clips + 4, int(round(cfg.max_clips * 1.5))))
+                if cfg.max_clips >= 4
+                else cfg.max_clips + 2
+            )
+        else:
+            plan_count = cfg.max_clips
         try:
             if story_recipes is not None:
                 recipes = tuple(story_recipes)
