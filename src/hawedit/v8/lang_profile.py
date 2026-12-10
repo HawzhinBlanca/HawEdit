@@ -366,14 +366,17 @@ def detect_transcript_language(words: Sequence[Word | str]) -> ResolvedLanguage:
         raw = item.w if isinstance(item, Word) else str(item)
         if not raw:
             continue
-        latin_chars += len(_LATIN_LETTER_RE.findall(raw))
-        arabic_script_chars += len(_ARABIC_SCRIPT_LETTER_RE.findall(raw))
-        for ch in raw:
+        # Fold Sorani Arabic-keyboard 'ه' + ZWNJ to U+06D5 ('ە') before scoring so unnormalized
+        # Kurdish transcripts typed on Arabic keyboards are not misclassified as Arabic.
+        folded = raw.replace("\u0647\u200c", "ە")
+        latin_chars += len(_LATIN_LETTER_RE.findall(folded))
+        arabic_script_chars += len(_ARABIC_SCRIPT_LETTER_RE.findall(folded))
+        for ch in folded:
             if ch in _SORANI_EXCLUSIVE_CHARS:
                 sorani_chars += 1
             elif ch in _ARABIC_DISTINCTIVE_CHARS:
                 arabic_chars += 1
-        for piece in raw.split():
+        for piece in folded.split():
             tok = piece.strip(_TOKEN_STRIP_CHARS)
             if not tok:
                 continue

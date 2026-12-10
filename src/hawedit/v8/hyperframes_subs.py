@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import os
 import re
 import shutil
@@ -71,7 +72,15 @@ def _optimal_hyperframes_workers() -> int:
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[3]
 _DEFAULT_HYPERFRAMES_DIR: Final[Path] = _REPO_ROOT / "tools" / "hyperframes"
-_NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(r"(\d+(?:\.\d+)?)")
+_NUM_EXTRACT_RE: Final[re.Pattern[str]] = re.compile(
+    r"([0-9\u0660-\u0669\u06F0-\u06F9]+(?:\.[0-9\u0660-\u0669\u06F0-\u06F9]+)?)"
+)
+_DIGIT_TO_ASCII: Final[dict[int, int]] = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
+)
+_UNSAFE_ASSET_FILENAME_RE: Final[re.Pattern[str]] = re.compile(
+    r'[\x00-\x1f\x7f\\/"\'();{}\u2028\u2029]'
+)
 _RTL_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
 # Transient Windows headless Chromium native-crash codes (0xC0000409 / 0xC0000005).
 _TRANSIENT_CRASH_CODES: Final[frozenset[int]] = frozenset(
@@ -246,7 +255,7 @@ def _parse_stat_card(text_ckb: str) -> dict[str, Any]:
         }
     hero = card.title or (" · ".join(card.items) if card.items else "")
     label = " · ".join(card.items) if (card.title and card.items) else ""
-    nums = [float(m.group(1)) for m in _NUM_EXTRACT_RE.finditer(hero)]
+    nums = [float(m.group(1).translate(_DIGIT_TO_ASCII)) for m in _NUM_EXTRACT_RE.finditer(hero)]
     is_pct = "%" in hero or "٪" in hero
     target_val = nums[-1] if nums else None
     # Only genuine percentages render a proportional progress gauge; ranks (#1) and ratios (24/7)
@@ -303,7 +312,7 @@ def _compute_face_safe_card_y(
 ) -> int:
     """Choose a Y top coordinate strictly outside the speaker's face box and caption band."""
     if face_envelope is None:
-        return default_y
+        return max(0, min(max(0, canvas_height - card_height_px), default_y))
     face_top, face_bottom = face_envelope
     scale_y = canvas_height / 1920.0
     # Match resolveCaptionY() lower bound so cards never collide with shifted platform captions.
@@ -361,6 +370,10 @@ def _build_overlay_payload(
     progress_bar: bool = True,
     platform_profile: PlatformProfile = "reels",
 ) -> dict[str, Any]:
+    if isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
+        raise TikTokSubtitleError(f"fps must be a finite positive number, got {fps!r}")
+    if isinstance(hook_y_top_px, bool) or not math.isfinite(hook_y_top_px):
+        raise TikTokSubtitleError(f"hook_y_top_px must be finite, got {hook_y_top_px!r}")
     exclusions = PLATFORM_UI_EXCLUSIONS.get(platform_profile)
     if exclusions is None:
         raise TikTokSubtitleError(f"Unsupported platform_profile: {platform_profile!r}")
@@ -392,7 +405,8 @@ def _build_overlay_payload(
             max(y_center_px, int(round(1290 * scale_y)) + platform_y_shift_px),
             int(round(1420 * scale_y)) + platform_y_shift_px,
         ) - int(round(150 * scale_y))
-        max_non_overlap_y = max(76, cap_top_est - hook_card_h - int(round(24 * scale_y)))
+        min_hook_y = int(round(76 * scale_y))
+        max_non_overlap_y = max(min_hook_y, cap_top_est - hook_card_h - int(round(24 * scale_y)))
         non_split_end = min(
             (s for s, e in split_screen_windows_ms if 0 <= s < hook_end_ms and e > s),
             default=hook_end_ms,
@@ -407,12 +421,14 @@ def _build_overlay_payload(
                 y_center_px=y_center_px,
                 canvas_height=height,
                 preferred_zone="top",
-                default_y=int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y))),
+                default_y=int(min(max(float(min_hook_y), hook_y_top_px), float(max_non_overlap_y))),
                 platform_y_shift_px=platform_y_shift_px,
             )
         else:
             resolved_hook_y = (
-                148 if co_end > 0 else int(min(max(76.0, hook_y_top_px), float(max_non_overlap_y)))
+                int(round(148 * scale_y))
+                if co_end > 0
+                else int(min(max(float(min_hook_y), hook_y_top_px), float(max_non_overlap_y)))
             )
         # Keep split-screen hooks in the top safe band (110..240 px at 1920p) above the
         # top-pane forehead, never snapping low onto bottom-pane eyes (~1325 px).
@@ -504,13 +520,15 @@ def _build_overlay_payload(
             continue
         kind = str(parsed["card_kind"])
         is_chest_card = kind in ("insight", "checklist", "vs")
-        card_h = (
+        card_h_1920 = (
             248
             if kind == "checklist"
             else (214 if kind == "vs" else (152 if kind == "insight" else 258))
         )
+        card_h = max(1, int(round(card_h_1920 * scale_y)))
         pos_norm = "chest" if pos == "chest" else "top"
-        default_y = (950 if is_chest_card else 920) if pos_norm == "chest" else 190
+        default_y_1920 = (950 if is_chest_card else 920) if pos_norm == "chest" else 190
+        default_y = int(round(default_y_1920 * scale_y))
         iv_y = _compute_face_safe_card_y(
             face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
             card_height_px=card_h,
@@ -550,11 +568,11 @@ def _build_overlay_payload(
         end_start = max(0, duration_ms - end_dur)
         end_y = _compute_face_safe_card_y(
             face_envelope=_face_envelope_in_window(face_boxes_ms, end_start, duration_ms),
-            card_height_px=116,
+            card_height_px=max(1, int(round(116 * scale_y))),
             y_center_px=y_center_px,
             canvas_height=height,
             preferred_zone="top",
-            default_y=120,
+            default_y=int(round(120 * scale_y)),
             platform_y_shift_px=platform_y_shift_px,
         )
         end_card_data = {
@@ -670,8 +688,19 @@ def build_hyperframes_overlay_html(
         raise TikTokSubtitleError(f"duration_ms must be positive, got {duration_ms}")
     if width <= 0 or height <= 0:
         raise TikTokSubtitleError(f"Invalid canvas dimensions {width}x{height}")
-    if fps <= 0.0:
-        raise TikTokSubtitleError(f"fps must be positive, got {fps}")
+    if isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
+        raise TikTokSubtitleError(f"fps must be a finite positive number, got {fps!r}")
+    for asset_label, asset_name in (
+        ("font_filename", font_filename),
+        ("gsap_filename", gsap_filename),
+    ):
+        if (
+            not isinstance(asset_name, str)
+            or not asset_name.strip()
+            or ".." in asset_name
+            or _UNSAFE_ASSET_FILENAME_RE.search(asset_name) is not None
+        ):
+            raise TikTokSubtitleError(f"Invalid {asset_label}: {asset_name!r}")
 
     style = resolve_client_style_preset(style_preset)
     payload = _build_overlay_payload(
@@ -697,7 +726,7 @@ def build_hyperframes_overlay_html(
     duration_s = f"{duration_ms / 1000.0:.3f}"
     # Escape HTML-significant & JS line-terminator sequences inside embedded <script> JSON.
     data_json = (
-        json.dumps(payload, ensure_ascii=False)
+        json.dumps(payload, ensure_ascii=False, allow_nan=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("\u2028", "\\u2028")
@@ -1780,11 +1809,22 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       function formatAnimatedHero(iv, prog) {{
         if (!iv.nums || iv.nums.length === 0 || prog >= 0.999) return iv.hero;
         let idx = 0;
-        return iv.hero.replace(/\\d+(?:\\.\\d+)?/g, (match) => {{
-          const target = iv.nums[idx++];
-          const val = Math.round(target * prog);
-          return String(val);
-        }});
+        return iv.hero.replace(
+          /[0-9\\u0660-\\u0669\\u06F0-\\u06F9]+(?:\\.[0-9\\u0660-\\u0669\\u06F0-\\u06F9]+)?/g,
+          (match) => {{
+            const target = iv.nums[idx++];
+            if (typeof target !== "number" || !Number.isFinite(target)) return match;
+            const valStr = String(Math.round(target * prog));
+            const c0 = match.charCodeAt(0);
+            if (c0 >= 0x0660 && c0 <= 0x0669) {{
+              return valStr.replace(/[0-9]/g, (d) => String.fromCharCode(0x0660 + Number(d)));
+            }}
+            if (c0 >= 0x06F0 && c0 <= 0x06F9) {{
+              return valStr.replace(/[0-9]/g, (d) => String.fromCharCode(0x06F0 + Number(d)));
+            }}
+            return valStr;
+          }}
+        );
       }}
 
       let lastChunkIdx = -1;
@@ -1798,11 +1838,19 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         const yScale = DATA.height / 1920.0;
         if (isSplit) {{
           const halfBand = Math.max(1, Math.round(90 * yScale));
-          const cands = [
-            Math.floor(DATA.height / 2),
-            Math.round(DATA.height * 0.828),
-            Math.round(DATA.height * 0.427),
-          ];
+          const baseLower = Math.round(DATA.height * 0.828);
+          const safeTop =
+            typeof DATA.platform_top_px === "number" && DATA.platform_top_px > 0
+              ? Math.max(1, DATA.platform_top_px + halfBand)
+              : 1;
+          const cands = [Math.floor(DATA.height / 2)];
+          if (typeof DATA.platform_bot_px === "number" && DATA.platform_bot_px < DATA.height) {{
+            const safeLower = Math.min(baseLower, DATA.platform_bot_px - halfBand);
+            if (safeLower >= safeTop && !cands.includes(safeLower)) cands.push(safeLower);
+          }}
+          if (!cands.includes(baseLower)) cands.push(baseLower);
+          const upperCand = Math.round(DATA.height * 0.427);
+          if (!cands.includes(upperCand)) cands.push(upperCand);
           const obs = [];
           const fboxes = DATA.face_boxes || [];
           for (let i = 0; i < fboxes.length; i++) {{
@@ -1956,15 +2004,17 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const isChecklist = activeIv.card_kind === "checklist";
           const isVs = activeIv.card_kind === "vs";
           const isTimeline = activeIv.card_kind === "timeline";
-          const fallbackTop =
-            activeIv.position === "top"
+          const yScaleIv = DATA.height / 1920.0;
+          const fallbackTop = Math.round(
+            (activeIv.position === "top"
               ? 190
               : isInsight || isChecklist || isVs || isTimeline
                 ? 950
-                : 920;
+                : 920) * yScaleIv
+          );
           const singleTop =
             typeof activeIv.y_top_px === "number" ? activeIv.y_top_px : fallbackTop;
-          const topPx = isSplit ? 1520 : singleTop;
+          const topPx = Math.round(isSplit ? 1520 * yScaleIv : singleTop);
           statWrap.style.top = topPx + "px";
           statWrap.style.opacity = alpha.toFixed(4);
           statWrap.style.transform =

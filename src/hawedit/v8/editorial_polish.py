@@ -784,12 +784,31 @@ _ARABIC_TO_ASCII_DIGITS: Final[dict[int, int]] = str.maketrans(
 )
 
 
+_YEAR_BOUNDARY_PUNCT: Final[tuple[str, ...]] = (
+    ".",
+    "!",
+    "؟",
+    "?",
+    "؛",
+    ";",
+    "،",
+    ",",
+    "۔",
+    "…",
+)
+
+
 def repair_kurdish_spoken_years(words: Sequence[Word]) -> tuple[WordRepair, ...]:
     """Deterministically merge spoken Sorani year triples like ``2000 و 30`` -> ``2030``."""
     repairs: list[WordRepair] = []
     i = 0
     n = len(words)
     while i + 2 < n:
+        raw0 = words[i].w.rstrip().rstrip("\"'»”’)]")
+        raw1 = words[i + 1].w.rstrip().rstrip("\"'»”’)]")
+        if raw0.endswith(_YEAR_BOUNDARY_PUNCT) or raw1.endswith(_YEAR_BOUNDARY_PUNCT):
+            i += 1
+            continue
         t0 = words[i].w.strip(_STRIP_EDGE).translate(_ARABIC_TO_ASCII_DIGITS)
         t1 = words[i + 1].w.strip(_STRIP_EDGE)
         t2_raw = words[i + 2].w.strip(_STRIP_EDGE)
@@ -1247,8 +1266,15 @@ def _ordered_token_lcs_len(a: Sequence[str], b: Sequence[str]) -> int:
     return prev[-1]
 
 
-def _norm_echo_token(raw_tok: str, *, casefold: bool) -> str:
+_CKB_ECHO_KEY_MAP: Final[dict[int, int]] = str.maketrans("كيى", "کیی")
+
+
+def _norm_echo_token(raw_tok: str, *, casefold: bool, fold_ckb: bool = False) -> str:
     cleaned = raw_tok.strip(_STRIP_EDGE + "-–—").translate(_ARABIC_TO_ASCII_DIGITS)
+    if fold_ckb:
+        if cleaned.startswith("\u0647\u200c"):
+            cleaned = "هە" + cleaned[2:]
+        cleaned = cleaned.replace("\u0647\u200c", "ە").translate(_CKB_ECHO_KEY_MAP)
     return cleaned.lower() if casefold else cleaned
 
 
@@ -1277,9 +1303,12 @@ def is_echo_or_weak_hook(
     else:
         resolved_lang = lang_key
     profile = get_language_profile(resolved_lang)
+    fold_ckb = profile.code == "ckb"
     casefold = not profile.is_rtl or _LATIN_SCRIPT_RE.search(raw) is not None
 
-    hook_tokens = [t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold))]
+    hook_tokens = [
+        t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold, fold_ckb=fold_ckb))
+    ]
     if not hook_tokens:
         return True, "empty_hook"
     if len(hook_tokens) < 2:
@@ -1289,7 +1318,11 @@ def is_echo_or_weak_hook(
     if profile.code != "en" and _LATIN_SCRIPT_RE.search(raw) is not None:
         prefixes_to_check = (*prefixes_to_check, *_CROSS_SCRIPT_EN_ECHO_PREFIXES)
     for pref in prefixes_to_check:
-        pref_toks = [t for p in pref.split() if (t := _norm_echo_token(p, casefold=casefold))]
+        pref_toks = [
+            t
+            for p in pref.split()
+            if (t := _norm_echo_token(p, casefold=casefold, fold_ckb=fold_ckb))
+        ]
         if pref_toks and hook_tokens[: len(pref_toks)] == pref_toks:
             return True, f"conversational_prefix:{pref}"
 
@@ -1324,7 +1357,7 @@ def is_echo_or_weak_hook(
     for item in opening_words[:6]:
         w_str = item.w if isinstance(item, Word) else str(item)
         for piece in w_str.split():
-            tok = _norm_echo_token(piece, casefold=casefold)
+            tok = _norm_echo_token(piece, casefold=casefold, fold_ckb=fold_ckb)
             if tok:
                 open_tokens.append(tok)
     if len(open_tokens) >= 2:
@@ -1342,8 +1375,11 @@ def _hook_strength_score(hook_text: str, *, language: str = "ckb") -> int:
     if not raw:
         return -10
     profile = get_language_profile(language if language != "auto" else "ckb")
+    fold_ckb = profile.code == "ckb"
     casefold = not profile.is_rtl or _LATIN_SCRIPT_RE.search(raw) is not None
-    toks = [t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold))]
+    toks = [
+        t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold, fold_ckb=fold_ckb))
+    ]
     n_toks = len(toks)
     if n_toks < 2:
         return -10

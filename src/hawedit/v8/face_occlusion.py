@@ -266,13 +266,16 @@ def resolve_split_screen_caption_y(
     h = _require_int(height, "height", min_value=2)
     scale_y = h / 1920.0
     half_band = max(1, int(round(90.0 * scale_y)))
-    raw_candidates = (
-        h // 2,
-        int(round(h * 0.828)),
-        int(round(h * 0.427)),
-    )
+    base_lower = int(round(h * 0.828))
+    safe_top = max(1, int(platform_top_px) + half_band) if platform_top_px > 0 else 1
+    raw_candidates_list: list[int] = [h // 2]
+    if platform_bot_px is not None:
+        safe_lower = min(base_lower, int(platform_bot_px) - half_band)
+        if safe_lower >= safe_top:
+            raw_candidates_list.append(safe_lower)
+    raw_candidates_list.extend((base_lower, int(round(h * 0.427))))
     candidates: list[int] = []
-    for cand in raw_candidates:
+    for cand in raw_candidates_list:
         clamped = max(1, min(h - 1, cand))
         if clamped not in candidates:
             candidates.append(clamped)
@@ -383,13 +386,9 @@ def _effective_face_spans(
         else:
             merged_splits.append((sw_s, sw_e))
 
-    for sw_s, sw_e in merged_splits:
-        # Collect intervals within [sw_s, sw_e] already covered by bottom-pane face boxes.
-        cov_raw = sorted(
-            (max(sw_s, fb.start_ms), min(sw_e, fb.end_ms))
-            for fb in spans
-            if fb.end_ms > sw_s and fb.start_ms < sw_e and fb.y0 >= pane_mid_y
-        )
+    def _uncovered_subintervals(
+        sw_s: int, sw_e: int, cov_raw: Sequence[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
         uncovered: list[tuple[int, int]] = []
         cursor = sw_s
         for cs, ce in cov_raw:
@@ -399,28 +398,60 @@ def _effective_face_spans(
                 cursor = ce
         if cursor < sw_e:
             uncovered.append((cursor, sw_e))
-        if not uncovered:
-            continue
-        # Replace solo-framed boxes during uncovered split sub-intervals with dual-pane faces.
-        clipped: list[_RectSpan] = list(spans)
-        for u_s, u_e in uncovered:
-            next_clipped: list[_RectSpan] = []
-            for fb in clipped:
-                next_clipped.extend(_subtract_interval(fb, u_s, u_e))
-            for synth in synthesize_dual_pane_face_boxes(
+        return uncovered
+
+    for sw_s, sw_e in merged_splits:
+        # 1. Sub-intervals missing bottom-pane face coverage hold at most solo-framed boxes:
+        #    replace them with synthesized dual-pane (top + bottom) face boxes.
+        bot_cov_raw = sorted(
+            (max(sw_s, fb.start_ms), min(sw_e, fb.end_ms))
+            for fb in spans
+            if fb.end_ms > sw_s and fb.start_ms < sw_e and fb.y0 >= pane_mid_y
+        )
+        bot_uncovered = _uncovered_subintervals(sw_s, sw_e, bot_cov_raw)
+        if bot_uncovered:
+            clipped: list[_RectSpan] = list(spans)
+            for u_s, u_e in bot_uncovered:
+                next_clipped: list[_RectSpan] = []
+                for fb in clipped:
+                    next_clipped.extend(_subtract_interval(fb, u_s, u_e))
+                for synth in synthesize_dual_pane_face_boxes(
+                    ((u_s, u_e),), canvas_w=canvas_w, canvas_h=canvas_h
+                ):
+                    rect = _to_rect_span(
+                        synth,
+                        duration_ms=duration_ms,
+                        canvas_w=canvas_w,
+                        canvas_h=canvas_h,
+                        is_face=True,
+                    )
+                    if rect is not None:
+                        next_clipped.append(rect)
+                clipped = next_clipped
+            spans = clipped
+
+        # 2. Sub-intervals where bottom-pane face WAS tracked but top-pane face was NOT tracked:
+        #    synthesize the missing top-pane face while preserving the tracked bottom-pane face.
+        top_cov_raw = sorted(
+            (max(sw_s, fb.start_ms), min(sw_e, fb.end_ms))
+            for fb in spans
+            if fb.end_ms > sw_s and fb.start_ms < sw_e and fb.y1 <= pane_mid_y
+        )
+        top_uncovered = _uncovered_subintervals(sw_s, sw_e, top_cov_raw)
+        for u_s, u_e in top_uncovered:
+            synth_pair = synthesize_dual_pane_face_boxes(
                 ((u_s, u_e),), canvas_w=canvas_w, canvas_h=canvas_h
-            ):
+            )
+            if synth_pair:
                 rect = _to_rect_span(
-                    synth,
+                    synth_pair[0],
                     duration_ms=duration_ms,
                     canvas_w=canvas_w,
                     canvas_h=canvas_h,
                     is_face=True,
                 )
                 if rect is not None:
-                    next_clipped.append(rect)
-            clipped = next_clipped
-        spans = clipped
+                    spans.append(rect)
     return spans
 
 
