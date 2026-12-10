@@ -2451,7 +2451,8 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         split_screen_windows_ms=splits,
         avoid_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
     ) == (1590,)
-    # Protected graphic covering 960 + 820 -> shifts cleanly to 1590.
+    # Protected graphic covering 960 + 820 -> stays above Reels bottom chrome (1446),
+    # and uses 1590 on generic canvas where bottom chrome sits at 1690.
     assert resolve_chunk_safe_y_centers(
         (ch,),
         y_center_px=1380,
@@ -2460,4 +2461,15 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         has_end_card=False,
         split_screen_windows_ms=splits,
         protected_boxes_ms=((0, 3_000, 800, 1080),),
+        platform_profile="reels",
+    ) == (1446,)
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        protected_boxes_ms=((0, 3_000, 800, 1080),),
+        platform_profile="generic",
     ) == (1590,)

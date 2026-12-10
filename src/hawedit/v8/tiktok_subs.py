@@ -29,6 +29,8 @@ from hawedit.captions import (
     ASS_ENCODING_AUTO,
     DEFAULT_CAPTION_FONT,
     RTL_MARK,
+    _escape_ass_text,
+    _is_valid_font_name,
     assert_font_covers_kurdish,
     find_ffmpeg,
 )
@@ -290,9 +292,10 @@ _STEM_ECHO_DEFINITE_SUFFIXES: Final[tuple[str, ...]] = (
     "انە",
 )
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
-_ASS_BRACE_RE: Final = re.compile(r"[{}]")
+_DISALLOWED_WORD_CHARS_RE: Final = re.compile(r"[\r\n\v\f\x85\u2028\u2029\0]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
 _LTR_BIDI: Final[frozenset[str]] = frozenset({"L", "EN", "AN"})
+_NUM_BIDI: Final[frozenset[str]] = frozenset({"EN", "AN"})
 # Strictly decorative/editorial punctuation & bidi control marks that may lack glyphs in a
 # chosen Kurdish font (e.g. '✓' in Vazirmatn; '…', '—', '–', '•', '-' in NotoNaskhArabic).
 # Kurdish/Arabic letters, Latin letters, and digits are NEVER mapped here and always fail-stop.
@@ -329,6 +332,10 @@ class ViralCaptionWord:
             raise ValueError(f"word index must be >= 0, got {self.index}")
         if not self.text or not self.text.strip():
             raise ValueError("word text must be non-empty")
+        if _DISALLOWED_WORD_CHARS_RE.search(self.text):
+            raise ValueError(
+                f"word text must be single-line without control/NUL chars, got {self.text!r}"
+            )
         if self.start_ms < 0 or self.end_ms < self.start_ms:
             raise ValueError(f"invalid word range {self.start_ms}..{self.end_ms} ms")
 
@@ -615,18 +622,22 @@ def chunk_viral_kurdish_words(
             items.append(ViralCaptionWord(idx, raw, w.start_ms, w.end_ms, is_pw))
             continue
         # Expand space-separated multi-word ASR repairs (e.g. 'جوابت ئەیاتەوە') proportionally
-        # so the 1-2 word / max-3-short (<= 14 chars) law holds strictly on rendered tokens.
+        # within [w.start_ms, w.end_ms] so sub-ms slices never overflow into subsequent words.
         total_chars = sum(max(1, len(p)) for p in parts)
         span_ms = w.end_ms - w.start_ms
         cur_ms = w.start_ms
+        cum_chars = 0
         for p_idx, part in enumerate(parts):
+            cum_chars += max(1, len(part))
             if p_idx == len(parts) - 1:
                 next_ms = w.end_ms
+            elif span_ms >= len(parts):
+                target = w.start_ms + round(span_ms * (cum_chars / total_chars))
+                max_end = w.end_ms - (len(parts) - 1 - p_idx)
+                next_ms = max(cur_ms + 1, min(max_end, target))
             else:
-                share = max(1, round(span_ms * (max(1, len(part)) / total_chars)))
-                next_ms = min(w.end_ms - (len(parts) - 1 - p_idx), cur_ms + share)
-            if next_ms <= cur_ms:
-                next_ms = cur_ms + 1
+                target = w.start_ms + round(span_ms * (cum_chars / total_chars))
+                next_ms = max(cur_ms, min(w.end_ms, target))
             items.append(ViralCaptionWord(idx, part, cur_ms, next_ms, is_pw))
             cur_ms = next_ms
     n = len(items)
@@ -1119,6 +1130,8 @@ def pace_viral_captions(
 
     paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
+        if chunk.start_ms >= duration_ms:
+            continue
         prev_end = paced[-1].end_ms if paced else 0
         start = max(0, chunk.start_ms, prev_end)
         next_start = merged[index + 1].start_ms if index + 1 < len(merged) else duration_ms
@@ -1130,8 +1143,74 @@ def pace_viral_captions(
         )
         if near_break is not None and near_break + flash_floor_ms <= ceiling:
             start = near_break
-        if start >= duration_ms or ceiling <= start:
-            continue
+        if start >= duration_ms:
+            # Spoken chunk began inside the clip but prior cues consumed time up to duration_ms.
+            # Preserve Invariant #1: absorb into paced[-1] if safe, else reclaim 1 ms from tail.
+            if (
+                paced
+                and len(paced[-1].words) + len(chunk.words) <= 3
+                and not _crosses_hard(paced[-1], chunk)
+            ):
+                prv_p = paced[-1]
+                comb_words = _clamp_chunk_words_to_bounds(
+                    (*prv_p.words, *chunk.words), prv_p.start_ms, prv_p.end_ms
+                )
+                paced[-1] = replace(
+                    prv_p,
+                    words=comb_words,
+                    has_power_word=prv_p.has_power_word or chunk.has_power_word,
+                )
+                continue
+            donor = next(
+                (
+                    k
+                    for k in range(len(paced) - 1, -1, -1)
+                    if paced[k].end_ms - paced[k].start_ms >= 2
+                ),
+                None,
+            )
+            if donor is None:
+                continue
+            d_chunk = paced[donor]
+            d_end = d_chunk.end_ms - 1
+            paced[donor] = replace(
+                d_chunk,
+                words=_clamp_chunk_words_to_bounds(d_chunk.words, d_chunk.start_ms, d_end),
+                end_ms=d_end,
+            )
+            for shift_i in range(donor + 1, len(paced)):
+                sc = paced[shift_i]
+                ns, ne = sc.start_ms - 1, sc.end_ms - 1
+                paced[shift_i] = replace(
+                    sc,
+                    words=_clamp_chunk_words_to_bounds(sc.words, ns, ne),
+                    start_ms=ns,
+                    end_ms=ne,
+                )
+            prev_end = paced[-1].end_ms
+            start = prev_end
+            ceiling = duration_ms
+        if ceiling <= start:
+            # Sub-ms expanded or touching chunks must NEVER be dropped (Invariant #1).
+            if (
+                paced
+                and len(paced[-1].words) + len(chunk.words) <= 3
+                and not _crosses_hard(paced[-1], chunk)
+                and not _ends_sentence(paced[-1].words[-1].text)
+            ):
+                prv_p = paced[-1]
+                new_end = max(prv_p.end_ms, min(duration_ms, chunk.end_ms))
+                comb_words = _clamp_chunk_words_to_bounds(
+                    (*prv_p.words, *chunk.words), prv_p.start_ms, new_end
+                )
+                paced[-1] = replace(
+                    prv_p,
+                    words=comb_words,
+                    end_ms=new_end,
+                    has_power_word=prv_p.has_power_word or chunk.has_power_word,
+                )
+                continue
+            ceiling = min(duration_ms, start + 1)
         base_end = min(max(start + 1, chunk.end_ms), ceiling)
         # Never extend post-speech hold past an upcoming break (e.g. solo -> 50/50 split cut).
         next_break = min((br for br in all_breaks if br >= base_end), default=ceiling)
@@ -1323,10 +1402,11 @@ def chunks_to_srt_sentences(
     from hawedit.sentences import Sentence
 
     out: list[Sentence] = []
+    prev_end = 0
     for chunk in chunks:
         if not chunk.words:
             continue
-        c_start = chunk.start_ms
+        c_start = max(chunk.start_ms, prev_end)
         c_end = max(c_start + 1, chunk.end_ms)
         last_i = len(chunk.words) - 1
         sent_words: list[Word] = []
@@ -1344,6 +1424,7 @@ def chunks_to_srt_sentences(
                 )
             )
         out.append(Sentence(words=tuple(sent_words), complete=True))
+        prev_end = sent_words[-1].end_ms
     return tuple(out)
 
 
@@ -1422,11 +1503,41 @@ def _split_directional_runs(text: str, *, base_rtl: bool) -> list[tuple[str, boo
     if all(d is None for d in strong_dirs):
         return [(text, base_rtl)]
 
-    # Attach European terminators (e.g. '%' in '100%', '$' in '$50') to adjacent EN digits.
+    # Attach European terminators (e.g. '%', '٪', '$') to adjacent EN or AN digits.
     for idx, bc in enumerate(classes):
         if bc == "ET" and (
-            (idx > 0 and classes[idx - 1] == "EN") or (idx + 1 < n and classes[idx + 1] == "EN")
+            (idx > 0 and classes[idx - 1] in _NUM_BIDI)
+            or (idx + 1 < n and classes[idx + 1] in _NUM_BIDI)
         ):
+            strong_dirs[idx] = False
+    for idx in range(1, n):
+        if (
+            classes[idx] == "ET"
+            and strong_dirs[idx] is None
+            and classes[idx - 1] == "ET"
+            and strong_dirs[idx - 1] is False
+        ):
+            strong_dirs[idx] = False
+    for idx in range(n - 2, -1, -1):
+        if (
+            classes[idx] == "ET"
+            and strong_dirs[idx] is None
+            and classes[idx + 1] == "ET"
+            and strong_dirs[idx + 1] is False
+        ):
+            strong_dirs[idx] = False
+    # Bind prefix signs ('+', '-') before EN/AN (or currency-prefixed digits) and prefix '@'/'#'
+    # before Latin/EN/AN runs to LTR so '-50', '+25%', '@handle', '#AI' never visually reverse.
+    for idx, ch in enumerate(text):
+        if strong_dirs[idx] is not None:
+            continue
+        at_token_lead = idx == 0 or strong_dirs[idx - 1] is None
+        if classes[idx] == "ES" and at_token_lead and idx + 1 < n:
+            if classes[idx + 1] in _NUM_BIDI or (
+                classes[idx + 1] == "ET" and strong_dirs[idx + 1] is False
+            ):
+                strong_dirs[idx] = False
+        elif ch in ("@", "#") and at_token_lead and idx + 1 < n and classes[idx + 1] in _LTR_BIDI:
             strong_dirs[idx] = False
 
     # Resolve remaining weak/neutral chars via nearest surrounding strong runs (UAX #9 N1/N2).
@@ -1817,6 +1928,7 @@ class _SkiaHarfBuzzShaper:
         runs = _split_directional_runs(clean_text, base_rtl=base_rtl)
         glyphs: list[int] = []
         positions: list[Any] = []
+        coords: list[tuple[float, float]] = []
         pen_x = 0.0
         for run_text, run_rtl in reversed(runs) if base_rtl else runs:
             buf = hb.Buffer()
@@ -1829,37 +1941,70 @@ class _SkiaHarfBuzzShaper:
                 gid = int(info.codepoint)
                 if gid == 0:
                     raise TikTokSubtitleError(f"HarfBuzz emitted .notdef for {run_text!r}")
+                gx = pen_x + pos.x_offset * scale
+                gy = -pos.y_offset * scale
                 glyphs.append(gid)
-                positions.append(skia.Point(pen_x + pos.x_offset * scale, -pos.y_offset * scale))
+                positions.append(skia.Point(gx, gy))
+                coords.append((gx, gy))
                 pen_x += pos.x_advance * scale
         if not glyphs:
             raise TikTokSubtitleError(f"HarfBuzz shaped zero glyphs for {text!r}")
+        sk_font = self._sk_font(size_px)
         builder = skia.TextBlobBuilder()
-        builder.allocRunPos(self._sk_font(size_px), glyphs, positions)
+        builder.allocRunPos(sk_font, glyphs, positions)
         blob = builder.make()
         if blob is None:
             raise TikTokSubtitleError(f"Skia TextBlobBuilder returned None for {text!r}")
-        b = blob.bounds()
-        return _ShapedWord(
-            blob, pen_x, float(b.left()), float(b.top()), float(b.right()), float(b.bottom())
-        )
+        # Compute tight per-glyph ink bounds instead of blob.bounds() (which uses conservative
+        # font-table xMax and blows out active-word pills by 500+ px on NotoNaskhArabic).
+        ink_l: float | None = None
+        ink_t: float | None = None
+        ink_r: float | None = None
+        ink_b: float | None = None
+        for rect, (gx, gy) in zip(sk_font.getBounds(glyphs), coords, strict=True):
+            if rect.isEmpty():
+                continue
+            rl = float(rect.left()) + gx
+            rt = float(rect.top()) + gy
+            rr = float(rect.right()) + gx
+            rb = float(rect.bottom()) + gy
+            ink_l = rl if ink_l is None else min(ink_l, rl)
+            ink_t = rt if ink_t is None else min(ink_t, rt)
+            ink_r = rr if ink_r is None else max(ink_r, rr)
+            ink_b = rb if ink_b is None else max(ink_b, rb)
+        if ink_l is None or ink_t is None or ink_r is None or ink_b is None:
+            b = blob.bounds()
+            ink_l, ink_t, ink_r, ink_b = (
+                float(b.left()),
+                float(b.top()),
+                float(b.right()),
+                float(b.bottom()),
+            )
+        return _ShapedWord(blob, pen_x, ink_l, ink_t, ink_r, ink_b)
 
     def layout_chunk(
         self, chunk: ViralCaptionChunk, *, width: int, y_center_px: int
     ) -> _LaidOutChunk:
         rtl = any(_has_rtl(w.text) for w in chunk.words)
-        max_w = float(width - 152)
+        scale_w = min(1.0, float(width) / 1080.0)
+        max_w = max(48.0, float(width) - 152.0 * scale_w)
+        soft_floor = max(12.0, 46.0 * scale_w)
 
         def measure(px: float) -> tuple[list[_ShapedWord], float, float]:
             shaped = [self.shape_token(w.text, px, base_rtl=rtl) for w in chunk.words]
             gap = px * 0.48
             return shaped, gap, sum(s.advance_px for s in shaped) + gap * (len(shaped) - 1)
 
-        px = float(DEFAULT_FONT_SIZE_PX)
+        px = float(DEFAULT_FONT_SIZE_PX) * scale_w
         shaped, gap, total_w = measure(px)
         pad_x = px * 0.24
         if total_w + 2.0 * pad_x > max_w and total_w > 0.0:
-            px = max(46.0, px * ((max_w - 2.0 * pad_x) / total_w))
+            px = max(soft_floor, px * ((max_w - 2.0 * pad_x) / total_w))
+            shaped, gap, total_w = measure(px)
+            pad_x = px * 0.24
+        if total_w + 2.0 * pad_x > max_w and total_w > 0.0:
+            avail_w = max(16.0, max_w - 2.0 * pad_x)
+            px = max(12.0, px * (avail_w / total_w))
             shaped, gap, total_w = measure(px)
             pad_x = px * 0.24
 
@@ -1907,12 +2052,20 @@ class _SkiaHarfBuzzShaper:
         lines_text = _balance_hook_lines(
             tokens, max_single_line_chars=16 if len(tokens) >= 3 else 24
         )
-        max_w, pad_x, pad_y, size = float(width - 180), 34.0, 22.0, 54.0
-        accent_h, accent_gap = 5.0, 12.0
+        scale_w = min(1.0, float(width) / 1080.0)
+        max_w = max(64.0, float(width) - 180.0 * scale_w)
+        pad_x, pad_y, size = 34.0 * scale_w, 22.0 * scale_w, 54.0 * scale_w
+        soft_floor = max(12.0, 34.0 * scale_w)
+        accent_h, accent_gap = 5.0 * scale_w, 12.0 * scale_w
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
         if widest + 2.0 * pad_x > max_w and widest > 0.0:
-            size = max(34.0, size * ((max_w - 2.0 * pad_x) / widest))
+            size = max(soft_floor, size * ((max_w - 2.0 * pad_x) / widest))
+            shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
+            widest = max(s.advance_px for s in shaped)
+        if widest + 2.0 * pad_x > max_w and widest > 0.0:
+            avail_w = max(16.0, max_w - 2.0 * pad_x)
+            size = max(12.0, size * (avail_w / widest))
             shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
             widest = max(s.advance_px for s in shaped)
         accent_w = max(84.0, min(widest * 0.44, 150.0))
@@ -3925,19 +4078,15 @@ def compute_active_overlay_y_band(
     y0 = max(0, min(b0 for b0, _ in valid) - pad_px)
     y1 = min(canvas_height, max(b1 for _, b1 in valid) + pad_px)
     if align_even and canvas_height >= 2:
-        y0 -= y0 % 2
-        if y1 % 2 != 0:
-            y1 = min(canvas_height, y1 + 1)
-        if (y1 - y0) % 2 != 0:
-            if y0 > 0:
-                y0 -= 1
-            elif y1 < canvas_height:
-                y1 += 1
+        max_even = canvas_height - (canvas_height % 2)
+        y0 = min(y0 - (y0 % 2), max_even - 2)
+        y1 = min(max_even, y1 + (y1 % 2))
         if (y1 - y0) < 2:
-            if y1 + 2 <= canvas_height:
-                y1 += 2 - (y1 - y0)
+            if y0 + 2 <= max_even:
+                y1 = y0 + 2
             else:
-                y0 = max(0, y1 - 2)
+                y0 = max(0, max_even - 2)
+                y1 = max_even
     return (y0, y1)
 
 
@@ -4347,12 +4496,8 @@ def _ass_ts(ms: int) -> str:
     return f"{hours}:{minutes:02d}:{sec:02d}.{cs:02d}"
 
 
-_ASS_ESCAPE_SEQ_RE: Final[re.Pattern[str]] = re.compile(r"\\[Nnh]")
-
-
 def _esc_ass(text: str) -> str:
-    cleaned = _ASS_BRACE_RE.sub("", text).replace("\n", " ").replace("\r", " ")
-    return _ASS_ESCAPE_SEQ_RE.sub(" ", cleaned)
+    return _escape_ass_text(text)
 
 
 def build_viral_tiktok_ass(
@@ -4383,6 +4528,12 @@ def build_viral_tiktok_ass(
         raise ValueError(f"clip_in_ms must be >= 0, got {clip_in_ms}")
     if clip_duration_ms is not None and clip_duration_ms <= 0:
         raise ValueError(f"clip_duration_ms must be > 0, got {clip_duration_ms}")
+    if not _is_valid_font_name(font_name):
+        raise ValueError(f"Invalid ASS font_name: {font_name!r}")
+    if isinstance(play_res_x, bool) or not isinstance(play_res_x, int) or play_res_x <= 0:
+        raise ValueError(f"play_res_x must be > 0, got {play_res_x!r}")
+    if isinstance(play_res_y, bool) or not isinstance(play_res_y, int) or play_res_y <= 0:
+        raise ValueError(f"play_res_y must be > 0, got {play_res_y!r}")
     if font_size <= 0:
         raise ValueError(f"font_size must be > 0, got {font_size}")
     if not math.isfinite(hook_y_top_px) or not 0 <= hook_y_top_px < play_res_y:
@@ -4690,13 +4841,16 @@ def build_viral_tiktok_ass(
                 f"{{{pos_tag}{solo_anim}\\c{accent}&}}{RTL_MARK}{_esc_ass(w.text)}"
             )
             continue
+        prev_s = c_start
         for idx, aw in enumerate(chunk.words):
-            s_start = c_start if idx == 0 else clamp(aw.start_ms)
+            raw_s = c_start if idx == 0 else clamp(aw.start_ms)
+            s_start = max(prev_s, min(c_end, raw_s))
             s_end = (
                 max(s_start, min(c_end, clamp(chunk.words[idx + 1].start_ms)))
                 if idx + 1 < len(chunk.words)
                 else c_end
             )
+            prev_s = s_end
             if s_end <= s_start:
                 continue
             accent = (
