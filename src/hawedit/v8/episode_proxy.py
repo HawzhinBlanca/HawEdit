@@ -16,7 +16,9 @@ import math
 import os
 import stat
 import subprocess
+import threading
 import uuid
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,7 @@ __all__ = [
     "EpisodeMediaProxy",
     "EpisodeProxyError",
     "build_or_load_episode_proxy",
+    "clear_cuda_hwdecode_probe_cache",
     "probe_cuda_hwdecode_supported",
     "slice_proxy_spans_fast",
 ]
@@ -40,6 +43,8 @@ _META_SCHEMA_VERSION: Final[int] = 1
 _PROBE_TIMEOUT_S: Final[float] = 30.0
 _ENCODE_TIMEOUT_S: Final[float] = 7_200.0
 _SLICE_TIMEOUT_S: Final[float] = 600.0
+_CUDA_PROBE_LOCK: Final = threading.Lock()
+_CUDA_RUNTIME_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
 
 
 class EpisodeProxyError(RuntimeError):
@@ -93,13 +98,31 @@ def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
         raise EpisodeProxyError(f"Refusing symlink/reparse {label}: {path}")
 
 
-def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
-    """Return True when ``ffmpeg -hwaccels`` lists ``cuda`` and ``codec_name`` is allowlisted."""
-    normalized = codec_name.strip().lower()
-    if normalized not in CUDA_HWDECODE_CODECS:
-        return False
+def clear_cuda_hwdecode_probe_cache() -> None:
+    """Clear the per-process runtime CUDA hardware-decode probe cache (for tests)."""
+    with _CUDA_PROBE_LOCK:
+        _CUDA_RUNTIME_PROBE_CACHE.clear()
+
+
+def _probe_cuda_device_runtime(ffmpeg: Path) -> bool:
+    """Return True only when ``ffmpeg`` lists ``cuda`` AND initializes a runtime CUDA device.
+
+    Static Linux FFmpeg builds compile in ``cuda`` (listing it in ``-hwaccels``) even on
+    GPU-less hosts where ``libcuda.so.1`` is absent; caching the ``-init_hw_device cuda``
+    handshake prevents exit-255 decode failures while avoiding per-clip probe overhead.
+    """
+    key = str(ffmpeg)
+    runner = subprocess.run
+    with _CUDA_PROBE_LOCK:
+        cached = _CUDA_RUNTIME_PROBE_CACHE.get(key)
+        if cached is not None:
+            cached_ok, cached_ref = cached
+            if cached_ref is not None and cached_ref() is runner:
+                return cached_ok
+
+    ok = False
     try:
-        proc = subprocess.run(
+        proc = runner(
             [str(ffmpeg), "-hide_banner", "-hwaccels"],
             capture_output=True,
             text=True,
@@ -108,12 +131,54 @@ def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
             check=False,
             timeout=_PROBE_TIMEOUT_S,
         )
+        methods = (
+            {line.strip().lower() for line in proc.stdout.splitlines() if line.strip()}
+            if proc.returncode == 0
+            else set()
+        )
+        if "cuda" in methods:
+            init_proc = runner(
+                [
+                    str(ffmpeg),
+                    "-hide_banner",
+                    "-v",
+                    "error",
+                    "-init_hw_device",
+                    "cuda",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=black:s=16x16:d=0.04",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=_PROBE_TIMEOUT_S,
+            )
+            ok = init_proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
+        ok = False
+
+    try:
+        runner_ref: weakref.ReferenceType[Any] | None = weakref.ref(runner)
+    except TypeError:
+        runner_ref = None
+    with _CUDA_PROBE_LOCK:
+        _CUDA_RUNTIME_PROBE_CACHE[key] = (ok, runner_ref)
+    return ok
+
+
+def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
+    """Return True when ``codec_name`` is allowlisted and runtime CUDA device init succeeds."""
+    normalized = codec_name.strip().lower()
+    if normalized not in CUDA_HWDECODE_CODECS:
         return False
-    if proc.returncode != 0:
-        return False
-    methods = {line.strip().lower() for line in proc.stdout.splitlines() if line.strip()}
-    return "cuda" in methods
+    return _probe_cuda_device_runtime(ffmpeg)
 
 
 def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int, int]:

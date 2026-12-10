@@ -57,6 +57,7 @@ from hawedit.v8.episode_proxy import (
     EpisodeMediaProxy,
     EpisodeProxyError,
     build_or_load_episode_proxy,
+    clear_cuda_hwdecode_probe_cache,
     probe_cuda_hwdecode_supported,
     slice_proxy_spans_fast,
 )
@@ -160,35 +161,74 @@ class _RecordingMirageRunner:
 def test_probe_cuda_hwdecode_supported_checks_allowlist_and_hwaccels(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    clear_cuda_hwdecode_probe_cache()
     calls: list[list[str]] = []
 
-    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+    def _fake_run_cuda_ok(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(cmd)
-        return subprocess.CompletedProcess(
-            cmd, 0, stdout="Hardware acceleration methods:\ncuda\nd3d11va\n", stderr=""
-        )
+        if "-hwaccels" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Hardware acceleration methods:\ncuda\nd3d11va\n", stderr=""
+            )
+        if "-init_hw_device" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
 
-    monkeypatch.setattr(subprocess, "run", _fake_run)
+    monkeypatch.setattr(subprocess, "run", _fake_run_cuda_ok)
     ff = Path("ffmpeg")
 
     for codec in ("vp9", "VP9", "h264", "hevc", "av1"):
         assert proxy_mod.probe_cuda_hwdecode_supported(ff, codec) is True
-    count_after_allowed = len(calls)
+    # Cached per process: only 1 -hwaccels + 1 -init_hw_device across all 5 allowlisted calls.
+    assert len(calls) == 2
+    assert "-hwaccels" in calls[0]
+    assert "-init_hw_device" in calls[1] and "cuda" in calls[1]
 
     # Disallowed codecs short-circuit without invoking ffmpeg.
     for bad in ("mjpeg", "mpeg4", "prores", ""):
         assert probe_cuda_hwdecode_supported(ff, bad) is False
-    assert len(calls) == count_after_allowed
+    assert len(calls) == 2
 
-    # Missing cuda in -hwaccels returns False.
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **_kw: subprocess.CompletedProcess(
-            cmd, 0, stdout="Hardware acceleration methods:\nvaapi\n", stderr=""
-        ),
-    )
+    # clear_cuda_hwdecode_probe_cache forces a fresh probe on the same runner.
+    clear_cuda_hwdecode_probe_cache()
+    assert probe_cuda_hwdecode_supported(ff, "vp9") is True
+    assert len(calls) == 4
+
+    # Static Linux ffmpeg builds list `cuda` in -hwaccels even on GPU-less CI where
+    # -init_hw_device cuda fails with Cannot load libcuda.so.1 -> must return False!
+    no_gpu_calls: list[list[str]] = []
+
+    def _fake_run_no_libcuda(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        no_gpu_calls.append(cmd)
+        if "-hwaccels" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Hardware acceleration methods:\ncuda\nvaapi\n", stderr=""
+            )
+        return subprocess.CompletedProcess(
+            cmd,
+            255,
+            stdout="",
+            stderr="[CUDA @ 0x1] Cannot load libcuda.so.1\nDevice creation failed: -1.\n",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_no_libcuda)
+    assert probe_cuda_hwdecode_supported(ff, "h264") is False
     assert probe_cuda_hwdecode_supported(ff, "vp9") is False
+    assert len(no_gpu_calls) == 2  # cached False after single -hwaccels + -init_hw_device
+
+    # Missing cuda in -hwaccels returns False without attempting -init_hw_device.
+    vaapi_calls: list[list[str]] = []
+
+    def _fake_run_vaapi_only(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        vaapi_calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="Hardware acceleration methods:\nvaapi\n", stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_run_vaapi_only)
+    assert probe_cuda_hwdecode_supported(ff, "vp9") is False
+    assert len(vaapi_calls) == 1
+    clear_cuda_hwdecode_probe_cache()
 
 
 def test_build_or_load_episode_proxy_builds_caches_and_slices_spans(

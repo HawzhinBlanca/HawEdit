@@ -2167,7 +2167,8 @@ def resolve_visual_cues_to_broll(
     stat_interrupts: list[VisualInterrupt] = []
     ai_generated = 0
     state_lock = threading.Lock()
-    claimed_asset_ids: set[str] = set(exclude_asset_ids)
+    base_excludes: frozenset[str] = frozenset(exclude_asset_ids)
+    claimed_asset_ids: set[str] = set(base_excludes)
     kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
 
     def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
@@ -2302,11 +2303,14 @@ def resolve_visual_cues_to_broll(
 
     def _resolve_stock_or_local(
         job: tuple[int, VisualCue, int, int],
+        *,
+        excludes: frozenset[str] | None = None,
     ) -> tuple[int, VisualCue, int, int, BRollAsset | None]:
         cue_idx, cue, start_ms, end_ms = job
         asset: BRollAsset | None = None
-        with state_lock:
-            current_excludes = frozenset(claimed_asset_ids)
+        # Worker threads stay strictly read-only against excludes; intra-clip dedup runs
+        # deterministically in cue_idx order after ThreadPoolExecutor completes.
+        current_excludes = base_excludes if excludes is None else excludes
 
         # 1. Local studio B-roll vault (local_broll_dir ranked ahead of Pexels/Pixabay, MP4s first).
         local_dirs: list[Path] = []
@@ -2404,13 +2408,6 @@ def resolve_visual_cues_to_broll(
                                 verified, cache_dir=cache_dir, key=wm_key
                             )
                             break
-        if asset is not None:
-            with state_lock:
-                aliases = _asset_id_aliases(asset.path)
-                if aliases & claimed_asset_ids:
-                    asset = None
-                else:
-                    claimed_asset_ids.update(aliases)
         return cue_idx, cue, start_ms, end_ms, asset
 
     def _resolve_ai_only(
@@ -2467,11 +2464,12 @@ def resolve_visual_cues_to_broll(
         resolved_jobs = [_resolve_stock_or_local(job) for job in broll_jobs]
     resolved_jobs.sort(key=lambda row: row[0])
 
-    # Reserve non-overlapping Phase 1 winners first so Phase 2 never spends AI tokens on filled
-    # slots or windows already covered by verified stock/local assets.
+    # Reserve non-overlapping Phase 1 winners and deduplicate assets deterministically in
+    # cue_idx order (never racing inside ThreadPoolExecutor workers) so earlier cues always
+    # win ownership and Phase 2 never spends AI tokens on already-filled slots.
     occupied_windows: list[tuple[int, int]] = []
     phase1_kept: set[int] = set()
-    for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+    for pos_i, (ci, cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
         if asset is None:
             continue
         if max_broll_items is not None and len(phase1_kept) >= max_broll_items:
@@ -2481,6 +2479,24 @@ def resolve_visual_cues_to_broll(
             for os_ms, oe_ms in occupied_windows
         ):
             continue
+        aliases = _asset_id_aliases(asset.path)
+        if aliases & claimed_asset_ids:
+            # Earlier cue won this asset; deterministically try an alternate unclaimed candidate.
+            _, _, _, _, alt_asset = _resolve_stock_or_local(
+                (ci, cue, s_ms, e_ms),
+                excludes=frozenset(claimed_asset_ids),
+            )
+            if alt_asset is not None and not (
+                _asset_id_aliases(alt_asset.path) & claimed_asset_ids
+            ):
+                asset = alt_asset
+                aliases = _asset_id_aliases(asset.path)
+            else:
+                asset = None
+            resolved_jobs[pos_i] = (ci, cue, s_ms, e_ms, asset)
+            if asset is None:
+                continue
+        claimed_asset_ids.update(aliases)
         occupied_windows.append((s_ms, e_ms))
         phase1_kept.add(pos_i)
 

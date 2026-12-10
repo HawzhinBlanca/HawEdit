@@ -559,7 +559,7 @@ def test_skia_active_band_overlay_compositing_without_scale2ref_stretch(
 def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """render.py emits -1.35 dB limiter, alphamerge (no geq), lut3d, and fail-stop hwdecode."""
+    """render.py emits -1.50 dB limiter, alphamerge (no geq), lut3d, and fail-stop hwdecode."""
     import hawedit.render as rnd_mod
 
     img = tmp_path / "broll.png"
@@ -672,11 +672,63 @@ def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     assert "broll_match.cube" in fc_str
     assert "overlay=0:1240:" in fc_str
 
-    # Explicit hwdecode="cuda" raises strict RenderError when unsupported (zero silent fallback).
+    # Multi-span per-span assembly with hwdecode="auto" + CUDA supported injects -hwaccel cuda
+    # before each span's -i (guarantees coverage parity on GPU-less Linux CI runners).
+    from hawedit.assembly import AssemblySpan
+    from hawedit.sentences import Sentence
+
+    span_s0 = Sentence(words=(Word("سڵاو", 2_460, 4_920, 0.99),), complete=True)
+    span_s1 = Sentence(words=(Word("باشە", 0, 2_460, 0.99),), complete=True)
+    captured_cmds.clear()
+    render_clip(
+        clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "out_per_span_cuda.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        assembly_spans=(
+            AssemblySpan(0, 2_460, 4_920, 2_460, (span_s0,)),
+            AssemblySpan(1, 0, 2_460, 2_460, (span_s1,)),
+        ),
+        hwdecode="auto",
+    )
+    span_cmd = captured_cmds[-1]
+    assert span_cmd.count("-hwaccel") == 2
+
+    # hwdecode="auto" when runtime CUDA probe returns False (CPU-only Linux CI) omits -hwaccel
+    # cleanly instead of passing a broken CUDA decode flag.
     monkeypatch.setattr(
         "hawedit.v8.episode_proxy.probe_cuda_hwdecode_supported",
         lambda _ff, _codec: False,
     )
+    captured_cmds.clear()
+    render_clip(
+        clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "out_auto_cpu.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        hwdecode="auto",
+    )
+    assert "-hwaccel" not in captured_cmds[-1]
+
+    # Explicit hwdecode="cuda" raises strict RenderError when unsupported (zero silent fallback).
     with pytest.raises(RenderError, match="hwdecode='cuda'"):
         render_clip(
             clip,
@@ -1867,3 +1919,101 @@ def test_p98_guard_top_pip_broll_against_faces_promotes_overlapping_pip_to_fulls
     assert guarded[1].position == "top_pip"
     assert guarded[2].position == "top_pip"
     assert guarded[3].position == "fullscreen"
+
+
+def test_broll_concurrent_identical_hash_dedup_is_deterministic_in_cue_order(
+    tmp_path: Path,
+) -> None:
+    """ThreadPoolExecutor completion order never lets a later cue steal an earlier cue's hash."""
+    import time
+
+    from hawedit.v8.broll import resolve_visual_cues_to_broll
+    from hawedit.v8.story_editor import VisualCue
+
+    bdir = tmp_path / "vault"
+    bdir.mkdir()
+    same_png = b"\x89PNG\r\n\x1a\n" + b"identical-content-bytes-for-hash-collision-test"
+    (bdir / "kitchen_bread.png").write_bytes(same_png)
+    (bdir / "server_rack.png").write_bytes(same_png)
+    # Distinct second file for server_rack fallback test.
+    alt_dir = tmp_path / "vault_with_alt"
+    alt_dir.mkdir()
+    (alt_dir / "kitchen_bread.png").write_bytes(same_png)
+    (alt_dir / "server_rack_primary.png").write_bytes(same_png)
+    (alt_dir / "server_rack_alt.png").write_bytes(same_png + b"-distinct-alt")
+
+    cues = (
+        VisualCue(5, 3_000, "broll_fullscreen", "kitchen bread"),
+        VisualCue(15, 3_000, "broll_fullscreen", "server rack"),
+    )
+    word_map = {5: 5_000, 15: 15_000}
+
+    def _skewed_transport(url: str, body: bytes | None, _headers: Any) -> tuple[int, bytes]:
+        if url.endswith("/models"):
+            return 200, json.dumps({"data": [{"id": "vl-model"}]}).encode()
+        txt = (body or b"").decode("utf-8", errors="replace")
+        # Deliberately delay cue 0 so cue 1 finishes first in ThreadPoolExecutor every single run.
+        if "kitchen bread" in txt:
+            time.sleep(0.08)
+        return 200, json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "relevant": True,
+                                    "score": 0.92,
+                                    "has_text_clutter": False,
+                                    "reason": "match",
+                                }
+                            )
+                        }
+                    }
+                ]
+            }
+        ).encode()
+
+    # 1. Identical hash across cue 0 and cue 1 -> cue 0 (kitchen_bread) ALWAYS wins ownership.
+    items_only_dup, _ = resolve_visual_cues_to_broll(
+        cues,
+        word_map,
+        duration_ms=28_000,
+        cache_dir=tmp_path / "cache_dup",
+        broll_dir=bdir,
+        enable_web_stock=False,
+        enable_ai_images=False,
+        verify_with_gemini=False,
+        verify_with_local_vision=True,
+        local_vision_url="http://127.0.0.1:1234/v1",
+        local_vision_model="vl-model",
+        min_local_vision_score=0.80,
+        max_broll_items=2,
+        max_workers=2,
+        transport=_skewed_transport,
+    )
+    assert len(items_only_dup) == 1
+    assert items_only_dup[0].path.name.startswith("kitchen_bread_")
+
+    # 2. When cue 1 has an alternate unclaimed file, cue 0 keeps kitchen_bread and cue 1
+    #    deterministically falls through to its distinct alternate instead of racing!
+    items_with_alt, _ = resolve_visual_cues_to_broll(
+        cues,
+        word_map,
+        duration_ms=28_000,
+        cache_dir=tmp_path / "cache_alt",
+        broll_dir=alt_dir,
+        enable_web_stock=False,
+        enable_ai_images=False,
+        verify_with_gemini=False,
+        verify_with_local_vision=True,
+        local_vision_url="http://127.0.0.1:1234/v1",
+        local_vision_model="vl-model",
+        min_local_vision_score=0.80,
+        max_broll_items=2,
+        max_workers=2,
+        transport=_skewed_transport,
+    )
+    assert len(items_with_alt) == 2
+    assert items_with_alt[0].path.name.startswith("kitchen_bread_")
+    assert items_with_alt[1].path.name.startswith("server_rack_alt_")
