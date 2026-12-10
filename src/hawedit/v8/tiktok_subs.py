@@ -72,8 +72,10 @@ __all__ = [
     "chunk_viral_kurdish_words",
     "chunks_to_srt_sentences",
     "compute_active_overlay_y_band",
+    "dedup_proclitic_stutter_words",
     "measure_subtitle_readability",
     "overlay_band_metadata_path",
+    "pace_viral_captions",
     "pill_glide_progress",
     "read_overlay_band_metadata",
     "render_tiktok_frame_rgba",
@@ -750,19 +752,86 @@ def chunk_viral_kurdish_words(
     return tuple(chunks)
 
 
+def dedup_proclitic_stutter_words(
+    words: Sequence[Word],
+    *,
+    hard_breaks_ms: Sequence[int] = (),
+    max_gap_ms: int = 350,
+) -> tuple[Word, ...]:
+    """Collapse consecutive identical Sorani proclitic stutters on canonical ``Word`` streams.
+
+    Merges adjacent proclitic stutters (e.g. ``'لە' + 'لە' -> 'لە'`` with span
+    ``[w0.start_ms, max(w0.end_ms, w1.end_ms)]``) on the canonical ``Word`` sequence itself
+    so ``.words.json`` and ``.v8.srt`` stay in exact 1:1 token parity (Bit 3).
+    """
+    if len(words) < 2:
+        return tuple(words)
+    breaks = tuple(sorted(set(hard_breaks_ms)))
+
+    def _crosses(a_end: int, b_start: int, a_start: int, b_end: int) -> bool:
+        if not breaks:
+            return False
+        a_mid = (a_start + a_end) // 2
+        b_mid = (b_start + b_end) // 2
+        return any(
+            (a_start < br < b_end and a_end <= br + 40 and b_start >= br - 40)
+            or (a_mid < br <= b_mid)
+            for br in breaks
+        )
+
+    out: list[Word] = []
+    for w in words:
+        if out:
+            prev = out[-1]
+            prev_clean = _clean(prev.w)
+            cur_clean = _clean(w.w)
+            if (
+                len(prev.w.split()) == 1
+                and len(w.w.split()) == 1
+                and not _ends_sentence(prev.w)
+                and not any(p in prev.w for p in ("،", ",", "؛", ";", ":"))
+                and not _crosses(prev.end_ms, w.start_ms, prev.start_ms, w.end_ms)
+                and (w.start_ms - prev.end_ms) <= max_gap_ms
+                and prev_clean in KURDISH_PROCLITICS
+            ):
+                norm_prev = _norm_phonological_dedup(prev_clean)
+                norm_next = _norm_phonological_dedup(cur_clean)
+                if norm_prev and norm_prev == norm_next:
+                    out[-1] = Word(
+                        w=prev.w,
+                        start_ms=prev.start_ms,
+                        end_ms=max(prev.end_ms, w.end_ms),
+                        conf=max(prev.conf, w.conf),
+                    )
+                    continue
+        out.append(w)
+    return tuple(out)
+
+
 def pace_viral_captions(
     words: Sequence[Word],
     *,
     duration_ms: int,
     power_word_indices: AbstractSet[int] = frozenset(),
     hard_breaks_ms: Sequence[int] = (),
+    soft_breaks_ms: Sequence[int] = (),
 ) -> tuple[ViralCaptionChunk, ...]:
     """Give short caption phrases more reading time while their word highlight stays aligned."""
+    strict_breaks = tuple(sorted(set(hard_breaks_ms)))
+    all_breaks = (
+        tuple(sorted(set(hard_breaks_ms) | set(soft_breaks_ms)))
+        if soft_breaks_ms
+        else strict_breaks
+    )
     groups = chunk_viral_kurdish_words(
-        words, power_word_indices=power_word_indices, hard_breaks_ms=hard_breaks_ms
+        words, power_word_indices=power_word_indices, hard_breaks_ms=all_breaks
     )
 
-    def _crosses_hard(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+    def _crosses_breaks(
+        left: ViralCaptionChunk, right: ViralCaptionChunk, breaks: Sequence[int]
+    ) -> bool:
+        if not breaks:
+            return False
         l_mid = (left.start_ms + left.end_ms) // 2
         r_mid = (right.start_ms + right.end_ms) // 2
         return any(
@@ -772,8 +841,14 @@ def pace_viral_captions(
                 and right.start_ms >= br - 40
             )
             or (l_mid < br <= r_mid)
-            for br in hard_breaks_ms
+            for br in breaks
         )
+
+    def _crosses_hard(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+        return _crosses_breaks(left, right, strict_breaks)
+
+    def _crosses_any(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+        return _crosses_breaks(left, right, all_breaks)
 
     target_ms = 650
     merged: list[ViralCaptionChunk] = []
@@ -781,10 +856,10 @@ def pace_viral_captions(
         if merged:
             prior = merged[-1]
             combined = prior.words + chunk.words
-            crosses_hard = _crosses_hard(prior, chunk)
+            crosses_break = _crosses_any(prior, chunk)
             has_next_close = (
                 g_idx + 1 < len(groups)
-                and not _crosses_hard(chunk, groups[g_idx + 1])
+                and not _crosses_any(chunk, groups[g_idx + 1])
                 and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
             )
             dangles_end = has_next_close and (
@@ -805,7 +880,7 @@ def pace_viral_captions(
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
                 and chunk.start_ms - prior.end_ms <= 450
-                and not crosses_hard
+                and not crosses_break
                 and not _ends_sentence(prior.words[-1].text)
             )
             if prior_is_dangling_proc or (
@@ -814,7 +889,7 @@ def pace_viral_captions(
                 and len(prior.text) + len(chunk.text) + 1 <= 21
                 and chunk.start_ms - prior.end_ms <= 140
                 and chunk.end_ms - prior.start_ms <= 1450
-                and not crosses_hard
+                and not crosses_break
                 and not dangles_end
                 and not _ends_sentence(prior.words[-1].text)
             ):
@@ -845,7 +920,7 @@ def pace_viral_captions(
         nxt_c = merged[c_idx + 1]
         if (
             not _ends_sentence(cur_c.words[-1].text)
-            and not _crosses_hard(cur_c, nxt_c)
+            and not _crosses_any(cur_c, nxt_c)
             and (nxt_c.start_ms - cur_c.end_ms) <= 450
         ):
             tail_n = 0
@@ -897,11 +972,13 @@ def pace_viral_captions(
         c_end: int,
         prev_bound: int,
         next_start: int,
+        *,
+        breaks: Sequence[int] = all_breaks,
     ) -> tuple[int, int]:
         start = max(0, c_start, prev_bound)
         ceiling = min(next_start, duration_ms)
         near_break = next(
-            (br for br in hard_breaks_ms if 0 < br - start <= 40 and c_end > br + 40),
+            (br for br in strict_breaks if 0 < br - start <= 40 and c_end > br + 40),
             None,
         )
         if near_break is not None and near_break < ceiling:
@@ -909,7 +986,7 @@ def pace_viral_captions(
         if start >= duration_ms or ceiling <= start:
             return start, start
         base_end = min(max(start + 1, c_end), ceiling)
-        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        next_break = min((br for br in breaks if br >= base_end), default=ceiling)
         hold_ceiling = max(base_end, min(ceiling, next_break))
         return start, hold_ceiling
 
@@ -927,6 +1004,8 @@ def pace_viral_captions(
             if avail >= micro_orphan_ms:
                 continue
             is_flash = avail < flash_floor_ms
+            allow_soft_rescue = is_flash and len(merged[pos].words) == 1
+            rescue_breaks = strict_breaks if allow_soft_rescue else all_breaks
             max_span = 3000 if is_flash else 2200
             max_gap = 600 if is_flash else 350
 
@@ -943,7 +1022,7 @@ def pace_viral_captions(
             for sl_start, sl_end in neighbors:
                 left = merged[sl_start]
                 right = merged[sl_start + 1]
-                if _crosses_hard(left, right):
+                if _crosses_breaks(left, right, rescue_breaks):
                     continue
                 gap = max(0, right.start_ms - left.end_ms)
                 if gap > max_gap:
@@ -962,11 +1041,12 @@ def pace_viral_captions(
                             merged_chunk.end_ms,
                             prev_bound,
                             next_bound,
+                            breaks=rescue_breaks,
                         )
                         new_dur = max(0, ms_end - ms_start)
                         dangles = (
                             sl_end < len(merged)
-                            and not _crosses_hard(merged_chunk, merged[sl_end])
+                            and not _crosses_any(merged_chunk, merged[sl_end])
                             and (
                                 _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
                                 or _is_bound_display_pair(
@@ -995,15 +1075,19 @@ def pace_viral_captions(
                         w2 = all_words[split_k:]
                         c1 = _chunk_from_words(w1)
                         c2 = _chunk_from_words(w2)
-                        if _crosses_hard(c1, c2):
+                        if _crosses_breaks(c1, c2, rescue_breaks):
                             continue
                         if _is_bound_display_pair(w1[-1].text, w2[0].text):
                             continue
                         if max(c1.end_ms - c1.start_ms, c2.end_ms - c2.start_ms) > max_span:
                             continue
-                        s1, e1 = _window_bounds(c1.start_ms, c1.end_ms, prev_bound, c2.start_ms)
+                        s1, e1 = _window_bounds(
+                            c1.start_ms, c1.end_ms, prev_bound, c2.start_ms, breaks=rescue_breaks
+                        )
                         d1 = max(0, e1 - s1)
-                        s2, e2 = _window_bounds(c2.start_ms, c2.end_ms, c1.end_ms, next_bound)
+                        s2, e2 = _window_bounds(
+                            c2.start_ms, c2.end_ms, c1.end_ms, next_bound, breaks=rescue_breaks
+                        )
                         d2 = max(0, e2 - s2)
                         new_min = min(d1, d2)
                         if new_min <= old_min:
@@ -1041,7 +1125,7 @@ def pace_viral_captions(
         # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
         ceiling = min(next_start, duration_ms)
         near_break = next(
-            (br for br in hard_breaks_ms if 0 < br - start <= 40 and chunk.end_ms > br + 40),
+            (br for br in strict_breaks if 0 < br - start <= 40 and chunk.end_ms > br + 40),
             None,
         )
         if near_break is not None and near_break + flash_floor_ms <= ceiling:
@@ -1049,20 +1133,20 @@ def pace_viral_captions(
         if start >= duration_ms or ceiling <= start:
             continue
         base_end = min(max(start + 1, chunk.end_ms), ceiling)
-        # Never extend post-speech hold past an upcoming hard break (e.g. solo -> 50/50 split cut).
-        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        # Never extend post-speech hold past an upcoming break (e.g. solo -> 50/50 split cut).
+        next_break = min((br for br in all_breaks if br >= base_end), default=ceiling)
         hold_ceiling = max(base_end, min(ceiling, next_break))
         # Reserve up to 80 ms of pre-speech lead-in headroom when next_chunk itself is CPS-tight.
         if (
             index + 1 < len(merged)
             and hold_ceiling > base_end
-            and not _crosses_hard(chunk, merged[index + 1])
+            and not _crosses_any(chunk, merged[index + 1])
         ):
             nxt_chunk = merged[index + 1]
             nxt_min_ms = _min_chunk_display_ms(nxt_chunk)
             nxt_after_start = merged[index + 2].start_ms if index + 2 < len(merged) else duration_ms
             nxt_break = min(
-                (br for br in hard_breaks_ms if br >= nxt_chunk.end_ms),
+                (br for br in all_breaks if br >= nxt_chunk.end_ms),
                 default=min(nxt_after_start, duration_ms),
             )
             nxt_ceil = max(nxt_chunk.end_ms, min(nxt_after_start, duration_ms, nxt_break))
@@ -1083,30 +1167,62 @@ def pace_viral_captions(
             end = std_end
         # D-400: Pre-speech lead-in CPS smoothing — if a rapid chunk still sits below comfortable
         # display duration (~24 CPS), borrow up to 80 ms of silence before start without crossing
-        # the prior chunk or a hard break.
-        prev_break = max((br for br in hard_breaks_ms if br <= start), default=prev_end)
+        # the prior chunk or a break.
+        prev_break = max((br for br in all_breaks if br <= start), default=prev_end)
         lead_floor = max(prev_end, prev_break)
         if end - start < min_display_ms and start > lead_floor:
             deficit = min_display_ms - (end - start)
             lead_in = min(80, deficit, start - lead_floor)
             if lead_in > 0:
                 start -= lead_in
-        # Rescue unmergeable micro-orphan locked before a 3-word atomic numeral+scale+unit group:
-        # borrow minimal ms forward so neither cue falls below flash_floor_ms (160 ms).
-        if (
-            end - start < flash_floor_ms
-            and index + 1 < len(merged)
-            and not _crosses_hard(chunk, merged[index + 1])
-        ):
-            nxt_end = min(
-                duration_ms,
-                max(merged[index + 1].end_ms, merged[index + 1].start_ms + flash_floor_ms),
-            )
-            wanted_end = min(duration_ms, start + flash_floor_ms)
-            if nxt_end - wanted_end >= flash_floor_ms and not any(
-                end < br <= wanted_end for br in hard_breaks_ms
+        # Rescue unmergeable micro-orphan (< flash_floor_ms): single-word flash cues may cross
+        # soft_breaks_ms (never hard_breaks_ms) so 140 ms flash cues like 'پێش' never ship.
+        if end - start < flash_floor_ms:
+            can_cross_soft = len(chunk.words) == 1
+            rescue_br = strict_breaks if can_cross_soft else all_breaks
+            if can_cross_soft:
+                next_hard = min((br for br in strict_breaks if br >= base_end), default=ceiling)
+                soft_hold_ceil = max(base_end, min(ceiling, next_hard))
+                if soft_hold_ceil > end:
+                    end = min(start + flash_floor_ms, soft_hold_ceil)
+            if can_cross_soft and end - start < flash_floor_ms:
+                prev_hard = max((br for br in strict_breaks if br <= start), default=prev_end)
+                soft_lead_floor = max(prev_end, prev_hard)
+                if start > soft_lead_floor:
+                    deficit = flash_floor_ms - (end - start)
+                    start -= min(deficit, start - soft_lead_floor)
+            if (
+                end - start < flash_floor_ms
+                and index + 1 < len(merged)
+                and not (
+                    _crosses_hard(chunk, merged[index + 1])
+                    if can_cross_soft
+                    else _crosses_any(chunk, merged[index + 1])
+                )
             ):
-                end = wanted_end
+                nxt_end = min(
+                    duration_ms,
+                    max(merged[index + 1].end_ms, merged[index + 1].start_ms + flash_floor_ms),
+                )
+                wanted_end = min(duration_ms, start + flash_floor_ms)
+                if nxt_end - wanted_end >= flash_floor_ms and not any(
+                    end < br <= wanted_end for br in rescue_br
+                ):
+                    end = wanted_end
+            if can_cross_soft and end - start < flash_floor_ms and paced:
+                prv_p = paced[-1]
+                wanted_start = max(0, end - flash_floor_ms)
+                if (
+                    wanted_start < start
+                    and wanted_start <= prv_p.end_ms
+                    and (wanted_start - prv_p.start_ms) >= max(flash_floor_ms, len(prv_p.words))
+                    and not any(wanted_start <= br < start for br in strict_breaks)
+                ):
+                    prv_words = _clamp_chunk_words_to_bounds(
+                        prv_p.words, prv_p.start_ms, wanted_start
+                    )
+                    paced[-1] = replace(prv_p, words=prv_words, end_ms=wanted_start)
+                    start = wanted_start
         if end <= start:
             continue
         clamped_words = tuple(
@@ -1120,7 +1236,7 @@ def pace_viral_captions(
         paced.append(replace(chunk, words=clamped_words, start_ms=start, end_ms=end))
 
     # Bounded <= 80 ms display-boundary CPS smoothing for rapid bursts (> 26 CPS) adjacent
-    # to slow cues (<= 23 CPS, >= 360 ms), keeping hard breaks and monotonic bounds intact.
+    # to slow cues (<= 23 CPS, >= 360 ms), keeping breaks and monotonic bounds intact.
     for idx in range(len(paced)):
         ch = paced[idx]
         vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1132,7 +1248,7 @@ def pace_viral_captions(
             need > 0
             and idx + 1 < len(paced)
             and ch.end_ms == paced[idx + 1].start_ms
-            and not _crosses_hard(ch, paced[idx + 1])
+            and not _crosses_any(ch, paced[idx + 1])
         ):
             nxt = paced[idx + 1]
             nxt_vis = len(" ".join(nxt.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1144,7 +1260,7 @@ def pace_viral_captions(
                 if (
                     new_b < nxt.end_ms
                     and (nxt.end_ms - new_b) >= max(1, len(nxt.words))
-                    and not any(ch.end_ms < br <= new_b for br in hard_breaks_ms)
+                    and not any(ch.end_ms < br <= new_b for br in all_breaks)
                 ):
                     paced[idx] = replace(ch, end_ms=new_b)
                     nxt_words = _clamp_chunk_words_to_bounds(nxt.words, new_b, nxt.end_ms)
@@ -1156,7 +1272,7 @@ def pace_viral_captions(
             need > 0
             and idx > 0
             and ch.start_ms == paced[idx - 1].end_ms
-            and not _crosses_hard(paced[idx - 1], ch)
+            and not _crosses_any(paced[idx - 1], ch)
         ):
             prv = paced[idx - 1]
             prv_vis = len(" ".join(prv.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1168,7 +1284,7 @@ def pace_viral_captions(
                 if (
                     new_b > prv.start_ms
                     and (new_b - prv.start_ms) >= max(1, len(prv.words))
-                    and not any(new_b <= br < ch.start_ms for br in hard_breaks_ms)
+                    and not any(new_b <= br < ch.start_ms for br in all_breaks)
                 ):
                     prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)

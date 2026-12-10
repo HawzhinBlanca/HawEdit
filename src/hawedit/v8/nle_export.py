@@ -336,6 +336,25 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
     else:
         cues = _cues_from_words_json([w for w in raw_words if isinstance(w, Mapping)])
 
+    raw_meta_punches = meta.get("nle_camera_punches")
+    meta_punches = (
+        _normalize_camera_punches(raw_meta_punches, duration_ms)
+        if isinstance(raw_meta_punches, list) and raw_meta_punches
+        else ()
+    )
+    raw_meta_jl = meta.get("nle_jl_cut_offsets_ms")
+    meta_jl = (
+        _normalize_jl_cut_offsets(raw_meta_jl, segments)
+        if isinstance(raw_meta_jl, list) and raw_meta_jl
+        else ()
+    )
+    raw_meta_lut = meta.get("lut_path")
+    meta_lut = (
+        _normalize_lut_path(raw_meta_lut)
+        if isinstance(raw_meta_lut, str) and raw_meta_lut.strip()
+        else None
+    )
+
     return _ClipNLEModel(
         clip_id=clip_id,
         media_path=media_path,
@@ -346,6 +365,9 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         hook_title_ckb=hook_title,
         segments_ms=segments,
         cues=cues,
+        camera_punches=meta_punches,
+        jl_cut_offsets_by_seg=meta_jl,
+        lut_path=meta_lut,
     )
 
 
@@ -1166,9 +1188,17 @@ def export_nle_project(
         raise NLEExportError(f"Unsupported NLE export format: {fmt!r}")
 
     base_model = _load_clip_nle_model(clip_target)
-    norm_punches = _normalize_camera_punches(camera_punches, base_model.duration_ms)
-    norm_jl = _normalize_jl_cut_offsets(jl_cut_offsets_ms, base_model.segments_ms)
-    norm_lut = _normalize_lut_path(lut_path)
+    norm_punches = (
+        _normalize_camera_punches(camera_punches, base_model.duration_ms)
+        if camera_punches
+        else base_model.camera_punches
+    )
+    norm_jl = (
+        _normalize_jl_cut_offsets(jl_cut_offsets_ms, base_model.segments_ms)
+        if jl_cut_offsets_ms
+        else base_model.jl_cut_offsets_by_seg
+    )
+    norm_lut = _normalize_lut_path(lut_path) if lut_path is not None else base_model.lut_path
     model = _ClipNLEModel(
         clip_id=base_model.clip_id,
         media_path=base_model.media_path,

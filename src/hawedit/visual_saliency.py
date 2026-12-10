@@ -2222,8 +2222,15 @@ def solve_overlay_card_placements(
             upper_left_hazards.append("top_pip_broll")
             upper_right_hazards.append("top_pip_broll")
 
-        if parse_card_wire(vi.text_ckb).kind in ("timeline", "vs"):
-            # Compact 25.5% corner badges are too narrow for Timeline rails / 2-col VS.
+        parsed_card = parse_card_wire(vi.text_ckb)
+        is_compact_vs = (
+            parsed_card.kind == "vs"
+            and vi.position == "chest"
+            and len(parsed_card.items) == 2
+            and all(len(it) <= 22 for it in parsed_card.items)
+        )
+        if parsed_card.kind == "timeline" or (parsed_card.kind == "vs" and not is_compact_vs):
+            # Compact 25.5% corner badges are too narrow for Timeline rails / wide 2-col VS.
             upper_left_hazards.append("wide_structured_card_exceeds_corner_badge")
             upper_right_hazards.append("wide_structured_card_exceeds_corner_badge")
 
@@ -2231,6 +2238,7 @@ def solve_overlay_card_placements(
             s <= vi.start_ms and e >= vi.end_ms for s, e in fullscreen_broll_windows_ms
         )
         prefer_upper_right = False
+        is_closeup = False
         if not fully_covered_by_broll:
             for reg in protected_regions:
                 if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
@@ -2338,9 +2346,16 @@ def solve_overlay_card_placements(
         corner_order: tuple[VisualInterruptPosition, VisualInterruptPosition] = (
             ("upper_right", "upper_left") if prefer_upper_right else ("upper_left", "upper_right")
         )
+        # On close-ups, chest-requested insight/stat cards prefer compact corner slots
+        # whenever chest is obstructed so Gemini cards survive instead of falling back.
+        chest_fallbacks: tuple[VisualInterruptPosition, ...] = (
+            (*corner_order, "lower_chest", "top")
+            if (not fully_covered_by_broll and is_closeup and parsed_card.kind in ("stat", "plain"))
+            else ("top", "lower_chest", *corner_order)
+        )
         fallback_order_map: dict[VisualInterruptPosition, tuple[VisualInterruptPosition, ...]] = {
             "top": ("chest", "lower_chest", *corner_order),
-            "chest": ("top", "lower_chest", *corner_order),
+            "chest": chest_fallbacks,
             "lower_chest": ("chest", "top", *corner_order),
             "upper_left": ("upper_right", "top", "chest", "lower_chest"),
             "upper_right": ("upper_left", "top", "chest", "lower_chest"),

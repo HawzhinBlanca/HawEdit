@@ -113,7 +113,7 @@ DEFAULT_GEMINI_FAST_MODEL: Final[str] = "gemini-4-hydrogen"
 DEFAULT_GEMINI_THINKING_BUDGET: Final[int] = 1024
 DEFAULT_GEMINI_TIMEOUT_S: Final[float] = 180.0
 # D-415: text-only verify/polish calls fail fast on a stalled upstream.
-DEFAULT_GEMINI_TEXT_TIMEOUT_S: Final[float] = 90.0
+DEFAULT_GEMINI_TEXT_TIMEOUT_S: Final[float] = 35.0
 DEFAULT_OMNI_URL: Final[str] = "http://127.0.0.1:1234/v1"
 DEFAULT_OMNI_TIMEOUT_S: Final[float] = 240.0
 OMNI_URL_ENV: Final[str] = "HAWEDIT_OMNI_URL"
