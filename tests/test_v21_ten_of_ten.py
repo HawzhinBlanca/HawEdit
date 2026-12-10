@@ -589,7 +589,9 @@ def test_v21_episode_asr_urls_wiring_and_cli_flags(
         endpoints: Sequence[str] = (),
         align_endpoints: Sequence[str] = (),
         ffmpeg: Path | None = None,
+        language: str | None = None,
     ) -> tuple[tuple[Word, ...], Path, Path]:
+        _ = (align_endpoints, ffmpeg, language)
         called_eps.append(tuple(endpoints))
         raise OmniHttpAsrError("sentinel-stop")
 
