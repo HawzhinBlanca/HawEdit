@@ -29,7 +29,12 @@ from pathlib import Path
 from typing import Any, Final, Literal
 from urllib.parse import quote
 
-from hawedit.atomic_fs import is_reparse_point, replace_atomic, write_text_atomic
+from hawedit.atomic_fs import (
+    is_reparse_point,
+    is_windows_reserved_name,
+    replace_atomic,
+    write_text_atomic,
+)
 
 __all__ = [
     "NLECameraPunch",
@@ -51,11 +56,17 @@ _SAFE_NAME_RE: Final[re.Pattern[str]] = re.compile(r"[^A-Za-z0-9._-]+")
 _XML10_INVALID_RE: Final[re.Pattern[str]] = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]"
 )
+_LONE_SURROGATE_RE: Final[re.Pattern[str]] = re.compile(r"[\ud800-\udfff]")
 
 
 def _xml_safe(text: str) -> str:
     """Strip XML 1.0 forbidden control characters before ElementTree serialization."""
     return _XML10_INVALID_RE.sub("", text)
+
+
+def _strip_surrogates(text: str) -> str:
+    """Strip lone UTF-16 surrogates so JSON/CapCut UTF-8 encoding never raises."""
+    return _LONE_SURROGATE_RE.sub("", text)
 
 
 def _fcpxml_timebase(fps: float) -> tuple[int, int, float, str]:
@@ -154,6 +165,7 @@ class NLEExportResult:
 
 def _resolve_clip_id_and_dir(clip_target: Path) -> tuple[str, Path]:
     name = clip_target.name
+    clip_id = clip_target.stem
     for suffix in (
         ".v8.clean.mp4",
         ".v8.mp4",
@@ -164,8 +176,13 @@ def _resolve_clip_id_and_dir(clip_target: Path) -> tuple[str, Path]:
         ".editorial_plan.json",
     ):
         if name.endswith(suffix):
-            return name[: -len(suffix)], clip_target.parent
-    return clip_target.stem, clip_target.parent
+            clip_id = name[: -len(suffix)]
+            break
+    if not clip_id or not clip_id.strip():
+        raise NLEExportError(f"Empty clip_id derived from {clip_target}")
+    if is_windows_reserved_name(clip_id):
+        raise NLEExportError(f"Refusing Windows reserved clip_id: {clip_id!r}")
+    return clip_id, clip_target.parent
 
 
 def _tc_to_ms(h: str, m: str, s: str, ms: str) -> int:
@@ -569,6 +586,68 @@ def _normalize_lut_path(lut_path: Path | str | None) -> Path | None:
     return Path(raw)
 
 
+def _split_segments_for_jl_offsets(
+    segments_ms: tuple[tuple[int, int], ...],
+    raw_offsets: Sequence[Any],
+    duration_ms: int,
+) -> tuple[tuple[int, int], ...]:
+    """Split ``segments_ms`` at caller-supplied J/L-cut timestamps lacking a nearby seam cut."""
+    if not raw_offsets or duration_ms <= 1:
+        return segments_ms
+    existing_cuts = {seg[0] for seg in segments_ms[1:] if 0 < seg[0] < duration_ms}
+    added_cuts: set[int] = set()
+    for item in raw_offsets:
+        cm: int | None = None
+        off_ms: int | None = None
+        if isinstance(item, NLEJLCutOffset):
+            cm, off_ms = item.cut_ms, item.offset_ms
+        elif isinstance(item, Mapping):
+            if "segment_index" not in item and "cut_index" not in item:
+                raw_cm = item.get("cut_ms", item.get("start_ms"))
+                raw_off = item.get("offset_ms", item.get("av_offset_ms"))
+                if (
+                    isinstance(raw_cm, int)
+                    and not isinstance(raw_cm, bool)
+                    and isinstance(raw_off, int)
+                    and not isinstance(raw_off, bool)
+                ):
+                    cm, off_ms = raw_cm, raw_off
+        elif hasattr(item, "av_offset_ms") and hasattr(item, "start_ms"):
+            raw_cm = item.start_ms
+            raw_off = item.av_offset_ms
+            if (
+                isinstance(raw_cm, int)
+                and not isinstance(raw_cm, bool)
+                and isinstance(raw_off, int)
+                and not isinstance(raw_off, bool)
+            ):
+                cm, off_ms = raw_cm, raw_off
+        elif isinstance(item, tuple | list) and len(item) == 2:
+            a, b = item[0], item[1]
+            if (
+                isinstance(a, int)
+                and not isinstance(a, bool)
+                and isinstance(b, int)
+                and not isinstance(b, bool)
+                and a >= 250
+                and not (1 <= a < len(segments_ms))
+            ):
+                cm, off_ms = a, b
+        if (
+            cm is not None
+            and off_ms is not None
+            and off_ms != 0
+            and 0 < cm < duration_ms
+            and all(abs(existing - cm) > 250 for existing in existing_cuts)
+        ):
+            added_cuts.add(cm)
+    if not added_cuts:
+        return segments_ms
+    all_cuts = sorted(existing_cuts | added_cuts)
+    bounds = [0, *all_cuts, duration_ms]
+    return tuple((a, b) for a, b in pairwise(bounds) if b > a)
+
+
 def _compute_audio_ms_bounds(
     segments_ms: Sequence[tuple[int, int]],
     jl_by_seg: Mapping[int, int],
@@ -583,8 +662,8 @@ def _compute_audio_ms_bounds(
     for seg_idx in range(1, n_seg):
         off = jl_by_seg.get(seg_idx, 0)
         if off != 0:
-            lo = a_cuts[seg_idx - 1] + 40
-            hi = cuts[seg_idx + 1] - 40
+            lo = min(cuts[seg_idx], a_cuts[seg_idx - 1] + 40)
+            hi = max(cuts[seg_idx], cuts[seg_idx + 1] - 40)
             if lo < hi:
                 a_cuts[seg_idx] = max(lo, min(hi, cuts[seg_idx] + off))
     return [(a_cuts[i], a_cuts[i + 1]) for i in range(n_seg)]
@@ -684,42 +763,43 @@ def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[
         }
         seg_punches = [p for p in model.camera_punches if p.start_ms < seg_e and p.end_ms > seg_s]
         if seg_punches:
-            kf_x: list[dict[str, Any]] = []
-            kf_y: list[dict[str, Any]] = []
-            for p_idx, punch in enumerate(seg_punches):
+            kf_by_time: dict[int, float] = {}
+            for punch in seg_punches:
                 clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
                 rel_s_us = max(0, clip_s - seg_s) * 1_000
                 rel_e_us = min(seg_e - seg_s, clip_e - seg_s) * 1_000
-                kf_pts: tuple[tuple[str, int, float], ...] = (
-                    (("s", rel_s_us, sc1),)
-                    if rel_s_us == rel_e_us
-                    else (("s", rel_s_us, sc0), ("e", rel_e_us, sc1))
+                if rel_s_us == rel_e_us:
+                    kf_by_time[rel_s_us] = sc1
+                else:
+                    kf_by_time[rel_s_us] = sc0
+                    kf_by_time[rel_e_us] = sc1
+            kf_x: list[dict[str, Any]] = []
+            kf_y: list[dict[str, Any]] = []
+            for kf_idx, (t_us, val) in enumerate(sorted(kf_by_time.items())):
+                kf_x.append(
+                    {
+                        "id": str(
+                            uuid.uuid5(
+                                uuid.NAMESPACE_URL,
+                                f"hawedit:kfx:{model.clip_id}:{idx}:{kf_idx}:{t_us}",
+                            )
+                        ).upper(),
+                        "time_offset": t_us,
+                        "values": [round(val, 4)],
+                    }
                 )
-                for suffix, t_us, val in kf_pts:
-                    kf_x.append(
-                        {
-                            "id": str(
-                                uuid.uuid5(
-                                    uuid.NAMESPACE_URL,
-                                    f"hawedit:kfx:{model.clip_id}:{idx}:{p_idx}:{suffix}",
-                                )
-                            ).upper(),
-                            "time_offset": t_us,
-                            "values": [round(val, 4)],
-                        }
-                    )
-                    kf_y.append(
-                        {
-                            "id": str(
-                                uuid.uuid5(
-                                    uuid.NAMESPACE_URL,
-                                    f"hawedit:kfy:{model.clip_id}:{idx}:{p_idx}:{suffix}",
-                                )
-                            ).upper(),
-                            "time_offset": t_us,
-                            "values": [round(val, 4)],
-                        }
-                    )
+                kf_y.append(
+                    {
+                        "id": str(
+                            uuid.uuid5(
+                                uuid.NAMESPACE_URL,
+                                f"hawedit:kfy:{model.clip_id}:{idx}:{kf_idx}:{t_us}",
+                            )
+                        ).upper(),
+                        "time_offset": t_us,
+                        "values": [round(val, 4)],
+                    }
+                )
             seg_doc["common_keyframes"] = [
                 {"property_type": "KFTypeScaleX", "keyframe_list": kf_x},
                 {"property_type": "KFTypeScaleY", "keyframe_list": kf_y},
@@ -739,15 +819,16 @@ def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[
         ).upper()
         cue_start_us = cue.start_ms * 1_000
         cue_dur_us = max(1_000, (cue.end_ms - cue.start_ms) * 1_000)
+        cue_text = _strip_surrogates(cue.text)
         styled_content = json.dumps(
             {
-                "text": cue.text,
+                "text": cue_text,
                 "styles": [
                     {
                         "fill": {"content": {"solid": {"color": [1.0, 1.0, 1.0]}}},
                         "font": {"id": "", "path": "Vazirmatn"},
                         "size": 9.0,
-                        "range": [0, len(cue.text)],
+                        "range": [0, len(cue_text)],
                     }
                 ],
             },
@@ -938,16 +1019,20 @@ def _quantize_segments_to_frames(
 
 def _build_fcp7_xml(model: _ClipNLEModel) -> str:
     tb = max(1, round(model.fps))
-    is_ntsc = abs(model.fps - 29.97) < 0.05 or abs(model.fps - 23.976) < 0.05
+    is_ntsc = (
+        abs(model.fps - 29.97) < 0.05
+        or abs(model.fps - 23.976) < 0.05
+        or abs(model.fps - 59.94) < 0.05
+    )
     ntsc_str = "TRUE" if is_ntsc else "FALSE"
     total_frames, q_segments = _quantize_segments_to_frames(
         model.segments_ms, model.duration_ms, tb
     )
-    file_id = f"file-{model.clip_id}"
+    safe_clip_id = _xml_safe(model.clip_id)
+    file_id = f"file-{safe_clip_id}"
     media_url = _file_uri(model.media_path, fcp7_localhost=True)
 
     root = ET.Element("xmeml", {"version": "5"})
-    safe_clip_id = _xml_safe(model.clip_id)
     safe_hook = _xml_safe(model.hook_title_ckb)
     safe_media_name = _xml_safe(model.media_path.name)
     seq = ET.SubElement(root, "sequence", {"id": f"seq-{safe_clip_id}"})
@@ -1019,19 +1104,20 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
             ET.SubElement(param, "parameterid").text = "scale"
             ET.SubElement(param, "name").text = "Scale"
             ET.SubElement(param, "value").text = "100"
+            kf_by_frame: dict[int, float] = {}
             for punch in seg_punches:
                 clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
                 kf_s = max(f_in, min(f_out, _ms_to_frames(clip_s, float(tb))))
                 kf_e = max(kf_s, min(f_out, _ms_to_frames(clip_e, float(tb))))
-                kf_pairs = (
-                    ((kf_s, sc1 * 100.0),)
-                    if kf_s == kf_e
-                    else ((kf_s, sc0 * 100.0), (kf_e, sc1 * 100.0))
-                )
-                for when_f, sc_val in kf_pairs:
-                    kf_el = ET.SubElement(param, "keyframe")
-                    ET.SubElement(kf_el, "when").text = str(when_f)
-                    ET.SubElement(kf_el, "value").text = f"{sc_val:.2f}"
+                if kf_s == kf_e:
+                    kf_by_frame[kf_s] = sc1 * 100.0
+                else:
+                    kf_by_frame[kf_s] = sc0 * 100.0
+                    kf_by_frame[kf_e] = sc1 * 100.0
+            for when_f, sc_val in sorted(kf_by_frame.items()):
+                kf_el = ET.SubElement(param, "keyframe")
+                ET.SubElement(kf_el, "when").text = str(when_f)
+                ET.SubElement(kf_el, "value").text = f"{sc_val:.2f}"
 
         if model.lut_path is not None:
             lut_flt = ET.SubElement(v_item, "filter")
@@ -1060,11 +1146,15 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
         ET.SubElement(a_item, "file", {"id": file_id})
 
     for cue in model.cues:
+        m_in = _ms_to_frames(cue.start_ms, float(tb))
+        if m_in >= total_frames:
+            continue
+        m_out = min(total_frames, max(m_in + 1, _ms_to_frames(cue.end_ms, float(tb))))
+        if m_out <= m_in:
+            continue
         marker = ET.SubElement(seq, "marker")
         ET.SubElement(marker, "name").text = _xml_safe(cue.text)
         ET.SubElement(marker, "comment").text = "ckb_subtitle"
-        m_in = _ms_to_frames(cue.start_ms, float(tb))
-        m_out = max(m_in + 1, _ms_to_frames(cue.end_ms, float(tb)))
         ET.SubElement(marker, "in").text = str(m_in)
         ET.SubElement(marker, "out").text = str(m_out)
 
@@ -1172,20 +1262,25 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
             adj = ET.SubElement(clip_el, "adjust-transform")
             scale_param = ET.SubElement(adj, "param", {"name": "scale", "value": "1 1"})
             kf_anim = ET.SubElement(scale_param, "keyframeAnimation")
+            kf_by_frame: dict[int, float] = {}
             for punch in seg_punches:
                 clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
                 kf_s = max(f_in, min(f_out, _ms_to_frames(clip_s, exact_fps)))
                 kf_e = max(kf_s, min(f_out, _ms_to_frames(clip_e, exact_fps)))
-                kf_pairs = ((kf_s, sc1),) if kf_s == kf_e else ((kf_s, sc0), (kf_e, sc1))
-                for when_f, sc_val in kf_pairs:
-                    ET.SubElement(
-                        kf_anim,
-                        "keyframe",
-                        {
-                            "time": _rt(when_f),
-                            "value": f"{sc_val:.4f} {sc_val:.4f}",
-                        },
-                    )
+                if kf_s == kf_e:
+                    kf_by_frame[kf_s] = sc1
+                else:
+                    kf_by_frame[kf_s] = sc0
+                    kf_by_frame[kf_e] = sc1
+            for when_f, sc_val in sorted(kf_by_frame.items()):
+                ET.SubElement(
+                    kf_anim,
+                    "keyframe",
+                    {
+                        "time": _rt(when_f),
+                        "value": f"{sc_val:.4f} {sc_val:.4f}",
+                    },
+                )
 
         if model.lut_path is not None:
             fv = ET.SubElement(clip_el, "filter-video", {"ref": "r3", "name": "Custom LUT"})
@@ -1249,8 +1344,15 @@ def export_nle_project(
         if camera_punches
         else base_model.camera_punches
     )
+    effective_segments = (
+        _split_segments_for_jl_offsets(
+            base_model.segments_ms, jl_cut_offsets_ms, base_model.duration_ms
+        )
+        if jl_cut_offsets_ms
+        else base_model.segments_ms
+    )
     norm_jl = (
-        _normalize_jl_cut_offsets(jl_cut_offsets_ms, base_model.segments_ms)
+        _normalize_jl_cut_offsets(jl_cut_offsets_ms, effective_segments)
         if jl_cut_offsets_ms
         else base_model.jl_cut_offsets_by_seg
     )
@@ -1263,7 +1365,7 @@ def export_nle_project(
         width=base_model.width,
         height=base_model.height,
         hook_title_ckb=base_model.hook_title_ckb,
-        segments_ms=base_model.segments_ms,
+        segments_ms=effective_segments,
         cues=base_model.cues,
         camera_punches=norm_punches,
         jl_cut_offsets_by_seg=norm_jl,
@@ -1274,8 +1376,10 @@ def export_nle_project(
 
     if fmt == "capcut":
         draft_content, draft_meta = _build_capcut_documents(model)
-        content_txt = json.dumps(draft_content, ensure_ascii=False, indent=2) + "\n"
-        meta_txt = json.dumps(draft_meta, ensure_ascii=False, indent=2) + "\n"
+        content_txt = (
+            _strip_surrogates(json.dumps(draft_content, ensure_ascii=False, indent=2)) + "\n"
+        )
+        meta_txt = _strip_surrogates(json.dumps(draft_meta, ensure_ascii=False, indent=2)) + "\n"
         target_zip = dest_dir / f"{model.clip_id}.capcut.zip"
         with tempfile.NamedTemporaryFile(dir=dest_dir, suffix=".zip", delete=False) as tmp:
             staged = Path(tmp.name)
@@ -1320,7 +1424,7 @@ def export_nle_project(
             write_text_atomic(candidate_dir / "draft_content.json", content_txt)
             write_text_atomic(
                 candidate_dir / "draft_meta_info.json",
-                json.dumps(draft_meta, ensure_ascii=False, indent=2) + "\n",
+                _strip_surrogates(json.dumps(draft_meta, ensure_ascii=False, indent=2)) + "\n",
             )
             draft_dir = candidate_dir
 

@@ -21,7 +21,11 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from hawedit.assembly import AssemblySpan
-from hawedit.atomic_fs import replace_atomic, write_text_atomic
+from hawedit.atomic_fs import (
+    replace_atomic,
+    validate_zip_member_name,
+    write_text_atomic,
+)
 from hawedit.render import BRollItem, assert_asset_provenance
 from hawedit.sentences import Sentence
 from hawedit.silence import SilencePlan
@@ -414,16 +418,8 @@ _SOCIAL_ZIP_CORE_ENTRIES: Final[frozenset[str]] = frozenset(
 
 
 def _safe_social_zip_member(name: str) -> PurePosixPath | None:
-    """Validate an archive entry path against zip-slip; return normalized path or None."""
-    if not name or "\x00" in name or "\\" in name or name.startswith("/") or name.endswith("/"):
-        return None
-    rel = PurePosixPath(name)
-    if rel.is_absolute() or not rel.parts or rel.as_posix() != name:
-        return None
-    for part in rel.parts:
-        if part in ("", ".", "..") or ":" in part:
-            return None
-    return rel
+    """Validate an archive entry path against zip-slip and Windows device names."""
+    return validate_zip_member_name(name, allow_dirs=False)
 
 
 def _parse_pos_int_meta(

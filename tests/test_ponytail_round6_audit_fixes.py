@@ -881,8 +881,7 @@ def test_round7_web_clip_lock_isolation_eviction_guard_and_ui_reset(
     # 2. _remove_job_locked defers popping active _save_locks/_persisted_seq until persist finishes.
     mgr = web.JobManager(jobs_dir=tmp_path / "jobs", create_dir=True)
     jid = "job-evict-r7"
-    lock_a = mgr._job_save_lock(jid)
-    with mgr._save_locks_guard:
+    with mgr._job_save_lock(jid) as lock_a, mgr._save_locks_guard:
         mgr._persisting_counts[jid] = 1
         mgr._persisted_seq[jid] = 7
     with mgr._lock:

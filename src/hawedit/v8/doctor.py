@@ -42,7 +42,7 @@ from hawedit.captions import (
     find_ffmpeg,
 )
 from hawedit.credentials import GEMINI_API_KEY, read_credential
-from hawedit.http_transport import open_without_redirects
+from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
 from hawedit.render import Encoder, encoder_available, linked_libraries
 from hawedit.v8.director import DEFAULT_OMNI_URL, OMNI_URL_ENV
 from hawedit.wsl_setup import WslRuntimeError, configured_wsl_runtime, package_digest
@@ -222,9 +222,7 @@ def _bounded_text(raw: str, limit: int = 200) -> str:
 
 
 def _normalize_models_url(raw_url: str) -> str:
-    from hawedit.http_transport import validate_local_endpoint_url
-
-    clean = validate_local_endpoint_url(raw_url, label="doctor.omni_url", require_loopback=False)
+    clean = validate_local_endpoint_url(raw_url, label="doctor.omni_url", require_loopback=True)
     if clean.endswith("/models"):
         return clean
     if clean.endswith("/v1"):
@@ -247,7 +245,7 @@ def _probe_http_json(
             raw = resp.read(_MAX_PROBE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         return int(exc.code), None, f"HTTP {exc.code}"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return 0, None, _bounded_text(str(exc))
 
     text = raw[:_MAX_PROBE_BYTES].decode("utf-8", errors="replace")
@@ -611,10 +609,25 @@ def _check_wsl_asr(
         )
 
     def _probe_one(url: str) -> dict[str, Any]:
-        status, body, err = _probe_http_json(url, timeout_s=timeout_s)
+        try:
+            validated_url = validate_local_endpoint_url(
+                url, label="doctor.wsl_asr", require_loopback=True
+            )
+        except ValueError as exc:
+            return {
+                "url": url,
+                "ok": False,
+                "http_status": 0,
+                "status": None,
+                "model": None,
+                "device": None,
+                "vram_allocated_gb": None,
+                "error": _bounded_text(str(exc)),
+            }
+        status, body, err = _probe_http_json(validated_url, timeout_s=timeout_s)
         ok = status == 200 and body is not None
         return {
-            "url": url,
+            "url": validated_url,
             "ok": ok,
             "http_status": status,
             "status": body.get("status") if isinstance(body, Mapping) else None,

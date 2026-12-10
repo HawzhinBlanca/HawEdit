@@ -578,7 +578,7 @@ def write_social_handoff(
             for path, name in variants:
                 archive.write(path, name)
             archive.writestr("post.txt", post_text.strip() + "\n")
-        staged.replace(target)
+        replace_atomic(staged, target)
     finally:
         staged.unlink(missing_ok=True)
     return target
@@ -1023,8 +1023,12 @@ def _rel_href(base_dir: Path, target: Path) -> str:
     try:
         rel = os.path.relpath(str(target), str(base_dir)).replace("\\", "/")
     except ValueError:
-        return target.resolve().as_uri()
-    return quote(rel, safe="/:@-._~")
+        return html.escape(target.resolve().as_uri(), quote=True)
+    # Exclude ':' from safe so relative names like 'javascript:...' cannot act as URL schemes.
+    encoded = quote(rel, safe="/@-._~")
+    if encoded.startswith("//"):
+        encoded = "./" + encoded.lstrip("/")
+    return encoded
 
 
 def write_client_review_html(
@@ -1196,8 +1200,19 @@ def write_client_review_html(
         )
 
         word_chips: list[str] = []
-        words_json_candidate = pack.mp4_path.with_name(f"{pack.clip_id}.words.json")
-        if words_json_candidate.is_file():
+        words_json_candidate: Path | None = None
+        if (
+            pack.clip_id
+            and "/" not in pack.clip_id
+            and "\\" not in pack.clip_id
+            and "\x00" not in pack.clip_id
+            and pack.clip_id not in (".", "..")
+        ):
+            try:
+                words_json_candidate = pack.mp4_path.with_name(f"{pack.clip_id}.words.json")
+            except ValueError:
+                words_json_candidate = None
+        if words_json_candidate is not None and words_json_candidate.is_file():
             try:
                 w_doc = json.loads(words_json_candidate.read_text(encoding="utf-8"))
                 raw_entries = w_doc.get("words") if isinstance(w_doc, dict) else None
