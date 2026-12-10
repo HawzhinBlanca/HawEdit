@@ -587,7 +587,7 @@ def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     assert "geq=" not in clause
     assert "lut3d=" in clause
 
-    # 2. Full render_clip filtergraph verification (captured command): -1.35dB, alphamerge, lut3d,
+    # 2. Full render_clip filtergraph verification (captured command): -1.50dB, alphamerge, lut3d,
     #    cropped .band.json overlay=0:1240, and strict fail-stop hwdecode='cuda'.
     src_mp4 = tmp_path / "source.mp4"
     src_mp4.write_bytes(b"fake-source")
@@ -664,7 +664,7 @@ def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     assert "-hwaccel" in encode_cmd and "cuda" in encode_cmd
     fc_idx = encode_cmd.index("-filter_complex")
     fc_str = encode_cmd[fc_idx + 1]
-    assert "alimiter=limit=-1.35dB" in fc_str
+    assert "alimiter=limit=-1.50dB" in fc_str
     assert "alimiter=limit=-1.0dB" not in fc_str
     assert "alphamerge" in fc_str
     assert "geq=" not in fc_str
@@ -1399,7 +1399,7 @@ def test_p0_tier4_blink_snap_locks_native_studio_cuts_and_snaps_virtual_cuts() -
 def test_p0_universal_pre_aac_limiter_on_all_audio_branches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """ALL render_clip audio branches (music, sfx, complex speech-only, -af) end with -1.35dB."""
+    """ALL render_clip audio branches (music, sfx, complex speech-only, -af) end with -1.50dB."""
     import hawedit.render as rnd_mod
     from hawedit.render import PRE_AAC_TRUE_PEAK_LIMITER
     from hawedit.v8.tiktok_subs import build_viral_tiktok_ass, pace_viral_captions
@@ -1799,3 +1799,71 @@ def test_p2_quarantined_grill_json_always_writes_telemetry(
     assert grill_doc["lut_applied"] == "q_look.cube"
     assert "broll_count" in grill_doc and grill_doc["broll_count"] == 0
     assert "speech_rescue" in grill_doc
+
+
+def test_p98_guard_top_pip_broll_against_faces_promotes_overlapping_pip_to_fullscreen(
+    tmp_path: Path,
+) -> None:
+    """R4 visual audit: top_pip B-roll never clips an active speaker's crown/forehead."""
+    from hawedit.render import BRollItem, _top_pip_geometry
+    from hawedit.v8.compiler import _guard_top_pip_broll_against_faces
+
+    img = tmp_path / "broll.mp4"
+    img.write_bytes(b"fake-broll")
+    lut = tmp_path / "match.cube"
+    lut.write_text("LUT_3D_SIZE 2\n", encoding="utf-8")
+
+    overlapping_pip = BRollItem(
+        path=img,
+        start_ms=4_000,
+        duration_ms=2_500,
+        position="top_pip",
+        width=840,
+        lut_path=lut,
+    )
+    clear_wide_pip = BRollItem(
+        path=img,
+        start_ms=10_000,
+        duration_ms=2_500,
+        position="top_pip",
+        width=840,
+    )
+    no_face_pip = BRollItem(
+        path=img,
+        start_ms=18_000,
+        duration_ms=2_000,
+        position="top_pip",
+        width=840,
+    )
+    already_full = BRollItem(
+        path=img,
+        start_ms=24_000,
+        duration_ms=2_000,
+        position="fullscreen",
+    )
+
+    _pw, pip_h, _pr, pip_y = _top_pip_geometry(
+        overlapping_pip, target_width=1080, target_height=1920
+    )
+    pip_bottom = pip_y + pip_h
+
+    # Face 1 (during 3..8s) has crown inside pip_bottom + 16px margin -> must promote to fullscreen.
+    # Face 2 (during 9..14s) is far below pip_bottom + 16px (wide shot) -> stays top_pip.
+    face_boxes = (
+        (3_000, 8_000, pip_bottom - 30, pip_bottom + 420),
+        (9_000, 14_000, pip_bottom + 80, pip_bottom + 500),
+    )
+
+    guarded = _guard_top_pip_broll_against_faces(
+        (overlapping_pip, clear_wide_pip, no_face_pip, already_full),
+        face_boxes_ms=face_boxes,
+        canvas_w=1080,
+        canvas_h=1920,
+    )
+    assert len(guarded) == 4
+    assert guarded[0].position == "fullscreen"
+    assert guarded[0].lut_path == lut
+    assert guarded[0].start_ms == 4_000 and guarded[0].duration_ms == 2_500
+    assert guarded[1].position == "top_pip"
+    assert guarded[2].position == "top_pip"
+    assert guarded[3].position == "fullscreen"

@@ -667,7 +667,15 @@ def chunk_viral_kurdish_words(
             group = (items[i],)
         else:
             compound_3_chain = is_bound_num_unit(i, i + 1) and is_bound_num_unit(i + 1, i + 2)
-            three_char_limit = max(max_short_3_chars, 28) if compound_3_chain else max_short_3_chars
+            double_proc_lead = (
+                _clean(items[i].text) in _CAPTION_NON_TRAILING
+                and _clean(items[i + 1].text) in _CAPTION_NON_TRAILING
+            )
+            three_char_limit = (
+                max(max_short_3_chars, 28)
+                if compound_3_chain
+                else (max(max_short_3_chars, 24) if double_proc_lead else max_short_3_chars)
+            )
             can_third = (
                 can_pair(i + 1, i + 2)
                 and len(f"{items[i].text} {items[i + 1].text} {items[i + 2].text}")
@@ -783,11 +791,16 @@ def pace_viral_captions(
                 _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
                 or _is_bound_display_pair(chunk.words[-1].text, groups[g_idx + 1].words[0].text)
             )
+            prior_all_dangling = 1 <= len(prior.words) <= 2 and all(
+                _clean(pw.text) in _CAPTION_NON_TRAILING for pw in prior.words
+            )
             prior_is_dangling_proc = (
-                len(prior.words) == 1
-                and (
-                    _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
-                    or _is_bound_display_pair(prior.words[0].text, chunk.words[0].text)
+                (
+                    prior_all_dangling
+                    or (
+                        len(prior.words) == 1
+                        and _is_bound_display_pair(prior.words[0].text, chunk.words[0].text)
+                    )
                 )
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
@@ -816,12 +829,6 @@ def pace_viral_captions(
 
     merged = [c for c in merged if c.start_ms < duration_ms]
 
-    # Force-absorb micro-orphan chunks (< 180 ms available display window) into an adjacent
-    # non-hard-break chunk via direct merge (<= 3 words) or 2-chunk rebalance (preserving the
-    # strict 1..3-word TikTok law) so 1-frame / 75 CPS flash cues can never be emitted.
-    micro_orphan_ms = 180
-    flash_floor_ms = 160
-
     def _chunk_from_words(words_seq: tuple[ViralCaptionWord, ...]) -> ViralCaptionChunk:
         return ViralCaptionChunk(
             words=words_seq,
@@ -829,6 +836,61 @@ def pace_viral_captions(
             end_ms=max(w.end_ms for w in words_seq),
             has_power_word=any(w.is_power_word for w in words_seq),
         )
+
+    # Carry forward 1 or 2 consecutive trailing dangling particles (e.g. 'کە لە', 'و لە') from any
+    # non-final chunk into the next chunk so SRT cues never terminate on dangling particles.
+    c_idx = 0
+    while c_idx + 1 < len(merged):
+        cur_c = merged[c_idx]
+        nxt_c = merged[c_idx + 1]
+        if (
+            not _ends_sentence(cur_c.words[-1].text)
+            and not _crosses_hard(cur_c, nxt_c)
+            and (nxt_c.start_ms - cur_c.end_ms) <= 450
+        ):
+            tail_n = 0
+            for cw in reversed(cur_c.words):
+                if _clean(cw.text) in _CAPTION_NON_TRAILING and tail_n < 2:
+                    tail_n += 1
+                else:
+                    break
+            if tail_n > 0:
+                if (
+                    len(cur_c.words) > tail_n
+                    and len(nxt_c.words) + tail_n <= 3
+                    and not _is_bound_display_pair(
+                        cur_c.words[-tail_n - 1].text, cur_c.words[-tail_n].text
+                    )
+                ):
+                    carry = cur_c.words[-tail_n:]
+                    merged[c_idx] = _chunk_from_words(cur_c.words[:-tail_n])
+                    merged[c_idx + 1] = _chunk_from_words(carry + nxt_c.words)
+                    c_idx += 1
+                    continue
+                if len(cur_c.words) == tail_n:
+                    comb_w = cur_c.words + nxt_c.words
+                    if len(comb_w) <= 3:
+                        merged[c_idx] = _chunk_from_words(comb_w)
+                        merged.pop(c_idx + 1)
+                        continue
+                    if (
+                        tail_n == 2
+                        and len(nxt_c.words) >= 2
+                        and _clean(nxt_c.words[0].text) not in _CAPTION_NON_TRAILING
+                        and not _is_bound_display_pair(nxt_c.words[0].text, nxt_c.words[1].text)
+                    ):
+                        # Rebalance ('کە', 'لە') + ('w0', 'w1') -> ('کە', 'لە', 'w0') + ('w1',)
+                        merged[c_idx] = _chunk_from_words((*cur_c.words, nxt_c.words[0]))
+                        merged[c_idx + 1] = _chunk_from_words(nxt_c.words[1:])
+                        c_idx += 1
+                        continue
+        c_idx += 1
+
+    # Force-absorb micro-orphan chunks (< 180 ms available display window) into an adjacent
+    # non-hard-break chunk via direct merge (<= 3 words) or 2-chunk rebalance (preserving the
+    # strict 1..3-word TikTok law) so 1-frame / 75 CPS flash cues can never be emitted.
+    micro_orphan_ms = 180
+    flash_floor_ms = 160
 
     def _window_bounds(
         c_start: int,

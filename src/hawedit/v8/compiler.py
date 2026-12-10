@@ -1357,6 +1357,44 @@ def _top_pip_broll_avoid_boxes(
     return tuple(out)
 
 
+def _guard_top_pip_broll_against_faces(
+    b_roll: Sequence[BRollItem],
+    *,
+    face_boxes_ms: Sequence[tuple[int, int, int, int]],
+    canvas_w: int = 1080,
+    canvas_h: int = 1920,
+) -> tuple[BRollItem, ...]:
+    """Promote ``top_pip`` B-roll to ``fullscreen`` whenever its bottom edge would clip a face."""
+    if not b_roll or not face_boxes_ms:
+        return tuple(b_roll)
+    from hawedit.render import _top_pip_geometry
+
+    margin_px = max(12, int(round(16.0 * (canvas_h / 1920.0))))
+    out: list[BRollItem] = []
+    for bi in b_roll:
+        if bi.position != "top_pip" or bi.duration_ms <= 0:
+            out.append(bi)
+            continue
+        b_start = int(bi.start_ms)
+        b_end = b_start + int(bi.duration_ms)
+        overlapping_fy0 = [
+            int(fb[2])
+            for fb in face_boxes_ms
+            if fb[1] > b_start and fb[0] < b_end and fb[3] > fb[2]
+        ]
+        if not overlapping_fy0:
+            out.append(bi)
+            continue
+        _pw, pip_h, _pr, pip_y = _top_pip_geometry(
+            bi, target_width=canvas_w, target_height=canvas_h
+        )
+        if int(pip_y + pip_h) > min(overlapping_fy0) - margin_px:
+            out.append(replace(bi, position="fullscreen"))
+        else:
+            out.append(bi)
+    return tuple(out)
+
+
 def _sync_hook_title_for_repairs(hook_title: str, repairs: Sequence[WordRepair]) -> str:
     """Synchronize quoted hook banner text when a 1:1 ``remux-subs`` repair updates a word."""
     if not hook_title.strip() or not repairs:
@@ -7303,6 +7341,14 @@ def compile_v8_clip(
                 resolved_broll = tuple(matched_broll)
             except (ColorHarmonyError, OSError, ValueError) as exc:
                 raise V8CompileError(f"B-roll Reinhard CIE-LAB LUT matching failed: {exc}") from exc
+
+        if resolved_broll and isinstance(active_sub, DefaultV8SubtitleRenderer):
+            resolved_broll = _guard_top_pip_broll_against_faces(
+                resolved_broll,
+                face_boxes_ms=active_sub._face_boxes_ms,
+                canvas_w=sub_canvas_w,
+                canvas_h=sub_canvas_h,
+            )
 
         active_split_windows = list(split_windows)
         active_broll_items = list(resolved_broll)

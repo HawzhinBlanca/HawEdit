@@ -166,8 +166,9 @@ class RenderError(RuntimeError):
 # without clipping.
 DELIVERY_LUFS: Final = -14.0
 DELIVERY_TRUE_PEAK_DB: Final = -1.0
-# Pre-AAC ceiling leaves 0.35 dB headroom so lossy AAC inter-sample overshoot stays <= -1.0 dBTP.
-PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-1.35dB:attack=5:release=50:asc=1:level=false"
+# Pre-AAC ceiling leaves 0.50 dB headroom so lossy AAC inter-sample overshoot stays <= -1.10 dBTP
+# even on WPE-rescued speech.
+PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-1.50dB:attack=5:release=50:asc=1:level=false"
 
 # 48 kHz stereo is what every target re-encodes to. Handing them 44.1 kHz buys one extra
 # resample for nothing.

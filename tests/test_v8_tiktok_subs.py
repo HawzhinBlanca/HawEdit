@@ -1349,3 +1349,54 @@ def test_r3_pace_viral_captions_and_chunks_to_srt_never_collapse_trailing_word()
     degen_sents = chunks_to_srt_sentences(degen, words)
     assert len(degen_sents) == 1
     assert all(w.end_ms > w.start_ms for w in degen_sents[0].words)
+
+
+def test_r4_consecutive_trailing_dangling_particles_carry_forward_together() -> None:
+    """R4 r08 regression: double dangling particles ('کە لە', 'بۆ لە', 'و لە') carry forward."""
+    from hawedit.v8.tiktok_subs import (
+        _CAPTION_NON_TRAILING,
+        _clean,
+        chunks_to_srt_sentences,
+        pace_viral_captions,
+    )
+
+    # Exact r08 cue[37..39] phrasing where 'کە لە' previously became a standalone dangling cue.
+    r08_words = (
+        Word("کۆمەڵێ", 30_551, 30_860, 0.99),
+        Word("کەسی", 30_860, 31_180, 0.99),
+        Word("ئاسایی", 31_180, 31_525, 0.99),
+        Word("کە", 31_525, 31_950, 0.99),
+        Word("لە", 31_950, 32_506, 0.99),
+        Word("ژیانیانا", 32_506, 33_007, 0.99),
+        Word("نەیانزانیوە", 33_027, 33_808, 0.99),
+    )
+    chunks = pace_viral_captions(r08_words, duration_ms=34_000, hard_breaks_ms=())
+    assert chunks
+    for ch in chunks[:-1]:
+        assert 1 <= len(ch.words) <= 3
+        assert _clean(ch.words[-1].text) not in _CAPTION_NON_TRAILING, ch.text
+    assert any("کە لە ژیانیانا" in ch.text for ch in chunks), [c.text for c in chunks]
+    sents = chunks_to_srt_sentences(chunks, r08_words)
+    assert all(not s.text.endswith("کە لە") and not s.text.endswith("کە") for s in sents[:-1])
+
+    # Also verify 'بۆ لە' and 'و لە' double-particle chains carry forward together (never split).
+    for p1, p2 in (("بۆ", "لە"), ("و", "لە"), ("کە", "لە")):
+        chain_words = (
+            Word("ئەمڕۆ", 0, 380, 0.99),
+            Word("خەڵکێک", 380, 760, 0.99),
+            Word(p1, 760, 1_020, 0.99),
+            Word(p2, 1_020, 1_280, 0.99),
+            Word("کوردستان", 1_280, 1_760, 0.99),
+            Word("کار", 1_760, 2_100, 0.99),
+            Word("دەکەن", 2_100, 2_500, 0.99),
+        )
+        chain_chunks = pace_viral_captions(chain_words, duration_ms=2_600, hard_breaks_ms=())
+        assert chain_chunks
+        for ch in chain_chunks[:-1]:
+            assert 1 <= len(ch.words) <= 3
+            assert _clean(ch.words[-1].text) not in _CAPTION_NON_TRAILING, (p1, p2, ch.text)
+        assert any(f"{p1} {p2} کوردستان" in ch.text for ch in chain_chunks), (
+            p1,
+            p2,
+            [c.text for c in chain_chunks],
+        )
