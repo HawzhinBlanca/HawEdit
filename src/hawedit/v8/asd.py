@@ -1330,6 +1330,11 @@ def snap_locked_crops_to_cuts(
             face_height_px=c.face_height_px,
             active_track_id=c.active_track_id,
         )
+        if merged and item.start_ms < merged[-1].end_ms:
+            raise ValueError(
+                f"crops must be non-overlapping and in ascending order: "
+                f"crop end_ms ({merged[-1].end_ms}) > next start_ms ({item.start_ms})"
+            )
         if (
             merged
             and merged[-1].end_ms == item.start_ms
@@ -1355,12 +1360,16 @@ def snap_locked_crops_to_cuts(
     snap_tol = _req_int(max_snap_ms, "max_snap_ms")
     valid_cuts = sorted({_req_int(c, "exact_cuts_ms element") for c in exact_cuts_ms})
 
-    boundaries = [merged[0].start_ms, *(c.end_ms for c in merged)]
+    starts = [c.start_ms for c in merged]
+    ends = [c.end_ms for c in merged]
     used_cuts: set[int] = set()
-    for idx in range(1, len(boundaries) - 1):
-        cur = boundaries[idx]
-        lo = boundaries[idx - 1] + 1
-        hi = boundaries[idx + 1] - 1
+    for i in range(len(merged) - 1):
+        if ends[i] != starts[i + 1]:
+            # Preserve per-crop bounds across non-contiguous gaps.
+            continue
+        cur = ends[i]
+        lo = starts[i] + 1
+        hi = ends[i + 1] - 1
         candidates = [
             cut
             for cut in valid_cuts
@@ -1368,13 +1377,14 @@ def snap_locked_crops_to_cuts(
         ]
         if candidates:
             best = min(candidates, key=lambda cut: (abs(cut - cur), cut))
-            boundaries[idx] = best
+            ends[i] = best
+            starts[i + 1] = best
             used_cuts.add(best)
 
     return tuple(
         LockedShotCrop(
-            start_ms=boundaries[i],
-            end_ms=boundaries[i + 1],
+            start_ms=starts[i],
+            end_ms=ends[i],
             focus_x_px=crop.focus_x_px,
             face_center_y_px=crop.face_center_y_px,
             face_height_px=crop.face_height_px,

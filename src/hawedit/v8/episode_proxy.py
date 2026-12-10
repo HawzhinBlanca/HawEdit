@@ -40,6 +40,14 @@ __all__ = [
 ]
 
 CUDA_HWDECODE_CODECS: Final[frozenset[str]] = frozenset({"vp9", "h264", "hevc", "av1"})
+_CUDA_HWDECODE_8BIT_420_PIX_FMTS: Final[frozenset[str]] = frozenset({"yuv420p", "yuvj420p", "nv12"})
+_CUDA_HWDECODE_10BIT_420_PIX_FMTS: Final[frozenset[str]] = frozenset({"yuv420p10le", "p010le"})
+_CUDA_HWDECODE_PIX_FMTS_BY_CODEC: Final[dict[str, frozenset[str]]] = {
+    "h264": _CUDA_HWDECODE_8BIT_420_PIX_FMTS,
+    "hevc": _CUDA_HWDECODE_8BIT_420_PIX_FMTS | _CUDA_HWDECODE_10BIT_420_PIX_FMTS,
+    "vp9": _CUDA_HWDECODE_8BIT_420_PIX_FMTS | _CUDA_HWDECODE_10BIT_420_PIX_FMTS,
+    "av1": _CUDA_HWDECODE_8BIT_420_PIX_FMTS | _CUDA_HWDECODE_10BIT_420_PIX_FMTS,
+}
 _META_SCHEMA_VERSION: Final[int] = 1
 _PROBE_TIMEOUT_S: Final[float] = 30.0
 _ENCODE_TIMEOUT_S: Final[float] = 7_200.0
@@ -176,11 +184,20 @@ def _probe_cuda_device_runtime(ffmpeg: Path) -> bool:
     return ok
 
 
-def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
-    """Return True when ``codec_name`` is allowlisted and runtime CUDA device init succeeds."""
+def probe_cuda_hwdecode_supported(
+    ffmpeg: Path,
+    codec_name: str,
+    *,
+    pix_fmt: str | None = None,
+) -> bool:
+    """Return True when ``codec_name`` (and optional ``pix_fmt``) supports CUDA hwdecode."""
     normalized = codec_name.strip().lower()
     if normalized not in CUDA_HWDECODE_CODECS:
         return False
+    if pix_fmt is not None:
+        norm_pix = pix_fmt.strip().lower()
+        if norm_pix not in _CUDA_HWDECODE_PIX_FMTS_BY_CODEC.get(normalized, frozenset()):
+            return False
     return _probe_cuda_device_runtime(ffmpeg)
 
 
@@ -244,8 +261,8 @@ def probe_cuda_scale_filter_supported(ffmpeg: Path) -> bool:
     return ok
 
 
-def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int, int]:
-    """Return ``(codec_name, width, height, duration_ms)`` using ffprobe beside ``ffmpeg``."""
+def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int, int, str]:
+    """Return ``(codec, width, height, duration_ms, pix_fmt)`` via ffprobe beside ``ffmpeg``."""
     ffprobe = ffprobe_for(ffmpeg)
     if not ffprobe.exists():
         raise EpisodeProxyError(f"ffprobe not found beside ffmpeg: {ffprobe}")
@@ -258,7 +275,7 @@ def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=codec_name,width,height,duration:format=duration",
+                "stream=codec_name,pix_fmt,width,height,duration,nb_frames:format=duration",
                 "-of",
                 "json",
                 str(video_path),
@@ -287,6 +304,17 @@ def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int
         raise EpisodeProxyError(f"No video stream found in {video_path}")
     vstream = streams[0]
     codec_name = str(vstream.get("codec_name") or "").strip().lower()
+    pix_fmt = str(vstream.get("pix_fmt") or "").strip().lower()
+    raw_nb = vstream.get("nb_frames")
+    if raw_nb is not None:
+        nb_text = str(raw_nb).strip()
+        if nb_text and nb_text.lower() != "n/a":
+            try:
+                nb_frames = int(nb_text)
+            except ValueError:
+                nb_frames = None
+            if nb_frames is not None and nb_frames <= 0:
+                raise EpisodeProxyError(f"Video stream has zero frames in {video_path}")
     try:
         width = int(vstream["width"])
         height = int(vstream["height"])
@@ -314,7 +342,15 @@ def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int
     if duration_s is None:
         raise EpisodeProxyError(f"ffprobe returned no valid duration for {video_path}")
     duration_ms = max(1, int(round(duration_s * 1000.0)))
-    return codec_name, width, height, duration_ms
+    return codec_name, width, height, duration_ms, pix_fmt
+
+
+def _unpack_video_metadata(
+    meta: tuple[str, int, int, int] | tuple[str, int, int, int, str],
+) -> tuple[str, int, int, int, str | None]:
+    if len(meta) == 5:
+        return meta[0], meta[1], meta[2], meta[3], meta[4]
+    return meta[0], meta[1], meta[2], meta[3], None
 
 
 def _load_cached_proxy(
@@ -467,17 +503,20 @@ def build_or_load_episode_proxy(
     if cached is not None:
         return cached
 
-    codec_name, src_w, src_h, duration_ms = _probe_video_metadata(source_video, ffmpeg)
+    codec_name, src_w, src_h, duration_ms, pix_fmt = _unpack_video_metadata(
+        _probe_video_metadata(source_video, ffmpeg)
+    )
     nvenc_ok = encoder_available(Encoder.NVENC, ffmpeg)
-    cuda_supported = probe_cuda_hwdecode_supported(ffmpeg, codec_name)
+    cuda_supported = probe_cuda_hwdecode_supported(ffmpeg, codec_name, pix_fmt=pix_fmt)
 
     if hwdecode == "off":
         use_cuda_decode = False
     elif hwdecode == "cuda":
         if not cuda_supported:
             raise EpisodeProxyError(
-                f"CUDA hardware decode requested (hwdecode='cuda'), but codec={codec_name!r} "
-                f"or ffmpeg -hwaccels cuda is unsupported (zero silent CPU fallback)"
+                f"CUDA hardware decode requested (hwdecode='cuda'), but codec={codec_name!r}, "
+                f"pix_fmt={pix_fmt!r} or ffmpeg -hwaccels cuda is unsupported "
+                f"(zero silent CPU fallback)"
             )
         use_cuda_decode = True
     else:
@@ -565,7 +604,7 @@ def build_or_load_episode_proxy(
         if not tmp_wav.is_file() or tmp_wav.stat().st_size <= 44:
             raise EpisodeProxyError(f"Episode proxy ffmpeg produced no audio bytes: {tmp_wav}")
 
-        _, proxy_w, proxy_h, _ = _probe_video_metadata(tmp_proxy, ffmpeg)
+        _, proxy_w, proxy_h, _, _ = _unpack_video_metadata(_probe_video_metadata(tmp_proxy, ffmpeg))
         replace_atomic(tmp_proxy, proxy_path)
         replace_atomic(tmp_wav, wav_path)
     except BaseException:
@@ -655,6 +694,15 @@ def slice_proxy_spans_fast(
                 ),
             )
         )
+
+    min_frame_ms = max(1, int(math.floor(1000.0 / float(proxy.fps))))
+    for idx, sp in enumerate(norm_spans):
+        span_dur = sp.source_out_ms - sp.source_in_ms
+        if span_dur < min_frame_ms:
+            raise ValueError(
+                f"span[{idx}] duration ({span_dur} ms) is shorter than one proxy frame "
+                f"({min_frame_ms} ms at {proxy.fps:g} fps)"
+            )
 
     _assert_not_symlink_or_reparse(dest_mp4, "sliced proxy destination")
     dest_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -748,6 +796,8 @@ def slice_proxy_spans_fast(
             raise EpisodeProxyError(
                 f"Proxy span slice failed (exit {proc.returncode}): {proc.stderr[-300:]}"
             )
+        # Refuse publishing header-only / 0-frame MP4 outputs from edge trim boundaries.
+        _probe_video_metadata(tmp_out, ffmpeg)
         replace_atomic(tmp_out, dest_mp4)
     except BaseException:
         tmp_out.unlink(missing_ok=True)

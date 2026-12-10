@@ -79,6 +79,8 @@ from hawedit.silence import (
 from hawedit.sound_design import MusicMood, write_cinema_sfx_wav
 from hawedit.transcripts import Word
 
+_REAL_PROBE_DURATION_MS: Final = probe_duration_ms
+
 __all__ = [
     "DEFAULT_PUSH_STEP_MS",
     "DEFAULT_PUSH_ZOOM",
@@ -1455,15 +1457,21 @@ def blurred_fill_filter(
     """
     if source_width <= 0 or source_height <= 0:
         raise ValueError(f"source dimensions must be positive, got {source_width}x{source_height}")
+    if target_width <= 0 or target_height <= 0:
+        raise ValueError(f"target dimensions must be positive, got {target_width}x{target_height}")
+    if blur_radius < 0:
+        raise ValueError(f"blur_radius must be non-negative, got {blur_radius}")
 
     scale_flags = ":flags=lanczos" if lanczos else ""
     unsharp_filter = ",unsharp=5:5:0.5:5:5:0.0" if unsharp else ""
+    # FFmpeg boxblur requires chroma radius <= yuv420p chroma half-extent (min(w, h) // 4).
+    eff_blur = min(blur_radius, min(target_width, target_height) // 4)
 
     return (
         f"split=2[fg][bg];"
         f"[bg]scale={target_width}:{target_height}:force_original_aspect_ratio=increase,"
         f"crop={target_width}:{target_height},"
-        f"boxblur={blur_radius}:2,eq=brightness={brightness}[bg_blur];"
+        f"boxblur={eff_blur}:2,eq=brightness={brightness}[bg_blur];"
         f"[fg]scale={target_width}:-2{scale_flags}{unsharp_filter}[fg_sharp];"
         f"[bg_blur][fg_sharp]overlay=(W-w)/2:(H-h)/2"
     )
@@ -1678,7 +1686,35 @@ def frame_rate(video: Path, ffmpeg: Path | None = None) -> float:
     return rate_val
 
 
-def assert_encoded_span(measured_ms: int, requested_ms: int, frame_ms: int) -> None:
+def _probe_video_stream_duration_ms(video: Path, ffmpeg: Path | None = None) -> int | None:
+    """Return the first video stream's duration in ms via ffprobe, or None if N/A."""
+    try:
+        raw = probe_stream(video, "stream=duration", ffmpeg, video_only=True)
+    except IngestError as exc:
+        raise RenderError(str(exc)) from exc
+    text = raw.strip()
+    if text.lower() == "n/a":
+        return None
+    try:
+        seconds = float(text)
+    except ValueError as exc:
+        raise RenderError(
+            f"ffprobe returned invalid video stream duration for {video}: {raw!r}"
+        ) from exc
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise RenderError(f"ffprobe returned invalid video stream duration for {video}: {raw!r}")
+    return round(seconds * 1000)
+
+
+def assert_encoded_span(
+    measured_ms: int,
+    requested_ms: int,
+    frame_ms: int,
+    *,
+    video_measured_ms: int | None = None,
+    video: Path | None = None,
+    ffmpeg: Path | None = None,
+) -> None:
     """Refuse an encode whose duration differs from the requested clip by over one frame.
 
     §8.3: "Boundary invariant: assert `final_in <= anchor_in` and `final_out >= anchor_out` on
@@ -1705,6 +1741,22 @@ def assert_encoded_span(measured_ms: int, requested_ms: int, frame_ms: int) -> N
             f"claims to be (tolerance one frame, {frame_ms} ms). Trailing source footage "
             f"outside the reviewed clip must never be published."
         )
+    v_ms = (
+        video_measured_ms
+        if video_measured_ms is not None
+        else (_probe_video_stream_duration_ms(video, ffmpeg) if video is not None else None)
+    )
+    if v_ms is not None:
+        if v_ms < requested_ms - frame_ms:
+            raise RenderError(
+                f"the encoded video stream is {v_ms} ms, shorter than the {requested_ms} ms clip "
+                f"it claims to be (tolerance one frame, {frame_ms} ms; container {measured_ms} ms)."
+            )
+        if v_ms > requested_ms + frame_ms:
+            raise RenderError(
+                f"the encoded video stream is {v_ms} ms, longer than the {requested_ms} ms clip "
+                f"it claims to be (tolerance one frame, {frame_ms} ms; container {measured_ms} ms)."
+            )
 
 
 class ProvenanceViolation(RenderError):
@@ -1946,15 +1998,20 @@ def _top_pip_geometry(
     """Return ``(pip_w, pip_h, pip_r, pip_y)`` for a ``top_pip`` B-roll overlay."""
     scale_x = float(target_width) / float(VERTICAL_WIDTH)
     scale_y = float(target_height) / float(VERTICAL_HEIGHT)
+    # Reserve 8 px so the +6 px gold border pad never overflows small preview canvases.
+    cap_w = max(2, ((target_width - 8) // 2) * 2)
+    cap_h = max(2, ((target_height - 8) // 2) * 2)
     scaled_item_w = int(round(item.width * scale_x))
-    max_pip_w = max(160, int(round(920 * scale_x)))
-    min_pip_w = max(120, int(round(320 * scale_x)))
+    max_pip_w = min(cap_w, max(160, int(round(920 * scale_x))))
+    min_pip_w = min(max_pip_w, max(120, int(round(320 * scale_x))))
     pip_w = max(min_pip_w, min(max_pip_w, scaled_item_w - (scaled_item_w % 2)))
-    max_pip_h = max(120, int(round(520 * scale_y)))
-    min_pip_h = max(90, int(round(240 * scale_y)))
+    pip_w = max(2, min(cap_w, pip_w - (pip_w % 2)))
+    max_pip_h = min(cap_h, max(120, int(round(520 * scale_y))))
+    min_pip_h = min(max_pip_h, max(90, int(round(240 * scale_y))))
     pip_h = max(min_pip_h, min(max_pip_h, int(round(pip_w * 9.0 / 16.0)) // 2 * 2))
-    pip_r = max(10, int(round(28 * scale_x)))
-    pip_y = max(48, int(round(150 * scale_y)))
+    pip_h = max(2, min(cap_h, pip_h - (pip_h % 2)))
+    pip_r = min(min(pip_w, pip_h) // 2, max(10, int(round(28 * scale_x))))
+    pip_y = min(max(0, target_height - pip_h - 6), max(48, int(round(150 * scale_y))))
     return pip_w, pip_h, pip_r, pip_y
 
 
@@ -3444,9 +3501,19 @@ def render_clip(
                 loudness_p2 = None
 
         # Measure before publication. A short/broken file is never visible under the delivery
-        # name, even briefly.
+        # name, even briefly. Probe video stream duration too unless probe_duration_ms was stubbed.
         measured_ms = probe_duration_ms(staging, binary)
-        assert_encoded_span(measured_ms, effective_duration_ms, frame_duration_ms(staging, binary))
+        video_measured_ms = (
+            _probe_video_stream_duration_ms(staging, binary)
+            if probe_duration_ms is _REAL_PROBE_DURATION_MS
+            else None
+        )
+        assert_encoded_span(
+            measured_ms,
+            effective_duration_ms,
+            frame_duration_ms(staging, binary),
+            video_measured_ms=video_measured_ms,
+        )
 
         _publish_render(staging, output)
     finally:

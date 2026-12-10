@@ -43,6 +43,7 @@ __all__ = [
     "AudioCraftError",
     "CutPickerMode",
     "CutSnapResult",
+    "GainGuardScope",
     "NarrativeBeat",
     "NarrativeBeatKind",
     "RoomToneSample",
@@ -66,6 +67,7 @@ __all__ = [
 ]
 
 CutPickerMode = Literal["stock", "guarded", "unrestricted"]
+GainGuardScope = Literal["none", "local", "uniform"]
 NarrativeBeatKind = Literal["hook", "setup", "escalation", "payoff", "laugh"]
 TruePeakPolicy = Literal["gain_guard", "refuse"]
 SpeechRescueMode = Literal["off", "auto", "wpe", "gtcrn"]
@@ -172,6 +174,7 @@ class SpliceBlendResult:
     true_peak_ceiling_dbfs: float
     gain_guard_applied: bool
     applied_gain_db: float
+    gain_guard_scope: GainGuardScope = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1330,6 +1333,7 @@ def blend_audio_splice(
 
     raw_tp = measure_true_peak_dbfs(blended_2d, sample_rate)
     gain_guard_applied = False
+    gain_guard_scope: GainGuardScope = "none"
     applied_gain_db = 0.0
     final_tp = raw_tp
 
@@ -1364,12 +1368,14 @@ def blend_audio_splice(
             blended_2d = candidate_2d
             final_tp = cand_tp
             applied_gain_db = needed_db
+            gain_guard_scope = "local"
         else:
             # Peak outside splice window also exceeds ceiling -> apply exact uniform linear guard.
             uniform_db = true_peak_ceiling_dbfs - raw_tp - headroom_margin_db
             blended_2d = blended_2d * (10.0 ** (uniform_db / 20.0))
             final_tp = measure_true_peak_dbfs(blended_2d, sample_rate)
             applied_gain_db = uniform_db
+            gain_guard_scope = "uniform"
 
         if final_tp > true_peak_ceiling_dbfs:
             raise AudioCraftError(
@@ -1390,6 +1396,7 @@ def blend_audio_splice(
         true_peak_ceiling_dbfs=true_peak_ceiling_dbfs,
         gain_guard_applied=gain_guard_applied,
         applied_gain_db=applied_gain_db,
+        gain_guard_scope=gain_guard_scope,
     )
 
 
@@ -1487,10 +1494,13 @@ def wpe_dereverb_numpy(
             y_tilde[:, k * channels : (k + 1) * channels, lag:] = y_sub[:, :, : n_frames - lag]
 
     eye_kc = np.eye(kc, dtype=np.complex128)[np.newaxis, :, :]
-    # Fit WPE linear prediction weights strictly over active signal frames (excluding
-    # zero-padded boundaries and digital-black silence frames so G never collapses toward 0).
+    # Exclude unpopulated lag onset frames so step-edge leakage cannot collapse corr_r.
     frame_centers = starts + (fft_size // 2)
-    active_mask = (frame_centers >= pad_left) & (frame_centers < pad_left + n_samples)
+    active_mask = (frame_centers >= pad_left + delay * hop_size) & (
+        frame_centers < pad_left + n_samples
+    )
+    if not bool(np.any(active_mask)):
+        active_mask = (frame_centers >= pad_left) & (frame_centers < pad_left + n_samples)
     y_act = y_sub[:, :, active_mask]
     y_tilde_act = y_tilde[:, :, active_mask]
     y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (Fs, Ta, KC)
@@ -1537,8 +1547,12 @@ def wpe_dereverb_numpy(
         if not bool(np.all(np.isfinite(corr_r))) or not bool(np.all(np.isfinite(corr_p))):
             raise AudioCraftError("WPE correlation matrices overflowed to non-finite values")
 
+        target_scale = np.sum(obs_power * inv_power, axis=1, dtype=np.float64) / float(kc)
         trace_scale = np.maximum(
-            np.real(np.trace(corr_r, axis1=-2, axis2=-1)) / float(kc),
+            np.maximum(
+                np.real(np.trace(corr_r, axis1=-2, axis2=-1)) / float(kc),
+                target_scale,
+            ),
             1e-12,
         )
         reg = (reg_eps * trace_scale)[:, np.newaxis, np.newaxis] * eye_kc
@@ -2166,10 +2180,14 @@ def assemble_seamless_dialogue_wav(
             tail_buf = np.asarray(blended.pcm, dtype=np.float64)
             if tail_buf.ndim == 1:
                 tail_buf = tail_buf[:, np.newaxis]
-            # If uniform gain_guard scaled tail_buf outside the splice ramp, propagate that
-            # same linear gain to already-flushed pieces unconditionally (even if tail_buf[0]
-            # sits in a quiet breath) so keep_start never sees a gain step.
-            if pieces and blended.gain_guard_applied and blended.applied_gain_db < 0.0:
+            # Only propagate gain to already-flushed pieces when blend_audio_splice applied
+            # uniform scaling across tail_buf; local seam dips leave non-seam audio at 1.0x.
+            if (
+                pieces
+                and blended.gain_guard_applied
+                and blended.gain_guard_scope == "uniform"
+                and blended.applied_gain_db < 0.0
+            ):
                 scale_lin = 10.0 ** (blended.applied_gain_db / 20.0)
                 pieces = [p * scale_lin for p in pieces]
             tail_cut_idx += right_span_n

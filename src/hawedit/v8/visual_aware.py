@@ -161,8 +161,11 @@ def compute_two_person_split_crops(
     source_height: int,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
     """Compute exact 9:8 ``(x, y, w, h)`` top/bottom crop boxes for 1080x1920 50/50 split-screen."""
-    if source_width <= 0 or source_height <= 0:
-        raise ValueError(f"Invalid source dims: {source_width}x{source_height}")
+    if source_width < 2 or source_height < 2:
+        raise ValueError(
+            f"source dimensions must be at least 2x2 for even split crops: "
+            f"{source_width}x{source_height}"
+        )
 
     # Target pane aspect ratio is 1080 / 960 = 9 / 8 = 1.125.
     target_ar = 9.0 / 8.0
@@ -327,12 +330,16 @@ def measure_hand_motion_saliency(
     if proxy_mp4 is None or not proxy_mp4.is_file():
         return 0.0
     cap = cv2.VideoCapture(str(proxy_mp4))
-    if not cap.isOpened():
-        return 0.0
     try:
+        if not cap.isOpened():
+            raise VisualAwareError(
+                f"OpenCV could not open proxy video for hand-motion saliency: {proxy_mp4}"
+            )
         fps = float(cap.get(cv2.CAP_PROP_FPS))
         if not math.isfinite(fps) or fps <= 0.0:
-            return 0.0
+            raise VisualAwareError(
+                f"Invalid FPS ({fps!r}) in proxy video for hand-motion saliency: {proxy_mp4}"
+            )
         n_samples = max(2, min(max_samples, (end_ms - start_ms) // 250 + 1))
         step_ms = max(100, (end_ms - start_ms) // n_samples)
         prev_roi: np.ndarray[tuple[int, ...], np.dtype[np.float32]] | None = None

@@ -10,6 +10,7 @@ strict §2 thresholds on hook strength and misleading-edit risk (AC-8).
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import tempfile
@@ -403,8 +404,11 @@ def assembled_splice_filter(
     """
     if not spans:
         raise ValueError("Cannot create splice filter for empty spans")
+    if isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
+        raise ValueError(f"fps must be positive finite, got {fps!r}")
     if crossfade_ms < 0:
         raise ValueError(f"crossfade_ms must be non-negative, got {crossfade_ms}")
+    min_frame_ms = max(1, int(math.floor(1000.0 / float(fps))))
     if input_offsets_ms is not None:
         if len(input_offsets_ms) != len(spans):
             raise ValueError(
@@ -427,6 +431,11 @@ def assembled_splice_filter(
         in_s = (span.source_in_ms - offset_ms) / 1000.0
         out_s = (span.source_out_ms - offset_ms) / 1000.0
         span_dur_ms = span.source_out_ms - span.source_in_ms
+        if span_dur_ms < min_frame_ms:
+            raise ValueError(
+                f"span[{i}] duration ({span_dur_ms} ms) is shorter than one video frame "
+                f"({min_frame_ms} ms at {fps:g} fps)"
+            )
         if span.video_head_freeze_ms > 0 or span.video_tail_freeze_ms > 0:
             span_dur_s = span_dur_ms / 1000.0
             frame_s = 1.0 / max(1.0, float(fps))
@@ -449,16 +458,17 @@ def assembled_splice_filter(
                 tail_cut_s *= ratio
             v_in_s = max(in_s, min(out_s - min_live_s, in_s + head_cut_s))
             v_out_s = min(out_s, max(v_in_s + min_live_s, out_s - tail_cut_s))
-            tpads: list[str] = []
+            # Emit one combined tpad filter; chaining two tpad filters rewinds EOF PTS in FFmpeg.
+            tpad_opts: list[str] = []
             if span.video_head_freeze_ms > 0:
                 start_pad_s = max(frame_s, v_in_s - in_s)
-                tpads.append(f"tpad=start_mode=clone:start_duration={start_pad_s:.3f}")
+                tpad_opts.append(f"start_mode=clone:start_duration={start_pad_s:.3f}")
             if span.video_tail_freeze_ms > 0:
                 stop_pad_s = max(frame_s, (out_s - v_out_s) + 2.0 * frame_s)
-                tpads.append(f"tpad=stop_mode=clone:stop_duration={stop_pad_s:.3f}")
+                tpad_opts.append(f"stop_mode=clone:stop_duration={stop_pad_s:.3f}")
             v_trims.append(
                 f"[{src_idx}:v]trim=start={v_in_s:.3f}:end={v_out_s:.3f},setpts=PTS-STARTPTS,"
-                f"{','.join(tpads)},trim=duration={span_dur_s:.3f},setpts=PTS-STARTPTS[v{i}]"
+                f"tpad={':'.join(tpad_opts)},trim=duration={span_dur_s:.3f},setpts=PTS-STARTPTS[v{i}]"
             )
         else:
             v_trims.append(

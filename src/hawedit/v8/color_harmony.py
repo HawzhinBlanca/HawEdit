@@ -283,7 +283,12 @@ def sample_video_rgb_keyframes(
     import numpy as np
 
     if src.suffix.lower() in _IMAGE_EXTS:
-        bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+        try:
+            raw_bytes = src.read_bytes()
+        except OSError as exc:
+            raise ColorHarmonyError(f"Could not read image bytes: {src}: {exc}") from exc
+        buf = np.frombuffer(raw_bytes, dtype=np.uint8)
+        bgr = cv2.imdecode(buf, cv2.IMREAD_COLOR) if buf.size > 0 else None
         if bgr is None or bgr.size == 0:
             raise ColorHarmonyError(f"OpenCV could not decode image: {src}")
         rgb: NDArray[np.uint8] = np.asarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
@@ -291,6 +296,7 @@ def sample_video_rgb_keyframes(
 
     cap = cv2.VideoCapture(str(src))
     if not cap.isOpened():
+        cap.release()
         raise ColorHarmonyError(f"OpenCV could not open media for keyframe sampling: {src}")
 
     frames: list[NDArray[np.uint8]] = []
@@ -377,13 +383,47 @@ def _cached_mask_matches(dest_png: Path, width: int, height: int, meta_tag: byte
         return False
     if len(raw) < 33 or not raw.startswith(_PNG_SIG):
         return False
-    ihdr_len, ihdr_type = struct.unpack(">I4s", raw[8:16])
-    if ihdr_len != 13 or ihdr_type != b"IHDR":
+    pos = len(_PNG_SIG)
+    total_len = len(raw)
+    saw_ihdr = False
+    saw_meta = False
+    saw_iend = False
+    idat_parts: list[bytes] = []
+    while pos + 12 <= total_len:
+        chunk_len, chunk_type = struct.unpack(">I4s", raw[pos : pos + 8])
+        data_start = pos + 8
+        data_end = data_start + chunk_len
+        crc_end = data_end + 4
+        if crc_end > total_len:
+            return False
+        data = raw[data_start:data_end]
+        stored_crc = struct.unpack(">I", raw[data_end:crc_end])[0]
+        if (zlib.crc32(chunk_type + data) & 0xFFFFFFFF) != stored_crc:
+            return False
+        pos = crc_end
+        if not saw_ihdr:
+            if chunk_type != b"IHDR" or chunk_len != 13:
+                return False
+            cached_w, cached_h, bit_depth, color_type = struct.unpack(">IIBB", data[:10])
+            if cached_w != width or cached_h != height or bit_depth != 8 or color_type != 0:
+                return False
+            saw_ihdr = True
+        elif chunk_type == b"tEXt" and data == meta_tag:
+            saw_meta = True
+        elif chunk_type == b"IDAT":
+            idat_parts.append(data)
+        elif chunk_type == b"IEND":
+            if chunk_len != 0 or pos != total_len:
+                return False
+            saw_iend = True
+            break
+    if not (saw_ihdr and saw_meta and saw_iend and idat_parts):
         return False
-    cached_w, cached_h = struct.unpack(">II", raw[16:24])
-    if cached_w != width or cached_h != height:
+    try:
+        decompressed = zlib.decompress(b"".join(idat_parts))
+    except zlib.error:
         return False
-    return _png_chunk(b"tEXt", meta_tag) in raw
+    return len(decompressed) == height * (width + 1)
 
 
 def ensure_rounded_rect_alpha_mask_png(

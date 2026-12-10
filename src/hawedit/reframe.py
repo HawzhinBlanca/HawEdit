@@ -101,49 +101,40 @@ def _load_haar_cascades(cv2: Any) -> tuple[Any, Any]:
 def _load_yunet_detector(cv2: Any, detector_kind: str, yunet_model_path: Path | None) -> Any:
     if detector_kind not in ("auto", "yunet"):
         return None
+    strict = detector_kind == "yunet" or yunet_model_path is not None
     model_file = (
         yunet_model_path
         if yunet_model_path is not None
         else Path(__file__).resolve().parents[2] / "models" / "face_detection_yunet.onnx"
     )
-    if detector_kind == "yunet":
-        if not model_file.is_file():
+    if not model_file.is_file():
+        if strict:
             raise RuntimeError(
                 f"YuNet face detector requested, but model file does not exist: {model_file}"
             )
-        if not hasattr(cv2, "FaceDetectorYN"):
+        return None
+    if not hasattr(cv2, "FaceDetectorYN"):
+        if strict:
             raise RuntimeError(
                 "YuNet face detector requested, but cv2.FaceDetectorYN is unavailable"
             )
-        try:
-            detector = cv2.FaceDetectorYN.create(
-                str(model_file),
-                "",
-                (320, 320),
-                score_threshold=0.6,
-                nms_threshold=0.3,
-                top_k=10,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                f"OpenCV could not load YuNet face detector at {model_file}: {exc}"
-            ) from exc
-        if detector is None:
-            raise RuntimeError(f"OpenCV FaceDetectorYN.create returned None for {model_file}")
-        return detector
-    if model_file.is_file() and hasattr(cv2, "FaceDetectorYN"):
-        try:
-            return cv2.FaceDetectorYN.create(
-                str(model_file),
-                "",
-                (320, 320),
-                score_threshold=0.6,
-                nms_threshold=0.3,
-                top_k=10,
-            )
-        except Exception:
-            return None
-    return None
+        return None
+    try:
+        detector = cv2.FaceDetectorYN.create(
+            str(model_file),
+            "",
+            (320, 320),
+            score_threshold=0.6,
+            nms_threshold=0.3,
+            top_k=10,
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"OpenCV could not load YuNet face detector at {model_file}: {exc}"
+        ) from exc
+    if detector is None:
+        raise RuntimeError(f"OpenCV FaceDetectorYN.create returned None for {model_file}")
+    return detector
 
 
 def _detect_yunet_faces(
@@ -724,12 +715,8 @@ class OpenCvFaceTracker:
             (None, None) if self.detector_kind == "yunet" else _load_haar_cascades(cv2)
         )
         yunet_detector = _load_yunet_detector(cv2, self.detector_kind, self.yunet_model_path)
-
-        capture = cv2.VideoCapture(str(source))
-        if not capture.isOpened():
-            raise RuntimeError(f"OpenCV could not open {source} for subject tracking")
-        step_ms = 1000 / self.sample_fps
         cuts = sorted(c for c in shot_cuts_ms if in_ms <= c <= out_ms)
+        step_ms = 1000 / self.sample_fps
 
         # Single sequential forward pass: collect per-shot detections, mouth-motion energy,
         # and torso HSV histograms so multi-person wide shots select the active speaker instead
@@ -741,7 +728,10 @@ class OpenCvFaceTracker:
         tracker: Any = None
         legacy_prev: int | None = None
 
+        capture = cv2.VideoCapture(str(source))
         try:
+            if not capture.isOpened():
+                raise RuntimeError(f"OpenCV could not open {source} for subject tracking")
             src_fps = _probe_capture_fps(cv2, capture)
             cur_frame = -1
             at = float(in_ms)
@@ -1077,18 +1067,13 @@ class MotionSpeakerTracker:
             (None, None) if self.detector_kind == "yunet" else _load_haar_cascades(cv2)
         )
         yunet_detector = _load_yunet_detector(cv2, self.detector_kind, self.yunet_model_path)
-
-        capture = cv2.VideoCapture(str(source))
-        if not capture.isOpened():
-            raise RuntimeError(f"OpenCV could not open {source} for speaker tracking")
-
+        cuts = sorted(c for c in shot_cuts_ms if in_ms <= c <= out_ms)
         step_ms = 1000.0 / self.sample_fps
         points: list[SpeakerFocusPoint] = []
         speaker_face_centers: dict[str, int] = {}
         last_known_center: int | None = None
         prev_gray: Any = None
         previous_at: int | None = None
-        cuts = sorted(c for c in shot_cuts_ms if in_ms <= c <= out_ms)
 
         def boxes(classifier: Any, image: Any) -> list[tuple[int, int, int, int]]:
             return [
@@ -1098,7 +1083,10 @@ class MotionSpeakerTracker:
                 )
             ]
 
+        capture = cv2.VideoCapture(str(source))
         try:
+            if not capture.isOpened():
+                raise RuntimeError(f"OpenCV could not open {source} for speaker tracking")
             src_fps = _probe_capture_fps(cv2, capture)
             cur_frame = -1
             at = float(in_ms)
@@ -2210,6 +2198,8 @@ def extract_blink_and_saccade_anchors(
             gray_f = frame.astype(np.float64)
         else:
             continue
+        if not bool(np.all(np.isfinite(gray_f))):
+            raise ValueError(f"frames_gray[{idx}] contains non-finite pixel values")
         h, w = int(gray_f.shape[0]), int(gray_f.shape[1])
         pw = max(3, int(round(0.24 * iod)))
         ph = max(3, int(round(0.18 * iod)))
@@ -2440,10 +2430,35 @@ def track_salient_non_face_roi(
         arr = np.asarray(raw_frame)
         if arr.size == 0 or arr.ndim not in (2, 3):
             raise ValueError(f"frames_gray[{idx}] must be a non-empty 2D/3D image array")
-        if arr.ndim == 3:
-            gray = cv2.cvtColor(arr.astype(np.uint8, copy=False), cv2.COLOR_BGR2GRAY)
+        arr_u8: NDArray[np.uint8]
+        if np.issubdtype(arr.dtype, np.floating):
+            if not bool(np.all(np.isfinite(arr))):
+                raise ValueError(f"frames_gray[{idx}] contains non-finite pixel values")
+            arr_min = float(arr.min())
+            arr_max = float(arr.max())
+            if arr_min >= 0.0 and arr_max <= 1.0:
+                arr_u8 = np.rint(arr * 255.0).astype(np.uint8)
+            else:
+                arr_u8 = np.clip(np.rint(arr), 0.0, 255.0).astype(np.uint8)
+        elif arr.dtype == np.uint8:
+            arr_u8 = arr.astype(np.uint8, copy=False)
         else:
-            gray = arr.astype(np.uint8, copy=False)
+            arr_u8 = np.clip(arr, 0, 255).astype(np.uint8, copy=False)
+        gray: NDArray[np.uint8]
+        if arr_u8.ndim == 3:
+            ch = int(arr_u8.shape[2])
+            if ch == 1:
+                gray = arr_u8[:, :, 0]
+            elif ch == 3:
+                gray = np.asarray(cv2.cvtColor(arr_u8, cv2.COLOR_BGR2GRAY), dtype=np.uint8)
+            elif ch == 4:
+                gray = np.asarray(cv2.cvtColor(arr_u8, cv2.COLOR_BGRA2GRAY), dtype=np.uint8)
+            else:
+                raise ValueError(
+                    f"frames_gray[{idx}] has unsupported channel count {ch} (expected 1, 3, or 4)"
+                )
+        else:
+            gray = arr_u8
         height, width = int(gray.shape[0]), int(gray.shape[1])
         if height < 4 or width < 4:
             raise ValueError(f"frames_gray[{idx}] too small ({width}x{height})")
