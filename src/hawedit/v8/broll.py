@@ -37,6 +37,7 @@ from typing import Any, Final
 
 from hawedit.atomic_fs import (
     exclusive_file_lock,
+    replace_atomic,
     sha256_file,
     write_bytes_atomic,
     write_text_atomic,
@@ -44,7 +45,11 @@ from hawedit.atomic_fs import (
 from hawedit.captions import find_ffmpeg
 from hawedit.credentials import GEMINI_API_KEY, PEXELS_API_KEY, PIXABAY_API_KEY, read_credential
 from hawedit.gemini import API_ROOT
-from hawedit.http_transport import open_without_redirects, validate_local_endpoint_url
+from hawedit.http_transport import (
+    open_without_redirects,
+    validate_local_endpoint_url,
+    validate_model_id,
+)
 from hawedit.ingest import IngestError, probe_duration_ms
 from hawedit.render import BRollItem
 from hawedit.transcripts import Word
@@ -347,7 +352,7 @@ def _stage_file_atomic(src: Path, dst: Path) -> None:
             shutil.copyfileobj(rfh, wfh, length=1024 * 1024)
             wfh.flush()
             os.fsync(wfh.fileno())
-        tmp.replace(dst)
+        replace_atomic(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -405,7 +410,11 @@ def _embed_gemini_parts(
     model_id: str = DEFAULT_EMBEDDING_MODEL,
     transport: Transport,
 ) -> list[float]:
-    url = f"{API_ROOT}/models/{model_id}:embedContent"
+    try:
+        safe_model = validate_model_id(model_id, label="broll.embedding_model_id")
+    except ValueError as exc:
+        raise BRollError(str(exc)) from exc
+    url = f"{API_ROOT}/models/{safe_model}:embedContent"
     payload = json.dumps(
         {
             "content": {"parts": parts},
@@ -415,7 +424,7 @@ def _embed_gemini_parts(
     status, raw = transport(url, payload, {"x-goog-api-key": api_key})
     if status != 200:
         detail = raw.decode("utf-8", errors="replace")[:300]
-        raise BRollError(f"{model_id} embedContent failed (HTTP {status}): {detail}")
+        raise BRollError(f"{safe_model} embedContent failed (HTTP {status}): {detail}")
     try:
         data = json.loads(raw.decode("utf-8"))
         values = data["embedding"]["values"]
@@ -423,7 +432,7 @@ def _embed_gemini_parts(
             raise ValueError("empty embedding values")
         return [float(v) for v in values]
     except (ValueError, KeyError, TypeError) as exc:
-        raise BRollError(f"Malformed {model_id} response: {exc}") from exc
+        raise BRollError(f"Malformed {safe_model} response: {exc}") from exc
 
 
 def verify_broll_relevance(
@@ -498,7 +507,9 @@ def verify_broll_relevance_local(
         else os.environ.get(OMNI_URL_ENV, DEFAULT_OMNI_URL).strip() or DEFAULT_OMNI_URL
     )
     try:
-        resolved_url = validate_local_endpoint_url(raw_url, label="verify_broll_relevance_local")
+        resolved_url = validate_local_endpoint_url(
+            raw_url, label="verify_broll_relevance_local", require_loopback=True
+        )
     except ValueError as exc:
         raise BRollError(str(exc)) from exc
     tx = transport or _default_binary_transport(45.0)
@@ -1261,7 +1272,7 @@ def _stage_local_broll_asset(
         staged_prov = staged.with_name(f"{staged.name}.provenance.json")
         if not staged.is_file() or not staged_prov.is_file():
             with exclusive_file_lock(
-                target_cache / f".{staged.name}.lock",
+                _provenance_lock_path(staged),
                 label="local broll cache lock",
                 create_parent=True,
                 timeout_s=30.0,
@@ -1466,10 +1477,22 @@ _PIXABAY_ALLOWED_HOST_SUFFIXES: Final[tuple[str, ...]] = (".pixabay.com", "pixab
 def _is_allowed_https_url(
     url: str, *, exact: tuple[str, ...] = (), suffixes: tuple[str, ...] = ()
 ) -> bool:
-    """Refuse non-HTTPS or unexpected hosts in API-returned media download URLs (SSRF guard)."""
+    """Refuse non-HTTPS, credentials, control chars, non-443 ports, or unexpected hosts."""
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme != "https" or not host:
+    if parsed.scheme != "https" or not parsed.netloc or not host:
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port != 443:
         return False
     if host in exact:
         return True
@@ -1593,9 +1616,9 @@ def _promote_verified_wikimedia_candidate(
     existing_primary = _find_cached_wikimedia(cache_dir, eff_key)
     if existing_primary is not None and _is_asset_excluded(existing_primary, exclude_asset_ids):
         eff_key = f"{eff_key}_{sha256_file(asset.path)[:12]}"
-    lock_path = cache_dir / f".wm_{eff_key}.lock"
+    promoted = cache_dir / f"wm_{eff_key}{ext}"
     with exclusive_file_lock(
-        lock_path,
+        _provenance_lock_path(promoted),
         label="wikimedia broll cache lock",
         create_parent=True,
         timeout_s=30.0,
@@ -1610,7 +1633,6 @@ def _promote_verified_wikimedia_candidate(
                 similarity=asset.similarity,
                 is_video=asset.is_video,
             )
-        promoted = cache_dir / f"wm_{eff_key}{ext}"
         _stage_file_atomic(asset.path, promoted)
         write_asset_provenance(
             promoted,
@@ -1750,8 +1772,9 @@ def _search_wikimedia_candidates(
         if is_direct_promote:
             cand_suffix = hashlib.sha256(f"{title}\0{img_url}".encode()).hexdigest()[:12]
             eff_wm_key = f"{key}_{cand_suffix}" if cache_excluded else key
+            slot_target = cache_dir / f"wm_{eff_wm_key}{ext}"
             with exclusive_file_lock(
-                cache_dir / f".wm_{eff_wm_key}.lock",
+                _provenance_lock_path(slot_target),
                 label="wikimedia broll cache lock",
                 create_parent=True,
                 timeout_s=30.0,
@@ -1762,7 +1785,7 @@ def _search_wikimedia_candidates(
                 ):
                     slot_path = existing_wm
                 else:
-                    slot_path = cache_dir / f"wm_{eff_wm_key}{ext}"
+                    slot_path = slot_target
                     _write_bytes_atomic(slot_path, img_bytes)
                     write_asset_provenance(
                         slot_path,
@@ -2021,7 +2044,7 @@ def search_pexels_broll(
             else:
                 target_mp4 = cache_dir / f"px_{slot_key}.mp4"
                 with exclusive_file_lock(
-                    cache_dir / f".px_{slot_key}.lock",
+                    _provenance_lock_path(target_mp4),
                     label="pexels broll cache lock",
                     create_parent=True,
                     timeout_s=30.0,
@@ -2159,7 +2182,7 @@ def search_pixabay_broll(
             else:
                 target_mp4 = cache_dir / f"pb_{slot_key}.mp4"
                 with exclusive_file_lock(
-                    cache_dir / f".pb_{slot_key}.lock",
+                    _provenance_lock_path(target_mp4),
                     label="pixabay broll cache lock",
                     create_parent=True,
                     timeout_s=30.0,
@@ -2265,12 +2288,16 @@ def generate_bespoke_broll_image(
     transport: Transport | None = None,
 ) -> BRollAsset | None:
     """Generate a studio-palette-matched editorial still via ``gemini-nano-banana-2.1``."""
+    try:
+        safe_model = validate_model_id(model_id, label="broll.image_gen_model_id")
+    except ValueError as exc:
+        raise BRollError(str(exc)) from exc
     key = api_key.strip() if api_key and api_key.strip() else read_credential(GEMINI_API_KEY)
     if not key:
         return None
     cache_dir.mkdir(parents=True, exist_ok=True)
     clean_mood = " ".join(studio_mood.split()).strip()
-    ck = _cache_key(model_id, query_en, layout, mood=clean_mood)
+    ck = _cache_key(safe_model, query_en, layout, mood=clean_mood)
     cached_png = cache_dir / f"nb_{ck}.png"
     if (
         cached_png.is_file()
@@ -2278,7 +2305,7 @@ def generate_bespoke_broll_image(
     ):
         return BRollAsset(
             path=cached_png,
-            provider=model_id,
+            provider=safe_model,
             license_name="Google Gemini Generated Commercial",
             query_en=query_en,
             similarity=0.95,
@@ -2299,7 +2326,7 @@ def generate_bespoke_broll_image(
             "generationConfig": {"responseModalities": ["IMAGE"]},
         }
     ).encode("utf-8")
-    url = f"{API_ROOT}/models/{model_id}:generateContent"
+    url = f"{API_ROOT}/models/{safe_model}:generateContent"
     status, raw = tx(url, payload, {"x-goog-api-key": key})
     if status != 200:
         return None
@@ -2316,7 +2343,7 @@ def generate_bespoke_broll_image(
                     _write_bytes_atomic(target_png, img_bytes)
                     write_asset_provenance(
                         target_png,
-                        provider=model_id,
+                        provider=safe_model,
                         license_name="Google Gemini Generated Commercial",
                         query_en=query_en,
                         similarity=0.95,
@@ -2324,7 +2351,7 @@ def generate_bespoke_broll_image(
                 else:
                     target_png = cached_png
                     with exclusive_file_lock(
-                        cache_dir / f".nb_{ck}.lock",
+                        _provenance_lock_path(target_png),
                         label="gemini broll cache lock",
                         create_parent=True,
                         timeout_s=60.0,
@@ -2336,14 +2363,14 @@ def generate_bespoke_broll_image(
                             _write_bytes_atomic(target_png, img_bytes)
                             write_asset_provenance(
                                 target_png,
-                                provider=model_id,
+                                provider=safe_model,
                                 license_name="Google Gemini Generated Commercial",
                                 query_en=query_en,
                                 similarity=0.95,
                             )
                 return BRollAsset(
                     path=target_png,
-                    provider=model_id,
+                    provider=safe_model,
                     license_name="Google Gemini Generated Commercial",
                     query_en=query_en,
                     similarity=0.95,
@@ -2734,9 +2761,11 @@ def resolve_visual_cues_to_broll(
     )
     ai_cap = min(max_ai_images, remaining_broll) if remaining_broll is not None else max_ai_images
     if enable_ai_images and ai_cap > 0:
+        clean_mood = " ".join(studio_mood.split()).strip()
         cand_ai_pos: list[int] = []
         provisional_win = list(occupied_windows)
-        for pos_i, (_ci, _cue, s_ms, e_ms, asset) in enumerate(resolved_jobs):
+        seen_ai_keys: set[str] = set()
+        for pos_i, (_ci, cue_i, s_ms, e_ms, asset) in enumerate(resolved_jobs):
             if asset is not None:
                 continue
             if any(
@@ -2744,10 +2773,25 @@ def resolve_visual_cues_to_broll(
                 for os_ms, oe_ms in provisional_win
             ):
                 continue
+            nb_key = _cache_key(
+                DEFAULT_IMAGE_GEN_MODEL, cue_i.query_en, cue_i.layout, mood=clean_mood
+            )
+            cached_nb = cache_dir / f"nb_{nb_key}.png"
+            if (
+                nb_key in seen_ai_keys
+                or f"nb_{nb_key}" in claimed_asset_ids
+                or (cached_nb.is_file() and (_asset_id_aliases(cached_nb) & claimed_asset_ids))
+            ):
+                continue
+            seen_ai_keys.add(nb_key)
             provisional_win.append((s_ms, e_ms))
             cand_ai_pos.append(pos_i)
         first_batch_pos = cand_ai_pos[:ai_cap]
         overflow_pos = cand_ai_pos[ai_cap:]
+
+        def _ai_claim_ids(asset_path: Path) -> set[str]:
+            return {asset_path.name, asset_path.stem, str(asset_path)}
+
         if first_batch_pos:
             ai_workers = max(1, min(int(max_workers), len(first_batch_pos)))
             batch_inputs = [resolved_jobs[pos] for pos in first_batch_pos]
@@ -2757,24 +2801,57 @@ def resolve_visual_cues_to_broll(
             else:
                 batch_out = [_resolve_ai_only(row) for row in batch_inputs]
             for slot_pos, row_out in zip(first_batch_pos, batch_out, strict=True):
+                out_asset = row_out[4]
+                if out_asset is not None:
+                    ai_ids = _ai_claim_ids(out_asset.path)
+                    if (ai_ids & claimed_asset_ids) or (
+                        _asset_id_aliases(out_asset.path) & base_excludes
+                    ):
+                        row_out = (row_out[0], row_out[1], row_out[2], row_out[3], None)
+                    else:
+                        claimed_asset_ids.update(ai_ids)
+                        ai_generated += 1
                 resolved_jobs[slot_pos] = row_out
-                if row_out[4] is not None:
-                    ai_generated += 1
         for slot_pos in overflow_pos:
             if ai_generated >= ai_cap:
                 break
             row_out = _resolve_ai_only(resolved_jobs[slot_pos])
+            out_asset = row_out[4]
+            if out_asset is not None:
+                ai_ids = _ai_claim_ids(out_asset.path)
+                if (ai_ids & claimed_asset_ids) or (
+                    _asset_id_aliases(out_asset.path) & base_excludes
+                ):
+                    row_out = (row_out[0], row_out[1], row_out[2], row_out[3], None)
+                else:
+                    claimed_asset_ids.update(ai_ids)
+                    ai_generated += 1
             resolved_jobs[slot_pos] = row_out
-            if row_out[4] is not None:
-                ai_generated += 1
 
     final_windows: list[tuple[int, int]] = []
+    emitted_asset_ids: set[str] = set(base_excludes)
     for _cue_idx, cue, start_ms, end_ms, asset in resolved_jobs:
+        if asset is not None:
+            is_ai_asset = asset.path.name.startswith("nb_")
+            check_ids = (
+                {asset.path.name, asset.path.stem, str(asset.path)}
+                if is_ai_asset
+                else _asset_id_aliases(asset.path)
+            )
+            if (check_ids & emitted_asset_ids) or (
+                is_ai_asset and (_asset_id_aliases(asset.path) & base_excludes)
+            ):
+                asset = None
         if asset is not None:
             if max_broll_items is not None and len(broll_items) >= max_broll_items:
                 continue
             if any(not (end_ms + 1_500 <= s or start_ms >= e + 1_500) for s, e in final_windows):
                 continue
+            emitted_asset_ids.update(
+                {asset.path.name, asset.path.stem, str(asset.path)}
+                if asset.path.name.startswith("nb_")
+                else _asset_id_aliases(asset.path)
+            )
             final_windows.append((start_ms, end_ms))
             pos = "fullscreen" if cue.layout == "broll_fullscreen" else "top_pip"
             width = 1080 if pos == "fullscreen" else 860

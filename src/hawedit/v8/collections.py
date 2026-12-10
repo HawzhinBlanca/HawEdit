@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from hawedit.atomic_fs import write_text_atomic
+from hawedit.atomic_fs import replace_atomic, write_text_atomic
 from hawedit.captions import find_ffmpeg
 
 __all__ = [
@@ -499,7 +499,7 @@ def stitch_collection_compilation(
                 f"FFmpeg compilation stitch failed for {collection.collection_id}: "
                 f"{proc.stderr.strip()[:400]}"
             )
-        staged.replace(out_mp4)
+        replace_atomic(staged, out_mp4)
         return out_mp4
     finally:
         staged.unlink(missing_ok=True)

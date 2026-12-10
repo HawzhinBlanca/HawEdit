@@ -7,13 +7,14 @@ this boundary so a provider/proxy redirect becomes an HTTP 3xx refusal at the or
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, Final, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse, urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 __all__ = [
     "TRANSIENT_HTTP_STATUSES",
@@ -31,6 +32,7 @@ _T = TypeVar("_T")
 TRANSIENT_HTTP_STATUSES: Final[frozenset[int]] = frozenset({429, 502, 503, 504})
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"127.0.0.1", "localhost", "::1"})
 _MODEL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_NUMERIC_IP_LABEL_RE: Final[re.Pattern[str]] = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 
 
 def is_loopback_host(hostname: str | None) -> bool:
@@ -38,6 +40,33 @@ def is_loopback_host(hostname: str | None) -> bool:
     if not hostname:
         return False
     return hostname.strip().lower().strip("[]") in _LOOPBACK_HOSTS
+
+
+def _is_disallowed_ip_host(hostname: str) -> bool:
+    """Return True for private/link-local/reserved/loopback-alias or obfuscated numeric IP hosts."""
+    host = hostname.strip().lower().strip("[]").rstrip(".")
+    if not host:
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        return bool(labels) and all(bool(_NUMERIC_IP_LABEL_RE.fullmatch(lbl)) for lbl in labels)
+    candidates: tuple[ipaddress.IPv4Address | ipaddress.IPv6Address, ...] = (
+        (addr, addr.ipv4_mapped)
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None
+        else (addr,)
+    )
+    return any(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+        for ip in candidates
+    )
 
 
 def validate_local_endpoint_url(
@@ -63,18 +92,25 @@ def validate_local_endpoint_url(
     if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"{label} base_url must be a valid http(s) URL, got {raw_url!r}")
     try:
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError(f"{label} base_url has an invalid port: {raw_url!r}") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{label} base_url has an invalid port: {raw_url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"{label} base_url must not embed credentials: {raw_url!r}")
     if parsed.query or parsed.params:
         raise ValueError(f"{label} base_url must not contain query or path params: {raw_url!r}")
     loopback = is_loopback_host(parsed.hostname)
-    if require_loopback and not loopback:
-        raise ValueError(f"{label} requires a loopback endpoint for confidential footage")
     if parsed.scheme == "http" and not loopback:
         raise ValueError(f"{label} requires https:// for non-loopback hosts: {raw_url!r}")
+    if require_loopback and not loopback:
+        raise ValueError(f"{label} requires a loopback endpoint for confidential footage")
+    if not loopback and _is_disallowed_ip_host(parsed.hostname):
+        raise ValueError(
+            f"{label} refuses private, link-local, loopback-alias, or obfuscated IP host: "
+            f"{raw_url!r}"
+        )
     return cleaned.rstrip("/")
 
 
@@ -94,14 +130,19 @@ class _RejectRedirects(HTTPRedirectHandler):
 
 
 _NO_REDIRECT_OPENER: Final = build_opener(_RejectRedirects())
+_LOOPBACK_NO_REDIRECT_OPENER: Final = build_opener(ProxyHandler({}), _RejectRedirects())
 
 
 def open_without_redirects(request: Request, *, timeout: float) -> Any:
     """Open `request` without ever contacting a redirect target."""
-    scheme = urlsplit(request.full_url).scheme.lower()
+    parsed = urlsplit(request.full_url)
+    scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported URL scheme {scheme!r}; only http and https are allowed")
-    return _NO_REDIRECT_OPENER.open(request, timeout=timeout)
+    opener = (
+        _LOOPBACK_NO_REDIRECT_OPENER if is_loopback_host(parsed.hostname) else _NO_REDIRECT_OPENER
+    )
+    return opener.open(request, timeout=timeout)
 
 
 def read_bounded_response(
