@@ -1051,13 +1051,29 @@ class FastWhisperEnglishAsrBackend:
                         f"faster-whisper word {tok!r} missing start/end timestamps "
                         "(zero uniform-timing fallback)"
                     )
-                rel_s = float(raw_s)
-                rel_e = float(raw_e)
+                if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+                    raise RuntimeError(
+                        f"faster-whisper word {tok!r} returned boolean timestamps: "
+                        f"({raw_s!r}, {raw_e!r})"
+                    )
+                try:
+                    rel_s = float(raw_s)
+                    rel_e = float(raw_e)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"faster-whisper word {tok!r} returned non-numeric timestamps: "
+                        f"({raw_s!r}, {raw_e!r})"
+                    ) from exc
                 if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
                     raise RuntimeError(
                         f"faster-whisper word {tok!r} returned non-finite timestamps"
                     )
-                s_ms = max(prev_end, max(0, int(round(rel_s * 1000.0))))
+                if rel_s < 0.0 or rel_e < 0.0 or rel_e < rel_s:
+                    raise RuntimeError(
+                        f"faster-whisper word {tok!r} returned negative or reversed timestamps: "
+                        f"({rel_s:.3f}, {rel_e:.3f})"
+                    )
+                s_ms = max(prev_end, int(round(rel_s * 1000.0)))
                 e_ms = max(s_ms + 1, int(round(rel_e * 1000.0)))
                 prob_raw = getattr(item, "probability", 0.90)
                 try:

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import tempfile
@@ -71,10 +72,17 @@ def assert_gpu_headroom(
     environ: Mapping[str, str] = os.environ,
 ) -> None:
     """Halt before loading anything when another process holds a Stage 1 GPU (D-260)."""
+    raw_min_gib = environ.get(MIN_FREE_GPU_GIB_ENV, DEFAULT_MIN_FREE_GPU_GIB)
+    if isinstance(raw_min_gib, bool):
+        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB")
     try:
-        need_gib = float(environ.get(MIN_FREE_GPU_GIB_ENV, DEFAULT_MIN_FREE_GPU_GIB))
-    except ValueError as exc:
-        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a number of GiB") from exc
+        need_gib = float(raw_min_gib)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB") from exc
+    if not math.isfinite(need_gib) or need_gib <= 0.0:
+        raise ValueError(
+            f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB, got {raw_min_gib!r}"
+        )
     for device in sorted(set(devices)):
         if not device.startswith("cuda:"):
             continue
