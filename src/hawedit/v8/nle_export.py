@@ -515,6 +515,11 @@ def _normalize_jl_cut_offsets(
                 if isinstance(raw_cm, bool) or not isinstance(raw_cm, int):
                     raise NLEExportError(f"jl_cut_offsets_ms[{idx}] invalid cut_ms")
                 seg_idx = _match_cut_ms(raw_cm)
+            else:
+                raise NLEExportError(
+                    f"jl_cut_offsets_ms[{idx}] mapping must include segment_index/cut_index "
+                    "or cut_ms/start_ms"
+                )
         elif hasattr(item, "av_offset_ms") and hasattr(item, "start_ms"):
             raw_off = item.av_offset_ms
             raw_cm = item.start_ms
@@ -575,20 +580,53 @@ def _compute_audio_ms_bounds(
     return [(a_cuts[i], a_cuts[i + 1]) for i in range(n_seg)]
 
 
+def _clipped_punch_endpoints(
+    punch: NLECameraPunch, seg_s: int, seg_e: int
+) -> tuple[int, int, float, float]:
+    """Clip a punch onto ``[seg_s, seg_e]`` with linear scale interpolation at cut edges."""
+    clip_s = max(seg_s, punch.start_ms)
+    clip_e = min(seg_e, punch.end_ms)
+    span = punch.end_ms - punch.start_ms
+    if span <= 0:
+        return clip_s, clip_e, punch.scale_start, punch.scale_end
+    t0 = (clip_s - punch.start_ms) / float(span)
+    t1 = (clip_e - punch.start_ms) / float(span)
+    sc0 = punch.scale_start + (punch.scale_end - punch.scale_start) * t0
+    sc1 = punch.scale_start + (punch.scale_end - punch.scale_start) * t1
+    return clip_s, clip_e, sc0, sc1
+
+
 def _compute_audio_frame_bounds(
     q_segments: Sequence[tuple[int, int, int, int]],
     jl_by_seg: Mapping[int, int],
     fps: float,
     total_frames: int,
+    *,
+    orig_segments_ms: Sequence[tuple[int, int]] | None = None,
 ) -> list[tuple[int, int]]:
-    """Compute contiguous frame-accurate audio bounds honoring J/L-cut offsets."""
+    """Compute contiguous frame-accurate audio bounds honoring J/L-cut offsets.
+
+    Maps offsets by boundary timestamp when ``orig_segments_ms`` is supplied so sub-frame
+    segment merges during quantization never shift an offset onto the wrong cut boundary.
+    """
     n_seg = len(q_segments)
     if n_seg == 0:
         return []
+    jl_by_boundary_ms: dict[int, int] | None = None
+    if orig_segments_ms is not None:
+        jl_by_boundary_ms = {
+            orig_segments_ms[seg_i][0]: off
+            for seg_i, off in jl_by_seg.items()
+            if 1 <= seg_i < len(orig_segments_ms) and off != 0
+        }
     v_cuts = [q_segments[0][2], *(q_segments[i][2] for i in range(1, n_seg)), total_frames]
     a_cuts = list(v_cuts)
     for seg_idx in range(1, n_seg):
-        off_ms = jl_by_seg.get(seg_idx, 0)
+        off_ms = (
+            jl_by_boundary_ms.get(q_segments[seg_idx][0], 0)
+            if jl_by_boundary_ms is not None
+            else jl_by_seg.get(seg_idx, 0)
+        )
         if off_ms != 0:
             off_f = round((off_ms / 1000.0) * fps)
             lo = a_cuts[seg_idx - 1] + 1
@@ -639,12 +677,15 @@ def _build_capcut_documents(model: _ClipNLEModel) -> tuple[dict[str, Any], dict[
             kf_x: list[dict[str, Any]] = []
             kf_y: list[dict[str, Any]] = []
             for p_idx, punch in enumerate(seg_punches):
-                rel_s_us = max(0, punch.start_ms - seg_s) * 1_000
-                rel_e_us = min(seg_e - seg_s, punch.end_ms - seg_s) * 1_000
-                for suffix, t_us, val in (
-                    ("s", rel_s_us, punch.scale_start),
-                    ("e", rel_e_us, punch.scale_end),
-                ):
+                clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
+                rel_s_us = max(0, clip_s - seg_s) * 1_000
+                rel_e_us = min(seg_e - seg_s, clip_e - seg_s) * 1_000
+                kf_pts: tuple[tuple[str, int, float], ...] = (
+                    (("s", rel_s_us, sc1),)
+                    if rel_s_us == rel_e_us
+                    else (("s", rel_s_us, sc0), ("e", rel_e_us, sc1))
+                )
+                for suffix, t_us, val in kf_pts:
                     kf_x.append(
                         {
                             "id": str(
@@ -918,7 +959,9 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
     audio = ET.SubElement(media, "audio")
     a_track = ET.SubElement(audio, "track")
     jl_map = dict(model.jl_cut_offsets_by_seg)
-    a_bounds = _compute_audio_frame_bounds(q_segments, jl_map, float(tb), total_frames)
+    a_bounds = _compute_audio_frame_bounds(
+        q_segments, jl_map, float(tb), total_frames, orig_segments_ms=model.segments_ms
+    )
 
     for idx, (seg_s, seg_e, f_in, f_out) in enumerate(q_segments, start=1):
         v_item = ET.SubElement(v_track, "clipitem", {"id": f"vclip-{idx}"})
@@ -967,12 +1010,15 @@ def _build_fcp7_xml(model: _ClipNLEModel) -> str:
             ET.SubElement(param, "name").text = "Scale"
             ET.SubElement(param, "value").text = "100"
             for punch in seg_punches:
-                kf_s = max(f_in, min(f_out, _ms_to_frames(punch.start_ms, float(tb))))
-                kf_e = max(kf_s, min(f_out, _ms_to_frames(punch.end_ms, float(tb))))
-                for when_f, sc_val in (
-                    (kf_s, punch.scale_start * 100.0),
-                    (kf_e, punch.scale_end * 100.0),
-                ):
+                clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
+                kf_s = max(f_in, min(f_out, _ms_to_frames(clip_s, float(tb))))
+                kf_e = max(kf_s, min(f_out, _ms_to_frames(clip_e, float(tb))))
+                kf_pairs = (
+                    ((kf_s, sc1 * 100.0),)
+                    if kf_s == kf_e
+                    else ((kf_s, sc0 * 100.0), (kf_e, sc1 * 100.0))
+                )
+                for when_f, sc_val in kf_pairs:
                     kf_el = ET.SubElement(param, "keyframe")
                     ET.SubElement(kf_el, "when").text = str(when_f)
                     ET.SubElement(kf_el, "value").text = f"{sc_val:.2f}"
@@ -1092,7 +1138,9 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
     )
     spine = ET.SubElement(seq, "spine")
     jl_map = dict(model.jl_cut_offsets_by_seg)
-    a_bounds = _compute_audio_frame_bounds(q_segments, jl_map, exact_fps, total_frames)
+    a_bounds = _compute_audio_frame_bounds(
+        q_segments, jl_map, exact_fps, total_frames, orig_segments_ms=model.segments_ms
+    )
     last_idx = len(q_segments)
     for idx, (seg_s, seg_e, f_in, f_out) in enumerate(q_segments, start=1):
         clip_attrs: dict[str, str] = {
@@ -1115,21 +1163,19 @@ def _build_fcpxml(model: _ClipNLEModel) -> str:
             scale_param = ET.SubElement(adj, "param", {"name": "scale", "value": "1 1"})
             kf_anim = ET.SubElement(scale_param, "keyframeAnimation")
             for punch in seg_punches:
-                kf_s = max(f_in, min(f_out, _ms_to_frames(punch.start_ms, exact_fps)))
-                kf_e = max(kf_s, min(f_out, _ms_to_frames(punch.end_ms, exact_fps)))
-                ET.SubElement(
-                    kf_anim,
-                    "keyframe",
-                    {
-                        "time": _rt(kf_s),
-                        "value": f"{punch.scale_start:.4f} {punch.scale_start:.4f}",
-                    },
-                )
-                ET.SubElement(
-                    kf_anim,
-                    "keyframe",
-                    {"time": _rt(kf_e), "value": f"{punch.scale_end:.4f} {punch.scale_end:.4f}"},
-                )
+                clip_s, clip_e, sc0, sc1 = _clipped_punch_endpoints(punch, seg_s, seg_e)
+                kf_s = max(f_in, min(f_out, _ms_to_frames(clip_s, exact_fps)))
+                kf_e = max(kf_s, min(f_out, _ms_to_frames(clip_e, exact_fps)))
+                kf_pairs = ((kf_s, sc1),) if kf_s == kf_e else ((kf_s, sc0), (kf_e, sc1))
+                for when_f, sc_val in kf_pairs:
+                    ET.SubElement(
+                        kf_anim,
+                        "keyframe",
+                        {
+                            "time": _rt(when_f),
+                            "value": f"{sc_val:.4f} {sc_val:.4f}",
+                        },
+                    )
 
         if model.lut_path is not None:
             fv = ET.SubElement(clip_el, "filter-video", {"ref": "r3", "name": "Custom LUT"})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 import wave
 from pathlib import Path
@@ -2017,3 +2018,556 @@ def test_broll_concurrent_identical_hash_dedup_is_deterministic_in_cue_order(
     assert len(items_with_alt) == 2
     assert items_with_alt[0].path.name.startswith("kitchen_bread_")
     assert items_with_alt[1].path.name.startswith("server_rack_alt_")
+
+
+def test_ocr_security_broll_id_sanitization_wikimedia_dedup_and_vault_limit(
+    tmp_path: Path,
+) -> None:
+    """OCR High Security #1: path-traversal external IDs, Wikimedia dedup, vault limit."""
+    from hawedit.v8.broll import (
+        BRollAsset,
+        _promote_verified_wikimedia_candidate,
+        _sanitize_external_id_token,
+        broll_asset_id,
+        scan_local_broll_vault,
+        search_pexels_broll,
+        search_pixabay_broll,
+        write_asset_provenance,
+    )
+
+    # 1. External ID sanitization blocks path traversal and keeps safe IDs intact.
+    assert _sanitize_external_id_token("12345_abc-9") == "12345_abc-9"
+    for evil in ("../../escape", "..\\evil\\x", "a/b", "id:with:colons"):
+        tok = _sanitize_external_id_token(evil)
+        assert len(tok) == 16 and "/" not in tok and "\\" not in tok and ".." not in tok
+
+    # 2. Pexels & Pixabay with malicious external IDs cannot escape staging/cache dirs.
+    cache_dir = tmp_path / "stock_cache"
+    cache_dir.mkdir()
+    fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 20_000
+    # Pre-seed excluded primary Pexels & Pixabay entries so slot_key uses external ID suffix.
+    for prefix, query, prov in (
+        ("px", "city", "pexels"),
+        ("pb", "ocean", "pixabay"),
+    ):
+        from hawedit.v8.broll import _cache_key
+
+        ck = _cache_key(prov, query, "broll_fullscreen")
+        prim = cache_dir / f"{prefix}_{ck}.mp4"
+        prim.write_bytes(fake_mp4)
+        write_asset_provenance(
+            prim,
+            provider=prov,
+            license_name="Commercial",
+            query_en=query,
+            asset_id=f"{prov}:old_primary",
+        )
+
+    def _evil_pexels_tx(url: str, _b: bytes | None, _h: Any) -> tuple[int, bytes]:
+        if "api.pexels.com" in url:
+            return 200, json.dumps(
+                {
+                    "videos": [
+                        {
+                            "id": "../../pwn_pexels",
+                            "video_files": [
+                                {
+                                    "file_type": "video/mp4",
+                                    "width": 1080,
+                                    "size": 1000,
+                                    "link": "https://videos.pexels.com/video-files/1/hd.mp4",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ).encode()
+        return 200, fake_mp4
+
+    px_asset = search_pexels_broll(
+        "city",
+        cache_dir,
+        layout="broll_fullscreen",
+        api_key="test-key",
+        transport=_evil_pexels_tx,
+        exclude_asset_ids=frozenset({"pexels:old_primary"}),
+    )
+    assert px_asset is not None
+    assert px_asset.path.resolve().parent == cache_dir.resolve()
+    assert "pwn_pexels" not in px_asset.path.name
+
+    def _evil_pixabay_tx(url: str, _b: bytes | None, _h: Any) -> tuple[int, bytes]:
+        if "pixabay.com/api" in url:
+            return 200, json.dumps(
+                {
+                    "hits": [
+                        {
+                            "id": "../..\\pwn_pixabay",
+                            "videos": {
+                                "medium": {
+                                    "width": 1280,
+                                    "url": "https://cdn.pixabay.com/video/1/med.mp4",
+                                }
+                            },
+                        }
+                    ]
+                }
+            ).encode()
+        return 200, fake_mp4
+
+    pb_asset = search_pixabay_broll(
+        "ocean",
+        cache_dir,
+        layout="broll_fullscreen",
+        api_key="test-key",
+        transport=_evil_pixabay_tx,
+        exclude_asset_ids=frozenset({"pixabay:old_primary"}),
+    )
+    assert pb_asset is not None
+    assert pb_asset.path.resolve().parent == cache_dir.resolve()
+    assert "pwn_pixabay" not in pb_asset.path.name
+
+    # 3. Wikimedia dedup promotion assigns a per-candidate key when primary wm_{key} is excluded.
+    wm_cache = tmp_path / "wm_cache"
+    wm_cache.mkdir()
+    prim_wm = wm_cache / "wm_abc123.jpg"
+    prim_wm.write_bytes(b"\xff\xd8\xff\xe0primary-jpg-bytes")
+    write_asset_provenance(
+        prim_wm, provider="wikimedia_commons", license_name="CC-BY", query_en="bridge"
+    )
+    excl_wm = frozenset({broll_asset_id(prim_wm)})
+    cand_wm = tmp_path / "staged_new.jpg"
+    cand_wm.write_bytes(b"\xff\xd8\xff\xe0distinct-second-jpg-bytes")
+    promoted = _promote_verified_wikimedia_candidate(
+        BRollAsset(
+            path=cand_wm,
+            provider="wikimedia_commons",
+            license_name="CC-BY",
+            query_en="bridge",
+            similarity=0.8,
+            is_video=False,
+        ),
+        cache_dir=wm_cache,
+        key="abc123",
+        exclude_asset_ids=excl_wm,
+    )
+    assert promoted.path != prim_wm
+    assert promoted.path.name.startswith("wm_abc123_")
+    assert broll_asset_id(promoted.path) not in excl_wm
+
+    # 4. scan_local_broll_vault caps eager staging to `limit`.
+    vault = tmp_path / "big_vault"
+    vault.mkdir()
+    for i in range(10):
+        (vault / f"studio_scene_{i:02d}.png").write_bytes(b"\x89PNG\r\n\x1a\n" + f"s{i}".encode())
+    capped = scan_local_broll_vault(vault, "studio scene", cache_dir=tmp_path / "v_cache", limit=3)
+    assert len(capped) == 3
+
+
+def test_ocr_security_lut3d_escaping_and_png_mask_exact_chunk(tmp_path: Path) -> None:
+    """OCR High Security #2: _escape_filter_path (no ' breakout / ctrl chars) & exact tEXt chunk."""
+    from hawedit.v8.color_harmony import (
+        build_ffmpeg_lut3d_filter,
+        ensure_rounded_rect_alpha_mask_png,
+    )
+
+    for bad_path in (Path("a\nb.cube"), Path("a\rb.cube"), Path("a\x00b.cube"), Path("   ")):
+        with pytest.raises(ValueError):
+            build_ffmpeg_lut3d_filter(bad_path)
+
+    quoted_path = Path("/tmp/hawedit's_lut/look.cube")
+    flt = build_ffmpeg_lut3d_filter(quoted_path, interp="tetrahedral")
+    assert "file='" not in flt  # unquoted _escape_filter_path prevents single-quote breakout
+    assert "\\'" in flt
+
+    # Cached r20 PNG mask must NOT match a request for radius=2 (exact framed tEXt chunk check).
+    mask_p = tmp_path / "pip_mask.png"
+    ensure_rounded_rect_alpha_mask_png(120, 80, 20, mask_p)
+    raw_r20 = mask_p.read_bytes()
+    ensure_rounded_rect_alpha_mask_png(120, 80, 2, mask_p)
+    raw_r2 = mask_p.read_bytes()
+    assert raw_r2 != raw_r20
+
+
+def test_ocr_high_asr_worker_language_fastwhisper_qwen_and_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OCR High #8: registry Kurdish aliases, asr_worker language forward, ASR fail-stops."""
+    from hawedit import asr as asr_mod
+    from hawedit import asr_worker
+    from hawedit.registry import is_kurdish_language
+
+    for ckb_code in ("ckb", "ckb_Arab", "ku-IQ", "ku-IR", "ku-Arab-IQ", "kur", "kmr", "sdh"):
+        assert is_kurdish_language(ckb_code) is True, ckb_code
+    for non_ckb in ("en", "en-US", "ar", "ar-IQ", "tr", "uk"):
+        assert is_kurdish_language(non_ckb) is False, non_ckb
+
+    # asr_worker forwards validated language into OmniAsrBackend and rejects mismatched backends.
+    seg_wav = _write_wav(tmp_path / "seg_000.wav", sr=16_000, ch=1, dur_s=0.4)
+    req_path = tmp_path / "request.json"
+    req_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "media_id": "ep_en",
+                "validate_hard_segments": False,
+                "language": "eng_Latn",
+                "segments": [{"path": seg_wav.name, "start_ms": 0, "end_ms": 400}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    captured_langs: list[str] = []
+
+    class _StubOmni:
+        adapter_name = None
+        llm_device = "cpu"
+        ctc_device = "cpu"
+
+        def __init__(self, *, language: str = "ckb_Arab", **_kw: Any) -> None:
+            self.language = language
+            captured_langs.append(language)
+
+        def transcribe_segment(self, *_a: Any, **_kw: Any) -> Any:
+            return asr_mod.SegmentTranscript(
+                text_raw="hello",
+                ctc_text="hello",
+                words=(Word("hello", 0, 300, 0.99),),
+                mean_logprob=-0.1,
+            )
+
+        def align_segment(self, *_a: Any, **_kw: Any) -> Any:
+            return asr_mod.SegmentTranscript(
+                text_raw="hello",
+                ctc_text="hello",
+                words=(Word("hello", 0, 300, 0.99),),
+                mean_logprob=-0.1,
+            )
+
+        def release_draft_model(self) -> None:
+            return None
+
+    import sys
+    import types
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        types.SimpleNamespace(cuda=types.SimpleNamespace(mem_get_info=lambda *_a, **_kw: (0, 0))),
+    )
+    monkeypatch.setattr(asr_worker, "assert_gpu_headroom", lambda *_a, **_kw: None)
+    monkeypatch.setattr(asr_worker, "OmniAsrBackend", _StubOmni)
+    tx = asr_worker._infer_request(req_path, backend=None, validator=None)
+    assert captured_langs == ["eng_Latn"]
+    assert tx.words[0].w == "hello"
+
+    # Mismatched explicit backend language fails stop.
+    wrong_backend = _StubOmni(language="ckb_Arab")
+    with pytest.raises(ValueError, match="differs from supplied backend"):
+        asr_worker._infer_request(req_path, backend=wrong_backend, validator=None)
+
+    # FastWhisperEnglishAsrBackend fails stop when a non-empty segment omits word timestamps.
+    class _SegNoWords:
+        text = "hello world"
+        avg_logprob = -0.2
+        words: tuple[Any, ...] = ()
+
+    class _FakeFwModel:
+        def transcribe(self, *_a: Any, **_kw: Any) -> tuple[list[Any], Any]:
+            return [_SegNoWords()], None
+
+    fw = asr_mod.FastWhisperEnglishAsrBackend(language="en")
+    monkeypatch.setattr(fw, "_load", lambda: _FakeFwModel())
+    with pytest.raises(RuntimeError, match="returned no word timestamps"):
+        fw._decode_words(seg_wav, effective_lang="en")
+
+    # Qwen3MultilingualAsrBackend handles confidence=None and fails stop on NaN/bool timestamps.
+    qwen_dir = tmp_path / "qwen_model"
+    qwen_dir.mkdir()
+    qb = asr_mod.Qwen3MultilingualAsrBackend(qwen_dir, language="en")
+    monkeypatch.setattr(asr_mod, "assert_qwen_runtime", lambda: None)
+    monkeypatch.setattr(qb, "_load", lambda: object())
+    monkeypatch.setattr(asr_mod, "_qwen_audio_input", lambda _p: "audio")
+
+    class _QwenItem:
+        def __init__(self, text: str, words: list[dict[str, Any]]) -> None:
+            self.text = text
+            self.words = words
+
+    monkeypatch.setattr(
+        asr_mod,
+        "transcribe_qwen_completed",
+        lambda _m, _a: [
+            _QwenItem("hello", [{"word": "hello", "start": 0.0, "end": 0.3, "confidence": None}])
+        ],
+    )
+    q_res = qb.transcribe_segment(seg_wav, 0.4)
+    assert len(q_res.words) == 1 and q_res.words[0].conf == 0.90
+
+    monkeypatch.setattr(
+        asr_mod,
+        "transcribe_qwen_completed",
+        lambda _m, _a: [_QwenItem("bad", [{"word": "bad", "start": float("nan"), "end": 0.3}])],
+    )
+    with pytest.raises(RuntimeError, match="non-finite timestamps"):
+        qb.transcribe_segment(seg_wav, 0.4)
+
+
+def test_ocr_high_prosody_22050hz_reframe_explicit_ms_asd_msg_and_fft_resample(
+    tmp_path: Path,
+) -> None:
+    """OCR High #4/#5/#9 + Medium #10b: 22050 Hz prosody, explicit at_ms map, FFT resampler."""
+    from hawedit.audio_craft import _resample_1d_bandlimited
+    from hawedit.audio_signals import extract_prosody_highlight_peaks
+    from hawedit.reframe import extract_blink_and_saccade_anchors
+    from hawedit.v8.asd import (
+        ActiveSpeakerError,
+        FaceDetectionFrame,
+        _normalize_supplied_gray_frames,
+    )
+
+    # 1. 22,050 Hz WAV prosody extraction uses exact sample timing (never crashes on drift).
+    wav_22k = _write_wav(tmp_path / "speech_22k.wav", sr=22_050, ch=1, dur_s=4.5)
+    peaks = extract_prosody_highlight_peaks(
+        wav_22k, (Word("hello", 200, 700, 0.99), Word("world", 800, 1_400, 0.99))
+    )
+    assert isinstance(peaks, tuple)
+
+    # 2. reframe.extract_blink_and_saccade_anchors honors explicit at_ms even when
+    #    len(detections) == len(frames_gray) by coincidence (2 faces on frame 0, 0 on frame 1).
+    f0 = np.full((64, 64), 128, dtype=np.uint8)
+    f1 = np.full((64, 64), 128, dtype=np.uint8)
+    small_f0 = FaceDetectionFrame(
+        at_ms=0,
+        track_id=1,
+        cx=20.0,
+        cy=20.0,
+        w=10.0,
+        h=10.0,
+        landmarks=(17.0, 18.0, 23.0, 18.0, 20.0, 21.0, 18.0, 24.0, 22.0, 24.0),
+    )
+    big_f0 = FaceDetectionFrame(
+        at_ms=0,
+        track_id=2,
+        cx=36.0,
+        cy=32.0,
+        w=24.0,
+        h=24.0,
+        landmarks=(30.0, 28.0, 42.0, 28.0, 36.0, 34.0, 32.0, 38.0, 40.0, 38.0),
+    )
+    metrics = extract_blink_and_saccade_anchors([f0, f1], [small_f0, big_f0], fps=25.0)
+    assert (
+        metrics.frames_analyzed == 1
+    )  # mapped strictly to frame 0 (NOT falsely assigned to frame 1)
+
+    # 3. asd._normalize_supplied_gray_frames error uses single braces {at_ms: frame}.
+    with pytest.raises(ActiveSpeakerError) as exc_info:
+        _normalize_supplied_gray_frames([f0], [0, 40], frames_fps=None)
+    assert "{at_ms: frame}" in str(exc_info.value)
+    assert "{{at_ms: frame}}" not in str(exc_info.value)
+
+    # 4. Bandlimited FFT resampler suppresses 12 kHz out-of-band tone when downsampling 48k -> 16k.
+    sr_hi = 48_000
+    t = np.arange(sr_hi // 4, dtype=np.float64) / sr_hi
+    high_tone = np.sin(2.0 * math.pi * 12_000.0 * t)
+    down = _resample_1d_bandlimited(high_tone, sr_hi // 12)  # 16 kHz (Nyquist 8 kHz)
+    assert float(np.sqrt(np.mean(down * down))) < 0.02
+
+
+def test_ocr_story_nle_face_occlusion_and_band_meta_hardening(tmp_path: Path) -> None:
+    """OCR #7/#10: EN/AR leaders, clipped punch + J/L map, partial split faces, strict JSON."""
+    from hawedit.v8.face_occlusion import _effective_face_spans
+    from hawedit.v8.nle_export import (
+        NLECameraPunch,
+        NLEExportError,
+        _clipped_punch_endpoints,
+        _compute_audio_frame_bounds,
+        _normalize_jl_cut_offsets,
+    )
+    from hawedit.v8.story_editor import (
+        _AR_PRECEDING_BOUND_MODIFIERS,
+        _COLD_OPEN_SKIPPABLE_LEADERS_AR,
+        _EN_PRECEDING_BOUND_MODIFIERS,
+        _cold_open_preceded_by_bound_modifier,
+    )
+    from hawedit.v8.tiktok_subs import TikTokSubtitleError, read_overlay_band_metadata
+
+    # 1. 'because' removed from EN bound modifiers; AR leaders separated from EN.
+    assert "because" not in _EN_PRECEDING_BOUND_MODIFIERS
+    assert "so" not in _COLD_OPEN_SKIPPABLE_LEADERS_AR
+    assert "بسبب" in _AR_PRECEDING_BOUND_MODIFIERS
+    en_w = (Word("because", 0, 200, 0.99), Word("people", 200, 500, 0.99))
+    assert not _cold_open_preceded_by_bound_modifier(en_w, 1, language="en")
+
+    # 2. NLE clipped punch interpolation + malformed J/L mapping + boundary-timestamp alignment.
+    punch = NLECameraPunch(start_ms=1_000, end_ms=3_000, scale_start=1.0, scale_end=1.20)
+    cs, ce, sc0, sc1 = _clipped_punch_endpoints(punch, 2_000, 4_000)
+    assert (cs, ce) == (2_000, 3_000)
+    assert abs(sc0 - 1.10) < 1e-6 and abs(sc1 - 1.20) < 1e-6
+    with pytest.raises(NLEExportError, match="must include segment_index"):
+        _normalize_jl_cut_offsets([{"offset_ms": -120}], [(0, 2_000), (2_000, 4_000)])
+    # Sub-frame segment (2000..2010) dropped by quantization: J-cut on 5000ms still maps to 5000ms.
+    orig_segs = [(0, 2_000), (2_000, 2_010), (2_010, 5_000), (5_000, 8_000)]
+    q_segs = [(0, 2_010, 0, 50), (2_010, 5_000, 50, 125), (5_000, 8_000, 125, 200)]
+    a_bounds = _compute_audio_frame_bounds(q_segs, {3: -200}, 25.0, 200, orig_segments_ms=orig_segs)
+    assert a_bounds[0] == (0, 50)
+    assert a_bounds[1] == (50, 120) and a_bounds[2] == (120, 200)
+
+    # 3. face_occlusion synthesizes dual-pane faces for uncovered sub-intervals of merged splits.
+    spans = _effective_face_spans(
+        duration_ms=10_000,
+        canvas_w=1080,
+        canvas_h=1920,
+        face_boxes_ms=((2_000, 2_200, 1_100, 1_450),),  # tiny 200ms sliver in bottom pane
+        split_screen_windows_ms=((2_000, 5_000), (4_500, 7_000)),
+    )
+    bottom_cov = sorted((s.start_ms, s.end_ms) for s in spans if s.y0 >= 960)
+    assert any(s == 2_200 and e == 7_000 for s, e in bottom_cov), bottom_cov
+
+    # 4. read_overlay_band_metadata rejects booleans for ints and non-bool for cropped.
+    ov = tmp_path / "ov_strict.mov"
+    ov.write_bytes(b"mov")
+    overlay_band_metadata_path(ov).write_text(
+        json.dumps(
+            {
+                "canvas_width": True,
+                "canvas_height": 1920,
+                "overlay_y_offset_px": 1200,
+                "band_height_px": 240,
+                "cropped": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(TikTokSubtitleError, match="must be an integer"):
+        read_overlay_band_metadata(ov)
+
+
+def test_s2_compiler_episode_wiring_limiter_dedup_hooks_and_proxy_failstop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage-2 wiring: single limiter, <350ms split drop, click dB, gpu_device_id=0, failstop."""
+    import hawedit.render as rnd_mod
+    from hawedit.v8 import episode as ep_mod
+    from hawedit.v8.compiler import (
+        DefaultV8ActiveSpeakerTracker,
+        DefaultV8SubtitleRenderer,
+        _filter_split_soft_breaks,
+        _merge_split_hard_breaks,
+        measure_audio_seam_clicks_db,
+    )
+    from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, compile_v8_episode
+    from hawedit.v8.episode_proxy import EpisodeProxyError
+
+    # 1. Single PRE_AAC_TRUE_PEAK_LIMITER per audio branch (never duplicated in series).
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(b"fake-src")
+    words = _kurdish_words()
+    clip = _make_stub_clip("lim-once", hashlib.sha256(src_mp4.read_bytes()).hexdigest(), words)
+    ass_path = tmp_path / "sub.ass"
+    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    ov_mov = tmp_path / "ov.mov"
+    ov_mov.write_bytes(b"fake-ov")
+    captured_fc: list[str] = []
+    sem_entered: list[int] = []
+
+    class _ProbeSem:
+        def __enter__(self) -> None:
+            sem_entered.append(1)
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ffmpeg version 8.1.1\n", stderr="")
+        if "-buildconf" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="--enable-libass --enable-libharfbuzz\n", stderr=""
+            )
+        if "-filter_complex" in cmd:
+            captured_fc.append(cmd[cmd.index("-filter_complex") + 1])
+        Path(cmd[-1]).write_bytes(b"encoded")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(rnd_mod, "assert_rtl_stack", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rnd_mod, "linked_libraries", lambda *_a, **_kw: frozenset())
+    monkeypatch.setattr(rnd_mod, "encoder_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(rnd_mod, "probe_duration_ms", lambda *_a, **_kw: clip.out_ms)
+    monkeypatch.setattr(rnd_mod, "frame_duration_ms", lambda *_a, **_kw: 40.0)
+    monkeypatch.setattr("hawedit.render.subprocess.run", _fake_run)
+
+    render_clip(
+        clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "out_lim_once.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        cinema_sfx_events_ms=(1_500,),
+        hwdecode="off",
+        encode_semaphore=_ProbeSem(),
+    )
+    assert sem_entered == [1]
+    assert captured_fc and captured_fc[-1].count("alimiter=limit=-1.50dB") == 1
+
+    # 2. _merge_split_hard_breaks & _filter_split_soft_breaks drop secondary clusters <350 ms.
+    assert _merge_split_hard_breaks((2_424,), ((2_600, 9_960),), 15_000) == (2_424, 9_960)
+    assert _filter_split_soft_breaks((2_424,), ((2_600, 9_960),), 15_000) == (9_960,)
+
+    # 3. _refresh_face_boxes trims split windows out of solo face boxes.
+    sub_r = DefaultV8SubtitleRenderer(width=1080, height=1920)
+    sub_r._solo_face_boxes_ms = ((0, 10_000, 300, 700),)
+    sub_r.set_split_screen_windows(((3_000, 6_000),))
+    solo_remaining = [(s, e) for s, e, y0, _ in sub_r._face_boxes_ms if y0 == 300]
+    assert solo_remaining == [(0, 3_000), (6_000, 10_000)]
+
+    # 4. measure_audio_seam_clicks_db reports 0.0 dB on smooth speech onset (impulse_ratio < 6).
+    sr = 48_000
+    n = sr * 2
+    pcm = np.zeros(n, dtype=np.float64)
+    # Smooth onset after silence at 1000 ms (high outer-median SNR, low neighbor impulse ratio).
+    t_s = np.arange(sr, dtype=np.float64) / sr
+    env = np.minimum(1.0, t_s / 0.010)
+    pcm[sr:] = env * 12_000.0 * np.sin(2.0 * math.pi * 250.0 * t_s)
+    onset_db, onset_defects = measure_audio_seam_clicks_db(pcm.astype(np.int16), sr, (1_000,))
+    assert onset_db == 0.0 and onset_defects == ()
+
+    # 5. DefaultV8ActiveSpeakerTracker defaults to gpu_device_id=0 and exposes last_frames_fps.
+    tracker = DefaultV8ActiveSpeakerTracker(onnx_model_path=None, use_gpu=False)
+    assert tracker._gpu_device_id == 0
+    assert tracker.last_frames_fps == tracker.last_proxy_fps
+
+    # 6. V8EpisodeConfig rejects float pipeline_workers; EpisodeProxyError fails stop.
+    with pytest.raises(V8EpisodeError, match="pipeline_workers must be an int"):
+        V8EpisodeConfig(pipeline_workers=1.5)  # type: ignore[arg-type]
+
+    tx_path = tmp_path / "ep.words.json"
+    tx_path.write_text(
+        json.dumps([{"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in words]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        ep_mod,
+        "build_or_load_episode_proxy",
+        lambda *_a, **_kw: (_ for _ in ()).throw(EpisodeProxyError("Refusing symlink work_dir")),
+    )
+    with pytest.raises(V8EpisodeError, match="Episode media proxy failed"):
+        compile_v8_episode(
+            src_mp4,
+            tmp_path / "ep_out",
+            transcript_path=tx_path,
+            config=V8EpisodeConfig(
+                director="offline",
+                sub_engine="libass",
+                ffmpeg=Path("ffmpeg"),
+                enable_local_vlm=False,
+            ),
+        )

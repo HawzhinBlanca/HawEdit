@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, Final, Literal
 
 from hawedit.assembly import AssemblySpan
-from hawedit.atomic_fs import reject_duplicate_json_keys, sha256_file
+from hawedit.atomic_fs import cached_file_sha256, reject_duplicate_json_keys
 from hawedit.editorial.plan import (
     Beat,
     CacheArtifactKind,
@@ -1070,7 +1070,7 @@ def plan_from_v8_artifacts(
     width = int(words_payload.get("width", 1080))
     height = int(words_payload.get("height", 1920))
 
-    asset_hash = sha256_file(source_mp4)
+    asset_hash = cached_file_sha256(source_mp4)
     video_stream_id = f"{script.clip_id}:v0"
     audio_stream_id = f"{script.clip_id}:a0"
 

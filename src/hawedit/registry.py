@@ -518,14 +518,15 @@ NON_KURDISH_ASR_MODELS: Final[Mapping[str, ModelEntry]] = MappingProxyType(
 )
 
 _KURDISH_LANGUAGE_ALIASES: Final[frozenset[str]] = frozenset(
-    {"ckb", "ckb_arab", "ckb_latn", "ku", "ku_arab", "ku_latn", "kurdish", "sorani"}
+    {"ckb", "ku", "kur", "kmr", "sdh", "kurdish", "sorani", "kurmanji"}
 )
+_KURDISH_LANGUAGE_PREFIXES: Final[tuple[str, ...]] = ("ckb_", "ku_", "kur_", "kmr_", "sdh_")
 
 
 def is_kurdish_language(language: str) -> bool:
-    """Return True when ``language`` names Kurdish / Sorani (ckb)."""
+    """Return True when ``language`` names Kurdish / Sorani (ckb, ku-*, kur, kmr, sdh)."""
     norm = language.strip().lower().replace("-", "_")
-    return norm in _KURDISH_LANGUAGE_ALIASES or norm.startswith("ckb_")
+    return norm in _KURDISH_LANGUAGE_ALIASES or norm.startswith(_KURDISH_LANGUAGE_PREFIXES)
 
 
 def resolve_non_kurdish_asr(model_id: str, *, language: str) -> ModelEntry:

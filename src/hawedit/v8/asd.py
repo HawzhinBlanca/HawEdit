@@ -789,7 +789,7 @@ def _normalize_supplied_gray_frames(
         raise ActiveSpeakerError(
             f"Supplied frames_gray sequence has {len(frames_gray)} frames for "
             f"{len(unique_ts)} unique detection timestamps; pass frames_fps=... or a "
-            "{{at_ms: frame}} mapping"
+            "{at_ms: frame} mapping"
         )
     return {
         at_ms: _validate_gray_frame(frame, f"index={idx}")

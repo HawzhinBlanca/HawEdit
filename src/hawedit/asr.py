@@ -26,6 +26,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -876,7 +877,13 @@ class Qwen3MultilingualAsrBackend:
             )
         assert_qwen_runtime()
         model = self._load()
-        results = transcribe_qwen_completed(model, _qwen_audio_input(audio_path))
+        qwen_audio = _qwen_audio_input(audio_path)
+        # Forward language when the pinned completion helper accepts it; otherwise Qwen3-ASR
+        # auto-detects the validated non-Kurdish language inside the pinned contract.
+        if "language" in inspect.signature(transcribe_qwen_completed).parameters:
+            results = transcribe_qwen_completed(model, qwen_audio, language=effective_lang)  # type: ignore[call-arg]
+        else:
+            results = transcribe_qwen_completed(model, qwen_audio)
         if len(results) != 1 or not str(results[0].text).strip():
             raise RuntimeError("Qwen3 multilingual ASR returned no transcription for segment")
         item = results[0]
@@ -901,15 +908,39 @@ class Qwen3MultilingualAsrBackend:
                     raw_w.get("end") if isinstance(raw_w, Mapping) else getattr(raw_w, "end", None)
                 )
                 if raw_s is None or raw_e is None:
-                    continue
-                s_ms = max(prev_end, int(round(float(raw_s) * 1000.0)))
-                e_ms = max(s_ms + 1, int(round(float(raw_e) * 1000.0)))
+                    raise RuntimeError(
+                        f"Qwen3 multilingual ASR word {tok!r} missing start/end timestamps"
+                    )
+                if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+                    raise RuntimeError(
+                        f"Qwen3 multilingual ASR word {tok!r} returned boolean timestamps"
+                    )
+                try:
+                    rel_s = float(raw_s)
+                    rel_e = float(raw_e)
+                except (TypeError, ValueError) as exc:
+                    raise RuntimeError(
+                        f"Qwen3 multilingual ASR word {tok!r} returned non-numeric timestamps"
+                    ) from exc
+                if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
+                    raise RuntimeError(
+                        f"Qwen3 multilingual ASR word {tok!r} returned non-finite timestamps"
+                    )
+                s_ms = max(prev_end, max(0, int(round(rel_s * 1000.0))))
+                e_ms = max(s_ms + 1, int(round(rel_e * 1000.0)))
                 raw_conf = (
                     raw_w.get("confidence", 0.90)
                     if isinstance(raw_w, Mapping)
                     else getattr(raw_w, "confidence", 0.90)
                 )
-                conf = max(0.0, min(1.0, float(raw_conf)))
+                if raw_conf is None or isinstance(raw_conf, bool):
+                    conf = 0.90
+                else:
+                    try:
+                        conf_val = float(raw_conf)
+                    except (TypeError, ValueError):
+                        conf_val = 0.90
+                    conf = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.90
                 words.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
                 prev_end = e_ms
         return ASRResult(text_raw=str(item.text).strip(), words=tuple(words))
@@ -1003,6 +1034,11 @@ class FastWhisperEnglishAsrBackend:
                 logprobs.append(float(seg_lp))
             raw_words = getattr(seg, "words", None)
             if not raw_words:
+                if seg_text:
+                    raise RuntimeError(
+                        f"faster-whisper segment {seg_text!r} returned no word timestamps "
+                        "(zero uniform-timing fallback)"
+                    )
                 continue
             for item in raw_words:
                 tok = str(getattr(item, "word", "") or "").strip()

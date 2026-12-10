@@ -1847,8 +1847,6 @@ def snap_cuts_to_perceptual_anchors(
             remain = b_e - cut
             if remain <= max_shift_ms:
                 target = max(b_e, cut + min(40, max_shift_ms))
-                if target - cut > max_shift_ms:
-                    target = b_e
                 candidates = [target, b_e]
             else:
                 candidates = [cut + min(80, max_shift_ms), cut + min(40, max_shift_ms)]

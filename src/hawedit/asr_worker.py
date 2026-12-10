@@ -32,6 +32,7 @@ from hawedit.asr import (
     SoraniValidator,
     _assemble_canonical_transcript,
     _PreparedSpeechSegment,
+    _validate_asr_language,
     _validate_hard_segments,
     transcribe_prepared_segments,
 )
@@ -263,9 +264,25 @@ def _infer_request(
             raise ValueError("ASR worker requires a current complete adapter identity")
     elif claimed_identity is not None:
         raise ValueError("ASR worker stock request cannot claim an adapter identity")
+    raw_language = payload.get("language")
+    if raw_language is None:
+        req_language = "ckb_Arab"
+    elif not isinstance(raw_language, str):
+        raise ValueError("ASR worker request language must be a non-empty string")
+    else:
+        req_language = _validate_asr_language(raw_language)
+    if (
+        raw_language is not None
+        and backend is not None
+        and getattr(backend, "language", "ckb_Arab") != req_language
+    ):
+        raise ValueError(
+            f"ASR worker request language {req_language!r} differs from supplied backend language"
+        )
     model = backend or OmniAsrBackend(
         lora_adapter=Path(adapter) if adapter is not None else None,
         fused_checkpoint=Path(fused) if fused is not None else None,
+        language=req_language,
     )
     expected_identity = getattr(model, "adapter_name", None)
     if claimed_identity != expected_identity:

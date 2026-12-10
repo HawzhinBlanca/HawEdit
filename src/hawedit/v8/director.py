@@ -2724,47 +2724,50 @@ class OfflineRestrainedDirector:
         # Check 5: Viral hook strength (empty title is allowed when no source clause qualifies).
         hook_stripped = script.hook_title_ckb.strip()
         if hook_stripped:
+            # Lazy import breaks cycle: editorial_polish -> director.
+            from hawedit.v8.editorial_polish import is_echo_or_weak_hook
+
+            opening_window: Sequence[Word] = repaired_words[:6] if len(repaired_words) >= 8 else ()
+            stop_set = (
+                _KURDISH_STOP_WORDS
+                if lang_profile.code == "ckb"
+                else (lang_profile.filler_tokens | lang_profile.dangling_conjunctions)
+            )
+
+            def _body_fallback_hook() -> str | None:
+                source_pool = repaired_words[6:] if len(repaired_words) >= 8 else repaired_words
+                body_tokens = [
+                    w.w.strip(_PUNCT_STRIP)
+                    for w in source_pool
+                    if len(w.w.strip(_PUNCT_STRIP)) >= 3
+                    and (
+                        w.w.strip(_PUNCT_STRIP).lower()
+                        if not lang_profile.is_rtl
+                        else w.w.strip(_PUNCT_STRIP)
+                    )
+                    not in stop_set
+                ]
+                if len(body_tokens) < 2:
+                    return None
+                cand = " ".join(body_tokens[:4])
+                is_bad, _ = is_echo_or_weak_hook(cand, opening_window, language=lang_profile.code)
+                return None if is_bad else cand
+
             hook_words = [tok for tok in hook_stripped.split() if tok.strip(_PUNCT_STRIP)]
             if len(hook_words) < 2:
                 issues.append("viral_hook_strength: hook_title_ckb is too short (< 2 words)")
-                fallback_tokens = [
-                    w.w.strip(_PUNCT_STRIP) for w in repaired_words[:5] if w.w.strip(_PUNCT_STRIP)
-                ]
-                if len(fallback_tokens) >= 2:
-                    patch["hook_title_ckb"] = " ".join(fallback_tokens)
+                fb = _body_fallback_hook()
+                if fb is not None:
+                    patch["hook_title_ckb"] = fb
             else:
-                # Lazy import breaks cycle: editorial_polish -> director.
-                from hawedit.v8.editorial_polish import is_echo_or_weak_hook
-
-                # Only test verbatim opening-echo when at least 2 words extend past the 6-word
-                # opening window (matching body_tokens >= 2 below); conversational prefixes and
-                # flat fragments are flagged at any length.
-                opening_window: Sequence[Word] = (
-                    repaired_words[:6] if len(repaired_words) >= 8 else ()
-                )
                 bad_hook, bad_reason = is_echo_or_weak_hook(
                     hook_stripped, opening_window, language=lang_profile.code
                 )
                 if bad_hook:
                     issues.append(f"viral_hook_strength: echo or weak hook ({bad_reason})")
-                    stop_set = (
-                        _KURDISH_STOP_WORDS
-                        if lang_profile.code == "ckb"
-                        else (lang_profile.filler_tokens | lang_profile.dangling_conjunctions)
-                    )
-                    body_tokens = [
-                        w.w.strip(_PUNCT_STRIP)
-                        for w in repaired_words[6:]
-                        if len(w.w.strip(_PUNCT_STRIP)) >= 3
-                        and (
-                            w.w.strip(_PUNCT_STRIP).lower()
-                            if not lang_profile.is_rtl
-                            else w.w.strip(_PUNCT_STRIP)
-                        )
-                        not in stop_set
-                    ]
-                    if len(body_tokens) >= 2:
-                        patch["hook_title_ckb"] = " ".join(body_tokens[:4])
+                    fb = _body_fallback_hook()
+                    if fb is not None:
+                        patch["hook_title_ckb"] = fb
 
         approved = len(issues) == 0
         score = max(0.0, round(100.0 - 18.0 * len(issues), 1))

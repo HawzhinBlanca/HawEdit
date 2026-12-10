@@ -2295,16 +2295,27 @@ def _estimate_room_snr_and_reverb(
     return snr_db, reverb_ratio
 
 
-def _resample_1d_linear(sig: NDArray[np.float64], target_len: int) -> NDArray[np.float64]:
+def _resample_1d_bandlimited(sig: NDArray[np.float64], target_len: int) -> NDArray[np.float64]:
+    """Bandlimited real-FFT resampling (eliminates 8-24 kHz aliasing around 16 kHz GTCRN)."""
     import numpy as np
 
-    if sig.shape[0] == target_len:
+    n = int(sig.shape[0])
+    if n == target_len:
         return sig.copy()
-    if target_len <= 1 or sig.shape[0] <= 1:
+    if target_len <= 1 or n <= 1:
         return np.zeros(target_len, dtype=np.float64)
-    old_x = np.linspace(0.0, 1.0, sig.shape[0], dtype=np.float64)
-    new_x = np.linspace(0.0, 1.0, target_len, dtype=np.float64)
-    return np.interp(new_x, old_x, sig).astype(np.float64, copy=False)
+    spec = np.fft.rfft(sig)
+    out_bins = target_len // 2 + 1
+    out_spec = np.zeros(out_bins, dtype=np.complex128)
+    n_copy = min(spec.shape[0], out_bins)
+    out_spec[:n_copy] = spec[:n_copy]
+    # Split/double the Nyquist bin symmetrically when transitioning across even lengths.
+    if n < target_len and n % 2 == 0 and n_copy > 1:
+        out_spec[n_copy - 1] *= 0.5
+    elif n > target_len and target_len % 2 == 0 and n_copy > 1:
+        out_spec[n_copy - 1] = out_spec[n_copy - 1].real + 0.0j
+    resampled = np.fft.irfft(out_spec, n=target_len) * (float(target_len) / float(n))
+    return np.asarray(resampled, dtype=np.float64)
 
 
 def _run_gtcrn_onnx(
@@ -2350,7 +2361,7 @@ def _run_gtcrn_onnx(
         for ch in range(channels):
             sig_16k_len = max(n_fft, int(round(n_samples * gtcrn_sr / float(sample_rate))))
             sig_16k = (
-                _resample_1d_linear(pcm_2d[:, ch], sig_16k_len)
+                _resample_1d_bandlimited(pcm_2d[:, ch], sig_16k_len)
                 if sample_rate != gtcrn_sr
                 else pcm_2d[:, ch].copy()
             )
@@ -2399,7 +2410,7 @@ def _run_gtcrn_onnx(
                 norm[n_fft : n_fft + sig_16k.shape[0]], 1e-12
             )
             out_2d[:, ch] = (
-                _resample_1d_linear(valid, n_samples) if sample_rate != gtcrn_sr else valid
+                _resample_1d_bandlimited(valid, n_samples) if sample_rate != gtcrn_sr else valid
             )
     else:
         for ch in range(channels):
@@ -2411,7 +2422,7 @@ def _run_gtcrn_onnx(
                 raise AudioCraftError(f"GTCRN ONNX inference failed: {exc}") from exc
             enh: NDArray[np.float64] = np.asarray(outs[0], dtype=np.float64).ravel()
             if enh.shape[0] != n_samples:
-                enh = _resample_1d_linear(enh, n_samples)
+                enh = _resample_1d_bandlimited(enh, n_samples)
             out_2d[:, ch] = enh
 
     if not bool(np.all(np.isfinite(out_2d))):

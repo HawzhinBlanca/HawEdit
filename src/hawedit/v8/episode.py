@@ -17,7 +17,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -313,8 +313,10 @@ class V8EpisodeConfig:
             raise V8EpisodeError(f"Unsupported lut_interp: {self.lut_interp!r}")
         if self.local_broll_dir is not None and not self.local_broll_dir.is_dir():
             raise V8EpisodeError(f"Local B-roll directory not found: {self.local_broll_dir}")
-        if isinstance(self.pipeline_workers, bool) or self.pipeline_workers < 1:
-            raise V8EpisodeError(f"pipeline_workers must be >= 1, got {self.pipeline_workers!r}")
+        if type(self.pipeline_workers) is not int or self.pipeline_workers < 1:
+            raise V8EpisodeError(
+                f"pipeline_workers must be an int >= 1, got {self.pipeline_workers!r}"
+            )
         if self.director not in _DIRECTOR_BACKENDS:
             raise V8EpisodeError(f"Unsupported director backend: {self.director!r}")
         if self.sub_engine not in _SUBTITLE_ENGINES:
@@ -1439,6 +1441,8 @@ def _build_compile_config(
     episode_proxy: EpisodeMediaProxy | None = None,
     exclude_broll_asset_ids: frozenset[str] = frozenset(),
     render_semaphore: threading.Semaphore | None = None,
+    shared_used_broll_ids: set[str] | None = None,
+    shared_used_broll_lock: threading.Lock | None = None,
 ) -> V8CompileConfig:
     kwargs: dict[str, Any] = {
         "director_backend": cfg.director,
@@ -1512,6 +1516,8 @@ def _build_compile_config(
         "crop_skia_overlay_band": cfg.crop_skia_overlay_band,
         "episode_proxy": episode_proxy,
         "_render_semaphore": render_semaphore,
+        "_shared_used_broll_ids": shared_used_broll_ids,
+        "_shared_used_broll_lock": shared_used_broll_lock,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }
@@ -1908,12 +1914,19 @@ def compile_v8_episode(
                 hwdecode=cfg.hwdecode,
             )
         except EpisodeProxyError as exc:
-            if cfg.hwdecode == "cuda":
+            err_l = str(exc).lower()
+            is_missing_stub_ffprobe = (
+                not ffmpeg_bin_top.is_file() and "ffprobe not found beside ffmpeg" in err_l
+            )
+            if (
+                cfg.hwdecode == "cuda"
+                or "symlink" in err_l
+                or "reparse" in err_l
+                or not is_missing_stub_ffprobe
+            ):
                 raise V8EpisodeError(
-                    f"Episode GPU proxy build failed (hwdecode='cuda'): {exc}"
+                    f"Episode media proxy failed for {source.name}: {exc}"
                 ) from exc
-            # Synthetic/non-media stub tests without clip_compiler override fail later at ingest;
-            # on real video sources build_or_load_episode_proxy succeeds cleanly.
             episode_proxy = None
 
     # 2. Select top viral arcs (override | V10.2 semantic-multicut | legacy Path A / offline).
@@ -1930,8 +1943,13 @@ def compile_v8_episode(
             ffmpeg_bin = ffmpeg_bin_top
             if ffmpeg_bin is not None:
                 work_dir.mkdir(parents=True, exist_ok=True)
+                audio_extract_src = (
+                    episode_proxy.episode_wav_48k
+                    if (episode_proxy is not None and episode_proxy.episode_wav_48k.is_file())
+                    else source
+                )
                 resolved_wav_path = extract_audio(
-                    source,
+                    audio_extract_src,
                     work_dir / "audio.wav",
                     ffmpeg=ffmpeg_bin,
                     normalize=transcript_path is None,
@@ -2035,7 +2053,8 @@ def compile_v8_episode(
         quarantined_items: list[dict[str, Any]] = []
         used_broll_asset_ids: set[str] = set()
         used_broll_lock = threading.Lock()
-        nvenc_semaphore = threading.Semaphore(1)
+        progress_lock = threading.Lock()
+        nvenc_semaphore = threading.Semaphore(3)
         total_arcs = len(recipes)
 
         # For Gemini backend with multiple candidate recipes, parallelize per-recipe pruning +
@@ -2069,10 +2088,10 @@ def compile_v8_episode(
                 except StoryEditorError as exc:
                     return idx_c, None, None, exc
 
-            n_pre = min(len(recipes), max(cfg.max_clips, 3))
-            with ThreadPoolExecutor(max_workers=min(3, n_pre)) as prep_pool:
+            n_pre = len(recipes)
+            with ThreadPoolExecutor(max_workers=min(4, n_pre)) as prep_pool:
                 for idx_c, ver_c, vres_c, err_c in prep_pool.map(
-                    _prune_and_verify_one, list(enumerate(recipes[:n_pre], start=1))
+                    _prune_and_verify_one, list(enumerate(recipes, start=1))
                 ):
                     if err_c is not None:
                         pre_errors[idx_c] = err_c
@@ -2087,7 +2106,8 @@ def compile_v8_episode(
             clip_t0 = time.monotonic()
             if on_progress is not None:
                 start_pct = 35 + int(((cand_idx - 1) / max(1, total_arcs)) * 55)
-                on_progress(f"v8_clip_{slot_rank}_of_{cfg.max_clips}", "started", start_pct)
+                with progress_lock:
+                    on_progress(f"v8_clip_{slot_rank}_of_{cfg.max_clips}", "started", start_pct)
             clip_id = f"{media_id}-r{slot_rank:02d}-mc"
             try:
                 if cand_idx in pre_errors:
@@ -2237,6 +2257,8 @@ def compile_v8_episode(
                     episode_proxy=episode_proxy,
                     exclude_broll_asset_ids=excluded_snapshot,
                     render_semaphore=(nvenc_semaphore if cfg.pipeline_workers > 1 else None),
+                    shared_used_broll_ids=used_broll_asset_ids,
+                    shared_used_broll_lock=used_broll_lock,
                 )
                 compile_res = compiler_fn(
                     source_mp4=source,
@@ -2365,47 +2387,83 @@ def compile_v8_episode(
             )
             return item, None, new_broll_ids
 
-        # Bounded 2-stage producer/consumer pipelining (pipeline_workers=2 with 1-at-a-time NVENC
-        # semaphore) on real multi-clip runs; deterministic sequential fallback for workers=1/tests.
+        # Bounded sliding-window producer/consumer pool (no lockstep batch barrier) with
+        # deterministic candidate-rank output ordering; sequential fallback for workers=1/tests.
         use_parallel_pipeline = (
             cfg.pipeline_workers > 1
             and clip_compiler is None
             and compile_v8_clip is _REAL_COMPILE_V8_CLIP
             and cfg.max_clips > 1
         )
-        cand_cursor = 0
-        next_slot_rank = 1
-        while len(sem_items) < cfg.max_clips and cand_cursor < len(recipes):
-            remaining_needed = cfg.max_clips - len(sem_items)
-            wave_n = (
-                min(cfg.pipeline_workers, remaining_needed, len(recipes) - cand_cursor)
-                if use_parallel_pipeline
-                else 1
-            )
-            wave_specs = [
-                (cand_cursor + offset + 1, recipes[cand_cursor + offset], next_slot_rank + offset)
-                for offset in range(wave_n)
-            ]
-            if wave_n > 1:
-                with ThreadPoolExecutor(max_workers=wave_n) as pipe_pool:
-                    wave_futs = [
-                        pipe_pool.submit(_compile_one_semantic_candidate, c_i, rec_i, s_rank)
-                        for c_i, rec_i, s_rank in wave_specs
-                    ]
-                    wave_results = [fut.result() for fut in wave_futs]
-            else:
-                c_i, rec_i, s_rank = wave_specs[0]
-                wave_results = [_compile_one_semantic_candidate(c_i, rec_i, s_rank)]
+        if use_parallel_pipeline:
+            accepted_by_cand: dict[int, V8EpisodeClipItem] = {}
+            quarantined_by_cand: dict[int, dict[str, Any]] = {}
+            in_flight: dict[
+                Future[tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]],
+                int,
+            ] = {}
+            next_cand_idx = 0
+            next_slot_id = 1
+            max_workers = min(cfg.pipeline_workers, len(recipes))
+            with ThreadPoolExecutor(max_workers=max_workers) as pipe_pool:
 
-            any_accepted_in_wave = False
-            max_used_slot = next_slot_rank - 1
-            for item_res, q_rec, new_ids in wave_results:
+                def _refill_window() -> None:
+                    nonlocal next_cand_idx, next_slot_id
+                    while (
+                        len(in_flight) < max_workers
+                        and (len(accepted_by_cand) + len(in_flight)) < cfg.max_clips
+                        and next_cand_idx < len(recipes)
+                    ):
+                        c_i = next_cand_idx + 1
+                        rec_i = recipes[next_cand_idx]
+                        s_rank = next_slot_id
+                        next_cand_idx += 1
+                        next_slot_id += 1
+                        fut = pipe_pool.submit(_compile_one_semantic_candidate, c_i, rec_i, s_rank)
+                        in_flight[fut] = c_i
+
+                _refill_window()
+                while in_flight:
+                    done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                    for fut in done_futs:
+                        c_i = in_flight.pop(fut)
+                        item_res, q_rec, new_ids = fut.result()
+                        if q_rec is not None:
+                            quarantined_by_cand[c_i] = q_rec
+                        elif item_res is not None:
+                            with used_broll_lock:
+                                used_broll_asset_ids.update(new_ids)
+                            accepted_by_cand[c_i] = item_res
+                            if on_progress is not None:
+                                done_n = len(accepted_by_cand)
+                                done_pct = 35 + int(done_n / max(1, cfg.max_clips) * 55)
+                                with progress_lock:
+                                    on_progress(
+                                        f"v8_clip_{done_n}_of_{cfg.max_clips}",
+                                        "completed",
+                                        done_pct,
+                                    )
+                    _refill_window()
+
+            for c_i in sorted(quarantined_by_cand):
+                quarantined_items.append(quarantined_by_cand[c_i])
+            for final_rank, c_i in enumerate(sorted(accepted_by_cand), start=1):
+                item_res = accepted_by_cand[c_i]
+                if item_res.rank != final_rank:
+                    item_res = dataclasses.replace(item_res, rank=final_rank)
+                sem_items.append(item_res)
+        else:
+            cand_cursor = 0
+            while len(sem_items) < cfg.max_clips and cand_cursor < len(recipes):
+                c_i = cand_cursor + 1
+                rec_i = recipes[cand_cursor]
+                s_rank = len(sem_items) + 1
+                item_res, q_rec, new_ids = _compile_one_semantic_candidate(c_i, rec_i, s_rank)
+                cand_cursor += 1
                 if q_rec is not None:
                     quarantined_items.append(q_rec)
                     continue
                 if item_res is not None:
-                    any_accepted_in_wave = True
-                    max_used_slot = max(max_used_slot, item_res.rank)
                     with used_broll_lock:
                         used_broll_asset_ids.update(new_ids)
                     final_rank = len(sem_items) + 1
@@ -2414,12 +2472,12 @@ def compile_v8_episode(
                     sem_items.append(item_res)
                     if on_progress is not None:
                         done_pct = 35 + int(len(sem_items) / max(1, cfg.max_clips) * 55)
-                        on_progress(
-                            f"v8_clip_{final_rank}_of_{cfg.max_clips}", "completed", done_pct
-                        )
-            if any_accepted_in_wave:
-                next_slot_rank = max(next_slot_rank, max_used_slot + 1)
-            cand_cursor += wave_n
+                        with progress_lock:
+                            on_progress(
+                                f"v8_clip_{final_rank}_of_{cfg.max_clips}",
+                                "completed",
+                                done_pct,
+                            )
 
         if not sem_items:
             summary = "; ".join(f"{q['story_id']}: {q['error']}" for q in quarantined_items)

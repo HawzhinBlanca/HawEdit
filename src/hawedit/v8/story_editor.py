@@ -2096,6 +2096,7 @@ def _cure_local_story_boundaries_word_level(
     model_id: str | None,
     base_url: str | None,
     transport: Transport | None,
+    lang_profile: LanguageProfile | None = None,
 ) -> MultiCutStoryRecipe:
     """Surgical 3-second word-indexed Start/End/ColdOpen/Hook/Stat refinement on a local story."""
     if not recipe.keep_spans or not words:
@@ -2155,16 +2156,24 @@ def _cure_local_story_boundaries_word_level(
         if max(22_000, int(min_duration_ms * 0.78)) <= est <= int(max_duration_ms * 1.08):
             updated_spans = clamped
 
-    snapped_spans = _snap_keep_spans_to_clause_bounds(words, updated_spans)
+    eff_profile = lang_profile or get_language_profile("ckb")
+    is_ckb = eff_profile.code == "ckb"
+    snapped_spans = (
+        _snap_keep_spans_to_clause_bounds(words, updated_spans) if is_ckb else tuple(updated_spans)
+    )
     story_lo = snapped_spans[0].start_word_idx
     story_hi = snapped_spans[-1].end_word_idx
 
     # Validate or cure cold_open from surgeon output.
     co_span = recipe.cold_open_span
     if co_span is not None and (
-        _cold_open_has_broken_subject(words, co_span.start_word_idx)
-        or _is_cold_open_weak_start(words, co_span.start_word_idx, co_span.end_word_idx)
-        or _cold_open_preceded_by_bound_modifier(words, co_span.start_word_idx)
+        (is_ckb and _cold_open_has_broken_subject(words, co_span.start_word_idx))
+        or _is_cold_open_weak_start(
+            words, co_span.start_word_idx, co_span.end_word_idx, language=eff_profile.code
+        )
+        or _cold_open_preceded_by_bound_modifier(
+            words, co_span.start_word_idx, language=eff_profile.code
+        )
     ):
         co_span = None
     co_s = payload.get("cold_open_start_idx")
@@ -2175,23 +2184,30 @@ def _cure_local_story_boundaries_word_level(
         and story_lo < co_s < co_e <= story_hi
         and (co_e - co_s + 1) >= 4
     ):
-        co_s = _snap_cold_open_start_safe(words, co_s, co_e)
-        while co_e > co_s and words[co_e].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
-            co_e -= 1
+        co_s = _snap_cold_open_start_safe(words, co_s, co_e, language=eff_profile.code)
+        dangling_tails = _DANGLING_ENDING_TAILS if is_ckb else eff_profile.dangling_conjunctions
+        while co_e > co_s:
+            tail_tok = words[co_e].w.strip(_HOOK_EDGE)
+            tail_key = tail_tok.lower() if not eff_profile.is_rtl else tail_tok
+            if tail_key in dangling_tails:
+                co_e -= 1
+            else:
+                break
         co_dur = words[co_e].end_ms - words[co_s].start_ms
         co_toks = [words[k].w.strip(_HOOK_EDGE) for k in range(co_s, co_e + 1)]
-        co_has_meta = any(t in _COLD_OPEN_META_TOKENS for t in co_toks) or (
-            len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی"
+        co_has_meta = is_ckb and (
+            any(t in _COLD_OPEN_META_TOKENS for t in co_toks)
+            or (len(co_toks) >= 2 and co_toks[0] == "پێش" and co_toks[1] == "ئەوەی")
         )
         if (
             1_500 <= co_dur <= 4_000
             and (co_e - co_s + 1) >= 4
             and not co_has_meta
-            and not _is_cold_open_weak_start(words, co_s, co_e)
-            and not _cold_open_preceded_by_bound_modifier(words, co_s)
-            and not _cold_open_has_broken_subject(words, co_s)
-            and _closes_cold_open_clause(words, co_e, co_s)
-            and _ends_on_unclosed_conditional(words, co_s, co_e) is None
+            and not _is_cold_open_weak_start(words, co_s, co_e, language=eff_profile.code)
+            and not _cold_open_preceded_by_bound_modifier(words, co_s, language=eff_profile.code)
+            and (not is_ckb or not _cold_open_has_broken_subject(words, co_s))
+            and (not is_ckb or _closes_cold_open_clause(words, co_e, co_s))
+            and (not is_ckb or _ends_on_unclosed_conditional(words, co_s, co_e) is None)
         ):
             co_span = WordSpan(co_s, co_e, "cold_open")
 
@@ -2891,10 +2907,11 @@ def plan_local_block_multicut_stories(
                 model_id=model_id,
                 base_url=base_url,
                 transport=transport,
+                lang_profile=lang_profile,
             )
             for r in winners
         )
-    else:
+    elif lang_profile.code == "ckb":
         winners = tuple(
             _trim_trailing_dangling_clause(words, r, min_duration_ms=min_duration_ms)
             for r in winners
@@ -4697,11 +4714,16 @@ _EN_PRECEDING_BOUND_MODIFIERS: Final[frozenset[str]] = frozenset(
         "with",
         "by",
         "from",
-        "because",
     }
 )
 _AR_PRECEDING_BOUND_MODIFIERS: Final[frozenset[str]] = frozenset(
     {"هذا", "هذه", "ذلك", "تلك", "بسبب", "في", "من", "على", "إلى", "عن", "مع"}
+)
+_COLD_OPEN_SKIPPABLE_LEADERS_EN: Final[frozenset[str]] = frozenset(
+    {"so", "well", "because", "but", "and"}
+)
+_COLD_OPEN_SKIPPABLE_LEADERS_AR: Final[frozenset[str]] = frozenset(
+    {"لأن", "ولكن", "لكن", "و", "ف", "يعني", "طيب"}
 )
 _COLD_OPEN_SKIPPABLE_LEADERS_CKB: Final[frozenset[str]] = CKB_SUBJECT_SKIP_FILLERS | frozenset(
     {
@@ -4757,15 +4779,18 @@ def _snap_cold_open_start_safe(
     if _cold_open_preceded_by_bound_modifier(words, kept[0], language=language):
         return kept[0]
     profile = get_language_profile(language)
-    skippable = (
-        _COLD_OPEN_SKIPPABLE_LEADERS_CKB
-        if profile.code == "ckb"
-        else frozenset(
-            t.lower() if not profile.is_rtl else t
-            for t in (profile.filler_tokens | {"so", "well", "because", "but", "and"})
+    if profile.code == "ckb":
+        skippable = _COLD_OPEN_SKIPPABLE_LEADERS_CKB
+    elif profile.code == "ar":
+        skippable = frozenset(
+            t for t in (profile.filler_tokens | _COLD_OPEN_SKIPPABLE_LEADERS_AR) if " " not in t
+        )
+    else:
+        skippable = frozenset(
+            t.lower()
+            for t in (profile.filler_tokens | _COLD_OPEN_SKIPPABLE_LEADERS_EN)
             if " " not in t
         )
-    )
     pos = 0
     for _ in range(2):
         if len(kept) - pos <= 3:

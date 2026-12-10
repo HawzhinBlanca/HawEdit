@@ -369,28 +369,57 @@ def _effective_face_spans(
             spans.append(rect)
 
     pane_mid_y = canvas_h // 2
+    raw_split_intervals: list[tuple[int, int]] = []
     for win in split_screen_windows_ms:
         sw_s = max(0, min(duration_ms, int(win[0])))
         sw_e = max(0, min(duration_ms, int(win[1])))
-        if sw_e <= sw_s:
-            continue
-        has_bottom_pane_face = any(
-            fb.end_ms > sw_s and fb.start_ms < sw_e and fb.y0 >= pane_mid_y for fb in spans
+        if sw_e > sw_s:
+            raw_split_intervals.append((sw_s, sw_e))
+    raw_split_intervals.sort()
+    merged_splits: list[tuple[int, int]] = []
+    for sw_s, sw_e in raw_split_intervals:
+        if merged_splits and sw_s <= merged_splits[-1][1]:
+            merged_splits[-1] = (merged_splits[-1][0], max(merged_splits[-1][1], sw_e))
+        else:
+            merged_splits.append((sw_s, sw_e))
+
+    for sw_s, sw_e in merged_splits:
+        # Collect intervals within [sw_s, sw_e] already covered by bottom-pane face boxes.
+        cov_raw = sorted(
+            (max(sw_s, fb.start_ms), min(sw_e, fb.end_ms))
+            for fb in spans
+            if fb.end_ms > sw_s and fb.start_ms < sw_e and fb.y0 >= pane_mid_y
         )
-        if has_bottom_pane_face:
+        uncovered: list[tuple[int, int]] = []
+        cursor = sw_s
+        for cs, ce in cov_raw:
+            if cs > cursor:
+                uncovered.append((cursor, cs))
+            if ce > cursor:
+                cursor = ce
+        if cursor < sw_e:
+            uncovered.append((cursor, sw_e))
+        if not uncovered:
             continue
-        # Replace solo-framed boxes during this split window with synthesized dual-pane faces.
-        clipped: list[_RectSpan] = []
-        for fb in spans:
-            clipped.extend(_subtract_interval(fb, sw_s, sw_e))
-        for synth in synthesize_dual_pane_face_boxes(
-            ((sw_s, sw_e),), canvas_w=canvas_w, canvas_h=canvas_h
-        ):
-            rect = _to_rect_span(
-                synth, duration_ms=duration_ms, canvas_w=canvas_w, canvas_h=canvas_h, is_face=True
-            )
-            if rect is not None:
-                clipped.append(rect)
+        # Replace solo-framed boxes during uncovered split sub-intervals with dual-pane faces.
+        clipped: list[_RectSpan] = list(spans)
+        for u_s, u_e in uncovered:
+            next_clipped: list[_RectSpan] = []
+            for fb in clipped:
+                next_clipped.extend(_subtract_interval(fb, u_s, u_e))
+            for synth in synthesize_dual_pane_face_boxes(
+                ((u_s, u_e),), canvas_w=canvas_w, canvas_h=canvas_h
+            ):
+                rect = _to_rect_span(
+                    synth,
+                    duration_ms=duration_ms,
+                    canvas_w=canvas_w,
+                    canvas_h=canvas_h,
+                    is_face=True,
+                )
+                if rect is not None:
+                    next_clipped.append(rect)
+            clipped = next_clipped
         spans = clipped
     return spans
 

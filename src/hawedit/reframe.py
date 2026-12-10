@@ -2160,18 +2160,20 @@ def extract_blink_and_saccade_anchors(
 
     frame_step_ms = max(1, int(round(1000.0 / fps)))
 
-    # Map detections onto frame indices (supports 1:1 aligned or sparse at_ms FaceDetectionFrame).
+    # Map detections onto frame indices: whenever detections carry explicit at_ms, map by
+    # timestamp (choosing largest face per frame) rather than assuming 1:1 positional parity.
     per_frame_det: list[tuple[int, Any] | None] = [None] * n_frames
-    if len(detections) == n_frames:
+    has_explicit_ms = any(_det_at_ms(det) is not None for det in detections if det is not None)
+    if not has_explicit_ms and len(detections) == n_frames:
         for idx, det in enumerate(detections):
             if det is None:
                 continue
-            explicit_ms = _det_at_ms(det)
-            at_ms = explicit_ms if explicit_ms is not None else int(round(idx * 1000.0 / fps))
-            per_frame_det[idx] = (at_ms, det)
+            per_frame_det[idx] = (int(round(idx * 1000.0 / fps)), det)
     else:
         best_area: list[float] = [-1.0] * n_frames
         for det in detections:
+            if det is None:
+                continue
             explicit_ms = _det_at_ms(det)
             if explicit_ms is None or explicit_ms < 0:
                 continue

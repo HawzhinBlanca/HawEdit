@@ -1739,6 +1739,7 @@ def scan_episode_strip_with_mirage(
                             cur_frame = frame_no - 1
                         ok, raw_bgr = cap.read()
                         if not ok or raw_bgr is None or raw_bgr.size == 0:
+                            cur_frame = -1
                             continue
                         cur_frame += 1
                         bgr = np.asarray(raw_bgr, dtype=np.uint8)

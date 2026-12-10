@@ -1195,6 +1195,15 @@ def _stage_local_broll_asset(
     )
 
 
+def _sanitize_external_id_token(raw_id: str) -> str:
+    """Return a path-safe external ID token (``^[A-Za-z0-9_-]{1,64}$`` or SHA-256 prefix)."""
+    if not raw_id:
+        return ""
+    if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_id):
+        return raw_id
+    return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()[:16]
+
+
 def scan_local_broll_vault(
     local_broll_dir: Path,
     query_en: str = "",
@@ -1203,6 +1212,7 @@ def scan_local_broll_vault(
     exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
     tag_with_mirage: bool = False,
     mirage_runner: Any = None,
+    limit: int = 8,
 ) -> tuple[BRollAsset, ...]:
     """Scan a local studio B-roll vault, ranking local MP4/video clips ahead of stills & stock."""
     if not local_broll_dir.is_dir():
@@ -1267,6 +1277,8 @@ def scan_local_broll_vault(
     scored.sort(key=lambda item: (-item[0], -int(item[1]), -item[2], item[3].name))
     assets: list[BRollAsset] = []
     for _rank, _is_vid, overlap, cand in scored:
+        if limit > 0 and len(assets) >= limit:
+            break
         staged = _stage_local_broll_asset(
             cand,
             query_en=query_en or cand.stem.replace("_", " "),
@@ -1471,8 +1483,9 @@ def _promote_verified_wikimedia_candidate(
     *,
     cache_dir: Path,
     key: str,
+    exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
 ) -> BRollAsset:
-    if asset.path.stem == f"wm_{key}":
+    if asset.path.stem == f"wm_{key}" and not _is_asset_excluded(asset.path, exclude_asset_ids):
         return asset
     source_url = ""
     cand_prov = asset.path.with_name(f"{asset.path.name}.provenance.json")
@@ -1484,15 +1497,19 @@ def _promote_verified_wikimedia_candidate(
         except (OSError, ValueError):
             source_url = ""
     ext = asset.path.suffix.lower() if asset.path.suffix.lower() in _IMAGE_EXTS else ".jpg"
-    lock_path = cache_dir / f".wm_{key}.lock"
+    eff_key = _sanitize_external_id_token(key)
+    existing_primary = _find_cached_wikimedia(cache_dir, eff_key)
+    if existing_primary is not None and _is_asset_excluded(existing_primary, exclude_asset_ids):
+        eff_key = f"{eff_key}_{sha256_file(asset.path)[:12]}"
+    lock_path = cache_dir / f".wm_{eff_key}.lock"
     with exclusive_file_lock(
         lock_path,
         label="wikimedia broll cache lock",
         create_parent=True,
         timeout_s=30.0,
     ):
-        existing = _find_cached_wikimedia(cache_dir, key)
-        if existing is not None:
+        existing = _find_cached_wikimedia(cache_dir, eff_key)
+        if existing is not None and not _is_asset_excluded(existing, exclude_asset_ids):
             return BRollAsset(
                 path=existing,
                 provider=asset.provider,
@@ -1501,7 +1518,7 @@ def _promote_verified_wikimedia_candidate(
                 similarity=asset.similarity,
                 is_video=asset.is_video,
             )
-        promoted = cache_dir / f"wm_{key}{ext}"
+        promoted = cache_dir / f"wm_{eff_key}{ext}"
         _stage_file_atomic(asset.path, promoted)
         write_asset_provenance(
             promoted,
@@ -1514,7 +1531,7 @@ def _promote_verified_wikimedia_candidate(
         for other_ext in (".jpg", ".png", ".webp"):
             if other_ext == ext:
                 continue
-            stale = cache_dir / f"wm_{key}{other_ext}"
+            stale = cache_dir / f"wm_{eff_key}{other_ext}"
             stale.unlink(missing_ok=True)
             stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
     return BRollAsset(
@@ -1542,17 +1559,20 @@ def _search_wikimedia_candidates(
     cache_dir.mkdir(parents=True, exist_ok=True)
     key = _cache_key("wikimedia", query_en, layout)
     cached_asset = _find_cached_wikimedia(cache_dir, key)
-    if cached_asset is not None and not _is_asset_excluded(cached_asset, exclude_asset_ids):
-        return [
-            BRollAsset(
-                path=cached_asset,
-                provider="wikimedia_commons",
-                license_name="CC0/CC-BY",
-                query_en=query_en,
-                similarity=0.5,
-                is_video=False,
-            )
-        ]
+    cache_excluded = False
+    if cached_asset is not None:
+        if not _is_asset_excluded(cached_asset, exclude_asset_ids):
+            return [
+                BRollAsset(
+                    path=cached_asset,
+                    provider="wikimedia_commons",
+                    license_name="CC0/CC-BY",
+                    query_en=query_en,
+                    similarity=0.5,
+                    is_video=False,
+                )
+            ]
+        cache_excluded = True
 
     tx = transport or _default_binary_transport(20.0)
     params = urllib.parse.urlencode(
@@ -1636,17 +1656,21 @@ def _search_wikimedia_candidates(
         cand_root = staging_dir if staging_dir is not None else cache_dir
         is_direct_promote = promote_first and not found
         if is_direct_promote:
+            cand_suffix = hashlib.sha256(f"{title}\0{img_url}".encode()).hexdigest()[:12]
+            eff_wm_key = f"{key}_{cand_suffix}" if cache_excluded else key
             with exclusive_file_lock(
-                cache_dir / f".wm_{key}.lock",
+                cache_dir / f".wm_{eff_wm_key}.lock",
                 label="wikimedia broll cache lock",
                 create_parent=True,
                 timeout_s=30.0,
             ):
-                existing_wm = _find_cached_wikimedia(cache_dir, key)
-                if existing_wm is not None:
+                existing_wm = _find_cached_wikimedia(cache_dir, eff_wm_key)
+                if existing_wm is not None and not _is_asset_excluded(
+                    existing_wm, exclude_asset_ids
+                ):
                     slot_path = existing_wm
                 else:
-                    slot_path = cache_dir / f"wm_{key}{ext}"
+                    slot_path = cache_dir / f"wm_{eff_wm_key}{ext}"
                     _write_bytes_atomic(slot_path, img_bytes)
                     write_asset_provenance(
                         slot_path,
@@ -1742,7 +1766,8 @@ def _promote_verified_stock_video_candidate(
                     mirage_tags = [str(t) for t in raw_tags if isinstance(t, str)]
         except (OSError, ValueError):
             pass
-    promoted = cache_dir / f"{prefix}_{key}.mp4"
+    safe_key = _sanitize_external_id_token(key)
+    promoted = cache_dir / f"{prefix}_{safe_key}.mp4"
     promoted_prov = promoted.with_name(f"{promoted.name}.provenance.json")
     with exclusive_file_lock(
         _provenance_lock_path(promoted),
@@ -1885,7 +1910,8 @@ def search_pexels_broll(
                 continue
             if v_status != 200 or len(v_bytes) < 16_384:
                 continue
-            slot_key = f"{ck}_{vid_id}" if (cache_excluded and vid_id) else ck
+            safe_vid_id = _sanitize_external_id_token(vid_id)
+            slot_key = f"{ck}_{safe_vid_id}" if (cache_excluded and safe_vid_id) else ck
             ext_asset_id = f"pexels:{vid_id}" if vid_id else ""
             if staging_dir is not None:
                 staging_dir.mkdir(parents=True, exist_ok=True)
@@ -2022,7 +2048,8 @@ def search_pixabay_broll(
                 continue
             if v_status != 200 or len(v_bytes) < 16_384:
                 continue
-            slot_key = f"{ck}_{hit_id}" if (cache_excluded and hit_id) else ck
+            safe_hit_id = _sanitize_external_id_token(hit_id)
+            slot_key = f"{ck}_{safe_hit_id}" if (cache_excluded and safe_hit_id) else ck
             ext_asset_id = f"pixabay:{hit_id}" if hit_id else ""
             if staging_dir is not None:
                 staging_dir.mkdir(parents=True, exist_ok=True)
@@ -2511,7 +2538,10 @@ def resolve_visual_cues_to_broll(
                         verified = _verify_candidate(wm, cue.query_en)
                         if verified is not None:
                             asset = _promote_verified_wikimedia_candidate(
-                                verified, cache_dir=cache_dir, key=wm_key
+                                verified,
+                                cache_dir=cache_dir,
+                                key=wm_key,
+                                exclude_asset_ids=current_excludes,
                             )
                             break
         return cue_idx, cue, start_ms, end_ms, asset

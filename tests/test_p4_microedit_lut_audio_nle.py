@@ -218,7 +218,7 @@ class TestColorHarmony:
         # 2. Windows drive-letter colon & backslash escaping.
         win_path = Path(r"C:\Studio Work\luts\warm_match.cube")
         flt = build_ffmpeg_lut3d_filter(win_path, interp="tetrahedral")
-        assert flt == "lut3d=file='C\\:/Studio Work/luts/warm_match.cube':interp=tetrahedral"
+        assert flt == r"lut3d=file=C\\:/Studio Work/luts/warm_match.cube:interp=tetrahedral"
         with pytest.raises(ValueError, match="lut interp"):
             build_ffmpeg_lut3d_filter(win_path, interp="bogus")
 

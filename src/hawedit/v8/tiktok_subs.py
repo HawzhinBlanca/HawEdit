@@ -3873,12 +3873,19 @@ def read_overlay_band_metadata(overlay_path: Path) -> OverlayBandMetadata | None
         raw = json.loads(meta_path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError("sidecar root must be a JSON object")
+        for key in ("canvas_width", "canvas_height", "overlay_y_offset_px", "band_height_px"):
+            val = raw.get(key)
+            if type(val) is not int:
+                raise ValueError(f"{key} must be an integer, got {val!r}")
+        raw_cropped = raw.get("cropped")
+        if type(raw_cropped) is not bool:
+            raise ValueError(f"cropped must be a boolean, got {raw_cropped!r}")
         return OverlayBandMetadata(
-            canvas_width=int(raw["canvas_width"]),
-            canvas_height=int(raw["canvas_height"]),
-            band_y_offset_px=int(raw["overlay_y_offset_px"]),
-            band_height_px=int(raw["band_height_px"]),
-            cropped=bool(raw["cropped"]),
+            canvas_width=raw["canvas_width"],
+            canvas_height=raw["canvas_height"],
+            band_y_offset_px=raw["overlay_y_offset_px"],
+            band_height_px=raw["band_height_px"],
+            cropped=raw_cropped,
         )
     except Exception as exc:
         raise TikTokSubtitleError(
@@ -4282,8 +4289,8 @@ def render_tiktok_overlay_video(
                 raise
         if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
             raise TikTokSubtitleError(f"FFmpeg produced empty overlay: {output_mov_or_mkv}")
-        tmp_output.replace(output_mov_or_mkv)
         meta_path = overlay_band_metadata_path(output_mov_or_mkv)
+        tmp_meta: Path | None = None
         if crop_to_active_band:
             band_meta = OverlayBandMetadata(
                 canvas_width=width,
@@ -4297,12 +4304,19 @@ def render_tiktok_overlay_video(
                 tmp_meta.write_text(
                     json.dumps(band_meta.to_dict(), indent=2) + "\n", encoding="utf-8"
                 )
-                tmp_meta.replace(meta_path)
             except BaseException:
                 tmp_meta.unlink(missing_ok=True)
                 raise
-        else:
-            meta_path.unlink(missing_ok=True)
+        try:
+            tmp_output.replace(output_mov_or_mkv)
+            if tmp_meta is not None:
+                tmp_meta.replace(meta_path)
+            else:
+                meta_path.unlink(missing_ok=True)
+        except BaseException:
+            if tmp_meta is not None:
+                tmp_meta.unlink(missing_ok=True)
+            raise
         committed = True
     finally:
         if not committed:

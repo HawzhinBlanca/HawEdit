@@ -591,7 +591,7 @@ def build_episode_parser() -> argparse.ArgumentParser:
         "--pipeline-workers",
         type=int,
         default=2,
-        help="Bounded concurrent clip pipeline workers with 1-at-a-time NVENC gate (default: 2).",
+        help="Bounded concurrent clip pipeline workers with NVENC semaphore gate (default: 2).",
     )
     p.add_argument(
         "--pro",
@@ -1402,11 +1402,6 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
     # Bind duration defaults from the platform retention budget unless explicitly overridden.
     min_duration_explicit = _has_explicit_flag(argv, "--min-duration-ms")
     max_duration_explicit = _has_explicit_flag(argv, "--max-duration-ms")
-    min_duration_ms, _target_duration_ms, max_duration_ms = resolve_platform_duration_budget(
-        args.platform_profile,
-        min_duration_ms=args.min_duration_ms if min_duration_explicit else None,
-        max_duration_ms=args.max_duration_ms if max_duration_explicit else None,
-    )
     from hawedit.v8.cactus_mirage import resolve_mirage_paths
 
     mirage_staged = resolve_mirage_paths()[0] is not None
@@ -1445,6 +1440,13 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
 
     with machine_readable_stdout() as report_stream:
         try:
+            min_duration_ms, _target_duration_ms, max_duration_ms = (
+                resolve_platform_duration_budget(
+                    args.platform_profile,
+                    min_duration_ms=args.min_duration_ms if min_duration_explicit else None,
+                    max_duration_ms=args.max_duration_ms if max_duration_explicit else None,
+                )
+            )
             if args.confidential and "://" in args.source:
                 raise V8EpisodeError(
                     "V8 confidential mode refuses external YouTube/URL source download"

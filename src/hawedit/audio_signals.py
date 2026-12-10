@@ -1211,8 +1211,13 @@ def extract_prosody_highlight_peaks(
         end_sub = min(n_subs, pos + win_subs)
         if raw_windows and (end_sub - pos) < min_tail_subs:
             break
-        s_ms = pos * sub_ms
-        e_ms = min(total_dur_ms, max(s_ms + 1, end_sub * sub_ms))
+        s_ms = int(round(pos * sub_n * 1000.0 / sr))
+        e_ms = min(total_dur_ms, int(round(end_sub * sub_n * 1000.0 / sr)))
+        if e_ms <= s_ms:
+            if end_sub >= n_subs:
+                break
+            pos += step_subs
+            continue
         rms_slice = sub_rms[pos:end_sub]
         f0_slice = sub_f0[pos:end_sub]
         win_rms = float(np.sqrt(np.mean(rms_slice * rms_slice, dtype=np.float64)))

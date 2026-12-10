@@ -42,6 +42,7 @@ import stat
 import subprocess
 import tempfile
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from enum import Enum
 from itertools import pairwise
@@ -2410,6 +2411,7 @@ def render_clip(
     lut_path: Path | None = None,
     lut_interp: str = "tetrahedral",
     cached_loudness: LoudnessStats | None = None,
+    encode_semaphore: AbstractContextManager[Any] | None = None,
 ) -> RenderResult:
     """Cut, reframe, burn in Kurdish captions and encode one clip.
 
@@ -2841,10 +2843,6 @@ def render_clip(
 
         seamless_audio_input_idx: int | None = None
         if seamless_audio_wav is not None:
-            if has_silence and not has_assembly:
-                raise ValueError(
-                    "seamless_audio_wav cannot be combined with silence_plan without assembly_spans"
-                )
             if not seamless_audio_wav.is_file():
                 raise RenderError(f"seamless audio WAV not found: {seamless_audio_wav}")
             extra_inputs.extend(["-i", str(seamless_audio_wav)])
@@ -2939,10 +2937,17 @@ def render_clip(
                         f"silence plan removed {silence_plan.total_removed_ms} ms "
                         "but produced an empty trim filter"
                     )
-                trim_prefix = (
-                    f"[0:v]{video_filter}[v_framed];{stf};[v_tightened]fps={clip_fps}[v_cfr];"
-                    f"[a_tightened]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
-                )
+                if seamless_audio_input_idx is not None:
+                    trim_prefix = (
+                        f"[0:v]{video_filter}[v_framed];{stf};[a_tightened]anullsink;"
+                        f"[v_tightened]fps={clip_fps}[v_cfr];"
+                        f"[{seamless_audio_input_idx}:a]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                    )
+                else:
+                    trim_prefix = (
+                        f"[0:v]{video_filter}[v_framed];{stf};[v_tightened]fps={clip_fps}[v_cfr];"
+                        f"[a_tightened]aresample={DELIVERY_AUDIO_RATE}[a_cfr];"
+                    )
                 v_in = "[v_cfr]"
                 a_in = "[a_cfr]"
                 framed_before_silence = True
@@ -3247,36 +3252,45 @@ def render_clip(
                 audio_cut_fade_filters(outer_span_ms, fade_in=True, fade_out=True)
             )
             speech_af = f"{af_chain},{outer_fades}" if outer_fades else af_chain
-            speech_af = (
-                f"{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}"
-                if speech_af
-                else PRE_AAC_TRUE_PEAK_LIMITER
-            )
 
             if has_music:
                 assert music_input_idx is not None
                 dur_s = effective_duration_ms / 1000.0
                 sc_filter = "sidechaincompress=threshold=0.03:ratio=6:attack=80:release=400"
                 mix_filter = "amix=inputs=2:duration=first:dropout_transition=2:normalize=0"
+                post_mix = (
+                    f"{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}"
+                    if speech_af
+                    else PRE_AAC_TRUE_PEAK_LIMITER
+                )
                 a_chain = (
                     f"[{music_input_idx}:a]aloop=loop=-1:size=2e+09,atrim=0:{dur_s:.3f},"
                     f"asetpts=PTS-STARTPTS,volume={music_ducking_volume:.2f}[music_in];"
                     f"{a_in}asplit=2[dia_mix][dia_sc];"
                     f"[music_in][dia_sc]{sc_filter}[ducked_music];"
                     f"[dia_mix][ducked_music]{mix_filter}[a_mixed];"
-                    f"[a_mixed]{speech_af},"
-                    f"{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
+                    f"[a_mixed]{post_mix}[a_out]"
                 )
             elif has_sfx and sfx_input_idx is not None:
+                dia_chain = (
+                    f"aformat=channel_layouts=stereo,{speech_af}"
+                    if speech_af
+                    else "aformat=channel_layouts=stereo"
+                )
                 a_chain = (
                     f"[{sfx_input_idx}:a]aformat=channel_layouts=stereo[sfx_st];"
-                    f"{a_in}aformat=channel_layouts=stereo,{speech_af}[dia_norm];"
+                    f"{a_in}{dia_chain}[dia_norm];"
                     f"[dia_norm][sfx_st]amix=inputs=2:duration=first:"
                     f"dropout_transition=0:normalize=0,"
                     f"{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
                 )
             else:
-                a_chain = f"{a_in}{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}[a_out]"
+                final_speech_af = (
+                    f"{speech_af},{PRE_AAC_TRUE_PEAK_LIMITER}"
+                    if speech_af
+                    else PRE_AAC_TRUE_PEAK_LIMITER
+                )
+                a_chain = f"{a_in}{final_speech_af}[a_out]"
 
             full_complex = f"{trim_prefix}{full_video};{logo_steps}{v_pb};{a_chain}"
             if len(full_complex) > 8_000:
@@ -3353,49 +3367,53 @@ def render_clip(
                     else ["-ss", f"{clip.in_ms / 1000:.3f}", "-t", f"{duration_ms / 1000:.3f}"]
                 )
                 source_input_args = [*hwdecode_args, *input_cut_args, "-i", str(source)]
-            result = subprocess.run(
-                [
-                    str(binary),
-                    "-hide_banner",
-                    *loglevel_args,
-                    *decode_threads,
-                    *source_input_args,
-                    *extra_inputs,
-                    *stream_filter_args,
-                    "-c:v",
-                    encoder.value,
-                    *video_args,
-                    "-pix_fmt",
-                    "yuv420p",
-                    *color_metadata,
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    DELIVERY_AUDIO_BITRATE,
-                    "-ar",
-                    str(DELIVERY_AUDIO_RATE),
-                    "-ac",
-                    "2",
-                    # The moov atom belongs at the front of a file that will be streamed. Without
-                    # this it is written last, and a player has to fetch the end of the file before
-                    # it can start — which for a delivery artifact is the whole point of the format.
-                    "-movflags",
-                    "+faststart",
-                    # A second, output-side duration. The input-side `-t` above bounds what is
-                    # decoded; this bounds what is written. Without it the AAC encoder pads its
-                    # final frame and the 48 kHz resample rounds up, and the container comes out
-                    # 38 ms long on the real fixture — inside `assert_encoded_span`'s one-frame
-                    # tolerance, but 38 ms of source that no one reviewed. With it the artifact is
-                    # exactly the span §8.3 says it is: measured 4162 ms for a 4162 ms clip.
-                    "-t",
-                    f"{effective_duration_ms / 1000:.3f}",
-                    "-y",
-                    str(staging),
-                ],
-                capture_output=True,
-                check=False,
-                timeout=timeout_s,
+            encode_gate: AbstractContextManager[Any] = (
+                encode_semaphore if encode_semaphore is not None else nullcontext()
             )
+            with encode_gate:
+                result = subprocess.run(
+                    [
+                        str(binary),
+                        "-hide_banner",
+                        *loglevel_args,
+                        *decode_threads,
+                        *source_input_args,
+                        *extra_inputs,
+                        *stream_filter_args,
+                        "-c:v",
+                        encoder.value,
+                        *video_args,
+                        "-pix_fmt",
+                        "yuv420p",
+                        *color_metadata,
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        DELIVERY_AUDIO_BITRATE,
+                        "-ar",
+                        str(DELIVERY_AUDIO_RATE),
+                        "-ac",
+                        "2",
+                        # The moov atom belongs at the front of a file that will be streamed.
+                        # Without this it is written last, so a player must fetch the end of
+                        # the file first — which for delivery is the whole point of the format.
+                        "-movflags",
+                        "+faststart",
+                        # A second, output-side duration. The input-side `-t` above bounds what is
+                        # decoded; this bounds what is written. Without it the AAC encoder pads its
+                        # final frame and the 48 kHz resample rounds up, and the container comes
+                        # out 38 ms long on the real fixture — inside `assert_encoded_span`'s
+                        # one-frame tolerance, but 38 ms of source that no one reviewed. With it
+                        # the artifact is exactly the span §8.3 says it is (4162 ms).
+                        "-t",
+                        f"{effective_duration_ms / 1000:.3f}",
+                        "-y",
+                        str(staging),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=timeout_s,
+                )
         except subprocess.TimeoutExpired as exc:
             raise RenderError(
                 f"encode timed out after {timeout_s:.1f}s: ffmpeg did not finish in time"

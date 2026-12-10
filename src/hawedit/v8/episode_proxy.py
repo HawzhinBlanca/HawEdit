@@ -489,7 +489,8 @@ def build_or_load_episode_proxy(
     gop = max(1, int(round(float(fps))))
     # Preserve aspect ratio, cap height at target_height, and force even width/height for yuv420p.
     out_h = max(2, (min(src_h, target_height) // 2) * 2)
-    use_nvenc = nvenc_ok and src_w >= 160 and out_h >= 64
+    out_w = max(2, (int(round(src_w * (out_h / float(max(1, src_h))))) // 2) * 2)
+    use_nvenc = nvenc_ok and out_w >= 160 and out_h >= 64
     use_cuda_scale = (
         hwaccel_used == "cuda" and use_nvenc and probe_cuda_scale_filter_supported(ffmpeg)
     )
@@ -659,7 +660,12 @@ def slice_proxy_spans_fast(
     dest_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     gop = max(1, int(round(proxy.fps)))
-    use_nvenc = proxy.hwaccel_used == "cuda" and encoder_available(Encoder.NVENC, ffmpeg)
+    use_nvenc = (
+        proxy.hwaccel_used == "cuda"
+        and proxy.proxy_width >= 160
+        and proxy.proxy_height >= 64
+        and encoder_available(Encoder.NVENC, ffmpeg)
+    )
     token = uuid.uuid4().hex[:12]
     tmp_out = dest_mp4.parent / f".{token}.slice.mp4"
 

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from hawedit.atomic_fs import write_bytes_atomic, write_text_atomic
+from hawedit.captions import _escape_filter_path
 
 if TYPE_CHECKING:
     import numpy as np
@@ -333,24 +334,13 @@ def build_ffmpeg_lut3d_filter(
     *,
     interp: str = DEFAULT_LUT_INTERP,
 ) -> str:
-    """Build a Windows-safe FFmpeg ``lut3d`` filter string escaping colons and backslashes."""
+    """Build a Windows/POSIX-safe FFmpeg ``lut3d`` filter string via ``_escape_filter_path``."""
     if not isinstance(interp, str) or interp not in VALID_LUT_INTERPS:
         raise ValueError(f"lut interp must be one of {sorted(VALID_LUT_INTERPS)}, got {interp!r}")
-    raw_str = str(cube_path).strip()
-    if not raw_str:
+    raw_str = str(cube_path)
+    if not raw_str or not raw_str.strip():
         raise ValueError("cube_path must be non-empty")
-    # Convert backslashes to forward slashes and escape FFmpeg filtergraph metacharacters
-    # (critical on Windows where drive letters contain ':' -> 'C\\:/...').
-    posix = raw_str.replace("\\", "/")
-    escaped = (
-        posix.replace(":", "\\:")
-        .replace("'", "\\'")
-        .replace(",", "\\,")
-        .replace(";", "\\;")
-        .replace("[", "\\[")
-        .replace("]", "\\]")
-    )
-    return f"lut3d=file='{escaped}':interp={interp}"
+    return f"lut3d=file={_escape_filter_path(cube_path)}:interp={interp}"
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -393,7 +383,7 @@ def _cached_mask_matches(dest_png: Path, width: int, height: int, meta_tag: byte
     cached_w, cached_h = struct.unpack(">II", raw[16:24])
     if cached_w != width or cached_h != height:
         return False
-    return meta_tag in raw[:256]
+    return _png_chunk(b"tEXt", meta_tag) in raw
 
 
 def ensure_rounded_rect_alpha_mask_png(
