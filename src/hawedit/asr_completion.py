@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import inspect
+import math
 import operator
 import os
 import threading
@@ -61,13 +62,22 @@ def loop_suspect(
     text: str, duration_s: float, environ: Mapping[str, str] = os.environ
 ) -> str | None:
     """Why a naturally completed segment still reads as a loop, or ``None`` (D-332)."""
+    if (
+        isinstance(duration_s, bool)
+        or not isinstance(duration_s, int | float)
+        or not math.isfinite(duration_s)
+        or duration_s <= 0.0
+    ):
+        raise ValueError(f"duration_s must be positive and finite, got {duration_s!r}")
     raw = environ.get(LOOP_MAX_CHARS_PER_S_ENV, "").strip()
     try:
         limit = float(raw) if raw else DEFAULT_LOOP_MAX_CHARS_PER_S
     except ValueError:
         limit = float("nan")
-    if not limit > 0:
-        raise ValueError(f"{LOOP_MAX_CHARS_PER_S_ENV} must be a positive number, got {raw!r}")
+    if not math.isfinite(limit) or limit <= 0.0:
+        raise ValueError(
+            f"{LOOP_MAX_CHARS_PER_S_ENV} must be a positive finite number, got {raw!r}"
+        )
     if looped(text):
         return "a 1-4 word unit repeats at least 4 times in a row"
     rate = len(text) / duration_s

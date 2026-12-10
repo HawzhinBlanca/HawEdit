@@ -160,6 +160,22 @@ def group_vad_regions_for_asr(
     audio_wav: Path | None = None,
 ) -> tuple[tuple[int, int], ...]:
     """Pack Silero VAD speech regions into clean ``<= max_segment_ms`` transcription windows."""
+    if (
+        isinstance(max_segment_ms, bool)
+        or not isinstance(max_segment_ms, int)
+        or max_segment_ms < _MIN_SEGMENT_MS
+    ):
+        raise OmniHttpAsrError(
+            f"max_segment_ms must be an integer >= {_MIN_SEGMENT_MS}, got {max_segment_ms!r}"
+        )
+    if (
+        isinstance(max_gap_merge_ms, bool)
+        or not isinstance(max_gap_merge_ms, int)
+        or max_gap_merge_ms < 0
+    ):
+        raise OmniHttpAsrError(
+            f"max_gap_merge_ms must be a non-negative integer, got {max_gap_merge_ms!r}"
+        )
     if not regions:
         return ()
     ordered = sorted(regions, key=lambda r: (r.start_ms, r.end_ms))
@@ -188,13 +204,16 @@ def group_vad_regions_for_asr(
             pos = nxt
 
     for reg in ordered[1:]:
+        if reg.end_ms <= cur_e:
+            continue
+        eff_start = max(reg.start_ms, cur_e)
         gap = reg.start_ms - cur_e
         merged_span = reg.end_ms - cur_s
         if gap <= max_gap_merge_ms and merged_span <= max_segment_ms:
             cur_e = max(cur_e, reg.end_ms)
         else:
             _emit(cur_s, cur_e)
-            cur_s, cur_e = reg.start_ms, reg.end_ms
+            cur_s, cur_e = eff_start, reg.end_ms
     _emit(cur_s, cur_e)
     return tuple(windows)
 
@@ -289,10 +308,16 @@ def _parse_aligned_words(
     for idx, (item, exp_tok) in enumerate(zip(raw_words, expected_tokens, strict=True)):
         if not isinstance(item, Mapping):
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] must be a JSON object")
+        if "start" not in item or "end" not in item:
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] missing numeric start/end")
+        raw_s = item["start"]
+        raw_e = item["end"]
+        if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] non-numeric boolean start/end")
         try:
-            rel_s = float(item["start"])
-            rel_e = float(item["end"])
-        except (KeyError, TypeError, ValueError) as exc:
+            rel_s = float(raw_s)
+            rel_e = float(raw_e)
+        except (TypeError, ValueError) as exc:
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] missing numeric start/end") from exc
         if not (math.isfinite(rel_s) and math.isfinite(rel_e)):
             raise OmniHttpAsrError(f"CTC aligner word[{idx}] non-finite timing")
@@ -308,10 +333,22 @@ def _parse_aligned_words(
                 f"outside segment duration {seg_dur_s:.3f}s"
             )
         raw_conf = item.get("confidence", item.get("score", 0.92))
-        try:
-            conf = max(0.0, min(1.0, float(raw_conf)))
-        except (TypeError, ValueError):
+        if raw_conf is None:
             conf = 0.92
+        elif isinstance(raw_conf, bool):
+            raise OmniHttpAsrError(f"CTC aligner word[{idx}] non-numeric boolean confidence")
+        else:
+            try:
+                conf_val = float(raw_conf)
+            except (TypeError, ValueError) as exc:
+                raise OmniHttpAsrError(
+                    f"CTC aligner word[{idx}] non-numeric confidence: {raw_conf!r}"
+                ) from exc
+            if not math.isfinite(conf_val):
+                raise OmniHttpAsrError(
+                    f"CTC aligner word[{idx}] non-finite confidence: {raw_conf!r}"
+                )
+            conf = max(0.0, min(1.0, conf_val))
         remaining = len(expected_tokens) - 1 - idx
         max_s = seg_end_ms - 1 - remaining
         max_e = seg_end_ms - remaining
@@ -343,9 +380,13 @@ def _parse_segment_words(
 
     out: list[Word] = []
     if raw_words:
-        for item in raw_words:
+        seg_dur_s = (seg_end_ms - seg_start_ms) / 1000.0
+        parsed: list[tuple[str, float, float, float]] = []
+        for idx, item in enumerate(raw_words):
             if not isinstance(item, Mapping):
-                continue
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word[{idx}] must be a JSON object, got {type(item).__name__}"
+                )
             raw_tok = item.get("word") if isinstance(item.get("word"), str) else item.get("text")
             tok = raw_tok.strip() if isinstance(raw_tok, str) else ""
             if not tok:
@@ -383,22 +424,49 @@ def _parse_segment_words(
                     raise OmniHttpAsrError(
                         f"HTTP OmniASR word {tok!r} returned non-finite end: {rel_e!r}"
                     )
+            if (
+                rel_s < -0.5
+                or rel_e < -0.5
+                or rel_s > seg_dur_s + 0.5
+                or rel_e > seg_dur_s + 0.5
+                or rel_e < rel_s
+            ):
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word {tok!r} timing [{rel_s:.3f}, {rel_e:.3f}] "
+                    f"invalid or outside segment duration {seg_dur_s:.3f}s"
+                )
             raw_conf = item.get("confidence", item.get("probability", 0.90))
+            if isinstance(raw_conf, bool):
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word {tok!r} returned non-numeric boolean confidence"
+                )
             try:
                 conf_val = float(raw_conf)
             except (TypeError, ValueError):
                 conf_val = 0.90
             conf = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.90
-            s_ms = max(
-                seg_start_ms,
-                min(seg_end_ms - 1, seg_start_ms + int(round(rel_s * 1000.0))),
-            )
-            e_ms = max(
-                s_ms + 1,
-                min(seg_end_ms, max(s_ms + 20, seg_start_ms + int(round(rel_e * 1000.0)))),
-            )
-            out.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
-        if out:
+            parsed.append((tok, rel_s, rel_e, conf))
+        if parsed:
+            if seg_end_ms - seg_start_ms < len(parsed):
+                raise OmniHttpAsrError(
+                    f"ASR segment [{seg_start_ms}, {seg_end_ms}] too short for {len(parsed)} words"
+                )
+            prev_end = seg_start_ms
+            for idx, (tok, rel_s, rel_e, conf) in enumerate(parsed):
+                remaining = len(parsed) - 1 - idx
+                max_s = seg_end_ms - 1 - remaining
+                max_e = seg_end_ms - remaining
+                raw_s_ms = seg_start_ms + int(round(rel_s * 1000.0))
+                raw_e_ms = seg_start_ms + int(round(rel_e * 1000.0))
+                s_ms = max(prev_end, min(max_s, max(seg_start_ms, raw_s_ms)))
+                e_ms = max(s_ms + 1, min(max_e, max(s_ms + 20, raw_e_ms)))
+                try:
+                    out.append(Word(w=tok, start_ms=s_ms, end_ms=e_ms, conf=conf))
+                except ValueError as exc:
+                    raise OmniHttpAsrError(
+                        f"HTTP OmniASR word[{idx}] {tok!r} invalid: {exc}"
+                    ) from exc
+                prev_end = e_ms
             return out
 
     raw_text = payload.get("text")

@@ -24,6 +24,7 @@ from hawedit.sentences import Sentence, segment_sentences
 from hawedit.transcripts import Word
 from hawedit.v8.asd import ActiveSpeakerError
 from hawedit.v8.broll import BRollError
+from hawedit.v8.cactus_mirage import CactusMirageError
 from hawedit.v8.color_harmony import ColorHarmonyError
 from hawedit.v8.compiler import (
     CachedDirectorScriptBrain,
@@ -59,6 +60,7 @@ from hawedit.v8.omni_http_asr import OmniHttpAsrError
 from hawedit.v8.retention_loop import RetentionLoopError
 from hawedit.v8.schema import DirectorScriptError, resolve_platform_duration_budget
 from hawedit.v8.story_editor import StoryEditorError
+from hawedit.v8.style_cloner import StyleClonerError
 from hawedit.v8.styles import CLIENT_STYLE_PRESETS
 from hawedit.v8.tiktok_subs import TikTokSubtitleError
 from hawedit.v8.visual_aware import VisualAwareError
@@ -88,6 +90,7 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     AudioCraftError,
     BRollError,
     BlindEvalError,
+    CactusMirageError,
     CausalTasteError,
     ColorHarmonyError,
     DeliveryError,
@@ -106,6 +109,7 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     RenderError,
     RetentionLoopError,
     StoryEditorError,
+    StyleClonerError,
     TikTokSubtitleError,
     V8CompileError,
     V8EpisodeError,
@@ -122,6 +126,55 @@ def _has_explicit_flag(argv: Sequence[str], flag: str) -> bool:
         if tok == flag or tok.startswith(prefix):
             return True
     return False
+
+
+def _validate_contradictory_flags(args: argparse.Namespace) -> None:
+    """Fail-stop when mutually exclusive CLI flags are combined."""
+    contradictions: tuple[tuple[bool, str, str], ...] = (
+        (
+            bool(getattr(args, "no_local_vlm", False))
+            and getattr(args, "vlm_backend", None) not in (None, "off"),
+            "--no-local-vlm",
+            f"--vlm-backend {getattr(args, 'vlm_backend', None)}",
+        ),
+        (
+            bool(getattr(args, "show_cards", False)) and bool(getattr(args, "no_cards", False)),
+            "--show-cards",
+            "--no-cards",
+        ),
+        (
+            bool(getattr(args, "show_hook_banner", False))
+            and bool(getattr(args, "no_hook_banner", False)),
+            "--show-hook-banner",
+            "--no-hook-banner",
+        ),
+        (
+            bool(getattr(args, "mirage_qa", False)) and bool(getattr(args, "no_mirage_qa", False)),
+            "--mirage-qa",
+            "--no-mirage-qa",
+        ),
+        (
+            bool(getattr(args, "audio_proofread", False))
+            and bool(getattr(args, "no_audio_proofread", False)),
+            "--audio-proofread",
+            "--no-audio-proofread",
+        ),
+        (
+            bool(getattr(args, "allow_web_stock", False))
+            and bool(getattr(args, "no_web_stock", False)),
+            "--allow-web-stock",
+            "--no-web-stock",
+        ),
+        (
+            bool(getattr(args, "progress_bar", False))
+            and bool(getattr(args, "no_progress_bar", False)),
+            "--progress-bar",
+            "--no-progress-bar",
+        ),
+    )
+    for conflict, a_flag, b_flag in contradictions:
+        if conflict:
+            raise ValueError(f"Contradictory CLI flags cannot be combined: {a_flag} and {b_flag}")
 
 
 def _resolve_cli_style_preset(args: argparse.Namespace) -> str:
@@ -1206,21 +1259,36 @@ def _run_bom_audit_cli(argv: Sequence[str]) -> int:
                 raw_assets = raw.get("assets")
                 if not isinstance(raw_assets, list):
                     raise ReleaseBomError(f"BOM manifest missing 'assets' list: {args.manifest}")
-                assets = tuple(
-                    BomAsset(
-                        name=str(item["name"]),
-                        version=str(item["version"]),
-                        category=item["category"],
-                        license_spdx=str(item["license_spdx"]),
-                        sha256=str(item["sha256"]),
-                        source_commit=(
-                            str(item["source_commit"]) if "source_commit" in item else "manifest"
-                        ),
-                        training_data_cleared=bool(item.get("training_data_cleared", True)),
-                        redistribution_profile=item.get("redistribution_profile", resolved_profile),
-                    )
-                    for item in raw_assets
-                )
+                parsed_assets: list[BomAsset] = []
+                for idx_a, item in enumerate(raw_assets):
+                    if not isinstance(item, dict):
+                        raise ReleaseBomError(
+                            f"BOM manifest asset[{idx_a}] must be a JSON object: {args.manifest}"
+                        )
+                    try:
+                        parsed_assets.append(
+                            BomAsset(
+                                name=str(item["name"]),
+                                version=str(item["version"]),
+                                category=item["category"],
+                                license_spdx=str(item["license_spdx"]),
+                                sha256=str(item["sha256"]),
+                                source_commit=(
+                                    str(item["source_commit"])
+                                    if "source_commit" in item
+                                    else "manifest"
+                                ),
+                                training_data_cleared=bool(item.get("training_data_cleared", True)),
+                                redistribution_profile=item.get(
+                                    "redistribution_profile", resolved_profile
+                                ),
+                            )
+                        )
+                    except (KeyError, TypeError, ValueError) as exc:
+                        raise ReleaseBomError(
+                            f"Invalid BOM manifest asset[{idx_a}] in {args.manifest}: {exc}"
+                        ) from exc
+                assets = tuple(parsed_assets)
                 manifest = ReleaseBomManifest(
                     release_id=str(raw.get("release_id") or args.manifest.stem),
                     profile=resolved_profile,
@@ -1440,6 +1508,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
 
     with machine_readable_stdout() as report_stream:
         try:
+            _validate_contradictory_flags(args)
             min_duration_ms, _target_duration_ms, max_duration_ms = (
                 resolve_platform_duration_budget(
                     args.platform_profile,
@@ -1642,6 +1711,8 @@ def main(
 
     with machine_readable_stdout() as report_stream:
         try:
+            _validate_contradictory_flags(args)
+            resolved_style_preset = _resolve_cli_style_preset(args)
             words = load_transcript_words(args.transcript)
             sentence_indices = parse_sentence_indices(args.sentences)
             source_ms: int | None = None
@@ -1738,7 +1809,7 @@ def main(
                     fast_model=args.fast_model,
                     omni_url=args.omni_url,
                     local_modality=local_modality,
-                    style_preset=_resolve_cli_style_preset(args),
+                    style_preset=resolved_style_preset,
                     brand_accent_hex=args.brand_accent_hex,
                     speaker_name_ckb=args.speaker_name,
                     speaker_role_ckb=args.speaker_role,
@@ -1828,7 +1899,7 @@ def main(
                     episode_title=f"HawEdit V9 — {clip_id}",
                     source_name=args.source.name,
                     director_backend=result.director_backend,
-                    style_preset=_resolve_cli_style_preset(args),
+                    style_preset=resolved_style_preset,
                 )
                 pack_dict = pack.to_dict()
         except _V8_CLI_ERRORS as exc:
@@ -1841,7 +1912,7 @@ def main(
             "script_path": str(result.script_path),
             "director_backend": result.director_backend,
             "sub_engine": result.sub_engine,
-            "style_preset": args.style_preset,
+            "style_preset": resolved_style_preset,
             "platform_profile": args.platform_profile,
             "camera_moves": len(result.script.camera_moves),
             "word_repairs": len(result.script.word_repairs),

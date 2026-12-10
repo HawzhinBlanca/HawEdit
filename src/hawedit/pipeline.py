@@ -46,7 +46,6 @@ import shutil
 import sys
 import time
 import uuid
-import wave
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, fields, replace
@@ -2323,11 +2322,7 @@ def _compute_sentence_audio_metrics(
         and audio_path.suffix.lower() == ".wav"
         and audio_path.is_file()
     ):
-        try:
-            return analyze_sentence_audio(audio_path, sentences)
-        except (wave.Error, EOFError, ValueError):
-            # Synthetic tests may stub Stage 0's audio.wav with non-WAV or zero-frame bytes.
-            return None
+        return analyze_sentence_audio(audio_path, sentences)
     return None
 
 
@@ -2558,14 +2553,11 @@ def _excited_caption_intervals_ms(
     ):
         clip_words = tuple(w for s in selected_sentences for w in s.words)
         if len(clip_words) >= _WORD_PEAK_MIN_WORDS:
-            try:
-                peak_spans = analyze_word_energy_peaks(
-                    audio_path,
-                    clip_words,
-                    payoff_at_ms=payoff_at_ms,
-                )
-            except (wave.Error, EOFError, ValueError, OSError):
-                peak_spans = ()
+            peak_spans = analyze_word_energy_peaks(
+                audio_path,
+                clip_words,
+                payoff_at_ms=payoff_at_ms,
+            )
             if peak_spans:
                 mapped: list[tuple[int, int]] = []
                 for s_ms, e_ms in peak_spans:
@@ -3418,14 +3410,11 @@ def _render_selected_clip(
             and audio_wav_path.is_file()
             and len(span_src_words) >= _WORD_PEAK_MIN_WORDS
         ):
-            try:
-                raw_peaks = analyze_word_energy_peaks(
-                    audio_wav_path,
-                    span_src_words,
-                    payoff_at_ms=None,
-                )
-            except (wave.Error, EOFError, ValueError, OSError):
-                raw_peaks = ()
+            raw_peaks = analyze_word_energy_peaks(
+                audio_wav_path,
+                span_src_words,
+                payoff_at_ms=None,
+            )
         if not raw_peaks and audio_metrics is not None:
             # Fall back to sentence-level energy peaks mapped from source clock to output clock.
             for sp in effective_assembly_spans:
@@ -4968,20 +4957,22 @@ def _run_pipeline_impl(
             if b_path.is_file() and b_path.suffix.lower() == ".json":
                 try:
                     b_data = json.loads(b_path.read_text(encoding="utf-8"))
-                    if isinstance(b_data, list):
-                        items_list = []
-                        for item in b_data:
-                            if isinstance(item, dict):
-                                items_list.append(
-                                    BRollItem(
-                                        path=Path(item["path"]),
-                                        start_ms=int(item.get("start_ms", 1000)),
-                                        duration_ms=int(item.get("duration_ms", 2500)),
-                                        position=str(item.get("position", "upper")),
-                                        width=int(item.get("width", 920)),
-                                    )
-                                )
-                        resolved_b_roll = tuple(items_list)
+                    if not isinstance(b_data, list):
+                        raise ValueError("b-roll JSON file must contain a list of objects")
+                    items_list = []
+                    for item in b_data:
+                        if not isinstance(item, dict):
+                            raise ValueError("b-roll JSON file entries must be objects")
+                        items_list.append(
+                            BRollItem(
+                                path=Path(item["path"]),
+                                start_ms=int(item.get("start_ms", 1000)),
+                                duration_ms=int(item.get("duration_ms", 2500)),
+                                position=str(item.get("position", "upper")),
+                                width=int(item.get("width", 920)),
+                            )
+                        )
+                    resolved_b_roll = tuple(items_list)
                 except Exception as exc:
                     raise ValueError(f"invalid b-roll JSON file {b_path}: {exc}") from exc
             elif b_path.is_file():
@@ -4992,16 +4983,17 @@ def _run_pipeline_impl(
                     if isinstance(b_data, list):
                         items_list = []
                         for item in b_data:
-                            if isinstance(item, dict):
-                                items_list.append(
-                                    BRollItem(
-                                        path=Path(item["path"]),
-                                        start_ms=int(item.get("start_ms", 1000)),
-                                        duration_ms=int(item.get("duration_ms", 2500)),
-                                        position=str(item.get("position", "upper")),
-                                        width=int(item.get("width", 920)),
-                                    )
+                            if not isinstance(item, dict):
+                                raise ValueError("b-roll inline JSON entries must be objects")
+                            items_list.append(
+                                BRollItem(
+                                    path=Path(item["path"]),
+                                    start_ms=int(item.get("start_ms", 1000)),
+                                    duration_ms=int(item.get("duration_ms", 2500)),
+                                    position=str(item.get("position", "upper")),
+                                    width=int(item.get("width", 920)),
                                 )
+                            )
                         resolved_b_roll = tuple(items_list)
                     else:
                         raise ValueError("b-roll inline JSON must be a list of objects")
@@ -7802,12 +7794,9 @@ def _build_and_run(
 
         diarizer = create_diarizer(device=args.diarize_device)
         if not args.static_crop and (args.sentences or args.auto_select):
-            try:
-                from hawedit.reframe import MotionSpeakerTracker
+            from hawedit.reframe import MotionSpeakerTracker
 
-                speaker_tracker = MotionSpeakerTracker()
-            except ImportError:
-                speaker_tracker = None
+            speaker_tracker = MotionSpeakerTracker()
 
     qc: Qc | None = None
     if args.qc_record:

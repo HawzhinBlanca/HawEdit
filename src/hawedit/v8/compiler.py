@@ -1882,6 +1882,11 @@ class DefaultV8SubtitleRenderer:
             f"{self._stage_stem}.mov" if self._stage_stem else f"{script.clip_id}.v8.overlay.mov"
         )
         if engine == "hyperframes":
+            hf_protected_boxes = (
+                (*self._protected_boxes_ms, *self._broll_avoid_boxes_ms)
+                if self._broll_avoid_boxes_ms
+                else self._protected_boxes_ms
+            )
             try:
                 render_hyperframes_overlay_video(
                     chunks,
@@ -1896,7 +1901,7 @@ class DefaultV8SubtitleRenderer:
                     hook_y_top_px=self._hook_y_top_px,
                     split_screen_windows_ms=self._split_screen_windows_ms,
                     face_boxes_ms=self._face_boxes_ms,
-                    protected_boxes_ms=self._protected_boxes_ms,
+                    protected_boxes_ms=hf_protected_boxes,
                     visual_interrupts=vis_interrupts,
                     style_preset=self._style_preset,
                     speaker_bio=self._speaker_bio,
@@ -1958,7 +1963,7 @@ _ASD_CUDA_PROBE_CACHE: dict[tuple[str, int], bool] = {}
 
 
 def _probe_asd_cuda_device_ready(onnx_model_path: Path | None, gpu_device_id: int) -> bool:
-    """Verify CUDA ONNX execution actually initializes on ``gpu_device_id`` (cached per process)."""
+    """Verify CUDA ONNX execution initializes on ``gpu_device_id`` (fail-stop on corrupt ONNX)."""
     if not cuda_onnx_available():
         return False
     if onnx_model_path is None or not onnx_model_path.is_file():
@@ -1968,12 +1973,32 @@ def _probe_asd_cuda_device_ready(onnx_model_path: Path | None, gpu_device_id: in
         cached = _ASD_CUDA_PROBE_CACHE.get(key)
         if cached is not None:
             return cached
-    from hawedit.v8.asd import preflight_asd_onnx
+    from hawedit.v8.asd import ActiveSpeakerError, preflight_asd_onnx
 
     try:
         preflight_asd_onnx(onnx_model_path, gpu_device_id=gpu_device_id, use_gpu=True)
         ok = True
-    except Exception:
+    except ActiveSpeakerError as exc:
+        msg = str(exc).lower()
+        cuda_only = any(
+            tok in msg
+            for tok in (
+                "cudaexecutionprovider",
+                "cuda",
+                "cudnn",
+                "cublas",
+                "nvrtc",
+                "nvcuda",
+                "libcuda",
+                "device_id",
+            )
+        ) and not any(
+            tok in msg for tok in ("protobuf", "invalid_graph", "corrupt", "sha256", "checksum")
+        )
+        if not cuda_only:
+            raise
+        # Verify the ONNX file loads on CPU so corrupt models fail-stop rather than cache False.
+        preflight_asd_onnx(onnx_model_path, gpu_device_id=None, use_gpu=False)
         ok = False
     with _ASD_CUDA_PROBE_LOCK:
         _ASD_CUDA_PROBE_CACHE[key] = ok
@@ -2663,9 +2688,7 @@ class DefaultV8ClipRenderer:
             ),
             transcript=ClipTranscript(
                 raw_ckb=raw_text,
-                norm_ckb=(
-                    normalize_sorani(raw_text) if lang_prof.requires_arabic_script else raw_text
-                ),
+                norm_ckb=(normalize_sorani(raw_text) if lang_prof.code == "ckb" else raw_text),
                 en_aux=None,
                 words=tuple(words),
                 asr=AsrProvenance(canonical="omniASR_LLM_7B_v2"),
@@ -2771,6 +2794,8 @@ class DefaultV8ClipRenderer:
         need_forced_rescue_wav = config.speech_rescue in ("wpe", "gtcrn") and (
             self._assembly_spans is not None or clip_out_ms > clip_in_ms
         )
+        if config.speech_rescue == "off" or not (need_seamless_multi or need_forced_rescue_wav):
+            self.last_speech_rescue_report = None
         if need_seamless_multi or need_forced_rescue_wav:
             from hawedit.audio_craft import AudioCraftError, assemble_seamless_dialogue_wav
 
@@ -4565,22 +4590,29 @@ def apply_word_repairs_with_index_map(
         if rep.op == "split":
             orig = words[i]
             parts = [p for p in _sanitize_kurdish_repaired_token(rep.repaired).split() if p]
-            total_dur = max(len(parts), orig.end_ms - orig.start_ms)
-            weights = [max(1, len(p)) for p in parts]
-            total_w = sum(weights)
+            orig_dur = orig.end_ms - orig.start_ms
             mapped: list[int] = []
-            cursor = orig.start_ms
-            for p_idx, (part, weight) in enumerate(zip(parts, weights, strict=True)):
-                if p_idx == len(parts) - 1:
-                    seg_end = max(cursor + 1, orig.end_ms)
-                else:
-                    rem = len(parts) - 1 - p_idx
-                    share = max(1, int(round(total_dur * (weight / float(total_w)))))
-                    seg_end = min(orig.end_ms - rem, cursor + share)
-                    seg_end = max(cursor + 1, seg_end)
-                mapped.append(len(out))
-                out.append(Word(w=part, start_ms=cursor, end_ms=seg_end, conf=orig.conf))
-                cursor = seg_end
+            if orig_dur < len(parts):
+                for p_idx, part in enumerate(parts):
+                    p_start = orig.start_ms + min(p_idx, max(0, orig_dur - 1))
+                    p_end = min(orig.end_ms, p_start + 1)
+                    mapped.append(len(out))
+                    out.append(Word(w=part, start_ms=p_start, end_ms=p_end, conf=orig.conf))
+            else:
+                weights = [max(1, len(p)) for p in parts]
+                total_w = sum(weights)
+                cursor = orig.start_ms
+                for p_idx, (part, weight) in enumerate(zip(parts, weights, strict=True)):
+                    if p_idx == len(parts) - 1:
+                        seg_end = max(cursor + 1, orig.end_ms)
+                    else:
+                        rem = len(parts) - 1 - p_idx
+                        share = max(1, int(round(orig_dur * (weight / float(total_w)))))
+                        seg_end = min(orig.end_ms - rem, cursor + share)
+                        seg_end = max(cursor + 1, seg_end)
+                    mapped.append(len(out))
+                    out.append(Word(w=part, start_ms=cursor, end_ms=seg_end, conf=orig.conf))
+                    cursor = seg_end
             index_map[i] = tuple(mapped)
             i += 1
             continue
@@ -5134,30 +5166,121 @@ def _normalize_critique_word_repairs(
     *,
     effective_words: Sequence[Word],
     prior_repaired_words: Sequence[Word],
+    prior_repair_idx_map: Mapping[int, tuple[int, ...]] | None = None,
 ) -> DirectorScript:
-    """Re-anchor critique WordRepair.original onto effective_words after a pass-1 repair."""
+    """Re-anchor critique WordRepair onto effective_words while preserving op and span."""
     if not script.word_repairs:
         return script
+    inv_map: dict[int, list[int]] = {}
+    if prior_repair_idx_map:
+        for orig_i, new_idxs in prior_repair_idx_map.items():
+            for ni in new_idxs:
+                inv_map.setdefault(ni, []).append(orig_i)
+
+    def _effective_span_matches(rep: WordRepair) -> bool:
+        end_i = rep.span_end_index
+        if not (0 <= rep.word_index <= end_i < len(effective_words)):
+            return False
+        expected = " ".join(effective_words[k].w for k in range(rep.word_index, end_i + 1))
+        return expected == rep.original
+
+    def _resolve_orig_span(prior_start: int, prior_end: int) -> tuple[int, int] | None:
+        if inv_map:
+            orig_ids: list[int] = []
+            for ni in range(prior_start, prior_end + 1):
+                orig_ids.extend(inv_map.get(ni, ()))
+            if orig_ids:
+                lo, hi = min(orig_ids), max(orig_ids)
+                if 0 <= lo <= hi < len(effective_words):
+                    return lo, hi
+        if not (0 <= prior_start <= prior_end < len(prior_repaired_words)):
+            return None
+        t_start = prior_repaired_words[prior_start].start_ms
+        t_end = prior_repaired_words[prior_end].end_ms
+        overlapping = [
+            idx
+            for idx, w in enumerate(effective_words)
+            if w.start_ms < t_end and w.end_ms > t_start
+        ]
+        if overlapping:
+            return overlapping[0], overlapping[-1]
+        return None
+
     normalized: list[WordRepair] = []
     changed = False
     for r in script.word_repairs:
-        if (
-            0 <= r.word_index < len(effective_words)
-            and r.word_index < len(prior_repaired_words)
-            and r.original != effective_words[r.word_index].w
-            and r.original == prior_repaired_words[r.word_index].w
-        ):
-            normalized.append(
-                WordRepair(
-                    word_index=r.word_index,
-                    original=effective_words[r.word_index].w,
-                    repaired=r.repaired,
-                    reason=r.reason,
-                )
-            )
-            changed = True
-        else:
+        if _effective_span_matches(r):
             normalized.append(r)
+            continue
+        p_end = r.span_end_index
+        if (
+            0 <= r.word_index <= p_end < len(prior_repaired_words)
+            and " ".join(prior_repaired_words[k].w for k in range(r.word_index, p_end + 1))
+            == r.original
+        ):
+            orig_span = _resolve_orig_span(r.word_index, p_end)
+            if orig_span is not None:
+                orig_s, orig_e = orig_span
+                orig_text = " ".join(effective_words[k].w for k in range(orig_s, orig_e + 1))
+                if orig_e > orig_s:
+                    if (
+                        r.op in ("replace", "merge")
+                        and orig_e - orig_s <= 2
+                        and not any(ch.isspace() for ch in r.repaired.strip())
+                    ):
+                        normalized.append(
+                            WordRepair(
+                                word_index=orig_s,
+                                end_word_index=orig_e,
+                                original=orig_text,
+                                repaired=r.repaired,
+                                reason=r.reason,
+                                op="merge",
+                            )
+                        )
+                        changed = True
+                        continue
+                else:
+                    sibling_new = (
+                        prior_repair_idx_map.get(orig_s, ()) if prior_repair_idx_map else ()
+                    )
+                    if (
+                        len(sibling_new) > 1
+                        and r.op == "replace"
+                        and r.word_index in sibling_new
+                        and p_end == r.word_index
+                    ):
+                        rebuilt_parts = [
+                            r.repaired if k == r.word_index else prior_repaired_words[k].w
+                            for k in sibling_new
+                            if 0 <= k < len(prior_repaired_words)
+                        ]
+                        if 2 <= len(rebuilt_parts) <= 3:
+                            normalized.append(
+                                WordRepair(
+                                    word_index=orig_s,
+                                    end_word_index=None,
+                                    original=orig_text,
+                                    repaired=" ".join(rebuilt_parts),
+                                    reason=r.reason,
+                                    op="split",
+                                )
+                            )
+                            changed = True
+                            continue
+                    normalized.append(
+                        WordRepair(
+                            word_index=orig_s,
+                            end_word_index=None,
+                            original=orig_text,
+                            repaired=r.repaired,
+                            reason=r.reason,
+                            op=r.op,
+                        )
+                    )
+                    changed = True
+                    continue
+        normalized.append(r)
     return replace(script, word_repairs=tuple(normalized)) if changed else script
 
 
@@ -7987,7 +8110,7 @@ def compile_v8_clip(
             and director is None
             and effective_words
             and active_cfg.show_cards
-            and lang_profile.requires_arabic_script
+            and lang_profile.code == "ckb"
         ):
             # Extract stat/insight cards from orthography-repaired words so raw ASR typos
             # (e.g. 'شوێنێکای' -> 'شوێنێکدا') never leak into rendered motion cards.
@@ -8162,12 +8285,7 @@ def compile_v8_clip(
         # Augment multimodal Director repairs with deterministic Sorani spoken-year/number/compound
         # merges ("2000 و 30" -> "2030", "2 سەو پەنجا" -> "250", "سەپتای تڵ" -> "سەبتایتڵ") and
         # orthography fixes on untouched word indices (Sorani/Arabic-script languages only).
-        if (
-            use_real_media
-            and director is None
-            and effective_words
-            and lang_profile.requires_arabic_script
-        ):
+        if use_real_media and director is None and effective_words and lang_profile.code == "ckb":
             from hawedit.v8.editorial_polish import (
                 repair_kurdish_spoken_numbers_and_compounds,
                 repair_kurdish_spoken_years,
@@ -8397,21 +8515,41 @@ def compile_v8_clip(
 
         tracked_overlays: set[Path] = set()
         orig_beats_by_remapped: dict[tuple[CaptionBeat, ...], tuple[CaptionBeat, ...]] = {}
+        remapped_beats_set: set[tuple[CaptionBeat, ...]] = set()
         coherence_cache_by_pass1: dict[tuple[WordRepair, ...], tuple[WordRepair, ...]] = {}
         last_coherence_repairs: list[tuple[WordRepair, ...]] = [()]
+        last_repair_idx_map: list[dict[int, tuple[int, ...]]] = [{}]
+        last_coh_idx_map: list[dict[int, tuple[int, ...]] | None] = [None]
 
         def _run(
             cur: DirectorScript,
             *,
             reuse_subs: SubtitleArtifact | None = None,
             reuse_clean_base: Path | None = None,
+            beats_in_repaired_coords: bool = False,
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
+            input_cur = cur
             # Restore pre-remap beats before validating against effective_words on critique/grill
             # retries; split repairs expand len(repaired) > len(effective_words).
-            orig_beats = orig_beats_by_remapped.get(cur.caption_beats)
+            orig_beats = (
+                None if beats_in_repaired_coords else orig_beats_by_remapped.get(cur.caption_beats)
+            )
             if orig_beats is not None:
                 cur = replace(cur, caption_beats=orig_beats)
-            validate_director_script(cur, duration_ms=effective_duration_ms, words=effective_words)
+            beats_pre_remapped = bool(
+                cur.caption_beats
+                and (beats_in_repaired_coords or cur.caption_beats in remapped_beats_set)
+            )
+            if beats_pre_remapped:
+                validate_director_script(
+                    replace(cur, caption_beats=()),
+                    duration_ms=effective_duration_ms,
+                    words=effective_words,
+                )
+            else:
+                validate_director_script(
+                    cur, duration_ms=effective_duration_ms, words=effective_words
+                )
             if use_real_media:
                 if cur.cuts:
                     raise V8CompileError(
@@ -8561,7 +8699,7 @@ def compile_v8_clip(
             if (
                 use_real_media
                 and director is None
-                and lang_profile.requires_arabic_script
+                and lang_profile.code == "ckb"
                 and active_cfg.director_backend == "gemini"
                 and not active_cfg.confidential
                 and active_cfg.enable_coherence_pass
@@ -8586,6 +8724,7 @@ def compile_v8_clip(
                 coherence_cache_by_pass1[pass1_key] = coherence_repairs
             cached_coh = coherence_cache_by_pass1.get(pass1_key, ())
             last_coherence_repairs[0] = ()
+            coh_to_final_map: dict[int, tuple[int, ...]] | None = None
             if cached_coh:
                 valid_coh = tuple(
                     r for r in cached_coh if 0 <= r.word_index <= r.span_end_index < len(repaired)
@@ -8598,6 +8737,7 @@ def compile_v8_clip(
                         )
                         for orig_i, mids in repair_idx_map.items()
                     }
+                    coh_to_final_map = dict(coh_idx_map)
                     last_coherence_repairs[0] = valid_coh
                     coherence_applied = True
             stutter_deduped = False
@@ -8626,9 +8766,31 @@ def compile_v8_clip(
                         )
                         for orig_i, mids in repair_idx_map.items()
                     }
+                    if coh_to_final_map is not None:
+                        coh_to_final_map = {
+                            c_i: tuple(
+                                dict.fromkeys(
+                                    dst for mid in mids for dst in dedup_idx_map.get(mid, ())
+                                )
+                            )
+                            for c_i, mids in coh_to_final_map.items()
+                        }
                     repaired = deduped_words
                     stutter_deduped = True
-            if (
+            last_repair_idx_map[0] = repair_idx_map
+            last_coh_idx_map[0] = coh_to_final_map
+            if beats_pre_remapped:
+                validate_director_script(
+                    DirectorScript(
+                        clip_id=effective_script.clip_id,
+                        hook_title_ckb=effective_script.hook_title_ckb,
+                        caption_beats=effective_script.caption_beats,
+                    ),
+                    duration_ms=effective_duration_ms,
+                    words=repaired,
+                )
+                remapped_beats_set.add(effective_script.caption_beats)
+            elif (
                 (
                     effective_script.word_repairs
                     and any(r.op != "replace" for r in effective_script.word_repairs)
@@ -8654,7 +8816,7 @@ def compile_v8_clip(
                 use_real_media
                 and director is None
                 and prepared is not None
-                and lang_profile.requires_arabic_script
+                and lang_profile.code == "ckb"
                 and active_cfg.show_cards
                 and not effective_script.visual_interrupts
                 and effective_duration_ms >= 22_000
@@ -8817,7 +8979,7 @@ def compile_v8_clip(
                             bool(semantic_hook_candidate)
                             and cur_hook_text == semantic_hook_candidate
                         )
-                        or not lang_profile.requires_arabic_script
+                        or lang_profile.code != "ckb"
                     )
                 )
                 if not preserve_curiosity_hook:
@@ -8838,10 +9000,12 @@ def compile_v8_clip(
                         effective_script = replace(
                             effective_script, hook_title_ckb=semantic_hook_candidate
                         )
-                    elif not lang_profile.requires_arabic_script:
+                    elif lang_profile.code != "ckb":
                         if not cur_hook_text and active_cfg.show_hook_banner and repaired:
-                            fallback_en = " ".join(w.w for w in repaired[:6]).strip()
-                            effective_script = replace(effective_script, hook_title_ckb=fallback_en)
+                            fallback_hook = " ".join(w.w for w in repaired[:6]).strip()
+                            effective_script = replace(
+                                effective_script, hook_title_ckb=fallback_hook
+                            )
                     else:
                         hook_words = tuple(
                             word
@@ -8975,6 +9139,13 @@ def compile_v8_clip(
                     supersample=use_real_media,
                     emit_release_jumps=not auto_cinema_guards,
                 )
+            if reuse_subs is not None and (
+                effective_script.visual_interrupts != input_cur.visual_interrupts
+                or effective_script.hook_title_ckb != input_cur.hook_title_ckb
+                or effective_script.word_repairs != input_cur.word_repairs
+                or effective_script.caption_beats != input_cur.caption_beats
+            ):
+                reuse_subs = None
             if (
                 reuse_clean_base is not None
                 and reuse_clean_base.is_file()
@@ -9624,6 +9795,7 @@ def compile_v8_clip(
                             if report is None or report.passed:
                                 break
                 if report is not None and not report.passed:
+                    cur_mp4.unlink(missing_ok=True)
                     defect_msg = "; ".join(report.defects) if report.defects else "unspecified"
                     raise ReelQualityError(
                         f"Forensic video grill failed for {clip_id}: {defect_msg}"
@@ -9686,10 +9858,13 @@ def compile_v8_clip(
                 if not verdict.approved:
                     if revisions < active_cfg.max_critique_revisions and verdict.patch is not None:
                         prev_script = script
+                        prior_map = dict(last_repair_idx_map[0])
+                        patched_beats = "caption_beats" in verdict.patch
                         script = _normalize_critique_word_repairs(
                             apply_critique_patch(script, verdict.patch),
                             effective_words=effective_words,
                             prior_repaired_words=repaired_words,
+                            prior_repair_idx_map=prior_map,
                         )
                         subs_unchanged = (
                             script.hook_title_ckb == prev_script.hook_title_ckb
@@ -9731,6 +9906,7 @@ def compile_v8_clip(
                             script,
                             reuse_subs=subtitles if subs_unchanged else None,
                             reuse_clean_base=reuse_base_path,
+                            beats_in_repaired_coords=patched_beats,
                         )
                         (
                             script,
@@ -9829,6 +10005,8 @@ def compile_v8_clip(
 
             compile_succeeded = True
         finally:
+            if not compile_succeeded:
+                output_mp4.unlink(missing_ok=True)
             if use_real_media:
                 default_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if default_overlay.is_file():
@@ -9864,19 +10042,10 @@ def compile_v8_clip(
         initial_revision_history: list[dict[str, Any]] = []
         applied_pass2 = last_coherence_repairs[0]
         if script.word_repairs or applied_pass2:
-            mid_words, final_idx_map = apply_word_repairs_with_index_map(
-                effective_words, script.word_repairs
-            )
-            coh_idx_map_final: dict[int, tuple[int, ...]] | None = None
+            final_idx_map = last_repair_idx_map[0]
+            coh_idx_map_final = last_coh_idx_map[0]
             pass2_orig_by_ni: dict[int, str] = {}
-            if applied_pass2:
-                _, coh_idx_map_final = apply_word_repairs_with_index_map(mid_words, applied_pass2)
-                final_idx_map = {
-                    orig_i: tuple(
-                        dict.fromkeys(dst for mid in mids for dst in coh_idx_map_final.get(mid, ()))
-                    )
-                    for orig_i, mids in final_idx_map.items()
-                }
+            if applied_pass2 and coh_idx_map_final is not None:
                 for cr in applied_pass2:
                     for ni in coh_idx_map_final.get(cr.word_index, ()):
                         if 0 <= ni < len(repaired_words) and ni not in pass2_orig_by_ni:
@@ -9886,11 +10055,7 @@ def compile_v8_clip(
                 seen_post_idx: set[int] = set()
                 for raw_r in script.word_repairs:
                     san_r = _sanitize_word_repair(raw_r)
-                    mapped_idxs = (
-                        final_idx_map[san_r.word_index]
-                        if 0 <= san_r.word_index < len(final_idx_map)
-                        else ()
-                    )
+                    mapped_idxs = final_idx_map.get(san_r.word_index, ())
                     for ni in mapped_idxs:
                         if ni in seen_post_idx or not (0 <= ni < len(repaired_words)):
                             continue

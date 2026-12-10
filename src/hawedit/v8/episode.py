@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -311,6 +312,8 @@ class V8EpisodeConfig:
             raise V8EpisodeError(f"Brand LUT file not found: {self.lut_path}")
         if self.lut_interp not in VALID_LUT_INTERPS:
             raise V8EpisodeError(f"Unsupported lut_interp: {self.lut_interp!r}")
+        if self.broll_dir is not None and not self.broll_dir.is_dir():
+            raise V8EpisodeError(f"B-roll directory not found: {self.broll_dir}")
         if self.local_broll_dir is not None and not self.local_broll_dir.is_dir():
             raise V8EpisodeError(f"Local B-roll directory not found: {self.local_broll_dir}")
         if type(self.pipeline_workers) is not int or self.pipeline_workers < 1:
@@ -982,6 +985,7 @@ def discover_viral_arcs_offline(
     min_duration_ms: int = 28_000,
     max_duration_ms: int = 68_000,
     min_separation_ms: int = 30_000,
+    language: str = "ckb",
 ) -> tuple[tuple[tuple[int, ...], float, str], ...]:
     """Deterministically discover top non-overlapping complete-sentence viral arcs locally.
 
@@ -1036,17 +1040,20 @@ def discover_viral_arcs_offline(
             )
         )
         valid_ctx_ids.add(nid)
+    resolved_dialect = get_language_profile(language).code if language != "auto" else "ckb"
     ctx_graph: StoryContextGraph | None = None
     if ctx_nodes:
         try:
             ctx_graph = StoryContextGraph(
                 ctx_nodes,
-                dialect="ckb",
+                dialect=resolved_dialect,
                 infer_discourse_edges=True,
                 max_adjacent_gap_ms=4_000,
             )
-        except StoryContextGraphError:
-            ctx_graph = None
+        except StoryContextGraphError as exc:
+            raise V8EpisodeError(
+                f"StoryContextGraph construction failed (strict fail-stop): {exc}"
+            ) from exc
 
     # Precompute O(n) sentence prefix tables so scoring all (i, j) spans runs in O(1) per span.
     excite_pref = [0.0] * (n + 1)
@@ -1398,14 +1405,56 @@ def _trim_opening_filler(
     return cur, tail
 
 
+_REAL_STORY_EDITOR_FNS: Final[dict[str, Callable[..., Any]]] = {
+    "rank_local_source_spans": rank_local_source_spans,
+    "verify_story_meaning_preservation": verify_story_meaning_preservation,
+    "snap_story_bookends_with_llm": snap_story_bookends_with_llm,
+    "compile_story_to_assembly_spans": compile_story_to_assembly_spans,
+}
+
+
+def _call_with_optional_language(
+    fn: Callable[..., Any],
+    *args: Any,
+    language: str,
+    real_fn: Callable[..., Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Pass ``language=...`` when ``fn`` (or its wrapped real target) accepts it."""
+    try:
+        sig = inspect.signature(fn)
+        accepts_lang = "language" in sig.parameters
+        if not accepts_lang and any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            target = real_fn if real_fn is not None else fn
+            accepts_lang = "language" in inspect.signature(target).parameters
+        if accepts_lang:
+            kwargs["language"] = language
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **kwargs)
+
+
 def _rank_local_episode(
     words: Sequence[Word],
     discovery_sentences: Sequence[Sentence],
     audio_wav: Path,
     plan_count: int,
     cfg: V8EpisodeConfig,
+    *,
+    language: str | None = None,
 ) -> tuple[MultiCutStoryRecipe, ...]:
     """Scan complete sentences, then have the local editor compare exact, measured excerpts."""
+    eff_lang = (
+        language
+        if language is not None
+        else (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+    )
     arcs = discover_viral_arcs_offline(
         discovery_sentences,
         audio_wav,
@@ -1413,6 +1462,7 @@ def _rank_local_episode(
         min_duration_ms=cfg.min_duration_ms,
         max_duration_ms=cfg.max_duration_ms,
         min_separation_ms=cfg.min_separation_ms,
+        language=eff_lang,
     )
     positions = {id(word): i for i, word in enumerate(words)}
     proposals = [
@@ -1425,13 +1475,17 @@ def _rank_local_episode(
         )
         for indices, _, _ in arcs
     ]
-    return rank_local_source_spans(
+    ranked: tuple[MultiCutStoryRecipe, ...] = _call_with_optional_language(
+        rank_local_source_spans,
         words,
         proposals,
+        language=eff_lang,
+        real_fn=_REAL_STORY_EDITOR_FNS["rank_local_source_spans"],
         max_stories=plan_count,
         model_id=cfg.director_model,
         base_url=cfg.omni_url,
     )
+    return ranked
 
 
 def _build_compile_config(
@@ -1548,6 +1602,13 @@ def _collect_clip_broll_ids(compile_res: V8CompileResult, out_dir: Path) -> set[
     return ids
 
 
+_OMNI_ASR_LANG_TAGS: Final[dict[str, str]] = {
+    "ckb": "ckb_Arab",
+    "en": "eng_Latn",
+    "ar": "arb_Arab",
+}
+
+
 def _run_stage1_omni_asr(
     source: Path,
     work_dir: Path,
@@ -1566,15 +1627,22 @@ def _run_stage1_omni_asr(
         raise V8EpisodeError("No ffmpeg binary available for Stage 0/1 OmniASR ingest")
 
     media_id = _safe_media_id(source.stem)
+    is_kurdish = cfg.language in ("ckb", "auto")
+    asr_language = _OMNI_ASR_LANG_TAGS.get(cfg.language, "ckb_Arab")
     try:
         ingested = ingest(source, work_dir / "stage0", ffmpeg=ffmpeg_bin)
-        checkpoint = resolve_champion_checkpoint() or discover_default_champion_checkpoint()
-        adapter = resolve_champion_adapter() if checkpoint is None else None
+        checkpoint = (
+            (resolve_champion_checkpoint() or discover_default_champion_checkpoint())
+            if is_kurdish
+            else None
+        )
+        adapter = resolve_champion_adapter() if (is_kurdish and checkpoint is None) else None
         producer = create_omni_asr_producer(
             cfg.omni_asr_runtime,
             distro=cfg.wsl_distro,
             lora_adapter=adapter,
             fused_checkpoint=checkpoint,
+            language=asr_language,
         )
         raw = producer.transcribe(
             media_id,
@@ -1604,12 +1672,22 @@ def _discover_arcs_gemini_path_a(
     audio_wav_path: Path | None,
     cfg: V8EpisodeConfig,
     gemini_discoverer: Callable[..., Sequence[Any]] | None = None,
+    language: str | None = None,
 ) -> tuple[tuple[tuple[int, ...], float, str], ...]:
     """Discover viral arcs via Gemini Path A (strict fail-stop; never falls back to offline)."""
     from hawedit.path_a import PathADiscovery
 
+    eff_lang = (
+        language
+        if language is not None
+        else (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+    )
     raw_text = " ".join(w.w for w in words)
-    norm_text = normalize_sorani(raw_text)
+    norm_text = normalize_sorani(raw_text) if eff_lang == "ckb" else raw_text
     digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     norm_transcript = NormalizedTranscript(
         media_id=_safe_media_id(media_id),
@@ -1985,7 +2063,12 @@ def compile_v8_episode(
                         "Full-episode local ranking requires measured source audio"
                     )
                 recipes = _rank_local_episode(
-                    words, discovery_sentences, resolved_wav_path, plan_count, cfg
+                    words,
+                    discovery_sentences,
+                    resolved_wav_path,
+                    plan_count,
+                    cfg,
+                    language=resolved_lang,
                 )
             elif cfg.story_mode == "semantic-multicut" and story_backend == "local-omni":
                 cal_mults: dict[str, float] | None = None
@@ -2053,6 +2136,9 @@ def compile_v8_episode(
         except StoryEditorError as exc:
             raise V8EpisodeError(f"V11 semantic multi-cut planning failed: {exc}") from exc
 
+        if not recipes:
+            raise V8EpisodeError("Zero story recipes supplied or discovered for V8 episode compile")
+
         from hawedit.visual_saliency import VisualSaliencyError
 
         compiler_fn = clip_compiler if clip_compiler is not None else compile_v8_clip
@@ -2088,9 +2174,12 @@ def compile_v8_episode(
                         ),
                         language=resolved_lang,
                     )
-                    ver_c, vres_c = verify_story_meaning_preservation(
+                    ver_c, vres_c = _call_with_optional_language(
+                        verify_story_meaning_preservation,
                         words,
                         ref_c,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["verify_story_meaning_preservation"],
                         backend=story_backend,
                         model_id=cfg.fast_model,
                         base_url=cfg.omni_url,
@@ -2109,11 +2198,20 @@ def compile_v8_episode(
                     elif ver_c is not None:
                         pre_verified[idx_c] = (ver_c, vres_c)
 
+        abort_event = threading.Event()
+
+        def _cleanup_clip_sidecars(target_dir: Path, cid: str) -> None:
+            for partial in list(target_dir.glob(f"{cid}.*")):
+                if partial.is_file():
+                    partial.unlink(missing_ok=True)
+
         def _compile_one_semantic_candidate(
             cand_idx: int,
             raw_recipe: MultiCutStoryRecipe,
             slot_rank: int,
         ) -> tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]:
+            if abort_event.is_set():
+                return None, None, set()
             clip_t0 = time.monotonic()
             if on_progress is not None:
                 start_pct = 35 + int(((cand_idx - 1) / max(1, total_arcs)) * 55)
@@ -2139,9 +2237,12 @@ def compile_v8_episode(
                         ),
                         language=resolved_lang,
                     )
-                    verified_recipe, verify_res = verify_story_meaning_preservation(
+                    verified_recipe, verify_res = _call_with_optional_language(
+                        verify_story_meaning_preservation,
                         words,
                         refined_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["verify_story_meaning_preservation"],
                         backend=story_backend,
                         model_id=(
                             cfg.fast_model if story_backend == "gemini" else cfg.director_model
@@ -2167,9 +2268,12 @@ def compile_v8_episode(
                     reserve_ms=pre_co_reserve_ms,
                 )
                 if story_backend == "gemini" and not cfg.confidential and clip_compiler is None:
-                    verified_recipe = snap_story_bookends_with_llm(
+                    verified_recipe = _call_with_optional_language(
+                        snap_story_bookends_with_llm,
                         words,
                         verified_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["snap_story_bookends_with_llm"],
                         backend=story_backend,
                         max_duration_ms=cfg.max_duration_ms,
                         min_duration_ms=cfg.min_duration_ms,
@@ -2191,9 +2295,12 @@ def compile_v8_episode(
                     if verified_recipe.cold_open_span is not None
                     else 0
                 )
-                compiled = compile_story_to_assembly_spans(
+                compiled = _call_with_optional_language(
+                    compile_story_to_assembly_spans,
                     words,
                     verified_recipe,
+                    language=resolved_lang,
+                    real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
                     audio_wav=resolved_wav_path,
                     source_duration_ms=src_dur_ms,
                     max_internal_pause_ms=(
@@ -2213,9 +2320,12 @@ def compile_v8_episode(
                     )
                     if tighter_recipe != verified_recipe:
                         verified_recipe = tighter_recipe
-                        compiled = compile_story_to_assembly_spans(
+                        compiled = _call_with_optional_language(
+                            compile_story_to_assembly_spans,
                             words,
                             verified_recipe,
+                            language=resolved_lang,
+                            real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
                             audio_wav=resolved_wav_path,
                             source_duration_ms=src_dur_ms,
                             max_internal_pause_ms=(
@@ -2232,9 +2342,12 @@ def compile_v8_episode(
                     and verified_recipe.drop_ranges
                 ):
                     restored_recipe = dataclasses.replace(verified_recipe, drop_ranges=())
-                    restored_compiled = compile_story_to_assembly_spans(
+                    restored_compiled = _call_with_optional_language(
+                        compile_story_to_assembly_spans,
                         words,
                         restored_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
                         audio_wav=resolved_wav_path,
                         source_duration_ms=src_dur_ms,
                         max_internal_pause_ms=(
@@ -2251,6 +2364,8 @@ def compile_v8_episode(
                     ):
                         verified_recipe = restored_recipe
                         compiled = restored_compiled
+                if abort_event.is_set():
+                    return None, None, set()
                 min_compacted_ms = (
                     cfg.min_duration_ms
                     if cfg.min_duration_ms >= 24_000
@@ -2364,6 +2479,7 @@ def compile_v8_episode(
                 OtioAdapterError,
             ) as exc:
                 if not cfg.overgenerate_candidates:
+                    _cleanup_clip_sidecars(out_dir, clip_id)
                     raise V8EpisodeError(
                         f"V10.2 semantic compile failed for {raw_recipe.story_id}: {exc}"
                     ) from exc
@@ -2371,6 +2487,7 @@ def compile_v8_episode(
                 q_dir.mkdir(parents=True, exist_ok=True)
                 candidate_key = f"cand-{cand_idx:02d}-{_safe_media_id(raw_recipe.story_id[:64])}"
                 evidence = []
+                moved_paths: set[Path] = set()
                 for suffix in (
                     ".v8.mp4",
                     ".v8.clean.mp4",
@@ -2393,7 +2510,16 @@ def compile_v8_episode(
                     if partial.is_file():
                         target = q_dir / f"{candidate_key}{suffix}"
                         partial.replace(target)
+                        moved_paths.add(partial)
                         evidence.append(target.name)
+                # Also quarantine localized sidecars (e.g. {clip_id}.ar.srt, {clip_id}.en.mp4).
+                for extra_partial in sorted(out_dir.glob(f"{clip_id}.*")):
+                    if extra_partial in moved_paths or not extra_partial.is_file():
+                        continue
+                    rel_suffix = extra_partial.name[len(clip_id) :]
+                    target = q_dir / f"{candidate_key}{rel_suffix}"
+                    extra_partial.replace(target)
+                    evidence.append(target.name)
                 q_record = {
                     "candidate_index": cand_idx,
                     "evidence_files": evidence,
@@ -2449,12 +2575,15 @@ def compile_v8_episode(
             next_cand_idx = 0
             next_slot_id = 1
             max_workers = min(cfg.pipeline_workers, len(recipes))
-            with ThreadPoolExecutor(max_workers=max_workers) as pipe_pool:
+            pipe_pool = ThreadPoolExecutor(max_workers=max_workers)
+            aborted = False
+            try:
 
                 def _refill_window() -> None:
                     nonlocal next_cand_idx, next_slot_id
                     while (
-                        len(in_flight) < max_workers
+                        not abort_event.is_set()
+                        and len(in_flight) < max_workers
                         and (len(accepted_by_cand) + len(in_flight)) < cfg.max_clips
                         and next_cand_idx < len(recipes)
                     ):
@@ -2488,6 +2617,14 @@ def compile_v8_episode(
                                         done_pct,
                                     )
                     _refill_window()
+            except BaseException:
+                aborted = True
+                abort_event.set()
+                for pending_fut in list(in_flight):
+                    pending_fut.cancel()
+                raise
+            finally:
+                pipe_pool.shutdown(wait=not aborted, cancel_futures=True)
 
             for c_i in sorted(quarantined_by_cand):
                 quarantined_items.append(quarantined_by_cand[c_i])
@@ -2591,6 +2728,7 @@ def compile_v8_episode(
             audio_wav_path=resolved_wav_path,
             cfg=cfg,
             gemini_discoverer=gemini_discoverer,
+            language=resolved_lang,
         )
     else:
         if resolved_wav_path is None:
@@ -2616,6 +2754,7 @@ def compile_v8_episode(
             min_duration_ms=cfg.min_duration_ms,
             max_duration_ms=effective_max_dur_ms,
             min_separation_ms=cfg.min_separation_ms,
+            language=resolved_lang,
         )
 
     # 3. Compile every selected arc & publish its verified ClientDeliveryPack.
@@ -2695,23 +2834,11 @@ def compile_v8_episode(
             )
             used_broll_legacy.update(_collect_clip_broll_ids(compile_res, out_dir))
         except ReelQualityError as exc:
+            for partial in list(out_dir.glob(f"{clip_id}.*")):
+                if partial.is_file():
+                    partial.unlink(missing_ok=True)
             if not use_reserves:
                 raise
-            for suffix in (
-                ".v8.mp4",
-                ".v8.overlay.mov",
-                ".v8.clean.mp4",
-                ".v8.otio",
-                ".director.json",
-                ".grill.json",
-                ".v8.ass",
-                ".words.json",
-                ".saliency.json",
-                ".visual.json",
-                ".editorial_plan.json",
-                ".camera_plan.json",
-            ):
-                (out_dir / f"{clip_id}{suffix}").unlink(missing_ok=True)
             rejected.append(
                 {
                     "candidate_index": candidate_index,

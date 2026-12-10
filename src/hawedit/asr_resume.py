@@ -6,6 +6,7 @@ import hashlib
 import importlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import re
@@ -36,6 +37,10 @@ from hawedit.omni_assets import (
 from hawedit.qwen_completion import QWEN_COMPLETION_POLICY_ID
 from hawedit.studio_private import PrivateDirectory, write_text_atomic
 from hawedit.transcripts import Word
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} is forbidden")
 
 
 def _json(value: object) -> str:
@@ -140,7 +145,7 @@ class OperationJournal:
                 content = stream.read(1024 * 1024 + 1)
                 if len(content) > 1024 * 1024:
                     raise RuntimeError("ASR checkpoint exceeds its record size bound")
-                value = json.loads(content)
+                value = json.loads(content, parse_constant=_reject_json_constant)
         except (ValueError, UnicodeError) as exc:
             raise RuntimeError(
                 "ASR checkpoint is malformed; preserve it for reconciliation"
@@ -343,13 +348,33 @@ def _segment(value: Any) -> SegmentTranscript:
             base | {"decode_mode", "retry_reason"},
         ):
             raise ValueError("invalid segment fields")
+        text_raw = value["text_raw"]
+        ctc_text = value["ctc_text"]
+        raw_words = value["words"]
+        mean_logprob = value["mean_logprob"]
+        decode_mode = value.get("decode_mode", "greedy")
+        retry_reason = value.get("retry_reason")
+        if (
+            not isinstance(text_raw, str)
+            or not isinstance(ctc_text, str)
+            or not isinstance(raw_words, list)
+            or not all(isinstance(word, dict) for word in raw_words)
+            or isinstance(mean_logprob, bool)
+            or not isinstance(mean_logprob, int | float)
+            or not math.isfinite(float(mean_logprob))
+            or float(mean_logprob) > 0.0
+            or not isinstance(decode_mode, str)
+            or not decode_mode.strip()
+            or (retry_reason is not None and not isinstance(retry_reason, str))
+        ):
+            raise ValueError("invalid segment field types")
         return SegmentTranscript(
-            value["text_raw"],
-            value["ctc_text"],
-            tuple(Word(**word) for word in value["words"]),
-            value["mean_logprob"],
-            value.get("decode_mode", "greedy"),
-            value.get("retry_reason"),
+            text_raw,
+            ctc_text,
+            tuple(Word(**word) for word in raw_words),
+            float(mean_logprob),
+            decode_mode,
+            retry_reason,
         )
     except (AttributeError, TypeError, ValueError, KeyError) as exc:
         raise RuntimeError("ASR checkpoint segment is invalid") from exc

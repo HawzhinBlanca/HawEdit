@@ -443,6 +443,7 @@ class _SubprocessMirageRunner:
         self._lib_path = lib_path
         self._call_timeout_s = max(0.05, float(call_timeout_s))
         self._call_lock = threading.Lock()
+        self._closed = False
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_file: IO[bytes] | None = None
         self._stderr_stack: ExitStack | None = None
@@ -486,7 +487,7 @@ class _SubprocessMirageRunner:
             ) from err_box[0]
         return True, (result[0] if result else "")
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, force_kill: bool = False) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -494,12 +495,18 @@ class _SubprocessMirageRunner:
                 with suppress(OSError, RuntimeError, ValueError):
                     if proc.stdin is not None:
                         proc.stdin.close()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if force_kill:
+                    with suppress(OSError):
+                        proc.kill()
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=3.0)
+                else:
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=3.0)
             for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
                     with suppress(OSError, RuntimeError, ValueError):
@@ -557,7 +564,7 @@ class _SubprocessMirageRunner:
         ok, ready_line = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
         if not ok:
             err = self._read_stderr_tail_locked()
-            self._close_locked()
+            self._close_locked(force_kill=True)
             raise CactusMirageError(
                 f"Cactus Mirage worker handshake timed out after {self._call_timeout_s:.1f}s: {err}"
             )
@@ -578,12 +585,17 @@ class _SubprocessMirageRunner:
 
     def close(self) -> None:
         with self._call_lock:
+            self._closed = True
             self._close_locked()
 
     def _call(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         wire = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._call_lock:
+            if self._closed:
+                raise CactusMirageError("Cactus Mirage worker is closed")
             for attempt in range(2):
+                if self._closed:
+                    raise CactusMirageError("Cactus Mirage worker is closed")
                 if (
                     self._proc is None
                     or self._proc.poll() is not None
@@ -607,7 +619,7 @@ class _SubprocessMirageRunner:
                 ok, resp = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
                 if not ok:
                     err = self._read_stderr_tail_locked()
-                    self._close_locked()
+                    self._close_locked(force_kill=True)
                     raise CactusMirageError(
                         f"Cactus Mirage worker timed out after {self._call_timeout_s:.1f}s: {err}"
                     )
@@ -910,8 +922,13 @@ def _normalize_box(
         elif all(k in raw_box for k in ("xmin", "ymin", "xmax", "ymax")):
             coords = [raw_box["xmin"], raw_box["ymin"], raw_box["xmax"], raw_box["ymax"]]
         elif all(k in raw_box for k in ("x", "y", "w", "h")):
-            x_v, y_v = float(raw_box["x"]), float(raw_box["y"])
-            coords = [x_v, y_v, x_v + float(raw_box["w"]), y_v + float(raw_box["h"])]
+            if any(isinstance(raw_box[k], bool) for k in ("x", "y", "w", "h")):
+                return None
+            try:
+                x_v, y_v = float(raw_box["x"]), float(raw_box["y"])
+                coords = [x_v, y_v, x_v + float(raw_box["w"]), y_v + float(raw_box["h"])]
+            except (TypeError, ValueError):
+                return None
         else:
             return None
     elif (
@@ -919,6 +936,8 @@ def _normalize_box(
     ):
         coords = list(raw_box)
     else:
+        return None
+    if any(isinstance(c, bool) for c in coords):
         return None
     try:
         vals = [float(c) for c in coords]
@@ -961,12 +980,14 @@ def _parse_mirage_describe(raw: Mapping[str, Any], width: int, height: int) -> M
             if box is None:
                 continue
             conf_raw = item.get("confidence", item.get("conf", item.get("score", 0.75)))
-            try:
-                conf = max(0.0, min(1.0, float(conf_raw)))
-            except (TypeError, ValueError):
+            if isinstance(conf_raw, bool):
                 conf = 0.75
-            if not math.isfinite(conf):
-                conf = 0.75
+            else:
+                try:
+                    conf_val = float(conf_raw)
+                except (TypeError, ValueError):
+                    conf_val = 0.75
+                conf = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.75
             objects.append(MirageObjectBox(label=label, box=box, confidence=conf))
 
     text_lines: list[str] = []
@@ -1074,11 +1095,15 @@ def _extract_form_value(
         probs = entry.get("probabilities")
         if isinstance(probs, Mapping):
             raw_p = probs.get(val)
-            try:
-                if raw_p is not None and float(raw_p) < min_prob:
+            if raw_p is not None:
+                if isinstance(raw_p, bool):
                     return None
-            except (TypeError, ValueError):
-                return None
+                try:
+                    prob_val = float(raw_p)
+                except (TypeError, ValueError):
+                    return None
+                if not math.isfinite(prob_val) or prob_val < min_prob:
+                    return None
         return val.strip().lower()
     return None
 
@@ -1460,6 +1485,7 @@ class MirageClipFrameCache:
         self._lock = threading.Lock()
         self._entries: dict[tuple[Any, ...], MirageVideoScanResult] = {}
         self._key_locks: dict[tuple[Any, ...], threading.Lock] = {}
+        self._generation = 0
         self._hits = 0
         self._misses = 0
 
@@ -1479,6 +1505,7 @@ class MirageClipFrameCache:
 
     def clear(self) -> None:
         with self._lock:
+            self._generation += 1
             self._entries.clear()
             self._key_locks.clear()
             self._hits = 0
@@ -1525,6 +1552,7 @@ class MirageClipFrameCache:
                 if cached is not None:
                     self._hits += 1
                     return cached
+                gen = self._generation
             result = analyze_video_keyframes_with_mirage(
                 video_mp4,
                 duration_ms,
@@ -1538,8 +1566,9 @@ class MirageClipFrameCache:
                 runner=runner,
             )
             with self._lock:
-                self._entries[key] = result
-                self._misses += 1
+                if self._generation == gen:
+                    self._entries[key] = result
+                    self._misses += 1
             return result
 
 
