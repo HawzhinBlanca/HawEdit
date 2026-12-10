@@ -5525,7 +5525,7 @@ def test_ocr_review_fixes_flash_fps_split_and_assembly_bounds(
         silence_plan=None,
         assembly_spans=None,
         clip_wav_path=tmp_path / "b.wav",
-        proxy_mp4_path=fake_proxy,
+        proxy_mp4_path=tmp_path / "b_proxy.mp4",
         director_proxy_mp4=None,
     )
     monkeypatch.setattr(compiler_mod, "_prepare_real_timeline", lambda **_kw: prep_banter)

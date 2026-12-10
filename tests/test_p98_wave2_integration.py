@@ -3222,3 +3222,232 @@ def test_r6_limiter_min_duration_opener_referents_outer_flashes_and_clean_cards(
     assert len(non_generic) == 1
     assert not non_generic[0].text_ckb.startswith("خاڵی سەرەکی |")
     assert non_generic[0].text_ckb.startswith(("هۆکاری سەرەکی |", "گۆڕانکاری |", "تێبینی گرنگ |"))
+
+
+def test_bh_cross_track_language_contract_render_eof_and_coverage_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cross-track integration: episode->story_editor language=, render source-EOF cap, coverage."""
+    import inspect
+    import types
+
+    import hawedit.ingest as ingest_mod
+    import hawedit.render as render_mod
+    from hawedit.assembly import AssemblySpan
+    from hawedit.captions import parse_ass_colour
+    from hawedit.reframe import _load_yunet_detector
+    from hawedit.render import Encoder, RenderError, render_clip
+    from hawedit.sentences import Sentence
+    from hawedit.v8 import episode as ep_mod
+    from hawedit.v8 import story_editor as se_mod
+    from hawedit.v8.story_editor import MultiCutStoryRecipe, WordSpan
+
+    # 1. Track 4 (_call_with_optional_language) x Track 2 (story_editor language= params).
+    for fn_name, real_fn in ep_mod._REAL_STORY_EDITOR_FNS.items():
+        assert "language" in inspect.signature(real_fn).parameters, fn_name
+
+    seen_calls: list[tuple[str, Any]] = []
+
+    def _stub_no_lang(a: int, b: int = 0) -> str:
+        seen_calls.append(("no_lang", (a, b)))
+        return "no_lang"
+
+    def _stub_kwargs(a: int, **kw: Any) -> str:
+        seen_calls.append(("kwargs", kw))
+        return "kwargs"
+
+    def _stub_explicit(a: int, *, language: str = "ckb", **kw: Any) -> str:
+        seen_calls.append(("explicit", (language, kw)))
+        return "explicit"
+
+    real_compile = ep_mod._REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"]
+    assert (
+        ep_mod._call_with_optional_language(
+            _stub_no_lang, 1, language="en", real_fn=real_compile, b=2
+        )
+        == "no_lang"
+    )
+    assert (
+        ep_mod._call_with_optional_language(
+            _stub_kwargs, 1, language="en", real_fn=real_compile, b=2
+        )
+        == "kwargs"
+    )
+    assert (
+        ep_mod._call_with_optional_language(
+            _stub_explicit, 1, language="ar", real_fn=real_compile, b=2
+        )
+        == "explicit"
+    )
+    assert seen_calls == [
+        ("no_lang", (1, 2)),
+        ("kwargs", {"b": 2, "language": "en"}),
+        ("explicit", ("ar", {"b": 2})),
+    ]
+
+    # Real compile_story_to_assembly_spans through _call_with_optional_language preserves EN payoff.
+    en_tokens = [
+        "Today",
+        "we",
+        "discuss",
+        "how",
+        "AI",
+        "works.",
+        "Many",
+        "engineers",
+        "use",
+        "it",
+        "daily.",
+        "The",
+        "real",
+        "secret",
+        "is",
+        "testing",
+        "every",
+        "single",
+        "edge",
+        "case",
+    ]
+    en_words: list[Word] = []
+    cur_t = 0
+    for idx_w, tok in enumerate(en_tokens):
+        if idx_w in (6, 11):
+            cur_t += 1_200
+        en_words.append(Word(tok, cur_t, cur_t + 300, 0.99))
+        cur_t += 320
+    en_recipe = MultiCutStoryRecipe(
+        story_id="en-xtrack",
+        hook_title_ckb="The real secret of testing",
+        keep_spans=(WordSpan(0, len(en_words) - 1, "payoff"),),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="Complete English closing payoff",
+        viral_score=8.5,
+        cold_open_span=None,
+    )
+    compiled_en = ep_mod._call_with_optional_language(
+        se_mod.compile_story_to_assembly_spans,
+        en_words,
+        en_recipe,
+        language="en",
+        real_fn=real_compile,
+    )
+    kept_en_tokens = [w.w for w in compiled_en.remapped_words]
+    assert kept_en_tokens[-1] == "case" and len(kept_en_tokens) == len(en_tokens)
+
+    # 2. Render source-EOF video-duration cap (both single-span and assembly_spans) + fail-stop.
+    src_mp4 = tmp_path / "eof_src.mp4"
+    src_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    ass_path = tmp_path / "eof.ass"
+    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    ov_mov = tmp_path / "eof_ov.mov"
+    ov_mov.write_bytes(b"fake-ov")
+    src_sha = hashlib.sha256(src_mp4.read_bytes()).hexdigest()
+    eof_clip = _make_stub_clip(
+        "eof-single",
+        src_sha,
+        (Word("سڵاو", 0, 2_000, 0.99), Word("کوردستان.", 2_100, 4_162, 0.99)),
+    )
+
+    def _fake_encode(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[Any]:
+        if "-version" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="ffmpeg version 8.1.1\n", stderr="")
+        if "-buildconf" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="--enable-libass --enable-libharfbuzz\n", stderr=""
+            )
+        Path(cmd[-1]).write_bytes(b"\x00\x00\x00\x18ftypmp42out")
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+
+    out_video_dur_s = "4.120000"
+
+    def _fake_probe_stream(
+        path: Path, entry: str, _ffmpeg: Path | None = None, *, video_only: bool = False
+    ) -> str:
+        if entry == "format=duration":
+            return "4.162000"
+        if entry == "stream=duration" and video_only:
+            return "4.120000" if path == src_mp4 else out_video_dur_s
+        return "25/1"
+
+    monkeypatch.setattr(render_mod, "assert_rtl_stack", lambda *_a, **_kw: None)
+    monkeypatch.setattr(render_mod, "linked_libraries", lambda *_a, **_kw: frozenset())
+    monkeypatch.setattr(render_mod, "encoder_available", lambda *_a, **_kw: True)
+    monkeypatch.setattr(render_mod, "frame_duration_ms", lambda *_a, **_kw: 40)
+    monkeypatch.setattr(ingest_mod, "probe_stream", _fake_probe_stream)
+    monkeypatch.setattr(render_mod, "probe_stream", _fake_probe_stream)
+    monkeypatch.setattr("hawedit.render.subprocess.run", _fake_encode)
+
+    # Single-span clip reaching source EOF (4120ms video vs 4162ms container) succeeds.
+    render_clip(
+        eof_clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "eof_single_out.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        hwdecode="off",
+    )
+
+    # Multi-span assembly_spans reaching source EOF also computes eof_shortfall cleanly.
+    spans_eof = (
+        AssemblySpan(0, 0, 2_000, 2_000, (Sentence((Word("سڵاو", 0, 1_900, 0.99),), True),)),
+        AssemblySpan(
+            1, 2_000, 4_162, 2_162, (Sentence((Word("کوردستان.", 2_100, 4_100, 0.99),), True),)
+        ),
+    )
+    render_clip(
+        eof_clip,
+        src_mp4,
+        ass_path,
+        FONTS_DIR,
+        tmp_path / "eof_multi_out.mp4",
+        1920,
+        1080,
+        encoder=Encoder.X264,
+        ffmpeg=Path("ffmpeg"),
+        fps=25.0,
+        deliverable=False,
+        for_review=True,
+        subtitle_overlay_path=ov_mov,
+        assembly_spans=spans_eof,
+        hwdecode="off",
+    )
+
+    # Real truncation below source-EOF-adjusted video duration (3900ms < 4120-40) still fails-stop!
+    out_video_dur_s = "3.900000"
+    with pytest.raises(RenderError, match="encoded video stream is 3900 ms, shorter than"):
+        render_clip(
+            eof_clip,
+            src_mp4,
+            ass_path,
+            FONTS_DIR,
+            tmp_path / "eof_trunc_out.mp4",
+            1920,
+            1080,
+            encoder=Encoder.X264,
+            ffmpeg=Path("ffmpeg"),
+            fps=25.0,
+            deliverable=False,
+            for_review=True,
+            subtitle_overlay_path=ov_mov,
+            hwdecode="off",
+        )
+
+    # 3. CPU-only coverage guards for TARGET_COVERAGE_MODULES (captions.py & reframe.py).
+    assert parse_ass_colour("&H123") == (255, 255, 255)
+    assert parse_ass_colour("&H00112233") == (0x33, 0x22, 0x11)
+    fake_onnx = tmp_path / "fake_yunet.onnx"
+    fake_onnx.write_bytes(b"onnx")
+    sentinel_det = object()
+    fake_cv2 = types.SimpleNamespace(
+        FaceDetectorYN=types.SimpleNamespace(create=lambda *_a, **_kw: sentinel_det)
+    )
+    assert _load_yunet_detector(fake_cv2, "yunet", fake_onnx) is sentinel_det

@@ -1712,6 +1712,7 @@ def assert_encoded_span(
     frame_ms: int,
     *,
     video_measured_ms: int | None = None,
+    video_requested_ms: int | None = None,
     video: Path | None = None,
     ffmpeg: Path | None = None,
 ) -> None:
@@ -1747,14 +1748,15 @@ def assert_encoded_span(
         else (_probe_video_stream_duration_ms(video, ffmpeg) if video is not None else None)
     )
     if v_ms is not None:
-        if v_ms < requested_ms - frame_ms:
+        target_v_ms = requested_ms if video_requested_ms is None else video_requested_ms
+        if v_ms < target_v_ms - frame_ms:
             raise RenderError(
-                f"the encoded video stream is {v_ms} ms, shorter than the {requested_ms} ms clip "
+                f"the encoded video stream is {v_ms} ms, shorter than the {target_v_ms} ms clip "
                 f"it claims to be (tolerance one frame, {frame_ms} ms; container {measured_ms} ms)."
             )
-        if v_ms > requested_ms + frame_ms:
+        if v_ms > target_v_ms + frame_ms:
             raise RenderError(
-                f"the encoded video stream is {v_ms} ms, longer than the {requested_ms} ms clip "
+                f"the encoded video stream is {v_ms} ms, longer than the {target_v_ms} ms clip "
                 f"it claims to be (tolerance one frame, {frame_ms} ms; container {measured_ms} ms)."
             )
 
@@ -3503,16 +3505,33 @@ def render_clip(
         # Measure before publication. A short/broken file is never visible under the delivery
         # name, even briefly. Probe video stream duration too unless probe_duration_ms was stubbed.
         measured_ms = probe_duration_ms(staging, binary)
+        frame_ms = frame_duration_ms(staging, binary)
         video_measured_ms = (
             _probe_video_stream_duration_ms(staging, binary)
             if probe_duration_ms is _REAL_PROBE_DURATION_MS
             else None
         )
+        video_requested_ms: int | None = None
+        if video_measured_ms is not None and video_measured_ms < effective_duration_ms - frame_ms:
+            # Source MP4 AAC audio can outlast its video stream by 1-2 frames at EOF;
+            # cap expected video duration by the frames physically present in `source`.
+            src_video_ms = _probe_video_stream_duration_ms(source, binary)
+            if src_video_ms is not None:
+                if assembly_spans is not None:
+                    eof_shortfall = sum(
+                        max(0, s.source_out_ms - max(s.source_in_ms, src_video_ms))
+                        for s in assembly_spans
+                    )
+                else:
+                    eof_shortfall = max(0, clip.out_ms - src_video_ms)
+                if eof_shortfall > 0:
+                    video_requested_ms = max(0, effective_duration_ms - eof_shortfall)
         assert_encoded_span(
             measured_ms,
             effective_duration_ms,
-            frame_duration_ms(staging, binary),
+            frame_ms,
             video_measured_ms=video_measured_ms,
+            video_requested_ms=video_requested_ms,
         )
 
         _publish_render(staging, output)
