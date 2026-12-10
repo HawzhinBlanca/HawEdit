@@ -1083,7 +1083,13 @@ def trim_recipe_to_max_duration(
     if len(surviving) < 6:
         return recipe
 
-    floor_ms = max(16_000, min(budget_ms, int(min_duration_ms * 0.78)))
+    floor_ms = max(
+        16_000,
+        min(
+            budget_ms,
+            min_duration_ms + 1_500 if min_duration_ms >= 24_000 else int(min_duration_ms * 0.78),
+        ),
+    )
 
     def _build_prefix(
         sp_idx: int, end_wi: int
@@ -5002,17 +5008,21 @@ def _is_cold_open_weak_start(
         profile = get_language_profile(language)
         key = tok.lower() if not profile.is_rtl else tok
         return key in profile.weak_start_tokens
-    if tok not in _COLD_OPEN_WEAK_STARTS:
-        return False
     if tok == "ئەی" and idx + 1 <= end_idx:
         nxt = words[idx + 1].w.strip(_HOOK_EDGE)
         if nxt.startswith("ئای"):
             return False
-    return not (
-        tok == "ئەگەر"
-        and end_idx - idx >= 3
-        and _ends_on_unclosed_conditional(words, idx, end_idx) is None
-    )
+    if tok in _COLD_OPEN_WEAK_STARTS:
+        return not (
+            tok == "ئەگەر"
+            and end_idx - idx >= 3
+            and _ends_on_unclosed_conditional(words, idx, end_idx) is None
+        )
+    # Also block unresolved opening discourse referents ('ئەوەی', 'لەو', 'لەم', 'ئەمانە', 'ئەوانە').
+    from hawedit.story_context_graph import detect_discourse_cues
+
+    probe_txt = " ".join(words[k].w for k in range(idx, min(end_idx + 1, idx + 8)))
+    return detect_discourse_cues(probe_txt, dialect="ckb").leading_referent is not None
 
 
 def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
@@ -5063,7 +5073,15 @@ def _trim_trailing_dangling_clause(
     if _is_clean_clause_end(words, surviving[-1], last.start_word_idx):
         return recipe
 
-    floor_ms = min_kept_ms if min_kept_ms > 0 else max(18_000, int(min_duration_ms * 0.78))
+    floor_ms = (
+        min_kept_ms
+        if min_kept_ms > 0
+        else (
+            min_duration_ms + 1_500
+            if min_duration_ms >= 24_000
+            else max(18_000, int(min_duration_ms * 0.78))
+        )
+    )
     max_back = min(6, len(surviving) - 1)
     for back in range(1, max_back + 1):
         cand_idx = surviving[-1 - back]
@@ -5930,6 +5948,8 @@ def _deterministic_clause_restore(
 def _snap_keep_spans_to_clause_bounds(
     words: Sequence[Word],
     keep_spans: Sequence[WordSpan],
+    *,
+    has_cold_open: bool = False,
 ) -> tuple[WordSpan, ...]:
     """Recover a chopped opening subject and complete an unfinished closing verb clause."""
     if not keep_spans or not words:
@@ -6086,6 +6106,46 @@ def _snap_keep_spans_to_clause_bounds(
                 first = spans[0]
                 s = q_start
                 break
+
+    # 1a3. Opening unresolved-referent guard (Bit 4): when no cold-open precedes spans[0] and
+    #      spans[0] opens on an unresolved referent (e.g. 'بەس ئەوەی...' or 'لەو کاتە...'),
+    #      advance cleanly past the dependent opener to the first self-contained clause.
+    if not has_cold_open and (first.end_word_idx - s) >= 24:
+        from hawedit.story_context_graph import detect_discourse_cues
+
+        open_probe = " ".join(words[k].w for k in range(s, min(first.end_word_idx + 1, s + 12)))
+        if detect_discourse_cues(open_probe, dialect="ckb").leading_referent is not None:
+            cur_total_ms = words[spans[-1].end_word_idx].end_ms - words[s].start_ms
+            explicit_subjects = frozenset({"من", "تۆ", "ئێمە", "خەڵک"})
+            for cand_s in range(s + 1, min(first.end_word_idx - 16, s + 18)):
+                c_tok = words[cand_s].w.strip(_HOOK_EDGE)
+                if not c_tok or c_tok in _WEAK_OPENING_TAILS:
+                    continue
+                prev_gap = words[cand_s].start_ms - words[cand_s - 1].end_ms
+                is_clause_boundary = (
+                    prev_gap >= 280
+                    or _is_kurdish_clause_closer(words[cand_s - 1].w)
+                    or _closes_with_copula_complement(words, cand_s - 1, s)
+                    or (cand_s - s >= 3 and c_tok in explicit_subjects)
+                )
+                if not is_clause_boundary:
+                    continue
+                rem_ms = words[spans[-1].end_word_idx].end_ms - words[cand_s].start_ms
+                dropped_ms = words[cand_s].start_ms - words[s].start_ms
+                if (cur_total_ms >= 34_000 and rem_ms < 31_000) or dropped_ms > 5_500:
+                    break
+                cand_probe = " ".join(
+                    words[k].w for k in range(cand_s, min(first.end_word_idx + 1, cand_s + 12))
+                )
+                if detect_discourse_cues(cand_probe, dialect="ckb").leading_referent is None:
+                    spans[0] = WordSpan(
+                        start_word_idx=cand_s,
+                        end_word_idx=first.end_word_idx,
+                        role=first.role,
+                    )
+                    first = spans[0]
+                    s = cand_s
+                    break
 
     # 1b. Cure EVERY internal multi-cut beat seam: trim weak leading continuations after a jump
     #     cut, and ensure no beat terminates mid-clause on 'کە'/'و' or an orphan noun phrase.
@@ -6705,7 +6765,9 @@ def compile_story_to_assembly_spans(
     if not words:
         raise StoryEditorError("Cannot compile multi-cut story with empty words")
 
-    effective_keep_spans = _snap_keep_spans_to_clause_bounds(words, recipe.keep_spans)
+    effective_keep_spans = _snap_keep_spans_to_clause_bounds(
+        words, recipe.keep_spans, has_cold_open=(recipe.cold_open_span is not None)
+    )
     dropped: set[int] = set()
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))

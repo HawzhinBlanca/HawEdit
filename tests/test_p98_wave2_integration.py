@@ -665,7 +665,7 @@ def test_render_py_limiter_alphamerge_lut3d_and_hwdecode_strict_fail_stop(
     assert "-hwaccel" in encode_cmd and "cuda" in encode_cmd
     fc_idx = encode_cmd.index("-filter_complex")
     fc_str = encode_cmd[fc_idx + 1]
-    assert "alimiter=limit=-1.50dB" in fc_str
+    assert "alimiter=limit=-2.10dB" in fc_str
     assert "alimiter=limit=-1.0dB" not in fc_str
     assert "alphamerge" in fc_str
     assert "geq=" not in fc_str
@@ -2516,7 +2516,7 @@ def test_s2_compiler_episode_wiring_limiter_dedup_hooks_and_proxy_failstop(
         encode_semaphore=_ProbeSem(),
     )
     assert sem_entered == [1]
-    assert captured_fc and captured_fc[-1].count("alimiter=limit=-1.50dB") == 1
+    assert captured_fc and captured_fc[-1].count("alimiter=limit=-2.10dB") == 1
 
     # 2. _merge_split_hard_breaks & _filter_split_soft_breaks drop secondary clusters <350 ms.
     assert _merge_split_hard_breaks((2_424,), ((2_600, 9_960),), 15_000) == (2_424, 9_960)
@@ -2993,3 +2993,232 @@ def test_r5_short_shot_merge_broll_card_exclusion_kickers_seam_and_nle_jl(
             assert res_frag.passed is False
         finally:
             sys.modules.pop(spec.name, None)
+
+
+def test_r6_limiter_min_duration_opener_referents_outer_flashes_and_clean_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6 catches (#491): -2.10 dB limiter, >=31.5s floor, referent cure, outer freeze, cards."""
+    from hawedit.assembly import AssemblySpan
+    from hawedit.editorial_camera import (
+        CameraDecisionRecord,
+        CameraPlanResult,
+        PlannedCameraShot,
+    )
+    from hawedit.render import PRE_AAC_TRUE_PEAK_LIMITER
+    from hawedit.sentences import Sentence
+    from hawedit.story_context_graph import detect_discourse_cues
+    from hawedit.v8.broll import _extract_clean_ckb_phrase, extract_kurdish_insight_callouts
+    from hawedit.v8.compiler import (
+        _detect_in_span_splice_flashes_ms,
+        _merge_short_camera_shots,
+    )
+    from hawedit.v8.story_editor import (
+        MultiCutStoryRecipe,
+        WordSpan,
+        _is_cold_open_weak_start,
+        _snap_keep_spans_to_clause_bounds,
+        trim_recipe_to_max_duration,
+    )
+
+    # 1. Pre-AAC limiter ceiling tightened to -2.10 dB for Ch-2 AAC transient headroom.
+    assert "limit=-2.10dB" in PRE_AAC_TRUE_PEAK_LIMITER
+
+    # 2. trim_recipe_to_max_duration respects >= min_duration_ms + 1_500 floor (never 28.9s!).
+    clause = ["ئەمڕۆ", "چیرۆکێکی", "گرنگمان", "هەیە", "بۆ", "ئێوە."]
+    long_words: list[Word] = []
+    t_ms = 0
+    for _ in range(18):  # 108 words * 400 ms = 43.2 s
+        for tok in clause:
+            long_words.append(Word(tok, t_ms, t_ms + 340, 0.99))
+            t_ms += 400
+    rec_over = MultiCutStoryRecipe(
+        story_id="r04-floor",
+        hook_title_ckb="چیرۆکێکی گرنگ",
+        viral_score=0.9,
+        rationale_ckb="گرنگ",
+        keep_spans=(WordSpan(0, len(long_words) - 1, role="setup"),),
+        drop_ranges=(),
+        visual_cues=(),
+    )
+    trimmed = trim_recipe_to_max_duration(
+        long_words, rec_over, max_duration_ms=34_000, min_duration_ms=30_000
+    )
+    kept_ms = sum(
+        long_words[sp.end_word_idx].end_ms - long_words[sp.start_word_idx].start_ms
+        for sp in trimmed.keep_spans
+    )
+    assert kept_ms >= 31_500
+
+    # 3A. Opening unresolved-referent guard cures R6 r02 ('بەس ئەوەی...') & r08 ('لەو کاتە...').
+    r02_toks = [
+        "بەس",
+        "ئەوەی",
+        "کە",
+        "لە",
+        "چەند",
+        "ساڵی",
+        "ڕابردووایە",
+        "سەیرە",
+        "تۆ",
+        "چاویلکەت",
+        "لە",
+        "چاوایە",
+        "هەموو",
+        "شتێک",
+        "دەبینیت",
+        "لە",
+        "بەردەمت",
+        "بە",
+        "شێوەی",
+        "زیرەک",
+        "کار",
+        "دەکات",
+        "بۆ",
+        "ژیانی",
+        "ڕۆژانە",
+        "زۆر",
+        "سوودی",
+        "هەیە.",
+    ]
+    r02_words = [Word(w, i * 400, i * 400 + 340, 0.99) for i, w in enumerate(r02_toks)]
+    assert _is_cold_open_weak_start(r02_words, 0, 7, language="ckb") is True
+    assert _is_cold_open_weak_start(r02_words, 1, 7, language="ckb") is True
+    snapped_r02 = _snap_keep_spans_to_clause_bounds(
+        r02_words, (WordSpan(0, len(r02_words) - 1, role="hook"),)
+    )
+    s0_r02 = snapped_r02[0].start_word_idx
+    assert s0_r02 > 0 and r02_words[s0_r02].w == "تۆ"
+    assert (
+        detect_discourse_cues(
+            " ".join(w.w for w in r02_words[s0_r02 : s0_r02 + 8]), dialect="ckb"
+        ).leading_referent
+        is None
+    )
+
+    r08_toks = [
+        "لەو",
+        "کاتە",
+        "پێش",
+        "هەموو",
+        "کەسێکەوە",
+        "بووم",
+        "کە",
+        "ئینتەرنێت",
+        "هات",
+        "ئێمە",
+        "لە",
+        "هەندێک",
+        "سەنتەرا",
+        "ئینتەرنێتمان",
+        "وەردەگرت",
+        "من",
+        "دەچوومە",
+        "سەنتەری",
+        "یاریکردن",
+        "کۆدی",
+        "یاریەکانم",
+        "دەفرۆشت",
+        "بۆ",
+        "هاوڕێکانم",
+        "پارەی",
+        "باشم",
+        "پەیداکرد.",
+    ]
+    r08_words = [Word(w, i * 400, i * 400 + 340, 0.99) for i, w in enumerate(r08_toks)]
+    assert _is_cold_open_weak_start(r08_words, 0, 6, language="ckb") is True
+    snapped_r08 = _snap_keep_spans_to_clause_bounds(
+        r08_words, (WordSpan(0, len(r08_words) - 1, role="hook"),)
+    )
+    s0_r08 = snapped_r08[0].start_word_idx
+    assert s0_r08 > 0
+    assert (
+        detect_discourse_cues(
+            " ".join(w.w for w in r08_words[s0_r08 : s0_r08 + 8]), dialect="ckb"
+        ).leading_referent
+        is None
+    )
+
+    # 3B. Outer head (cand-06 360ms) & outer tail (cand-01 174ms) studio cuts freeze cleanly,
+    # and _merge_short_camera_shots refuses to merge across real in-source camera cuts.
+    fake_proxy = tmp_path / "outer_proxy.mp4"
+    fake_proxy.write_bytes(b"proxy-bytes-12345")
+    monkeypatch.setattr("hawedit.v8.compiler._resolve_ffmpeg", lambda _p=None: Path("ffmpeg"))
+    monkeypatch.setattr(
+        "hawedit.v8.compiler._scan_gray_mad_cuts_ms",
+        lambda *_a, **_k: (360, 4_800),
+    )
+    outer_spans = (
+        AssemblySpan(
+            0,
+            10_000,
+            15_000,
+            5_000,
+            (Sentence((Word("باس", 10_100, 14_800, 0.99),), True),),
+        ),
+    )
+    stabilized = _detect_in_span_splice_flashes_ms(fake_proxy, outer_spans, fps=25.0)
+    assert stabilized[0].video_head_freeze_ms == 360
+    assert stabilized[0].video_tail_freeze_ms == 200
+
+    sh_a = PlannedCameraShot(
+        0, "cam_1", "t1", "closeup", 0, 360, "right", False, "initial", 0, 0, "t1", False, "open"
+    )
+    sh_b = PlannedCameraShot(
+        1, "cam_2", "t2", "medium", 360, 3_000, "left", True, "straight", 0, 0, "t2", False, "cut"
+    )
+    dec_ab = tuple(
+        CameraDecisionRecord(
+            s.shot_index,
+            s.start_ms,
+            s.end_ms,
+            s.camera_id,
+            s.track_id,
+            s.scale,
+            s.cut_type,
+            0,
+            0,
+            1.0,
+            0.0,
+            (),
+            s.rationale,
+        )
+        for s in (sh_a, sh_b)
+    )
+    cam_plan = CameraPlanResult(
+        3_000, (sh_a, sh_b), (sh_a, sh_b), dec_ab, (), 5.0, 5.0, 0, 0, 0, 0, 0, True, True
+    )
+    kept_split = _merge_short_camera_shots(cam_plan, min_shot_ms=1_000, source_shot_cuts_ms=(360,))
+    assert len(kept_split.shots) == 2
+
+    # 4. Raw mid-clause junk & stutter repeats are rejected; forbid_generic_kicker kills generic!
+    junk_cases = [
+        ["جیاتی", "ئەوەی", "پێویست", "کا"],
+        ["بیکات", "چونکە", "حەساسە"],
+        ["کەلیمانەم", "ئەنووسی", "ئەمنووسی"],
+        ["ئا", "ڕێکوپێک", "نەکراون"],
+        ["ئینگلیزی", "و", "ئەمریکیانە"],
+    ]
+    for toks in junk_cases:
+        w_junk = [
+            Word(t, 15_000 + i * 300, 15_000 + i * 300 + 250, 0.99) for i, t in enumerate(toks)
+        ]
+        assert _extract_clean_ckb_phrase(w_junk, 1) == [], toks
+
+    clean_words = [
+        Word("سەرەتا", 1_000, 1_400, 0.95),
+        Word("بابەتی", 18_000, 18_450, 0.95),
+        Word("زانستی", 18_480, 18_950, 0.95),
+        Word("پێویستییەکی", 18_980, 19_550, 0.95),
+        Word("گرینگە", 19_580, 20_100, 0.95),
+    ]
+    non_generic = extract_kurdish_insight_callouts(
+        clean_words,
+        duration_ms=34_000,
+        max_cards=1,
+        context_text="بۆچی ژیری دەستکرد بە زمانی کوردی گرنگە؟",
+        forbid_generic_kicker=True,
+    )
+    assert len(non_generic) == 1
+    assert not non_generic[0].text_ckb.startswith("خاڵی سەرەکی |")
+    assert non_generic[0].text_ckb.startswith(("هۆکاری سەرەکی |", "گۆڕانکاری |", "تێبینی گرنگ |"))

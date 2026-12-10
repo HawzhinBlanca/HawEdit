@@ -167,9 +167,10 @@ class RenderError(RuntimeError):
 # without clipping.
 DELIVERY_LUFS: Final = -14.0
 DELIVERY_TRUE_PEAK_DB: Final = -1.0
-# Pre-AAC ceiling leaves 0.50 dB headroom so lossy AAC inter-sample overshoot stays <= -1.10 dBTP
-# even on WPE-rescued speech.
-PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-1.50dB:attack=5:release=50:asc=1:level=false"
+# Pre-AAC ceiling leaves 1.10 dB headroom below -1 dBTP (2.10 dB below 0 dBFS) so FFmpeg's
+# native aacenc transient overshoot (up to +1.68 dB on Ch-2 in R6 cand-03) stays strictly below
+# digital full scale with Flat factor == 0.000 while loudnorm holds -14.0 LUFS.
+PRE_AAC_TRUE_PEAK_LIMITER: Final = "alimiter=limit=-2.10dB:attack=5:release=50:asc=1:level=false"
 
 # 48 kHz stereo is what every target re-encodes to. Handing them 44.1 kHz buys one extra
 # resample for nothing.

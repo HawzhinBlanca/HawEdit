@@ -839,6 +839,12 @@ _INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS | frozenset(
         "بکا",
         "بکەم",
         "بکە",
+        "کا",
+        "بیکات",
+        "بیکا",
+        "جیاتی",
+        "ئا",
+        "چونکە",
     }
 )
 _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
@@ -886,6 +892,12 @@ _INSIGHT_BAD_START_VERBS_CKB: Final[frozenset[str]] = frozenset(
         "دەزانم",
         "ئەمەوێ",
         "دەمەوێ",
+        "بیکات",
+        "بیکا",
+        "جیاتی",
+        "ئا",
+        "چونکە",
+        "نەکراون",
     }
 )
 _INSIGHT_INCOMPLETE_TAIL_OBJECTS_CKB: Final[frozenset[str]] = frozenset(
@@ -898,6 +910,8 @@ _INSIGHT_INCOMPLETE_TAIL_OBJECTS_CKB: Final[frozenset[str]] = frozenset(
         "ئیشی",
         "کاری",
         "حسابی",
+        "نەکراون",
+        "نەکراوە",
     }
 )
 
@@ -934,11 +948,26 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             raw_toks.pop(0)
         while raw_toks and raw_toks[-1] in _INSIGHT_WEAK_EDGE_CKB:
             raw_toks.pop()
+        has_stutter_repeat = any(
+            len(raw_toks[i]) >= 4
+            and len(raw_toks[i + 1]) >= 4
+            and (
+                raw_toks[i] == raw_toks[i + 1]
+                or raw_toks[i][:4] == raw_toks[i + 1][:4]
+                or raw_toks[i][-4:] == raw_toks[i + 1][-4:]
+            )
+            for i in range(len(raw_toks) - 1)
+        )
+        has_mid_clause_junk = bool(set(raw_toks) & {"چونکە", "جیاتی", "ئا"}) or (
+            len(raw_toks) == 3 and raw_toks[1] == "و" and raw_toks[-1].endswith("انە")
+        )
         if (
             2 <= len(raw_toks) <= 4
             and raw_toks[0] != "پێویستە"
             and raw_toks[0] not in _INSIGHT_BAD_START_VERBS_CKB
             and raw_toks[-1] not in _INSIGHT_INCOMPLETE_TAIL_OBJECTS_CKB
+            and not has_stutter_repeat
+            and not has_mid_clause_junk
             and not ({"کە", "پێویستە"} <= set(raw_toks))
             and not any(t.isdecimal() for t in raw_toks)
             and not any("هاها" in t or "هەهە" in t or "هههه" in t for t in raw_toks)
@@ -1120,6 +1149,8 @@ def extract_kurdish_insight_callouts(
     excluded_windows_ms: Sequence[tuple[int, int]] = (),
     max_cards: int = 1,
     min_spacing_ms: int = 9_500,
+    context_text: str = "",
+    forbid_generic_kicker: bool = False,
 ) -> tuple[VisualInterrupt, ...]:
     """Extract 1–2 verbatim Kurdish Editorial Insight callouts during long visual droughts.
 
@@ -1156,6 +1187,15 @@ def extract_kurdish_insight_callouts(
             continue
         phrase = " ".join(best_slice)
         kicker = _derive_kurdish_insight_kicker(best_slice)
+        if kicker == "خاڵی سەرەکی" and context_text.strip():
+            ctx_toks = [t.strip().strip(_STAT_STRIP) for t in context_text.split() if t.strip()]
+            ctx_kicker = _derive_kurdish_insight_kicker(ctx_toks)
+            if ctx_kicker != "خاڵی سەرەکی" and not any(
+                m in ctx_kicker for m in ("ئامار", "ژمارە", "ڕێژە")
+            ):
+                kicker = ctx_kicker
+        if kicker == "خاڵی سەرەکی" and forbid_generic_kicker:
+            kicker = "تێبینی گرنگ"
         if is_anchor:
             score = sum(3 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
             candidates.append((score, t_ms, f"{kicker} | {phrase}"))

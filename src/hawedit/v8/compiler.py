@@ -3794,18 +3794,21 @@ def _detect_in_span_splice_flashes_ms(
     long_span_min_ms: int = 1_800,
 ) -> tuple[AssemblySpan, ...]:
     """Detect in-span studio camera flashes <= ``flash_window_ms`` (or ``long_span_flash_window_ms``
-    = 650 ms on spans >= ``long_span_min_ms``) from an editorial splice and attach video-only
-    ``tpad`` holds onto the affected ``AssemblySpan``s with zero audio or word-timestamp drift
+    = 650 ms on spans >= ``long_span_min_ms``) from an editorial splice — plus outer head cuts
+    <= 500 ms on ``spans[0]`` and outer trailing cuts <= 800 ms on ``spans[-1]`` — and attach
+    video-only ``tpad`` holds onto the affected ``AssemblySpan``s with zero audio or word drift
     (D-415 R6 / D-416).
     """
-    if len(spans) < 2:
-        return tuple(spans)
+    if not spans:
+        return ()
     has_proxy = proxy_mp4 is not None and proxy_mp4.is_file() and proxy_mp4.stat().st_size > 0
     has_real_src = (
         source_mp4 is not None and source_mp4.is_file() and source_mp4.stat().st_size > 16
     )
     if not has_proxy and not has_real_src:
         return tuple(spans)
+    outer_head_win_ms = 500
+    outer_tail_win_ms = 800
     eff_long_win = (
         long_span_flash_window_ms
         if long_span_flash_window_ms is not None
@@ -3870,11 +3873,38 @@ def _detect_in_span_splice_flashes_ms(
             if valid_heads:
                 head_freeze[k + 1] = max(head_freeze.get(k + 1, 0), max(valid_heads))
 
+    def _scan_outer_head() -> None:
+        sp0 = spans[0]
+        if sp0.duration_ms < min_span_ms:
+            return
+        h_out = min(sp0.source_out_ms, sp0.source_in_ms + outer_head_win_ms + 80)
+        h_cuts = _source_window_cuts(sp0.source_in_ms, h_out)
+        valid_h = [rc for rc in h_cuts if 0 < rc <= outer_head_win_ms]
+        if valid_h:
+            head_freeze[0] = max(head_freeze.get(0, 0), max(valid_h))
+
+    def _scan_outer_tail() -> None:
+        last_idx = len(spans) - 1
+        sp_last = spans[last_idx]
+        if sp_last.duration_ms < min_span_ms:
+            return
+        t_in = max(sp_last.source_in_ms, sp_last.source_out_ms - (outer_tail_win_ms + 80))
+        t_cuts = _source_window_cuts(t_in, sp_last.source_out_ms)
+        t_dur = sp_last.source_out_ms - t_in
+        valid_t = [t_dur - rc for rc in t_cuts if 0 < (t_dur - rc) <= outer_tail_win_ms]
+        if valid_t:
+            tail_freeze[last_idx] = max(tail_freeze.get(last_idx, 0), max(valid_t))
+
     if not has_proxy or proxy_mp4 is None:
         for k in range(len(spans) - 1):
             _scan_source_splice(k)
+        _scan_outer_head()
+        _scan_outer_tail()
     else:
         total_s = sum(sp.duration_ms for sp in spans) / 1000.0
+        total_cfr_ms = int(
+            round(sum(round((sp.duration_ms / 1000.0) * fps_val) / fps_val for sp in spans) * 1000)
+        )
         proxy_cuts_ms = _scan_gray_mad_cuts_ms(
             [
                 str(binary),
@@ -3894,6 +3924,26 @@ def _detect_in_span_splice_flashes_ms(
             fps=fps_val,
             timeout_s=max(30.0, total_s * 2.0),
         )
+        # Outer clip boundaries: freeze opening <= 500 ms studio cuts (cand-06) and trailing
+        # <= 800 ms cuts (cand-01 empty curtain) without shifting audio or words.
+        outer_head_hits = [t_p for t_p in proxy_cuts_ms if 0 < t_p <= outer_head_win_ms]
+        if outer_head_hits and spans[0].duration_ms >= min_span_ms:
+            if has_real_src:
+                _scan_outer_head()
+            else:
+                head_freeze[0] = max(head_freeze.get(0, 0), max(outer_head_hits))
+        outer_tail_hits = [
+            total_cfr_ms - t_p
+            for t_p in proxy_cuts_ms
+            if 0 < (total_cfr_ms - t_p) <= outer_tail_win_ms
+        ]
+        if outer_tail_hits and spans[-1].duration_ms >= min_span_ms:
+            if has_real_src:
+                _scan_outer_tail()
+            else:
+                last_idx = len(spans) - 1
+                tail_freeze[last_idx] = max(tail_freeze.get(last_idx, 0), max(outer_tail_hits))
+
         splice_est_ms: list[int] = []
         acc_cfr_s = 0.0
         for sp in spans[:-1]:
@@ -3912,7 +3962,7 @@ def _detect_in_span_splice_flashes_ms(
                 delta = abs(est_ms - t_p)
                 if 0 < delta <= max_scan_win:
                     splice_near_proxy_cuts.append((k, est_ms, t_p))
-        if not flash_pairs and not splice_near_proxy_cuts:
+        if not flash_pairs and not splice_near_proxy_cuts and not head_freeze and not tail_freeze:
             return tuple(spans)
 
         checked_splices: set[int] = set()
@@ -4035,7 +4085,7 @@ def _prepare_real_timeline(
             episode_proxy=config.episode_proxy,
         )
         has_proxy = proxy_mp4.is_file() and proxy_mp4.stat().st_size > 0
-        if has_proxy and len(spans_tuple) > 1:
+        if has_proxy and len(spans_tuple) >= 1:
             flash_src_mp4 = (
                 config.episode_proxy.proxy_video_640p
                 if (
@@ -5874,11 +5924,21 @@ def _merge_short_camera_shots(
     *,
     min_shot_ms: int = 1_000,
     protected_windows_ms: Sequence[tuple[int, int]] = (),
+    source_shot_cuts_ms: Sequence[int] = (),
 ) -> Any:
-    """Merge opening or interior ``< min_shot_ms`` flash shots into their adjacent neighbor."""
+    """Merge opening or interior ``< min_shot_ms`` flash shots into their adjacent neighbor.
+
+    Never merges across a real in-source camera cut (``source_shot_cuts_ms``) so Camera B's crop
+    is never pasted onto Camera A's pixels, and never merges mandatory ``protected_windows_ms``.
+    """
     if plan.duration_ms < 2 * min_shot_ms or len(plan.shots) < 2:
         return plan
     protected = {(int(s), int(e)) for s, e in protected_windows_ms if int(e) > int(s)}
+    src_cuts = tuple(int(c) for c in source_shot_cuts_ms if 0 < int(c) < plan.duration_ms)
+
+    def _is_source_cut(t_ms: int) -> bool:
+        return any(abs(t_ms - sc) <= 80 for sc in src_cuts)
+
     shots = list(plan.shots)
     logs = list(plan.decision_log)
     has_aligned_logs = len(logs) == len(shots)
@@ -5890,6 +5950,7 @@ def _merge_short_camera_shots(
                 for i, sh in enumerate(shots)
                 if sh.duration_ms < min_shot_ms
                 and (int(sh.start_ms), int(sh.end_ms)) not in protected
+                and not _is_source_cut(int(sh.end_ms) if i == 0 else int(sh.start_ms))
             ),
             None,
         )
@@ -5964,6 +6025,7 @@ def _plan_semi_markov_camera_for_clip(
     proxy_height: int | None = None,
     split_windows_ms: Sequence[tuple[int, int]] = (),
     same_angle_seams_ms: Sequence[int] = (),
+    source_shot_cuts_ms: Sequence[int] = (),
 ) -> tuple[Any, tuple[LockedCropWindow, ...]]:
     """Run opt-in Semi-Markov DP virtual camera planning over measured V8 ASD/reaction evidence."""
     from hawedit.editorial_camera import (
@@ -6332,7 +6394,12 @@ def _plan_semi_markov_camera_for_clip(
     except EditorialCameraError as exc:
         raise V8CompileError(f"Semi-Markov camera planning failed: {exc}") from exc
 
-    plan = _merge_short_camera_shots(plan, min_shot_ms=1_000, protected_windows_ms=split_windows_ms)
+    plan = _merge_short_camera_shots(
+        plan,
+        min_shot_ms=1_000,
+        protected_windows_ms=split_windows_ms,
+        source_shot_cuts_ms=source_shot_cuts_ms,
+    )
 
     planned_crops: list[LockedCropWindow] = []
     for shot_idx, shot in enumerate(plan.shots):
@@ -7002,6 +7069,9 @@ def compile_v8_clip(
             }
             if pre_same_angle_seams:
                 sm_kwargs["same_angle_seams_ms"] = pre_same_angle_seams
+            src_cuts_for_merge = tuple(sorted({*effective_shot_cuts, *pre_true_angle_cuts}))
+            if src_cuts_for_merge:
+                sm_kwargs["source_shot_cuts_ms"] = src_cuts_for_merge
             camera_plan_res, planned_crops = _plan_semi_markov_camera_for_clip(**sm_kwargs)
             # Micro-Edit Tier 4: snap ONLY virtual camera cuts (never native studio camera cuts or
             # span splices within +-200 ms) onto blink-end / saccade anchors, then clamp drift.
@@ -8602,6 +8672,8 @@ def compile_v8_clip(
                     excluded_windows_ms=_card_excluded_windows_ms(effective_script.hook_title_ckb),
                     max_cards=4,
                     min_spacing_ms=5_000,
+                    context_text=effective_script.hook_title_ckb,
+                    forbid_generic_kicker=(active_cfg.director_backend != "offline"),
                 )
                 fb_solo = tuple(
                     vi

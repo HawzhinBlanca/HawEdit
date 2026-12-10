@@ -2081,7 +2081,11 @@ def compile_v8_episode(
                         backend=story_backend,
                         model_id=cfg.director_model,
                         base_url=cfg.omni_url,
-                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                        min_kept_ms=(
+                            min(cfg.max_duration_ms, cfg.min_duration_ms + 1_500)
+                            if cfg.min_duration_ms >= 24_000
+                            else int(cfg.min_duration_ms * 0.84)
+                        ),
                         language=resolved_lang,
                     )
                     ver_c, vres_c = verify_story_meaning_preservation(
@@ -2128,7 +2132,11 @@ def compile_v8_episode(
                         backend=story_backend,
                         model_id=cfg.director_model,
                         base_url=cfg.omni_url,
-                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                        min_kept_ms=(
+                            min(cfg.max_duration_ms, cfg.min_duration_ms + 1_500)
+                            if cfg.min_duration_ms >= 24_000
+                            else int(cfg.min_duration_ms * 0.84)
+                        ),
                         language=resolved_lang,
                     )
                     verified_recipe, verify_res = verify_story_meaning_preservation(
@@ -2218,7 +2226,36 @@ def compile_v8_episode(
                             target_pause_ms=max(cfg.silence_target_gap_ms, 140),
                             cut_picker_mode=cfg.cut_picker_mode,
                         )
-                min_compacted_ms = int(cfg.min_duration_ms * 0.78)
+                if (
+                    cfg.min_duration_ms >= 24_000
+                    and compiled.total_duration_ms < cfg.min_duration_ms
+                    and verified_recipe.drop_ranges
+                ):
+                    restored_recipe = dataclasses.replace(verified_recipe, drop_ranges=())
+                    restored_compiled = compile_story_to_assembly_spans(
+                        words,
+                        restored_recipe,
+                        audio_wav=resolved_wav_path,
+                        source_duration_ms=src_dur_ms,
+                        max_internal_pause_ms=(
+                            max(cfg.silence_threshold_ms, 650)
+                            if cfg.silence_threshold_ms > 0
+                            else 0
+                        ),
+                        target_pause_ms=max(cfg.silence_target_gap_ms, 140),
+                        cut_picker_mode=cfg.cut_picker_mode,
+                    )
+                    if (
+                        restored_compiled.total_duration_ms >= compiled.total_duration_ms
+                        and restored_compiled.total_duration_ms <= cfg.max_duration_ms + 2_500
+                    ):
+                        verified_recipe = restored_recipe
+                        compiled = restored_compiled
+                min_compacted_ms = (
+                    cfg.min_duration_ms
+                    if cfg.min_duration_ms >= 24_000
+                    else int(cfg.min_duration_ms * 0.78)
+                )
                 has_fuller_reserve = any(
                     sum(
                         words[sp.end_word_idx].end_ms - words[sp.start_word_idx].start_ms

@@ -1879,13 +1879,28 @@ def polish_clip_editorial_ckb(
                 if profile.code == "ckb" and not stat_hero and kicker == "خاڵی سەرەکی":
                     from hawedit.v8.broll import _derive_kurdish_insight_kicker
 
-                    topical = _derive_kurdish_insight_kicker(
-                        [t.strip(_STRIP_EDGE) for t in headline.split() if t.strip(_STRIP_EDGE)]
+                    # On insight cards whose kicker defaulted to generic, derive from headline +
+                    # hook; on demoted stat cards, derive from headline only (preserves clean
+                    # neutral fallback behavior).
+                    ctx_src = (
+                        f"{headline} {clean_hook}"
+                        if (card_type == "insight" and raw_kicker in ("", "خاڵی سەرەکی"))
+                        else headline
                     )
+                    cand_toks = [
+                        t.strip(_STRIP_EDGE) for t in ctx_src.split() if t.strip(_STRIP_EDGE)
+                    ]
+                    topical = _derive_kurdish_insight_kicker(cand_toks)
                     if topical != "خاڵی سەرەکی" and not any(
                         m in topical for m in ("ئامار", "ژمارە", "ڕێژە")
                     ):
                         kicker = topical
+                    elif (
+                        card_type == "insight"
+                        and raw_kicker in ("", "خاڵی سەرەکی")
+                        and clean_hook.strip()
+                    ):
+                        kicker = "تێبینی گرنگ"
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
                 card_toks = hl_toks
 
