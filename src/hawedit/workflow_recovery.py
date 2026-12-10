@@ -708,6 +708,10 @@ def publish_visual_package_idempotent(
     )
 
 
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
 class VisualWorkflowRecoveryManager:
     """Manages persistent checkpoints and state recovery across workflow interruptions."""
 
@@ -748,7 +752,11 @@ class VisualWorkflowRecoveryManager:
             ) from exc
 
         try:
-            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+            raw = json.loads(
+                text,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
         except ValueError as exc:
             raise WorkflowRecoveryError(
                 f"Corrupt checkpoint JSON in {self.checkpoint_path}: {exc}"
@@ -812,7 +820,11 @@ class VisualWorkflowRecoveryManager:
             ) from exc
 
         try:
-            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+            raw = json.loads(
+                text,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
         except ValueError as exc:
             raise WorkflowRecoveryError(
                 f"Corrupt retry budget JSON in {self.retry_budget_path}: {exc}"
@@ -1128,6 +1140,13 @@ def migrate_checkpoint_schema(
             raise WorkflowRecoveryError(
                 f"Invalid checkpoint entry for step {step_name!r}: expected a JSON object"
             )
+        if "step_name" in data:
+            raw_step_name = data["step_name"]
+            if not isinstance(raw_step_name, str) or raw_step_name != step_name:
+                raise WorkflowRecoveryError(
+                    f"Checkpoint key {step_name!r} does not match embedded step_name "
+                    f"{raw_step_name!r}"
+                )
         raw_status = data.get("status", WorkflowStepStatus.PENDING.value)
         if not isinstance(raw_status, str):
             raise WorkflowRecoveryError(

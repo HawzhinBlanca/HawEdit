@@ -41,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
             filtered.extend(raw[idx:])
             break
         if arg == "--run-id":
-            if idx + 1 >= len(raw):
+            if idx + 1 >= len(raw) or not raw[idx + 1].strip():
                 print("✗ --run-id requires a value", file=sys.stderr)
                 return 2
             run_id = raw[idx + 1]
@@ -49,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if arg.startswith("--run-id="):
             value = arg.split("=", 1)[1]
-            if not value:
+            if not value.strip():
                 print("✗ --run-id requires a value", file=sys.stderr)
                 return 2
             run_id = value

@@ -1333,7 +1333,13 @@ def is_echo_or_weak_hook(
         and len(hook_tokens) >= 4
         and bool(set(hook_tokens[2:]) & {"بۆ", "تا"})
     )
-    if hook_tokens[0] in bad_starts and not is_ckb_from_to_arc:
+    is_en_from_to_arc = (
+        profile.code == "en"
+        and hook_tokens[0] == "from"
+        and len(hook_tokens) >= 4
+        and "to" in hook_tokens[2:-1]
+    )
+    if hook_tokens[0] in bad_starts and not is_ckb_from_to_arc and not is_en_from_to_arc:
         return True, f"weak_fragment_start:{hook_tokens[0]}"
 
     if hook_tokens[-1] in profile.dangling_conjunctions:
@@ -1374,7 +1380,11 @@ def _hook_strength_score(hook_text: str, *, language: str = "ckb") -> int:
     raw = " ".join(str(hook_text or "").split()).strip()
     if not raw:
         return -10
-    profile = get_language_profile(language if language != "auto" else "ckb")
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    lang_key = language.strip().lower()
+    resolved_lang = detect_transcript_language((raw,)) if lang_key == "auto" else lang_key
+    profile = get_language_profile(resolved_lang)
     fold_ckb = profile.code == "ckb"
     casefold = not profile.is_rtl or _LATIN_SCRIPT_RE.search(raw) is not None
     toks = [
@@ -1455,16 +1465,26 @@ def should_keep_semantic_hook(
     sem_clean = _clean_single_line(semantic_hook, strip_edge='"«»', normalize_digits=True)
     if not sem_clean or len(sem_clean.split()) < 3:
         return False
-    sem_bad, _ = is_echo_or_weak_hook(sem_clean, opening_words, language=language)
+    if not isinstance(language, str):
+        raise ValueError(f"Unsupported language: {language!r}")
+    lang_key = language.strip().lower()
+    resolved_lang = (
+        detect_transcript_language(opening_words if opening_words else (sem_clean,))
+        if lang_key == "auto"
+        else lang_key
+    )
+    profile = get_language_profile(resolved_lang)
+    eff_lang = profile.code
+    sem_bad, _ = is_echo_or_weak_hook(sem_clean, opening_words, language=eff_lang)
     if sem_bad:
         return False
     pol_clean = _clean_single_line(polish_hook, strip_edge='"«»', normalize_digits=True)
     if not pol_clean or not (3 <= len(pol_clean.split()) <= 7):
         return True
-    pol_bad, _ = is_echo_or_weak_hook(pol_clean, opening_words, language=language)
+    pol_bad, _ = is_echo_or_weak_hook(pol_clean, opening_words, language=eff_lang)
     if pol_bad:
         return True
-    return not is_stronger_hook(pol_clean, sem_clean, language=language)
+    return not is_stronger_hook(pol_clean, sem_clean, language=eff_lang)
 
 
 def _polish_system_prompt_for_language(profile: LanguageProfile, *, clean_mode: bool) -> str:

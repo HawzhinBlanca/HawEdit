@@ -354,7 +354,21 @@ def _parse_v8_repurpose_payload(payload: Mapping[str, Any]) -> tuple[str, str, d
         merged.get("director_model"), "director_model", max_len=160
     )
     if director_model is not None:
-        director_model = validate_model_id(director_model, label="director_model")
+        if director == "gemini":
+            director_model = validate_model_id(director_model, label="director_model")
+        else:
+            if (
+                any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in director_model)
+                or any(bad in director_model for bad in ("?", "#", "\\", ".."))
+                or director_model.startswith("/")
+                or director_model.endswith("/")
+                or director_model.count("/") > 1
+                or not re.fullmatch(
+                    r"[A-Za-z0-9][A-Za-z0-9._:-]*(?:/[A-Za-z0-9][A-Za-z0-9._:-]*)?",
+                    director_model,
+                )
+            ):
+                raise ValueError(f"director_model contains invalid characters: {director_model!r}")
     raw_local_modality = merged.get("local_modality")
     if raw_local_modality is None or raw_local_modality == "" or raw_local_modality == "auto":
         local_modality: str | None = None

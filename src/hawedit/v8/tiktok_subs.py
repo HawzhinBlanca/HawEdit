@@ -75,6 +75,7 @@ __all__ = [
     "chunks_to_srt_sentences",
     "compute_active_overlay_y_band",
     "dedup_proclitic_stutter_words",
+    "dedup_proclitic_stutter_words_with_index_map",
     "measure_subtitle_readability",
     "overlay_band_metadata_path",
     "pace_viral_captions",
@@ -763,20 +764,21 @@ def chunk_viral_kurdish_words(
     return tuple(chunks)
 
 
-def dedup_proclitic_stutter_words(
+def dedup_proclitic_stutter_words_with_index_map(
     words: Sequence[Word],
     *,
     hard_breaks_ms: Sequence[int] = (),
     max_gap_ms: int = 350,
-) -> tuple[Word, ...]:
-    """Collapse consecutive identical Sorani proclitic stutters on canonical ``Word`` streams.
+) -> tuple[tuple[Word, ...], dict[int, tuple[int, ...]]]:
+    """Collapse consecutive identical Sorani proclitic stutters and return exact src->dst mapping.
 
     Merges adjacent proclitic stutters (e.g. ``'لە' + 'لە' -> 'لە'`` with span
     ``[w0.start_ms, max(w0.end_ms, w1.end_ms)]``) on the canonical ``Word`` sequence itself
-    so ``.words.json`` and ``.v8.srt`` stay in exact 1:1 token parity (Bit 3).
+    so ``.words.json`` and ``.v8.srt`` stay in exact 1:1 token parity (Bit 3), even when adjacent
+    words share identical ``start_ms`` timestamps (e.g. 1 ms ``op="split"`` tokens).
     """
     if len(words) < 2:
-        return tuple(words)
+        return tuple(words), {i: (i,) for i in range(len(words))}
     breaks = tuple(sorted(set(hard_breaks_ms)))
 
     def _crosses(a_end: int, b_start: int, a_start: int, b_end: int) -> bool:
@@ -791,7 +793,8 @@ def dedup_proclitic_stutter_words(
         )
 
     out: list[Word] = []
-    for w in words:
+    idx_map: dict[int, tuple[int, ...]] = {}
+    for src_i, w in enumerate(words):
         if out:
             prev = out[-1]
             prev_clean = _clean(prev.w)
@@ -814,9 +817,24 @@ def dedup_proclitic_stutter_words(
                         end_ms=max(prev.end_ms, w.end_ms),
                         conf=max(prev.conf, w.conf),
                     )
+                    idx_map[src_i] = (len(out) - 1,)
                     continue
+        idx_map[src_i] = (len(out),)
         out.append(w)
-    return tuple(out)
+    return tuple(out), idx_map
+
+
+def dedup_proclitic_stutter_words(
+    words: Sequence[Word],
+    *,
+    hard_breaks_ms: Sequence[int] = (),
+    max_gap_ms: int = 350,
+) -> tuple[Word, ...]:
+    """Collapse consecutive identical Sorani proclitic stutters on canonical ``Word`` streams."""
+    deduped, _ = dedup_proclitic_stutter_words_with_index_map(
+        words, hard_breaks_ms=hard_breaks_ms, max_gap_ms=max_gap_ms
+    )
+    return deduped
 
 
 def pace_viral_captions(
@@ -1295,7 +1313,8 @@ def pace_viral_captions(
                     wanted_start < start
                     and wanted_start <= prv_p.end_ms
                     and (wanted_start - prv_p.start_ms) >= max(flash_floor_ms, len(prv_p.words))
-                    and not any(wanted_start <= br < start for br in strict_breaks)
+                    and not _crosses_hard(prv_p, chunk)
+                    and not any(wanted_start <= br <= start for br in strict_breaks)
                 ):
                     prv_words = _clamp_chunk_words_to_bounds(
                         prv_p.words, prv_p.start_ms, wanted_start

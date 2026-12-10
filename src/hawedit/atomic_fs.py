@@ -203,6 +203,15 @@ def validate_zip_member(info: zipfile.ZipInfo, *, allow_dirs: bool = False) -> P
     return validate_zip_member_name(info.filename, allow_dirs=allow_dirs)
 
 
+def _is_non_symlink_dir(path: Path) -> bool:
+    """Return True iff ``path`` is a real directory (not a symlink or reparse point)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not is_reparse_point(st)
+
+
 def replace_atomic(staging: Path, destination: Path) -> None:
     """Atomically replace ``destination`` with ``staging``, retrying Windows sharing conflicts."""
     if os.name != "nt":
@@ -222,7 +231,7 @@ def replace_atomic(staging: Path, destination: Path) -> None:
                 )
                 if (
                     not is_win_transient
-                    or destination.is_dir()
+                    or _is_non_symlink_dir(destination)
                     or attempt == _WINDOWS_REPLACE_MAX_ATTEMPTS - 1
                     or (attempt >= 32 and time.monotonic() >= deadline)
                 ):

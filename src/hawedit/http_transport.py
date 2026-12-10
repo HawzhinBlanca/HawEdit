@@ -45,7 +45,7 @@ def is_loopback_host(hostname: str | None) -> bool:
 def _is_disallowed_ip_host(hostname: str) -> bool:
     """Return True for private/link-local/reserved/loopback-alias or obfuscated numeric IP hosts."""
     host = hostname.strip().lower().strip("[]").rstrip(".")
-    if not host:
+    if not host or host == "localhost" or host.endswith(".localhost"):
         return True
     try:
         addr = ipaddress.ip_address(host)

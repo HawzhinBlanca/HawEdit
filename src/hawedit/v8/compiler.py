@@ -19,7 +19,7 @@ import wave
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import pairwise
 from pathlib import Path
@@ -130,7 +130,7 @@ from hawedit.v8.tiktok_subs import (
     TikTokSubtitleError,
     ViralCaptionChunk,
     build_viral_tiktok_ass,
-    dedup_proclitic_stutter_words,
+    dedup_proclitic_stutter_words_with_index_map,
     overlay_band_metadata_path,
     pace_viral_captions,
     read_overlay_band_metadata,
@@ -5246,28 +5246,64 @@ def _normalize_critique_word_repairs(
                     )
                     if (
                         len(sibling_new) > 1
-                        and r.op == "replace"
                         and r.word_index in sibling_new
-                        and p_end == r.word_index
+                        and p_end in sibling_new
                     ):
-                        rebuilt_parts = [
-                            r.repaired if k == r.word_index else prior_repaired_words[k].w
-                            for k in sibling_new
-                            if 0 <= k < len(prior_repaired_words)
-                        ]
-                        if 2 <= len(rebuilt_parts) <= 3:
+                        rebuilt_parts: list[str] = []
+                        inserted = False
+                        for k in sibling_new:
+                            if not (0 <= k < len(prior_repaired_words)):
+                                continue
+                            if r.word_index <= k <= p_end:
+                                if not inserted:
+                                    if r.op != "delete":
+                                        rebuilt_parts.append(r.repaired)
+                                    inserted = True
+                                continue
+                            rebuilt_parts.append(prior_repaired_words[k].w)
+                        rebuilt_tokens = " ".join(rebuilt_parts).split()
+                        if not rebuilt_tokens:
                             normalized.append(
                                 WordRepair(
                                     word_index=orig_s,
                                     end_word_index=None,
                                     original=orig_text,
-                                    repaired=" ".join(rebuilt_parts),
+                                    repaired="",
+                                    reason=r.reason,
+                                    op="delete",
+                                )
+                            )
+                            changed = True
+                            continue
+                        if len(rebuilt_tokens) == 1:
+                            normalized.append(
+                                WordRepair(
+                                    word_index=orig_s,
+                                    end_word_index=None,
+                                    original=orig_text,
+                                    repaired=rebuilt_tokens[0],
+                                    reason=r.reason,
+                                    op="replace",
+                                )
+                            )
+                            changed = True
+                            continue
+                        if 2 <= len(rebuilt_tokens) <= 3:
+                            normalized.append(
+                                WordRepair(
+                                    word_index=orig_s,
+                                    end_word_index=None,
+                                    original=orig_text,
+                                    repaired=" ".join(rebuilt_tokens),
                                     reason=r.reason,
                                     op="split",
                                 )
                             )
                             changed = True
                             continue
+                    eff_op: Literal["replace", "merge", "split", "delete"] = (
+                        "replace" if r.op == "merge" else r.op
+                    )
                     normalized.append(
                         WordRepair(
                             word_index=orig_s,
@@ -5275,7 +5311,7 @@ def _normalize_critique_word_repairs(
                             original=orig_text,
                             repaired=r.repaired,
                             reason=r.reason,
-                            op=r.op,
+                            op=eff_op,
                         )
                     )
                     changed = True
@@ -6719,7 +6755,10 @@ def compile_v8_clip(
                 preflight_cactus_mirage()
             except CactusMirageError as exc:
                 raise V8CompileError(f"Cactus Mirage QA preflight failed: {exc}") from exc
-    with tempfile.TemporaryDirectory(prefix=f"hawedit-v8-{clip_id[:16]}-") as work_str:
+    with (
+        tempfile.TemporaryDirectory(prefix=f"hawedit-v8-{clip_id[:16]}-") as work_str,
+        ExitStack() as broll_cleanup,
+    ):
         work_dir = Path(work_str)
         prepared: _PreparedTimeline | None = None
         if use_real_media:
@@ -7608,6 +7647,40 @@ def compile_v8_clip(
             (int(s), int(e)) for s, e, _, _ in split_windows if int(e) > int(s)
         )
 
+        claimed_broll_ids: set[str] = set()
+        compile_succeeded = False
+        shared_broll_ids_outer = active_cfg._shared_used_broll_ids
+        shared_broll_lock_outer = active_cfg._shared_used_broll_lock
+
+        def _release_dropped_broll_claims(kept_items: Sequence[BRollItem]) -> None:
+            if (
+                not claimed_broll_ids
+                or shared_broll_ids_outer is None
+                or shared_broll_lock_outer is None
+            ):
+                return
+            kept_ids = {broll_asset_id(bi.path) for bi in kept_items}
+            dropped = claimed_broll_ids - kept_ids
+            if dropped:
+                with shared_broll_lock_outer:
+                    for aid in dropped:
+                        shared_broll_ids_outer.discard(aid)
+                claimed_broll_ids.difference_update(dropped)
+
+        def _rollback_unshipped_broll_claims() -> None:
+            if (
+                not compile_succeeded
+                and claimed_broll_ids
+                and shared_broll_ids_outer is not None
+                and shared_broll_lock_outer is not None
+            ):
+                with shared_broll_lock_outer:
+                    for aid in claimed_broll_ids:
+                        shared_broll_ids_outer.discard(aid)
+                claimed_broll_ids.clear()
+
+        broll_cleanup.callback(_rollback_unshipped_broll_claims)
+
         def _run_polish_and_broll() -> tuple[
             Any, tuple[BRollItem, ...], tuple[VisualInterrupt, ...], tuple[CameraMove, ...]
         ]:
@@ -7778,6 +7851,7 @@ def compile_v8_clip(
                             if aid in shared_broll_ids:
                                 continue
                             shared_broll_ids.add(aid)
+                            claimed_broll_ids.add(aid)
                             deduped_local.append(bi)
                         local_broll = tuple(deduped_local)
             return local_polish_res, local_broll, local_cue_stats, tuple(local_cover_punches)
@@ -8018,6 +8092,7 @@ def compile_v8_clip(
 
         active_split_windows = list(split_windows)
         active_broll_items = list(resolved_broll)
+        _release_dropped_broll_claims(active_broll_items)
         if isinstance(active_rnd, DefaultV8ClipRenderer):
             active_rnd.set_visual_extras(
                 b_roll=tuple(active_broll_items),
@@ -8104,7 +8179,7 @@ def compile_v8_clip(
             if (editorial_polish_res is not None and active_cfg.show_cards)
             else ()
         )
-        auto_stat_interrupts: tuple[VisualInterrupt, ...] = ()
+        auto_stat_interrupts: tuple[VisualInterrupt, ...] = polish_interrupts
         if (
             use_real_media
             and director is None
@@ -8520,6 +8595,7 @@ def compile_v8_clip(
         last_coherence_repairs: list[tuple[WordRepair, ...]] = [()]
         last_repair_idx_map: list[dict[int, tuple[int, ...]]] = [{}]
         last_coh_idx_map: list[dict[int, tuple[int, ...]] | None] = [None]
+        last_repaired_timings: list[tuple[tuple[int, int], ...]] = [()]
 
         def _run(
             cur: DirectorScript,
@@ -8527,6 +8603,7 @@ def compile_v8_clip(
             reuse_subs: SubtitleArtifact | None = None,
             reuse_clean_base: Path | None = None,
             beats_in_repaired_coords: bool = False,
+            prior_repair_idx_map: Mapping[int, tuple[int, ...]] | None = None,
         ) -> tuple[DirectorScript, tuple[Word, ...], str, tuple[int, ...], SubtitleArtifact, Path]:
             input_cur = cur
             # Restore pre-remap beats before validating against effective_words on critique/grill
@@ -8747,19 +8824,12 @@ def compile_v8_clip(
                     if isinstance(active_sub, DefaultV8SubtitleRenderer)
                     else ((co_end_ms,) if co_end_ms is not None and co_end_ms > 0 else ())
                 )
-                deduped_words = dedup_proclitic_stutter_words(repaired, hard_breaks_ms=dedup_hb)
+                deduped_words, dedup_idx_map = dedup_proclitic_stutter_words_with_index_map(
+                    repaired, hard_breaks_ms=dedup_hb
+                )
                 if len(deduped_words) < len(repaired):
                     # Map pre-dedup indices to canonical post-dedup indices so caption_beats and
                     # .words.json stay in exact 1:1 token parity with .v8.srt (Bit 3).
-                    dedup_idx_map: dict[int, tuple[int, ...]] = {}
-                    dst_i = 0
-                    for src_i, sw in enumerate(repaired):
-                        while (
-                            dst_i + 1 < len(deduped_words)
-                            and sw.start_ms >= deduped_words[dst_i + 1].start_ms
-                        ):
-                            dst_i += 1
-                        dedup_idx_map[src_i] = (dst_i,)
                     repair_idx_map = {
                         orig_i: tuple(
                             dict.fromkeys(dst for mid in mids for dst in dedup_idx_map.get(mid, ()))
@@ -8780,6 +8850,41 @@ def compile_v8_clip(
             last_repair_idx_map[0] = repair_idx_map
             last_coh_idx_map[0] = coh_to_final_map
             if beats_pre_remapped:
+                if (
+                    beats_in_repaired_coords
+                    and prior_repair_idx_map is not None
+                    and dict(prior_repair_idx_map) != repair_idx_map
+                ):
+                    prior_to_orig: dict[int, list[int]] = {}
+                    for o_idx, p_idxs in prior_repair_idx_map.items():
+                        for p_i in p_idxs:
+                            prior_to_orig.setdefault(p_i, []).append(o_idx)
+                    prior_word_count = max(prior_to_orig, default=-1) + 1
+                    all_prior_in_bounds = all(
+                        0 <= idx < prior_word_count
+                        for b in effective_script.caption_beats
+                        for idx in b.word_indices
+                    ) and all(
+                        b.power_word_index is None or 0 <= b.power_word_index < prior_word_count
+                        for b in effective_script.caption_beats
+                    )
+                    if all_prior_in_bounds:
+                        prior_to_new: dict[int, tuple[int, ...]] = {
+                            p_i: tuple(
+                                dict.fromkeys(
+                                    n_i
+                                    for o_i in sorted(o_list)
+                                    for n_i in repair_idx_map.get(o_i, ())
+                                )
+                            )
+                            for p_i, o_list in prior_to_orig.items()
+                        }
+                        effective_script = replace(
+                            effective_script,
+                            caption_beats=remap_caption_beats_after_repairs(
+                                effective_script.caption_beats, prior_to_new, len(repaired)
+                            ),
+                        )
                 validate_director_script(
                     DirectorScript(
                         clip_id=effective_script.clip_id,
@@ -9001,7 +9106,7 @@ def compile_v8_clip(
                             effective_script, hook_title_ckb=semantic_hook_candidate
                         )
                     elif lang_profile.code != "ckb":
-                        if not cur_hook_text and active_cfg.show_hook_banner and repaired:
+                        if not cur_script_ok and active_cfg.show_hook_banner and repaired:
                             fallback_hook = " ".join(w.w for w in repaired[:6]).strip()
                             effective_script = replace(
                                 effective_script, hook_title_ckb=fallback_hook
@@ -9146,6 +9251,21 @@ def compile_v8_clip(
                 or effective_script.caption_beats != input_cur.caption_beats
             ):
                 reuse_subs = None
+            cur_repaired_timings = tuple((w.start_ms, w.end_ms) for w in repaired)
+            has_music_ducking = (
+                active_cfg.music_mood != "none"
+                or active_cfg.music_stem_path is not None
+                or active_cfg.music_stem_dir is not None
+            )
+            if reuse_clean_base is not None and (
+                effective_script.visual_interrupts != input_cur.visual_interrupts
+                or (
+                    has_music_ducking
+                    and last_repaired_timings[0]
+                    and cur_repaired_timings != last_repaired_timings[0]
+                )
+            ):
+                reuse_clean_base = None
             if (
                 reuse_clean_base is not None
                 and reuse_clean_base.is_file()
@@ -9277,6 +9397,7 @@ def compile_v8_clip(
                         output_mp4=output_mp4,
                         config=active_cfg,
                     )
+            last_repaired_timings[0] = cur_repaired_timings
             write_text_atomic(script_path, effective_script.to_json(indent=2) + "\n")
             return effective_script, repaired, cam_flt, cam_jumps, sub_art, rendered
 
@@ -9717,6 +9838,7 @@ def compile_v8_clip(
                             for idx_b, bi in enumerate(active_broll_items)
                             if idx_b not in bad_broll_set
                         ]
+                        _release_dropped_broll_claims(active_broll_items)
                         if isinstance(active_rnd, DefaultV8ClipRenderer):
                             active_rnd.set_visual_extras(
                                 b_roll=tuple(active_broll_items),
@@ -9802,7 +9924,6 @@ def compile_v8_clip(
                     )
             return cur_script, cur_repaired, cur_cam_flt, cur_cam_jumps, cur_subs, cur_mp4, report
 
-        compile_succeeded = False
         try:
             script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4 = _run(
                 script
@@ -9874,10 +9995,21 @@ def compile_v8_clip(
                             and script.cuts == prev_script.cuts
                             and script.cold_open_span_ms == prev_script.cold_open_span_ms
                         )
+                        prev_card_starts = (
+                            tuple(vi.start_ms for vi in prev_script.visual_interrupts)
+                            if active_cfg.show_cards
+                            else ()
+                        )
+                        cur_card_starts = (
+                            tuple(vi.start_ms for vi in script.visual_interrupts)
+                            if active_cfg.show_cards
+                            else ()
+                        )
                         media_unchanged = (
                             script.camera_moves == prev_script.camera_moves
                             and script.cuts == prev_script.cuts
                             and script.cold_open_span_ms == prev_script.cold_open_span_ms
+                            and cur_card_starts == prev_card_starts
                         )
                         existing_clean_base = out_dir / f"{script.clip_id}.v8.clean.mp4"
                         reuse_base_path: Path | None = (
@@ -9907,6 +10039,7 @@ def compile_v8_clip(
                             reuse_subs=subtitles if subs_unchanged else None,
                             reuse_clean_base=reuse_base_path,
                             beats_in_repaired_coords=patched_beats,
+                            prior_repair_idx_map=prior_map,
                         )
                         (
                             script,
@@ -10007,6 +10140,7 @@ def compile_v8_clip(
         finally:
             if not compile_succeeded:
                 output_mp4.unlink(missing_ok=True)
+                _rollback_unshipped_broll_claims()
             if use_real_media:
                 default_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if default_overlay.is_file():

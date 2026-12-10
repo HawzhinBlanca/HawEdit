@@ -2331,7 +2331,7 @@ def _resample_1d_bandlimited(sig: NDArray[np.float64], target_len: int) -> NDArr
     if n < target_len and n % 2 == 0 and n_copy > 1:
         out_spec[n_copy - 1] *= 0.5
     elif n > target_len and target_len % 2 == 0 and n_copy > 1:
-        out_spec[n_copy - 1] = out_spec[n_copy - 1].real + 0.0j
+        out_spec[n_copy - 1] = 2.0 * out_spec[n_copy - 1].real + 0.0j
     resampled = np.fft.irfft(out_spec, n=target_len) * (float(target_len) / float(n))
     return np.asarray(resampled, dtype=np.float64)
 

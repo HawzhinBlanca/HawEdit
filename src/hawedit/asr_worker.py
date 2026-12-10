@@ -279,11 +279,7 @@ def _infer_request(
         raise ValueError("ASR worker request language must be a non-empty string")
     else:
         req_language = _validate_asr_language(raw_language)
-    if (
-        raw_language is not None
-        and backend is not None
-        and getattr(backend, "language", "ckb_Arab") != req_language
-    ):
+    if backend is not None and getattr(backend, "language", "ckb_Arab") != req_language:
         raise ValueError(
             f"ASR worker request language {req_language!r} differs from supplied backend language"
         )

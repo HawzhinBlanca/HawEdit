@@ -2122,6 +2122,38 @@ _WORD_BOUNDARY_SURGEON_PROMPT: Final[str] = (
 )
 
 
+def _word_boundary_surgeon_prompt_for_language(profile: LanguageProfile) -> str:
+    """Return the word-boundary surgeon prompt matched to the transcript language."""
+    if profile.code == "ckb":
+        return _WORD_BOUNDARY_SURGEON_PROMPT
+    lang_name = "English" if profile.code == "en" else "Arabic"
+    return (
+        f"You are a Senior {lang_name} Broadcast Story Surgeon.\n"
+        "Given ONE candidate podcast story with exact `idx:word` tokens, surgically polish its "
+        f"EXACT start word, end word, cold-open teaser, {lang_name} headline, and numeric "
+        "Stat Cards.\n"
+        "MANDATORY RULES:\n"
+        "1. `start_word_idx`: MUST start cleanly on the FIRST word of a complete topic-opening "
+        "sentence where the subject is immediately clear (walk back if the subject appeared "
+        "earlier; never leave a dangling fragment or pronounless stub).\n"
+        "2. `end_word_idx`: MUST end cleanly on the FINAL word of a complete, resolved "
+        f"{lang_name} declarative punchline/clause (trim trailing host prompts, podcast "
+        "meta-chatter, or half-started next topics).\n"
+        "3. Stay within the prompt's target duration window (NEVER cut mid-clause).\n"
+        "4. `cold_open_start_idx` / `cold_open_end_idx`: pick ONE razor-sharp 5-10 word "
+        f"COMPLETE {lang_name} sentence from the second half of the story that creates instant "
+        "curiosity, or -1 if none qualifies.\n"
+        f"5. `hook_title_ckb`: write a crisp, natural, COMPLETE 4-7 word {lang_name} headline "
+        "matching the exact story topic.\n"
+        "6. `stat_cues`: 0-2 contrasting numeric Stat Cards grounded in spoken numbers in the "
+        f"clip (use concise {lang_name} labels in `label_ckb`).\n"
+        "7. Respond ONLY with valid JSON:\n"
+        '{"start_word_idx":10,"end_word_idx":120,"cold_open_start_idx":85,'
+        '"cold_open_end_idx":94,"hook_title_ckb":"...","stat_cues":'
+        '[{"anchor_word_idx":60,"stat_hero":"20%","label_ckb":"..."}]}'
+    )
+
+
 def _cure_local_story_boundaries_word_level(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
@@ -2151,9 +2183,11 @@ def _cure_local_story_boundaries_word_level(
         f"{max_duration_ms / 1000.0:.0f}s.\n"
         f"WORD-INDEXED STORY WINDOW ({view_lo}..{view_hi}):\n{indexed_txt}\n"
     )
+    eff_profile = lang_profile or get_language_profile("ckb")
+    is_ckb = eff_profile.code == "ckb"
     payload, _ = _call_structured_llm(
         backend="local-omni",
-        system_prompt=_WORD_BOUNDARY_SURGEON_PROMPT,
+        system_prompt=_word_boundary_surgeon_prompt_for_language(eff_profile),
         user_prompt=user_prompt,
         schema={},
         schema_name="hawedit_word_boundary_surgeon",
@@ -2191,8 +2225,6 @@ def _cure_local_story_boundaries_word_level(
         if max(22_000, int(min_duration_ms * 0.78)) <= est <= int(max_duration_ms * 1.08):
             updated_spans = clamped
 
-    eff_profile = lang_profile or get_language_profile("ckb")
-    is_ckb = eff_profile.code == "ckb"
     snapped_spans = (
         _snap_keep_spans_to_clause_bounds(words, updated_spans) if is_ckb else tuple(updated_spans)
     )

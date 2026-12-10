@@ -1031,7 +1031,11 @@ def _check_bit_4_story_context_closure(
         hook_toks = [_clean_token(t) for t in raw_hook.split() if _clean_token(t)]
         # Complete Sorani 'لە <X> بۆ <Y>' ("From X to Y") arcs are grammatical titles,
         # unlike truncated preposition fragments ('لە سەر...').
-        is_from_to_arc = len(hook_toks) >= 4 and hook_toks[0] == "لە" and "بۆ" in hook_toks[2:]
+        is_from_to_arc = (
+            len(hook_toks) >= 4
+            and hook_toks[0] == "لە"
+            and bool(set(hook_toks[2:-1]) & {"بۆ", "تا"})
+        )
         if hook_toks and hook_toks[0] in bad_hook_starts and not is_from_to_arc:
             dangling_clauses.append(
                 f"hook_title_ckb starts on bare verb/fragment {hook_toks[0]!r} ({raw_hook!r})"

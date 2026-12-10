@@ -2200,10 +2200,17 @@ def compile_v8_episode(
 
         abort_event = threading.Event()
 
+        def _iter_clip_sidecars(directory: Path, cid: str) -> list[Path]:
+            if not directory.is_dir():
+                return []
+            prefix = f"{cid}."
+            return sorted(
+                p for p in directory.iterdir() if p.is_file() and p.name.startswith(prefix)
+            )
+
         def _cleanup_clip_sidecars(target_dir: Path, cid: str) -> None:
-            for partial in list(target_dir.glob(f"{cid}.*")):
-                if partial.is_file():
-                    partial.unlink(missing_ok=True)
+            for partial in _iter_clip_sidecars(target_dir, cid):
+                partial.unlink(missing_ok=True)
 
         def _compile_one_semantic_candidate(
             cand_idx: int,
@@ -2513,8 +2520,8 @@ def compile_v8_episode(
                         moved_paths.add(partial)
                         evidence.append(target.name)
                 # Also quarantine localized sidecars (e.g. {clip_id}.ar.srt, {clip_id}.en.mp4).
-                for extra_partial in sorted(out_dir.glob(f"{clip_id}.*")):
-                    if extra_partial in moved_paths or not extra_partial.is_file():
+                for extra_partial in _iter_clip_sidecars(out_dir, clip_id):
+                    if extra_partial in moved_paths:
                         continue
                     rel_suffix = extra_partial.name[len(clip_id) :]
                     target = q_dir / f"{candidate_key}{rel_suffix}"
@@ -2834,9 +2841,13 @@ def compile_v8_episode(
             )
             used_broll_legacy.update(_collect_clip_broll_ids(compile_res, out_dir))
         except ReelQualityError as exc:
-            for partial in list(out_dir.glob(f"{clip_id}.*")):
-                if partial.is_file():
-                    partial.unlink(missing_ok=True)
+            prefix = f"{clip_id}."
+            for partial in (
+                sorted(p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix))
+                if out_dir.is_dir()
+                else ()
+            ):
+                partial.unlink(missing_ok=True)
             if not use_reserves:
                 raise
             rejected.append(

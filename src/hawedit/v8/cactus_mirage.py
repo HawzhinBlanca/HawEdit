@@ -584,6 +584,7 @@ class _SubprocessMirageRunner:
             raise CactusMirageError(f"Unexpected Mirage worker handshake: {ready_doc!r}")
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._call_lock:
             self._closed = True
             self._close_locked()
@@ -784,6 +785,7 @@ class _PooledSubprocessMirageRunner:
             self._release(worker)
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._state_lock:
             if self._closed and not self._all_workers:
                 return
@@ -887,11 +889,13 @@ def _get_mirage_runner(
         cactus_python=cactus_python,
     )
     lib_key = str(resolved_l.resolve()) if resolved_l else ""
-    key = f"{resolved_w.resolve()}|{lib_key}|pool={eff_pool_size}"
+    inproc_key = f"{resolved_w.resolve()}|{lib_key}"
+    pool_key = f"{inproc_key}|pool={eff_pool_size}"
     with _RUNTIME_LOCK:
-        cached = _CACHED_MIRAGE.get(key)
+        cached = _CACHED_MIRAGE.get(inproc_key) or _CACHED_MIRAGE.get(pool_key)
         if cached is not None:
             return cached  # type: ignore[no-any-return]
+        cache_key = inproc_key
         try:
             cactus_mod = _load_cactus_module(lib_path=resolved_l, offline=True)
             mirage_cls = getattr(cactus_mod, "Mirage", None)
@@ -907,9 +911,10 @@ def _get_mirage_runner(
             inst = _PooledSubprocessMirageRunner(
                 worker_py, resolved_w, resolved_l, pool_size=eff_pool_size
             )
+            cache_key = pool_key
         except Exception as exc:
             raise CactusMirageError(f"Failed to initialize Cactus Mirage: {exc}") from exc
-        _CACHED_MIRAGE[key] = inst
+        _CACHED_MIRAGE[cache_key] = inst
         return inst  # type: ignore[no-any-return]
 
 
@@ -1760,7 +1765,7 @@ def scan_episode_strip_with_mirage(
                     if frame_no == cur_frame and last_bgr is not None:
                         bgr = last_bgr
                     else:
-                        if 0 < frame_no - cur_frame <= 30:
+                        if cur_frame >= 0 and 0 < frame_no - cur_frame <= 30:
                             while cur_frame < frame_no - 1 and cap.grab():
                                 cur_frame += 1
                         else:

@@ -1612,42 +1612,45 @@ def _promote_verified_wikimedia_candidate(
         except (OSError, ValueError):
             source_url = ""
     ext = asset.path.suffix.lower() if asset.path.suffix.lower() in _IMAGE_EXTS else ".jpg"
-    eff_key = _sanitize_external_id_token(key)
+    base_key = _sanitize_external_id_token(key)
+    eff_key = base_key
     existing_primary = _find_cached_wikimedia(cache_dir, eff_key)
     if existing_primary is not None and _is_asset_excluded(existing_primary, exclude_asset_ids):
-        eff_key = f"{eff_key}_{sha256_file(asset.path)[:12]}"
+        eff_key = f"{base_key}_{sha256_file(asset.path)[:12]}"
     promoted = cache_dir / f"wm_{eff_key}{ext}"
-    with exclusive_file_lock(
-        _provenance_lock_path(promoted),
-        label="wikimedia broll cache lock",
-        create_parent=True,
-        timeout_s=30.0,
-    ):
-        existing = _find_cached_wikimedia(cache_dir, eff_key)
-        if existing is not None and not _is_asset_excluded(existing, exclude_asset_ids):
-            return BRollAsset(
-                path=existing,
+    for attempt_idx in range(2):
+        with exclusive_file_lock(
+            _provenance_lock_path(promoted),
+            label="wikimedia broll cache lock",
+            create_parent=True,
+            timeout_s=30.0,
+        ):
+            existing = _find_cached_wikimedia(cache_dir, eff_key)
+            if existing is not None:
+                if not _is_asset_excluded(existing, exclude_asset_ids):
+                    return BRollAsset(
+                        path=existing,
+                        provider=asset.provider,
+                        license_name=asset.license_name,
+                        query_en=asset.query_en,
+                        similarity=asset.similarity,
+                        is_video=asset.is_video,
+                    )
+                if attempt_idx == 0 and eff_key == base_key:
+                    # Primary slot became excluded concurrently; re-lock on suffixed key instead.
+                    eff_key = f"{base_key}_{sha256_file(asset.path)[:12]}"
+                    promoted = cache_dir / f"wm_{eff_key}{ext}"
+                    continue
+            _stage_file_atomic(asset.path, promoted)
+            write_asset_provenance(
+                promoted,
                 provider=asset.provider,
                 license_name=asset.license_name,
                 query_en=asset.query_en,
+                source_url=source_url,
                 similarity=asset.similarity,
-                is_video=asset.is_video,
             )
-        _stage_file_atomic(asset.path, promoted)
-        write_asset_provenance(
-            promoted,
-            provider=asset.provider,
-            license_name=asset.license_name,
-            query_en=asset.query_en,
-            source_url=source_url,
-            similarity=asset.similarity,
-        )
-        for other_ext in (".jpg", ".png", ".webp"):
-            if other_ext == ext:
-                continue
-            stale = cache_dir / f"wm_{eff_key}{other_ext}"
-            stale.unlink(missing_ok=True)
-            stale.with_name(f"{stale.name}.provenance.json").unlink(missing_ok=True)
+            break
     return BRollAsset(
         path=promoted,
         provider=asset.provider,
@@ -1773,18 +1776,23 @@ def _search_wikimedia_candidates(
             cand_suffix = hashlib.sha256(f"{title}\0{img_url}".encode()).hexdigest()[:12]
             eff_wm_key = f"{key}_{cand_suffix}" if cache_excluded else key
             slot_target = cache_dir / f"wm_{eff_wm_key}{ext}"
-            with exclusive_file_lock(
-                _provenance_lock_path(slot_target),
-                label="wikimedia broll cache lock",
-                create_parent=True,
-                timeout_s=30.0,
-            ):
-                existing_wm = _find_cached_wikimedia(cache_dir, eff_wm_key)
-                if existing_wm is not None and not _is_asset_excluded(
-                    existing_wm, exclude_asset_ids
+            slot_path = slot_target
+            for attempt_idx in range(2):
+                with exclusive_file_lock(
+                    _provenance_lock_path(slot_target),
+                    label="wikimedia broll cache lock",
+                    create_parent=True,
+                    timeout_s=30.0,
                 ):
-                    slot_path = existing_wm
-                else:
+                    existing_wm = _find_cached_wikimedia(cache_dir, eff_wm_key)
+                    if existing_wm is not None:
+                        if not _is_asset_excluded(existing_wm, exclude_asset_ids):
+                            slot_path = existing_wm
+                            break
+                        if attempt_idx == 0 and eff_wm_key == key:
+                            eff_wm_key = f"{key}_{cand_suffix}"
+                            slot_target = cache_dir / f"wm_{eff_wm_key}{ext}"
+                            continue
                     slot_path = slot_target
                     _write_bytes_atomic(slot_path, img_bytes)
                     write_asset_provenance(
@@ -1795,6 +1803,7 @@ def _search_wikimedia_candidates(
                         source_url=img_url,
                         similarity=0.5,
                     )
+                    break
         else:
             slot_path = cand_root / f"wm_{key}_cand_{len(found)}{ext}"
             _write_bytes_atomic(slot_path, img_bytes)

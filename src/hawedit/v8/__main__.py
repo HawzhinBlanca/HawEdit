@@ -1268,23 +1268,19 @@ def _run_bom_audit_cli(argv: Sequence[str]) -> int:
                     try:
                         parsed_assets.append(
                             BomAsset(
-                                name=str(item["name"]),
-                                version=str(item["version"]),
+                                name=item["name"],
+                                version=item["version"],
                                 category=item["category"],
-                                license_spdx=str(item["license_spdx"]),
-                                sha256=str(item["sha256"]),
-                                source_commit=(
-                                    str(item["source_commit"])
-                                    if "source_commit" in item
-                                    else "manifest"
-                                ),
-                                training_data_cleared=bool(item.get("training_data_cleared", True)),
+                                license_spdx=item["license_spdx"],
+                                sha256=item["sha256"],
+                                source_commit=item.get("source_commit", "manifest"),
+                                training_data_cleared=item.get("training_data_cleared", True),
                                 redistribution_profile=item.get(
                                     "redistribution_profile", resolved_profile
                                 ),
                             )
                         )
-                    except (KeyError, TypeError, ValueError) as exc:
+                    except (KeyError, TypeError, ValueError, ReleaseBomError) as exc:
                         raise ReleaseBomError(
                             f"Invalid BOM manifest asset[{idx_a}] in {args.manifest}: {exc}"
                         ) from exc

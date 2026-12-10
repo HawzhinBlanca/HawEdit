@@ -114,7 +114,11 @@ def _validate_emissions(emissions: Sequence[Sequence[float]], blank_id: int) -> 
                     f"emissions[{index}][{col}]={value!r} exceeds 0.0; expected log-probabilities "
                     "in (-inf, 0.0]"
                 )
-    if isinstance(blank_id, bool) or not 0 <= blank_id < vocabulary:
+    if (
+        not isinstance(blank_id, int)
+        or isinstance(blank_id, bool)
+        or not 0 <= blank_id < vocabulary
+    ):
         raise ValueError(f"blank_id {blank_id} is outside the vocabulary of {vocabulary}")
     return vocabulary
 
@@ -169,7 +173,7 @@ def _validate(emissions: Sequence[Sequence[float]], tokens: Sequence[int], blank
 
     vocabulary = _validate_emissions(emissions, blank_id)
     for token in tokens:
-        if isinstance(token, bool) or not 0 <= token < vocabulary:
+        if not isinstance(token, int) or isinstance(token, bool) or not 0 <= token < vocabulary:
             raise ValueError(
                 f"token id {token} is outside the vocabulary of {vocabulary} — the "
                 f"transcript was tokenized with a different model than these emissions."

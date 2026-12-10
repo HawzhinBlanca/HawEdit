@@ -137,6 +137,7 @@ class _ClipNLEModel:
     camera_punches: tuple[NLECameraPunch, ...] = ()
     jl_cut_offsets_by_seg: tuple[tuple[int, int], ...] = ()
     lut_path: Path | None = None
+    base_segments_ms: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,25 +340,23 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
 
     raw_cuts = meta.get("seam_cuts_ms")
     raw_meta_jl = meta.get("nle_jl_cut_offsets_ms")
-    jl_cut_pts: set[int] = set()
-    if isinstance(raw_meta_jl, list):
-        for entry in raw_meta_jl:
-            if isinstance(entry, Mapping):
-                cm = entry.get("cut_ms")
-                if isinstance(cm, int) and not isinstance(cm, bool) and 0 < cm < duration_ms:
-                    jl_cut_pts.add(int(cm))
     cut_pts = sorted(
         {
-            *(
-                int(c)
-                for c in (raw_cuts if isinstance(raw_cuts, list) else ())
-                if isinstance(c, int) and not isinstance(c, bool) and 0 < c < duration_ms
-            ),
-            *jl_cut_pts,
+            int(c)
+            for c in (raw_cuts if isinstance(raw_cuts, list) else ())
+            if isinstance(c, int) and not isinstance(c, bool) and 0 < c < duration_ms
         }
     )
     bounds = [0, *cut_pts, duration_ms]
-    segments = tuple((a, b) for a, b in pairwise(bounds) if b > a)
+    base_segments = tuple((a, b) for a, b in pairwise(bounds) if b > a)
+    meta_jl_items: tuple[Any, ...] = (
+        tuple(raw_meta_jl) if isinstance(raw_meta_jl, list) and raw_meta_jl else ()
+    )
+    segments = (
+        _split_segments_for_jl_offsets(base_segments, meta_jl_items, duration_ms)
+        if meta_jl_items
+        else base_segments
+    )
 
     if srt_path.is_file() and srt_path.stat().st_size > 0:
         cues = _parse_srt_cues(srt_path)
@@ -370,11 +369,7 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         if isinstance(raw_meta_punches, list) and raw_meta_punches
         else ()
     )
-    meta_jl = (
-        _normalize_jl_cut_offsets(raw_meta_jl, segments)
-        if isinstance(raw_meta_jl, list) and raw_meta_jl
-        else ()
-    )
+    meta_jl = _normalize_jl_cut_offsets(meta_jl_items, segments) if meta_jl_items else ()
     raw_meta_lut = meta.get("lut_path")
     meta_lut = (
         _normalize_lut_path(raw_meta_lut)
@@ -395,6 +390,7 @@ def _load_clip_nle_model(clip_target: Path) -> _ClipNLEModel:
         camera_punches=meta_punches,
         jl_cut_offsets_by_seg=meta_jl,
         lut_path=meta_lut,
+        base_segments_ms=base_segments,
     )
 
 
@@ -1344,9 +1340,12 @@ def export_nle_project(
         if camera_punches
         else base_model.camera_punches
     )
+    seam_base_segments = (
+        base_model.base_segments_ms if base_model.base_segments_ms else base_model.segments_ms
+    )
     effective_segments = (
         _split_segments_for_jl_offsets(
-            base_model.segments_ms, jl_cut_offsets_ms, base_model.duration_ms
+            seam_base_segments, jl_cut_offsets_ms, base_model.duration_ms
         )
         if jl_cut_offsets_ms
         else base_model.segments_ms

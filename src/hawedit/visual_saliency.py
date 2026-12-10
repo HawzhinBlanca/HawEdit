@@ -2437,9 +2437,13 @@ def solve_overlay_card_placements(
                 chest_hazards.append("active_hand_gesture_chest")
                 lower_chest_hazards.append("active_hand_gesture_chest")
 
-        if prefer_upper_right and not upper_right_hazards:
-            upper_left_hazards.append("left_shifted_face_mirror")
-
+        zone_boxes: dict[VisualInterruptPosition, tuple[float, float, float, float]] = {
+            "top": top_card_box,
+            "chest": chest_card_box,
+            "lower_chest": lower_chest_box,
+            "upper_left": upper_left_box,
+            "upper_right": upper_right_box,
+        }
         hazards_by_zone: dict[VisualInterruptPosition, list[str]] = {
             "top": top_hazards,
             "chest": chest_hazards,
@@ -2448,11 +2452,16 @@ def solve_overlay_card_placements(
             "upper_right": upper_right_hazards,
         }
         for zone_name, z_hazards in hazards_by_zone.items():
-            if any(
-                os_ms < vi.end_ms and oe_ms > vi.start_ms
-                for os_ms, oe_ms in occupied_by_zone[zone_name]
-            ):
-                z_hazards.append(f"occupied_card_zone:{zone_name}")
+            z_box = zone_boxes[zone_name]
+            for occ_zone, occ_windows in occupied_by_zone.items():
+                if not _boxes_intersect(z_box, zone_boxes[occ_zone]):
+                    continue
+                if any(os_ms < vi.end_ms and oe_ms > vi.start_ms for os_ms, oe_ms in occ_windows):
+                    z_hazards.append(f"occupied_card_zone:{occ_zone}")
+                    break
+
+        if prefer_upper_right and not upper_right_hazards:
+            upper_left_hazards.append("left_shifted_face_mirror")
         req_pos: VisualInterruptPosition = vi.position
         corner_order: tuple[VisualInterruptPosition, VisualInterruptPosition] = (
             ("upper_right", "upper_left") if prefer_upper_right else ("upper_left", "upper_right")

@@ -3517,14 +3517,19 @@ def render_clip(
             # cap expected video duration by the frames physically present in `source`.
             src_video_ms = _probe_video_stream_duration_ms(source, binary)
             if src_video_ms is not None:
-                if assembly_spans is not None:
+                if has_assembly and assembly_spans is not None:
                     eof_shortfall = sum(
                         max(0, s.source_out_ms - max(s.source_in_ms, src_video_ms))
                         for s in assembly_spans
                     )
+                elif has_silence and silence_plan is not None:
+                    eof_shortfall = sum(
+                        max(0, (clip.in_ms + iv_e) - max(clip.in_ms + iv_s, src_video_ms))
+                        for iv_s, iv_e in silence_plan.retained_intervals_ms
+                    )
                 else:
-                    eof_shortfall = max(0, clip.out_ms - src_video_ms)
-                if eof_shortfall > 0:
+                    eof_shortfall = max(0, clip.out_ms - max(clip.in_ms, src_video_ms))
+                if 0 < eof_shortfall <= max(3 * frame_ms, 150):
                     video_requested_ms = max(0, effective_duration_ms - eof_shortfall)
         assert_encoded_span(
             measured_ms,

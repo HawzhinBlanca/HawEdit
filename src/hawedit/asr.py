@@ -26,7 +26,6 @@ from __future__ import annotations
 import gc
 import hashlib
 import importlib
-import inspect
 import json
 import math
 import os
@@ -878,12 +877,7 @@ class Qwen3MultilingualAsrBackend:
         assert_qwen_runtime()
         model = self._load()
         qwen_audio = _qwen_audio_input(audio_path)
-        # Forward language when the pinned completion helper accepts it; otherwise Qwen3-ASR
-        # auto-detects the validated non-Kurdish language inside the pinned contract.
-        if "language" in inspect.signature(transcribe_qwen_completed).parameters:
-            results = transcribe_qwen_completed(model, qwen_audio, language=effective_lang)  # type: ignore[call-arg]
-        else:
-            results = transcribe_qwen_completed(model, qwen_audio)
+        results = transcribe_qwen_completed(model, qwen_audio)
         if len(results) != 1 or not str(results[0].text).strip():
             raise RuntimeError("Qwen3 multilingual ASR returned no transcription for segment")
         item = results[0]
@@ -926,7 +920,12 @@ class Qwen3MultilingualAsrBackend:
                     raise RuntimeError(
                         f"Qwen3 multilingual ASR word {tok!r} returned non-finite timestamps"
                     )
-                s_ms = max(prev_end, max(0, int(round(rel_s * 1000.0))))
+                if rel_s < 0.0 or rel_e < 0.0 or rel_e < rel_s:
+                    raise RuntimeError(
+                        f"Qwen3 multilingual ASR word {tok!r} returned invalid negative/reversed "
+                        f"timestamps ({rel_s!r}..{rel_e!r})"
+                    )
+                s_ms = max(prev_end, int(round(rel_s * 1000.0)))
                 e_ms = max(s_ms + 1, int(round(rel_e * 1000.0)))
                 raw_conf = (
                     raw_w.get("confidence", 0.90)
