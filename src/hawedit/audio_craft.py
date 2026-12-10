@@ -1443,13 +1443,17 @@ def wpe_dereverb_numpy(
     t0 = time.perf_counter()
 
     # Periodic Hann window satisfies exact COLA overlap-add when hop_size <= fft_size // 2.
-    win = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(fft_size, dtype=np.float64) / fft_size)
-    win_sq = win * win
+    win64 = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(fft_size, dtype=np.float64) / fft_size)
+    win = win64.astype(np.float32)
+    win_sq = (win64 * win64).astype(np.float32)
 
     pad_left = fft_size
     rem = n_samples % hop_size
     pad_right = fft_size + ((hop_size - rem) % hop_size)
-    padded = np.pad(data, ((pad_left, pad_right), (0, 0)), mode="constant")
+    with np.errstate(over="ignore", invalid="ignore"):
+        padded = np.pad(data.astype(np.float32), ((pad_left, pad_right), (0, 0)), mode="constant")
+    if not bool(np.all(np.isfinite(padded))):
+        raise AudioCraftError("WPE STFT overflowed to non-finite values")
     padded_len = padded.shape[0]
     n_frames = (padded_len - fft_size) // hop_size + 1
 
@@ -1461,63 +1465,75 @@ def wpe_dereverb_numpy(
         )
 
     starts = np.arange(n_frames, dtype=np.intp) * hop_size
-    frame_idx = starts[:, np.newaxis] + np.arange(fft_size, dtype=np.intp)[np.newaxis, :]
-    frames = padded[frame_idx]  # (T, fft_size, C)
-    spec = np.fft.rfft(frames * win[np.newaxis, :, np.newaxis], axis=1)  # (T, F, C)
-    y_stft = np.transpose(spec, (1, 2, 0)).astype(np.complex128, copy=False)  # (F, C, T)
+    # Zero-copy strided window view: (T, C, fft_size) -> complex64 STFT (F, C, T).
+    win_frames = np.lib.stride_tricks.sliding_window_view(padded, fft_size, axis=0)[::hop_size]
+    with np.errstate(over="ignore", invalid="ignore"):
+        spec = np.fft.rfft(win_frames * win[np.newaxis, np.newaxis, :], axis=-1).astype(
+            np.complex64, copy=False
+        )
+    y_stft = np.transpose(spec, (2, 1, 0)).copy()  # (F, C, T) contiguous complex64
     if not bool(np.all(np.isfinite(y_stft))):
         raise AudioCraftError("WPE STFT overflowed to non-finite values")
 
     n_freq = y_stft.shape[0]
+    # Solve WPE across active speech frequencies (<= 8 kHz); pass higher bins through cleanly.
+    solve_bins = min(n_freq, max(1, int(math.floor(8_000.0 * fft_size / float(sample_rate))) + 1))
+    y_sub = y_stft[:solve_bins]  # (Fs, C, T)
     kc = taps * channels
-    y_tilde = np.zeros((n_freq, kc, n_frames), dtype=np.complex128)
+    y_tilde = np.zeros((solve_bins, kc, n_frames), dtype=np.complex64)
     for k in range(taps):
         lag = delay + k
         if lag < n_frames:
-            y_tilde[:, k * channels : (k + 1) * channels, lag:] = y_stft[:, :, : n_frames - lag]
+            y_tilde[:, k * channels : (k + 1) * channels, lag:] = y_sub[:, :, : n_frames - lag]
 
     eye_kc = np.eye(kc, dtype=np.complex128)[np.newaxis, :, :]
     # Fit WPE linear prediction weights strictly over active signal frames (excluding
     # zero-padded boundaries and digital-black silence frames so G never collapses toward 0).
     frame_centers = starts + (fft_size // 2)
     active_mask = (frame_centers >= pad_left) & (frame_centers < pad_left + n_samples)
-    y_act = y_stft[:, :, active_mask]
+    y_act = y_sub[:, :, active_mask]
     y_tilde_act = y_tilde[:, :, active_mask]
-    y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (F, Ta, KC)
-    y_act_h = np.swapaxes(y_act.conj(), -1, -2)  # (F, Ta, C)
+    y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (Fs, Ta, KC)
+    y_act_h = np.swapaxes(y_act.conj(), -1, -2)  # (Fs, Ta, C)
 
     with np.errstate(over="ignore", invalid="ignore"):
-        obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (F, Ta)
+        obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (Fs, Ta)
         obs_mean = np.mean(obs_power, axis=1, keepdims=True)
     if not bool(np.all(np.isfinite(obs_power))) or not bool(np.all(np.isfinite(obs_mean))):
         raise AudioCraftError("WPE observation power overflowed to non-finite values")
-    obs_active = (obs_power > np.maximum(1e-12, 1e-6 * obs_mean)).astype(np.float64)
+    obs_active = (obs_power > np.maximum(np.float32(1e-12), np.float32(1e-6) * obs_mean)).astype(
+        np.float32
+    )
 
-    x_stft = y_stft.copy()
+    x_sub = y_sub.copy()
 
     for _ in range(iterations):
-        x_act = x_stft[:, :, active_mask]
+        x_act = x_sub[:, :, active_mask]
         with np.errstate(over="ignore", invalid="ignore"):
-            power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (F, Ta)
+            power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (Fs, Ta)
         if not bool(np.all(np.isfinite(power))):
             raise AudioCraftError("WPE iteration power overflowed to non-finite values")
         if psd_context > 0:
             kernel_len = 2 * psd_context + 1
-            pad_p = np.pad(power, ((0, 0), (psd_context, psd_context)), mode="edge")
+            pad_p = np.pad(
+                power.astype(np.float64), ((0, 0), (psd_context, psd_context)), mode="edge"
+            )
             csum = np.cumsum(
                 np.pad(pad_p, ((0, 0), (1, 0)), mode="constant"),
                 axis=1,
             )
-            power = (csum[:, kernel_len:] - csum[:, :-kernel_len]) / float(kernel_len)
+            power = ((csum[:, kernel_len:] - csum[:, :-kernel_len]) / float(kernel_len)).astype(
+                np.float32
+            )
 
         mean_pow = np.mean(power, axis=1, keepdims=True)
-        floor = np.maximum(1e-10, psd_floor_ratio * mean_pow)
-        inv_power = obs_active / np.maximum(power, floor)  # (F, Ta)
+        floor = np.maximum(np.float32(1e-10), np.float32(psd_floor_ratio) * mean_pow)
+        inv_power = obs_active / np.maximum(power, floor)  # (Fs, Ta)
 
         with np.errstate(over="ignore", invalid="ignore"):
-            y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (F, KC, Ta)
-            corr_r = y_tilde_w @ y_tilde_act_h  # (F, KC, KC)
-            corr_p = y_tilde_w @ y_act_h  # (F, KC, C)
+            y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (Fs, KC, Ta)
+            corr_r = (y_tilde_w @ y_tilde_act_h).astype(np.complex128)  # (Fs, KC, KC)
+            corr_p = (y_tilde_w @ y_act_h).astype(np.complex128)  # (Fs, KC, C)
         if not bool(np.all(np.isfinite(corr_r))) or not bool(np.all(np.isfinite(corr_p))):
             raise AudioCraftError("WPE correlation matrices overflowed to non-finite values")
 
@@ -1527,30 +1543,49 @@ def wpe_dereverb_numpy(
         )
         reg = (reg_eps * trace_scale)[:, np.newaxis, np.newaxis] * eye_kc
         try:
-            weights_g = np.linalg.solve(corr_r + reg, corr_p)  # (F, KC, C)
+            weights_g64 = np.linalg.solve(corr_r + reg, corr_p)  # (Fs, KC, C)
         except np.linalg.LinAlgError as exc:
             raise AudioCraftError(
                 f"WPE correlation matrix is singular (reg_eps={reg_eps!r}); "
                 "increase reg_eps or check for linearly dependent channels"
             ) from exc
-        if not bool(np.all(np.isfinite(weights_g))):
+        if not bool(np.all(np.isfinite(weights_g64))):
             raise AudioCraftError(f"WPE solver produced non-finite weights (reg_eps={reg_eps!r})")
-        x_stft = y_stft - (np.swapaxes(weights_g.conj(), -1, -2) @ y_tilde)  # (F, C, T)
+        weights_g = weights_g64.astype(np.complex64, copy=False)
+        x_sub = y_sub - (np.swapaxes(weights_g.conj(), -1, -2) @ y_tilde)  # (Fs, C, T)
 
-    # Overlap-add COLA ISTFT back to exact original length.
-    out_spec = np.transpose(x_stft, (2, 0, 1))  # (T, F, C)
-    time_frames = np.fft.irfft(out_spec, n=fft_size, axis=1) * win[np.newaxis, :, np.newaxis]
-    out_padded = np.zeros((padded_len, channels), dtype=np.float64)
-    norm = np.zeros(padded_len, dtype=np.float64)
-    for idx in range(n_frames):
-        s = int(starts[idx])
-        out_padded[s : s + fft_size] += time_frames[idx]
-        norm[s : s + fft_size] += win_sq
+    # Write dereverberated <= 8 kHz bins back in place; higher bins pass through unchanged.
+    y_stft[:solve_bins] = x_sub
+
+    # Vectorized overlap-add COLA ISTFT back to exact original length.
+    out_spec = np.transpose(y_stft, (2, 1, 0))  # (T, C, F)
+    time_frames = np.fft.irfft(out_spec, n=fft_size, axis=-1).astype(np.float32, copy=False)
+    time_frames *= win[np.newaxis, np.newaxis, :]
+    time_frames_tfc = np.transpose(time_frames, (0, 2, 1))  # (T, fft_size, C)
+
+    out_padded = np.zeros((padded_len, channels), dtype=np.float32)
+    norm = np.zeros(padded_len, dtype=np.float32)
+    if fft_size % hop_size == 0:
+        overlap = fft_size // hop_size
+        blocks = time_frames_tfc.reshape(n_frames, overlap, hop_size, channels)
+        win_blocks = win_sq.reshape(overlap, hop_size)
+        span = n_frames * hop_size
+        for k in range(overlap):
+            s = k * hop_size
+            out_padded[s : s + span] += blocks[:, k].reshape(span, channels)
+            norm[s : s + span] += np.tile(win_blocks[k], n_frames)
+    else:
+        frame_idx = starts[:, np.newaxis] + np.arange(fft_size, dtype=np.intp)[np.newaxis, :]
+        np.add.at(out_padded, frame_idx, time_frames_tfc)
+        np.add.at(norm, frame_idx, np.broadcast_to(win_sq[np.newaxis, :], frame_idx.shape))
 
     valid_norm = norm[pad_left : pad_left + n_samples]
     if bool(np.any(valid_norm <= 1e-12)):
         raise AudioCraftError("ISTFT COLA normalization floor collapsed to zero")
-    out_2d = out_padded[pad_left : pad_left + n_samples] / valid_norm[:, np.newaxis]
+    out_2d = (
+        out_padded[pad_left : pad_left + n_samples].astype(np.float64)
+        / valid_norm.astype(np.float64)[:, np.newaxis]
+    )
     if not bool(np.all(np.isfinite(out_2d))):
         raise AudioCraftError("WPE dereverberation produced non-finite samples")
 
@@ -2448,7 +2483,12 @@ def apply_adaptive_speech_rescue(
             channels=channels,
         )
 
-    run_wpe = mode == "wpe" or (mode == "auto" and reverb_ratio >= reverb_tail_threshold)
+    # Clean studio mics (SNR >= 25 dB) require a stricter reverb tail threshold so natural room
+    # breath isn't over-processed by WPE, while genuinely reverberant rooms still engage cleanly.
+    effective_reverb_threshold = (
+        max(reverb_tail_threshold, 0.085) if snr_db >= 25.0 else reverb_tail_threshold
+    )
+    run_wpe = mode == "wpe" or (mode == "auto" and reverb_ratio >= effective_reverb_threshold)
     run_gtcrn = mode == "gtcrn" or (
         mode == "auto" and snr_db < snr_bypass_db and gtcrn_path is not None
     )

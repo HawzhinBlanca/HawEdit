@@ -352,10 +352,16 @@ def _parse_segment_words(
                 continue
             raw_s = item.get("start", 0.0)
             raw_e = item.get("end")
+            if isinstance(raw_s, bool):
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word {tok!r} returned non-numeric start: {raw_s!r}"
+                )
             try:
                 rel_s = float(raw_s)
-            except (TypeError, ValueError):
-                continue
+            except (TypeError, ValueError) as exc:
+                raise OmniHttpAsrError(
+                    f"HTTP OmniASR word {tok!r} returned non-numeric start: {raw_s!r}"
+                ) from exc
             if not math.isfinite(rel_s):
                 raise OmniHttpAsrError(
                     f"HTTP OmniASR word {tok!r} returned non-finite start: {rel_s!r}"
@@ -363,10 +369,16 @@ def _parse_segment_words(
             if raw_e is None:
                 rel_e = rel_s + 0.08
             else:
+                if isinstance(raw_e, bool):
+                    raise OmniHttpAsrError(
+                        f"HTTP OmniASR word {tok!r} returned non-numeric end: {raw_e!r}"
+                    )
                 try:
                     rel_e = float(raw_e)
-                except (TypeError, ValueError):
-                    continue
+                except (TypeError, ValueError) as exc:
+                    raise OmniHttpAsrError(
+                        f"HTTP OmniASR word {tok!r} returned non-numeric end: {raw_e!r}"
+                    ) from exc
                 if not math.isfinite(rel_e):
                     raise OmniHttpAsrError(
                         f"HTTP OmniASR word {tok!r} returned non-finite end: {rel_e!r}"

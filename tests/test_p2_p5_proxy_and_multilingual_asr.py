@@ -362,6 +362,7 @@ def test_build_or_load_episode_proxy_explicit_cuda_fails_stop_and_invalid_spans(
 
     monkeypatch.setattr(proxy_mod, "encoder_available", lambda *_a, **_kw: True)
     monkeypatch.setattr(proxy_mod, "probe_cuda_hwdecode_supported", lambda *_a, **_kw: True)
+    monkeypatch.setattr(proxy_mod, "probe_cuda_scale_filter_supported", lambda *_a, **_kw: True)
     monkeypatch.setattr(subprocess, "run", _fake_cuda_run)
     cuda_proxy = build_or_load_episode_proxy(
         fake_src, tmp_path / "w_cuda", ffmpeg=Path("ffmpeg"), hwdecode="auto"
@@ -369,6 +370,20 @@ def test_build_or_load_episode_proxy_explicit_cuda_fails_stop_and_invalid_spans(
     assert cuda_proxy.hwaccel_used == "cuda"
     assert captured_cmds
     assert "-hwaccel" in captured_cmds[0] and "cuda" in captured_cmds[0]
+    assert "-hwaccel_output_format" in captured_cmds[0]
+    assert "scale_cuda=-2:640:format=nv12" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
+    assert "h264_nvenc" in captured_cmds[0]
+
+    # When scale_cuda probe returns False, stays on -hwaccel cuda + CPU scale cleanly.
+    captured_cmds.clear()
+    monkeypatch.setattr(proxy_mod, "probe_cuda_scale_filter_supported", lambda *_a, **_kw: False)
+    cuda_cpu_scale_proxy = build_or_load_episode_proxy(
+        fake_src, tmp_path / "w_cuda_cpu_scale", ffmpeg=Path("ffmpeg"), hwdecode="auto"
+    )
+    assert cuda_cpu_scale_proxy.hwaccel_used == "cuda"
+    assert captured_cmds
+    assert "-hwaccel" in captured_cmds[0] and "-hwaccel_output_format" not in captured_cmds[0]
+    assert "scale=-2:640" in captured_cmds[0][captured_cmds[0].index("-vf") + 1]
     assert "h264_nvenc" in captured_cmds[0]
 
 

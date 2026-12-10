@@ -35,6 +35,7 @@ __all__ = [
     "build_or_load_episode_proxy",
     "clear_cuda_hwdecode_probe_cache",
     "probe_cuda_hwdecode_supported",
+    "probe_cuda_scale_filter_supported",
     "slice_proxy_spans_fast",
 ]
 
@@ -45,6 +46,7 @@ _ENCODE_TIMEOUT_S: Final[float] = 7_200.0
 _SLICE_TIMEOUT_S: Final[float] = 600.0
 _CUDA_PROBE_LOCK: Final = threading.Lock()
 _CUDA_RUNTIME_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
+_CUDA_SCALE_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
 
 
 class EpisodeProxyError(RuntimeError):
@@ -99,9 +101,10 @@ def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
 
 
 def clear_cuda_hwdecode_probe_cache() -> None:
-    """Clear the per-process runtime CUDA hardware-decode probe cache (for tests)."""
+    """Clear per-process runtime CUDA hardware-decode and scale_cuda probe caches (for tests)."""
     with _CUDA_PROBE_LOCK:
         _CUDA_RUNTIME_PROBE_CACHE.clear()
+        _CUDA_SCALE_PROBE_CACHE.clear()
 
 
 def _probe_cuda_device_runtime(ffmpeg: Path) -> bool:
@@ -179,6 +182,66 @@ def probe_cuda_hwdecode_supported(ffmpeg: Path, codec_name: str) -> bool:
     if normalized not in CUDA_HWDECODE_CODECS:
         return False
     return _probe_cuda_device_runtime(ffmpeg)
+
+
+def probe_cuda_scale_filter_supported(ffmpeg: Path) -> bool:
+    """Return True when runtime CUDA init succeeds and ``scale_cuda`` runs on GPU frames.
+
+    Short-circuits immediately when :func:`_probe_cuda_device_runtime` returns ``False`` so
+    CPU-only Linux runners never invoke a broken CUDA filter probe.
+    """
+    if not _probe_cuda_device_runtime(ffmpeg):
+        return False
+
+    key = str(ffmpeg)
+    runner = subprocess.run
+    with _CUDA_PROBE_LOCK:
+        cached = _CUDA_SCALE_PROBE_CACHE.get(key)
+        if cached is not None:
+            cached_ok, cached_ref = cached
+            if cached_ref is not None and cached_ref() is runner:
+                return cached_ok
+
+    ok = False
+    try:
+        proc = runner(
+            [
+                str(ffmpeg),
+                "-hide_banner",
+                "-v",
+                "error",
+                "-hwaccel",
+                "cuda",
+                "-hwaccel_output_format",
+                "cuda",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=64x64:d=0.04:r=25",
+                "-vf",
+                "format=nv12,hwupload_cuda,scale_cuda=-2:640:format=nv12",
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        ok = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+
+    try:
+        runner_ref: weakref.ReferenceType[Any] | None = weakref.ref(runner)
+    except TypeError:
+        runner_ref = None
+    with _CUDA_PROBE_LOCK:
+        _CUDA_SCALE_PROBE_CACHE[key] = (ok, runner_ref)
+    return ok
 
 
 def _probe_video_metadata(video_path: Path, ffmpeg: Path) -> tuple[str, int, int, int]:
@@ -310,9 +373,9 @@ def _load_cached_proxy(
         return None
 
 
-def _proxy_encode_args(use_nvenc: bool, gop: int) -> list[str]:
+def _proxy_encode_args(use_nvenc: bool, gop: int, *, cuda_frames: bool = False) -> list[str]:
     if use_nvenc:
-        return [
+        args = [
             "-c:v",
             Encoder.NVENC.value,
             "-preset",
@@ -327,9 +390,12 @@ def _proxy_encode_args(use_nvenc: bool, gop: int) -> list[str]:
             str(gop),
             "-bf",
             "0",
-            "-pix_fmt",
-            "yuv420p",
         ]
+        # Pure-GPU CUDA frames already carry NV12 surfaces from scale_cuda; forcing -pix_fmt yuv420p
+        # injects a software format filter that fails on AV_PIX_FMT_CUDA links.
+        if not cuda_frames:
+            args.extend(["-pix_fmt", "yuv420p"])
+        return args
     return [
         "-c:v",
         Encoder.X264.value,
@@ -424,7 +490,19 @@ def build_or_load_episode_proxy(
     # Preserve aspect ratio, cap height at target_height, and force even width/height for yuv420p.
     out_h = max(2, (min(src_h, target_height) // 2) * 2)
     use_nvenc = nvenc_ok and src_w >= 160 and out_h >= 64
-    vf_expr = f"fps={float(fps):g},scale=-2:{out_h}"
+    use_cuda_scale = (
+        hwaccel_used == "cuda" and use_nvenc and probe_cuda_scale_filter_supported(ffmpeg)
+    )
+    hwaccel_in_args: tuple[str, ...]
+    if use_cuda_scale:
+        hwaccel_in_args = ("-hwaccel", "cuda", "-hwaccel_output_format", "cuda")
+        vf_expr = f"fps={float(fps):g},scale_cuda=-2:{out_h}:format=nv12"
+    elif use_cuda_decode:
+        hwaccel_in_args = ("-hwaccel", "cuda")
+        vf_expr = f"fps={float(fps):g},scale=-2:{out_h}"
+    else:
+        hwaccel_in_args = ()
+        vf_expr = f"fps={float(fps):g},scale=-2:{out_h}"
 
     token = uuid.uuid4().hex[:12]
     tmp_proxy = work_dir / f".{token}.proxy.mp4"
@@ -435,14 +513,14 @@ def build_or_load_episode_proxy(
         "-hide_banner",
         "-loglevel",
         "error",
-        *(("-hwaccel", "cuda") if use_cuda_decode else ()),
+        *hwaccel_in_args,
         "-i",
         str(source_video),
         "-map",
         "0:v:0",
         "-vf",
         vf_expr,
-        *_proxy_encode_args(use_nvenc, gop),
+        *_proxy_encode_args(use_nvenc, gop, cuda_frames=use_cuda_scale),
         "-an",
         "-movflags",
         "+faststart",

@@ -3007,6 +3007,8 @@ def render_clip(
                     split_clauses.append(f"[v_sp_main]{video_filter}[v_sp_cur_0]")
                 pane_h = target_height // 2
                 scale_flags = ":flags=lanczos" if deliverable else ""
+                clip_dur_s = effective_duration_ms / 1000.0
+                pre_cap_s = max(0.0, clip_dur_s - 0.1)
                 for w_idx, (sw_s, sw_e, top_c, bot_c) in enumerate(split_screen_windows):
                     tx, ty, tw, th = top_c
                     bx, by, bw, bh = bot_c
@@ -3014,19 +3016,49 @@ def render_clip(
                     e_s = max(s_s + 0.01, (sw_e - 5) / 1000.0)
                     cur_tag = f"[v_sp_cur_{w_idx}]"
                     nxt_tag = f"[v_sp_cur_{w_idx + 1}]"
-                    split_clauses.append(
-                        f"[v_sp_src_{w_idx}]split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
-                        f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
-                        f"scale={target_width}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
-                        f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
-                        f"scale={target_width}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
-                        f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
-                        f"drawbox=x=0:y={pane_h - 2}:w={target_width}:h=4:"
-                        f"color=0xFFD700@0.95:t=fill[sp_comp_{w_idx}];"
-                        f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
-                        f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})'"
-                        f"{nxt_tag}"
-                    )
+                    # Guard each split branch with trim so 4K Lanczos scalers only process active
+                    # window frames (+0.100s EOF cushion), with a 10 fps black pre-pad before s_s
+                    # so overlay framesync avoids multi-GB main-branch buffering while preserving
+                    # bit-identical output across 23.976..60 fps.
+                    pre_frames = int(math.floor(min(s_s, pre_cap_s) * 10.0))
+                    trim_start = pre_frames / 10.0
+                    trim_end = e_s + 0.100
+                    if pre_frames > 0:
+                        split_clauses.append(
+                            f"color=c=black:s={target_width}x{target_height}:r=10,"
+                            f"trim=end_frame={pre_frames},setsar=1,format=yuv420p"
+                            f"[sp_pre_{w_idx}];"
+                            f"[v_sp_src_{w_idx}]trim=start={trim_start:.1f}:end={trim_end:.3f},"
+                            f"setpts=PTS-STARTPTS,split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
+                            f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
+                            f"scale={target_width}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
+                            f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
+                            f"scale={target_width}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
+                            f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
+                            f"drawbox=x=0:y={pane_h - 2}:w={target_width}:h=4:"
+                            f"color=0xFFD700@0.95:t=fill,setsar=1,format=yuv420p"
+                            f"[sp_act_{w_idx}];"
+                            f"[sp_pre_{w_idx}][sp_act_{w_idx}]concat=n=2:v=1:a=0"
+                            f"[sp_comp_{w_idx}];"
+                            f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
+                            f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})':eof_action=repeat"
+                            f"{nxt_tag}"
+                        )
+                    else:
+                        split_clauses.append(
+                            f"[v_sp_src_{w_idx}]trim=start=0.000:end={trim_end:.3f},"
+                            f"split=2[sp_t_{w_idx}][sp_b_{w_idx}];"
+                            f"[sp_t_{w_idx}]crop={tw}:{th}:{tx}:{ty},"
+                            f"scale={target_width}:{pane_h}{scale_flags}[sp_tp_{w_idx}];"
+                            f"[sp_b_{w_idx}]crop={bw}:{bh}:{bx}:{by},"
+                            f"scale={target_width}:{pane_h}{scale_flags}[sp_bp_{w_idx}];"
+                            f"[sp_tp_{w_idx}][sp_bp_{w_idx}]vstack=inputs=2,"
+                            f"drawbox=x=0:y={pane_h - 2}:w={target_width}:h=4:"
+                            f"color=0xFFD700@0.95:t=fill[sp_comp_{w_idx}];"
+                            f"{cur_tag}[sp_comp_{w_idx}]overlay=0:0:"
+                            f"enable='gte(t,{s_s:.3f})*lt(t,{e_s:.3f})':eof_action=repeat"
+                            f"{nxt_tag}"
+                        )
                 trim_prefix += ";".join(split_clauses) + ";"
                 v_in = f"[v_sp_cur_{len(split_screen_windows)}]"
                 framed_before_silence = True
