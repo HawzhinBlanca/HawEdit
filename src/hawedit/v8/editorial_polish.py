@@ -68,9 +68,11 @@ __all__ = [
     "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
     "is_echo_or_weak_hook",
+    "is_stronger_hook",
     "polish_clip_editorial_ckb",
     "repair_kurdish_spoken_numbers_and_compounds",
     "repair_kurdish_spoken_years",
+    "should_keep_semantic_hook",
 ]
 
 MAX_POLISH_RESPONSE_BYTES: Final[int] = 1 * 1024 * 1024
@@ -297,6 +299,17 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
     {
         "خاڵی سەرەکی",
         "ئاماری گرنگ",
+        "ئامار",
+        "هۆکار",
+        "هۆکاری سەرەکی",
+        "چارەسەر",
+        "مەترسی",
+        "نهێنی",
+        "ژمارە",
+        "تایبەت",
+        "ئاگاداری",
+        "ئاگاداری گرنگ",
+        "داهاتوو",
         "تواناکان",
         "بەراورد",
         "بۆچی گرنگە",
@@ -305,8 +318,21 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
         "جیاوازی",
         "خاڵە گرنگەکان",
         "ڕێڕەوی کات",
+        "ڕاستی",
+        "ڕاستی گرنگ",
+        "تێبینی گرنگ",
+        "دەرەنجام",
+        "ئەنجام",
+        "پێشبینی",
+        "ئامۆژگاری",
+        "کاریگەری",
+        "پرسیار",
+        "وەڵام",
     }
 )
+_CKB_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"چۆن", "بۆچی", "کێ", "کام", "ئایا"})
+_EN_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"why", "how", "what", "who", "which"})
+_AR_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"لماذا", "كيف", "هل", "من", "أي"})
 
 
 def _normalize_mixed_digits(text: str) -> str:
@@ -379,14 +405,21 @@ def _normalize_card_kicker(
     clean = _clean_single_line(
         kicker, strip_edge='"«» ', strip_wire_delims=True, normalize_digits=True
     )
+    toks = [t.strip(_STRIP_EDGE) for t in clean.split() if t.strip(_STRIP_EDGE)]
+    is_clean_ckb_phrase = (
+        language == "ckb"
+        and 2 <= len(toks) <= 3
+        and not has_unclosed_sorani_ezafe(clean)
+        and toks[0] not in _BAD_CARD_START_TOKENS
+        and not (set(toks) & _INSIGHT_FILLER_TOKENS)
+    )
     if (
         clean
         and _has_target_script(clean, require_arabic_script=require_arabic)
         and not _contains_broken_asr_token(clean, garbled_originals)
         and (
-            (language == "ckb" and clean in _CLEAN_CARD_KICKERS)
-            or (language != "ckb" and 1 <= len(clean.split()) <= 3)
-            or len(clean.split()) >= 2
+            (language == "ckb" and (clean in _CLEAN_CARD_KICKERS or is_clean_ckb_phrase))
+            or (language != "ckb" and 1 <= len(toks) <= 3)
         )
     ):
         return clean[:24]
@@ -1258,13 +1291,31 @@ def is_echo_or_weak_hook(
             return True, f"conversational_prefix:{pref}"
 
     bad_starts = _HOOK_FRAGMENT_STARTERS_BY_LANG.get(profile.code, frozenset())
-    if hook_tokens[0] in bad_starts:
+    is_ckb_from_to_arc = (
+        profile.code == "ckb"
+        and hook_tokens[0] == "لە"
+        and len(hook_tokens) >= 4
+        and bool(set(hook_tokens[2:]) & {"بۆ", "تا"})
+    )
+    if hook_tokens[0] in bad_starts and not is_ckb_from_to_arc:
         return True, f"weak_fragment_start:{hook_tokens[0]}"
 
     if hook_tokens[-1] in profile.dangling_conjunctions:
         return True, f"dangling_ending:{hook_tokens[-1]}"
-    if profile.code == "ckb" and has_unclosed_sorani_ezafe(raw):
-        return True, "unclosed_ezafe_fragment"
+    if profile.code == "ckb":
+        if has_unclosed_sorani_ezafe(raw):
+            return True, "unclosed_ezafe_fragment"
+        has_interrogative = any(t in _CKB_INTERROGATIVE_TOKENS for t in hook_tokens)
+        has_qmark = ("؟" in raw) or ("?" in raw)
+        has_exclaim = "!" in raw
+        # Exclamatory >=5-word how-to curiosity hooks ('چۆن ...!') stay valid;
+        # unpunctuated interrogative questions or <=4-word fragments are weak.
+        if (
+            has_interrogative
+            and not has_qmark
+            and not (has_exclaim and len(hook_tokens) >= 5 and hook_tokens[0] == "چۆن")
+        ):
+            return True, "unpunctuated_interrogative_hook"
 
     open_tokens: list[str] = []
     for item in opening_words[:6]:
@@ -1280,6 +1331,101 @@ def is_echo_or_weak_hook(
             return True, f"verbatim_opening_echo:{overlap_ratio:.2f}"
 
     return False, ""
+
+
+def _hook_strength_score(hook_text: str, *, language: str = "ckb") -> int:
+    """Heuristic richness score comparing two already-valid hook candidates."""
+    raw = " ".join(str(hook_text or "").split()).strip()
+    if not raw:
+        return -10
+    profile = get_language_profile(language if language != "auto" else "ckb")
+    casefold = not profile.is_rtl or _LATIN_SCRIPT_RE.search(raw) is not None
+    toks = [t for p in raw.split() if (t := _norm_echo_token(p, casefold=casefold))]
+    n_toks = len(toks)
+    if n_toks < 2:
+        return -10
+    score = 0
+    if 5 <= n_toks <= 7:
+        score += 4
+    elif n_toks == 4:
+        score += 2
+    elif n_toks == 3:
+        score += 1
+
+    has_qmark = ("؟" in raw) or ("?" in raw)
+    has_exclaim = "!" in raw
+    has_curiosity_punct = has_qmark or has_exclaim
+    if has_curiosity_punct:
+        score += 3
+
+    if profile.code == "ckb":
+        has_qword = any(t in _CKB_INTERROGATIVE_TOKENS for t in toks)
+        has_contrast = (toks[0] == "لە" and bool(set(toks[2:]) & {"بۆ", "تا"})) or ("وەک" in toks)
+    elif profile.code == "en":
+        has_qword = any(t in _EN_INTERROGATIVE_TOKENS for t in toks)
+        has_contrast = (toks[0] == "from" and "to" in toks[2:]) or ("vs" in toks)
+    else:
+        has_qword = any(t in _AR_INTERROGATIVE_TOKENS for t in toks)
+        has_contrast = (toks[0] == "من" and "إلى" in toks[2:]) or ("مثل" in toks)
+
+    if has_qword and has_curiosity_punct:
+        score += 2
+    if has_contrast:
+        score += 2
+    if _DIGIT_RE.search(raw) is not None:
+        score += 1
+    content_words = sum(1 for t in toks if len(t) >= 4)
+    score += min(3, content_words)
+    if n_toks <= 4 and not has_curiosity_punct:
+        score -= 2
+    return score
+
+
+def is_stronger_hook(candidate: str, baseline: str, *, language: str = "ckb") -> bool:
+    """Return True when ``candidate`` is a valid, strictly stronger hook than ``baseline``."""
+    cand_clean = _clean_single_line(candidate, strip_edge='"«»', normalize_digits=True)
+    base_clean = _clean_single_line(baseline, strip_edge='"«»', normalize_digits=True)
+    if not cand_clean:
+        return False
+    cand_bad, _ = is_echo_or_weak_hook(cand_clean, (), language=language)
+    if cand_bad:
+        return False
+    if not base_clean:
+        return True
+    base_bad, _ = is_echo_or_weak_hook(base_clean, (), language=language)
+    if base_bad:
+        return True
+    return _hook_strength_score(cand_clean, language=language) > _hook_strength_score(
+        base_clean, language=language
+    )
+
+
+def should_keep_semantic_hook(
+    semantic_hook: str,
+    polish_hook: str,
+    opening_words: Sequence[Word | str],
+    *,
+    language: str = "ckb",
+) -> bool:
+    """Return True when a validated Story Architect hook should NOT be overwritten by polish.
+
+    Prevents a weaker 3-4 word flat polish hook (e.g. ``'کەت و ئێدیت چۆن کراوە'``) from
+    overwriting a richer validated 5-7 word curiosity-gap Story Architect hook
+    (e.g. ``'لە مەقەس و شریتەوە بۆ مۆبایل!'``).
+    """
+    sem_clean = _clean_single_line(semantic_hook, strip_edge='"«»', normalize_digits=True)
+    if not sem_clean or len(sem_clean.split()) < 3:
+        return False
+    sem_bad, _ = is_echo_or_weak_hook(sem_clean, opening_words, language=language)
+    if sem_bad:
+        return False
+    pol_clean = _clean_single_line(polish_hook, strip_edge='"«»', normalize_digits=True)
+    if not pol_clean or not (3 <= len(pol_clean.split()) <= 7):
+        return True
+    pol_bad, _ = is_echo_or_weak_hook(pol_clean, opening_words, language=language)
+    if pol_bad:
+        return True
+    return not is_stronger_hook(pol_clean, sem_clean, language=language)
 
 
 def _polish_system_prompt_for_language(profile: LanguageProfile, *, clean_mode: bool) -> str:
@@ -1553,9 +1699,13 @@ def polish_clip_editorial_ckb(
         )
     )
     hook_is_echo, _echo_reason = is_echo_or_weak_hook(raw_hook, words[:6], language=profile.code)
+    keep_current = bool(current_hook_ckb.strip()) and should_keep_semantic_hook(
+        current_hook_ckb, raw_hook, words[:6], language=profile.code
+    )
     hook_synthesized = False
     if (
         raw_hook
+        and not keep_current
         and not is_clause_stitch
         and not hook_is_echo
         and _has_target_script(raw_hook, require_arabic_script=profile.requires_arabic_script)

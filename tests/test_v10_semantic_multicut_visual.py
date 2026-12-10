@@ -2603,7 +2603,7 @@ def test_d415_deterministic_clause_integrity_and_context_graph_gate_plus_90s_tim
     hardened, vres = verify_story_meaning_preservation(
         words, recipe, backend="gemini", api_key="test-key"
     )
-    assert seen_timeouts == [90.0]
+    assert seen_timeouts == [35.0]
     assert seen_urls and "gemini-4-hydrogen:generateContent" in seen_urls[0]
     assert vres.restored_drop_indices == (0, 1, 2)
     assert vres.approved is False

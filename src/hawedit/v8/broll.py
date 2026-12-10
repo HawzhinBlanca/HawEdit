@@ -958,6 +958,107 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
     return []
 
 
+_INSIGHT_STAT_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "ئامار",
+        "ئاماری",
+        "ڕێژە",
+        "ڕێژەی",
+        "ژمارە",
+        "ژمارەی",
+        "ملیۆن",
+        "ملیار",
+        "هەزار",
+        "سەدا",
+        "سەتا",
+        "دۆلار",
+        "یۆرۆ",
+    }
+)
+_INSIGHT_FACT_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "ڕاستی",
+        "ڕاستییە",
+        "ڕاستەقینە",
+        "ڕاستییەکە",
+        "بەڕاستی",
+        "واقیع",
+        "سەلمێنراوە",
+        "نهێنی",
+        "نهێنییە",
+        "جیاوازی",
+        "جیاوازییە",
+        "ئەزموون",
+    }
+)
+_INSIGHT_RISK_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "مەترسی",
+        "مەترسیدایە",
+        "مەترسیدار",
+        "هەڵە",
+        "هەڵەیە",
+        "زیان",
+        "زیانی",
+        "ئاگادار",
+        "ئاگاداری",
+        "کێشە",
+        "کێشەکە",
+        "تێکەڵە",
+    }
+)
+_INSIGHT_CAUSE_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {"هۆکار", "هۆکاری", "هۆکارەکە", "بۆچی", "بەهۆی"}
+)
+_INSIGHT_SOLUTION_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {"چارەسەر", "چارەسەری", "ڕێگەچارە", "ستراتیژی"}
+)
+_INSIGHT_NOTE_CUES_CKB: Final[frozenset[str]] = frozenset(
+    {
+        "تێبینی",
+        "بەراورد",
+        "گۆڕانکاری",
+        "کاریگەری",
+        "ئەنجام",
+        "دەرەنجام",
+        "مەرج",
+        "بیرۆکە",
+        "ئەگەرێکی",
+        "وردەوردە",
+        "تەنک",
+        "وێبسایت",
+        "وێبسایتێکە",
+        "فیلتەر",
+        "فیلتەریان",
+        "مەقەس",
+        "مۆبایل",
+        "مۆبایلەکە",
+        "کۆمپیوتەر",
+        "سیستەم",
+    }
+)
+
+
+def _derive_kurdish_insight_kicker(phrase_tokens: Sequence[str]) -> str:
+    """Derive a topic-appropriate Sorani kicker instead of repeating 'خاڵی سەرەکی'."""
+    tok_set = set(phrase_tokens)
+    if (tok_set & _INSIGHT_STAT_CUES_CKB) or any(
+        any(ch.isdecimal() or ch in ("%", "٪") for ch in tok) for tok in phrase_tokens
+    ):
+        return "ئاماری گرنگ"
+    if tok_set & _INSIGHT_RISK_CUES_CKB:
+        return "ئاگاداری گرنگ"
+    if tok_set & _INSIGHT_FACT_CUES_CKB:
+        return "ڕاستی گرنگ"
+    if tok_set & _INSIGHT_CAUSE_CUES_CKB:
+        return "هۆکاری سەرەکی"
+    if tok_set & _INSIGHT_SOLUTION_CUES_CKB:
+        return "چارەسەر"
+    if tok_set & _INSIGHT_NOTE_CUES_CKB:
+        return "تێبینی گرنگ"
+    return "خاڵی سەرەکی"
+
+
 def extract_kurdish_insight_callouts(
     words: Sequence[Word],
     *,
@@ -984,7 +1085,7 @@ def extract_kurdish_insight_callouts(
         *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
         *occupied_broll_ms,
     ]
-    candidates: list[tuple[int, int, str]] = []  # (score, start_ms, "خاڵی سەرەکی | PHRASE")
+    candidates: list[tuple[int, int, str]] = []  # (score, start_ms, "KICKER | PHRASE")
     fallback_candidates: list[tuple[int, int, str]] = []
     for idx, w in enumerate(words):
         t_ms = w.start_ms
@@ -1002,9 +1103,10 @@ def extract_kurdish_insight_callouts(
         if not best_slice:
             continue
         phrase = " ".join(best_slice)
+        kicker = _derive_kurdish_insight_kicker(best_slice)
         if is_anchor:
             score = sum(3 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
-            candidates.append((score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+            candidates.append((score, t_ms, f"{kicker} | {phrase}"))
         else:
             substantive = sum(
                 1 for t in best_slice if t not in _INSIGHT_WEAK_EDGE_CKB and len(t) >= 4
@@ -1012,7 +1114,7 @@ def extract_kurdish_insight_callouts(
             if substantive >= 2:
                 # Score by substantive word count + total lexical weight (topic-agnostic).
                 fb_score = substantive * 10 + min(24, len(phrase))
-                fallback_candidates.append((fb_score, t_ms, f"خاڵی سەرەکی | {phrase}"))
+                fallback_candidates.append((fb_score, t_ms, f"{kicker} | {phrase}"))
 
     candidates.sort(key=lambda item: (-item[0], item[1]))
     fallback_candidates.sort(key=lambda item: (-item[0], item[1]))
@@ -2144,7 +2246,8 @@ def resolve_visual_cues_to_broll(
     exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
     enable_web_stock: bool = True,
     enable_ai_images: bool = True,
-    max_ai_images: int = 3,
+    max_ai_images: int = 2,
+    blocked_windows_ms: Sequence[tuple[int, int]] = (),
     verify_with_gemini: bool = True,
     verify_with_local_vision: bool = False,
     verify_with_mirage: bool = False,
@@ -2268,7 +2371,8 @@ def resolve_visual_cues_to_broll(
         return cand
 
     # 1. Pre-filter stat cards vs candidate B-roll cues sequentially (never pre-burn
-    #    max_broll_items or overlap windows on candidates that fail verification).
+    #    max_broll_items, stock fetches, or AI image calls on blocked/split-screen windows).
+    blocked_wins = tuple((int(s), int(e)) for s, e in blocked_windows_ms if int(e) > int(s))
     broll_jobs: list[tuple[int, VisualCue, int, int]] = []
     for cue_idx, cue in enumerate(cues):
         anchor_ms = word_idx_to_output_ms.get(cue.anchor_word_idx)
@@ -2297,6 +2401,8 @@ def resolve_visual_cues_to_broll(
                 )
             continue
 
+        if blocked_wins and any(bs < end_ms and be > start_ms for bs, be in blocked_wins):
+            continue
         if max_broll_items is not None and max_broll_items <= 0:
             continue
         broll_jobs.append((cue_idx, cue, start_ms, end_ms))

@@ -7095,8 +7095,9 @@ def compile_story_to_assembly_spans(
                 dropped_word_count += len(raw_runs[-1][0])
                 raw_runs.pop()
 
-    # D-415 R5: Coalesce any interior < 450 ms run back into its closer adjacent same-beat span
-    # whenever separated by a pause (< 1,500 ms) with zero dropped words or voiced hesitations.
+    # D-415 R5: Coalesce any interior < 1,100 ms run back into its closer adjacent same-beat span
+    # whenever separated by a pause (< 1,150 ms) with zero dropped words or voiced hesitations,
+    # keeping coalesced protected gaps safely under Grill's 1.50 s silence ceiling with bleed.
     word_beat_owner: dict[int, int] = {}
     for b_idx, b_sp in enumerate(effective_keep_spans):
         for w_i in range(
@@ -7126,7 +7127,7 @@ def compile_story_to_assembly_spans(
         g_s = eff_src_words[l_end_i].end_ms
         g_e = eff_src_words[r_start_i].start_ms
         g_ms = g_e - g_s
-        max_gap = 1_500 if skipped_words == 0 else 1_200
+        max_gap = 1_150
         if not (0 <= g_ms < max_gap):
             return None
         if any(hs >= g_s and he <= g_e for hs, he in hesitation_spans):

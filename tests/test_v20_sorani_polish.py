@@ -385,7 +385,7 @@ def test_d415_polish_clip_editorial_defaults_to_gemini_hydrogen_and_90s_timeout(
         words, duration_ms=4_000, backend="gemini", include_cards=False
     )
     assert res_text.word_repairs and res_text.word_repairs[0].repaired == "ئۆپنئەیئای"
-    assert seen_timeouts == [90.0]
+    assert seen_timeouts == [35.0]
     assert "models/gemini-4-hydrogen:generateContent" in seen_urls[0]
 
     # When audio_wav is supplied (multimodal audio proofread), full 180.0s timeout is preserved.
@@ -394,7 +394,7 @@ def test_d415_polish_clip_editorial_defaults_to_gemini_hydrogen_and_90s_timeout(
     polish_clip_editorial_ckb(
         words, duration_ms=4_000, backend="gemini", include_cards=False, audio_wav=wav_path
     )
-    assert seen_timeouts == [90.0, 180.0]
+    assert seen_timeouts == [35.0, 180.0]
 
 
 def test_polish_hook_uses_repaired_stems_and_normalizes_eastern_digits(
