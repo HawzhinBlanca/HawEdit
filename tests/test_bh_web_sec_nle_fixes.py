@@ -122,19 +122,21 @@ def test_p0_1_windows_replace_atomic_concurrent_writers_and_readers(
     calls = 0
     real_replace = os.replace
 
+    class _WinSharingError(OSError):
+        winerror: int = 32
+
     def _transient_replace(s: os.PathLike[str], d: os.PathLike[str]) -> None:
         nonlocal calls
         calls += 1
         if calls <= 20:
-            err = OSError("sharing violation")
-            err.winerror = 32
-            raise err
+            raise _WinSharingError("sharing violation")
         real_replace(s, d)
 
-    monkeypatch.setattr(os, "name", "nt")
-    monkeypatch.setattr(os, "replace", _transient_replace)
-    monkeypatch.setattr("hawedit.atomic_fs.time.sleep", lambda _s: None)
-    atomic_fs.replace_atomic(src3, dst3)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os, "replace", _transient_replace)
+        mp.setattr("hawedit.atomic_fs.time.sleep", lambda _s: None)
+        atomic_fs.replace_atomic(src3, dst3)
     assert calls == 21
     assert dst3.read_bytes() == b"survived"
 
