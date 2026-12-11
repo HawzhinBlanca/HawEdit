@@ -985,11 +985,11 @@ def test_v11_1_stumble_dedup_emphatic_preserve_dangling_end_and_split_seam_capti
     assert seam_alpha_normal == 0
     assert seam_alpha_split > 10_000
     assert low_alpha_split == 0
-    # Chunk straddling a split-screen start (>=1/3 overlap) also snaps to seam.
+    # Chunk straddling a split-screen start (midpoint / >=50% overlap) snaps to seam.
     straddle_chunk = ViralCaptionChunk(
-        words=(ViralCaptionWord(0, "بەڵێ", 500, 830, is_power_word=False),),
+        words=(ViralCaptionWord(0, "بەڵێ", 500, 860, is_power_word=False),),
         start_ms=500,
-        end_ms=830,
+        end_ms=860,
     )
     straddle_rgba = render_tiktok_frame_rgba(
         (straddle_chunk,),

@@ -84,6 +84,7 @@ __all__ = [
     "render_tiktok_frame_rgba",
     "render_tiktok_overlay_video",
     "render_tiktok_preview_png",
+    "resolve_speaker_bio_window_ms",
     "spring_bounce_scale",
 ]
 
@@ -1644,6 +1645,7 @@ class _HookTitleLayout:
     center_y: float
     accent_bar_rect: tuple[float, float, float, float] | None = None
     accent_line_index: int | None = None
+    is_rtl: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1653,10 +1655,132 @@ class _ParsedInterruptCard:
     body_lines: tuple[str, ...]
 
 
-def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
+class _UnsetType:
+    """Typed sentinel distinguishing omitted optional arguments from explicit ``None``."""
+
+
+_UNSET: Final[_UnsetType] = _UnsetType()
+
+
+def resolve_speaker_bio_window_ms(
+    duration_ms: int,
+    *,
+    blocked_windows_ms: Sequence[tuple[int, int]] = (),
+    preferred_start_ms: int = SPEAKER_BIO_START_MS,
+    target_dur_ms: int = 3600,
+    min_dur_ms: int = 2000,
+    end_card_start_ms: int | None = None,
+) -> tuple[int, int] | None:
+    """Choose the earliest talking-head-only window for a speaker lower-third badge.
+
+    Subtracts ``blocked_windows_ms`` (e.g. B-roll and split-screen windows) from
+    ``[preferred_start_ms, end_limit]`` where ``end_limit`` respects ``end_card_start_ms``.
+    Prefers the earliest gap of length ``>= target_dur_ms``; otherwise selects the longest
+    (tie-breaking earliest) gap ``>= min_dur_ms``; returns ``None`` if no clean gap fits.
+    """
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise ValueError(f"duration_ms must be an int > 0, got {duration_ms!r}")
+    if (
+        isinstance(preferred_start_ms, bool)
+        or not isinstance(preferred_start_ms, int)
+        or preferred_start_ms < 0
+    ):
+        raise ValueError(f"preferred_start_ms must be an int >= 0, got {preferred_start_ms!r}")
+    if isinstance(target_dur_ms, bool) or not isinstance(target_dur_ms, int) or target_dur_ms <= 0:
+        raise ValueError(f"target_dur_ms must be an int > 0, got {target_dur_ms!r}")
+    if isinstance(min_dur_ms, bool) or not isinstance(min_dur_ms, int) or min_dur_ms <= 0:
+        raise ValueError(f"min_dur_ms must be an int > 0, got {min_dur_ms!r}")
+    if min_dur_ms > target_dur_ms:
+        raise ValueError(f"min_dur_ms ({min_dur_ms}) must be <= target_dur_ms ({target_dur_ms})")
+
+    end_limit = (
+        duration_ms
+        if end_card_start_ms is None
+        else min(duration_ms, max(0, int(end_card_start_ms)))
+    )
+    earliest = preferred_start_ms
+    if end_limit - earliest < min_dur_ms:
+        return None
+
+    clamped_blocked: list[tuple[int, int]] = []
+    for raw_s, raw_e in blocked_windows_ms:
+        s_ms = int(raw_s)
+        e_ms = int(raw_e)
+        if e_ms <= s_ms:
+            continue
+        cs = max(earliest, s_ms)
+        ce = min(end_limit, e_ms)
+        if ce > cs:
+            clamped_blocked.append((cs, ce))
+    clamped_blocked.sort()
+    merged_blocked: list[list[int]] = []
+    for bs, be in clamped_blocked:
+        if merged_blocked and bs <= merged_blocked[-1][1]:
+            merged_blocked[-1][1] = max(merged_blocked[-1][1], be)
+        else:
+            merged_blocked.append([bs, be])
+
+    free_gaps: list[tuple[int, int]] = []
+    cursor = earliest
+    for bs, be in merged_blocked:
+        if bs > cursor:
+            free_gaps.append((cursor, bs))
+        cursor = max(cursor, be)
+    if end_limit > cursor:
+        free_gaps.append((cursor, end_limit))
+
+    for f0, f1 in free_gaps:
+        if (f1 - f0) >= target_dur_ms:
+            return (f0, f0 + target_dur_ms)
+
+    qualifying = [(f0, f1) for f0, f1 in free_gaps if (f1 - f0) >= min_dur_ms]
+    if not qualifying:
+        return None
+    best_f0, best_f1 = max(qualifying, key=lambda span: (span[1] - span[0], -span[0]))
+    return (best_f0, min(best_f1, best_f0 + target_dur_ms))
+
+
+def _resolve_bio_window_arg(
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType,
+    *,
+    default_start_ms: int = SPEAKER_BIO_START_MS,
+    default_end_ms: int = SPEAKER_BIO_END_MS,
+    duration_ms: int | None = None,
+) -> tuple[int, int] | None:
+    """Resolve explicit/omitted ``speaker_bio_window_ms``; ``None`` suppresses the badge."""
+    if speaker_bio_window_ms is None:
+        return None
+    if isinstance(speaker_bio_window_ms, _UnsetType):
+        s_ms = default_start_ms
+        e_ms = min(default_end_ms, duration_ms) if duration_ms is not None else default_end_ms
+        return (s_ms, e_ms) if e_ms > s_ms else None
+    if not isinstance(speaker_bio_window_ms, tuple) or len(speaker_bio_window_ms) != 2:
+        raise ValueError("speaker_bio_window_ms must be a (start_ms, end_ms) 2-tuple or None")
+    raw_s, raw_e = speaker_bio_window_ms
+    if (
+        isinstance(raw_s, bool)
+        or isinstance(raw_e, bool)
+        or not isinstance(raw_s, int)
+        or not isinstance(raw_e, int)
+        or raw_s < 0
+        or raw_e <= raw_s
+    ):
+        raise ValueError(
+            "speaker_bio_window_ms must have ints 0 <= start_ms < end_ms, "
+            f"got {speaker_bio_window_ms!r}"
+        )
+    e_ms = min(raw_e, duration_ms) if duration_ms is not None else raw_e
+    return (raw_s, e_ms) if e_ms > raw_s else None
+
+
+def _parse_visual_interrupt_card(
+    text_ckb: str, *, max_single_line_chars: int | None = None
+) -> _ParsedInterruptCard:
     """Parse ``LIST:``, ``VS:``, ``TIMELINE:``, ``HERO | LABEL``, or plain interrupt text."""
     from hawedit.v8._card_wire import parse_card_wire
 
+    stat_wrap = max_single_line_chars if max_single_line_chars is not None else 24
+    plain_wrap = max_single_line_chars if max_single_line_chars is not None else 26
     card = parse_card_wire(text_ckb)
     if card.kind == "checklist":
         return _ParsedInterruptCard(
@@ -1678,7 +1802,9 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         return _ParsedInterruptCard(
             kind="stat",
             hero=card.title,
-            body_lines=tuple(_balance_hook_lines(card.items[0].split(), max_single_line_chars=24)),
+            body_lines=tuple(
+                _balance_hook_lines(card.items[0].split(), max_single_line_chars=stat_wrap)
+            ),
         )
     if card.items:
         return _ParsedInterruptCard(kind="plain", hero=None, body_lines=card.items)
@@ -1686,7 +1812,7 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         kind="plain",
         hero=None,
         body_lines=(
-            tuple(_balance_hook_lines(card.title.split(), max_single_line_chars=26))
+            tuple(_balance_hook_lines(card.title.split(), max_single_line_chars=plain_wrap))
             if card.title
             else ()
         ),
@@ -1740,6 +1866,29 @@ def _platform_default_ass_margin_v(platform_profile: PlatformProfile, play_res_y
     return max(40, min(play_res_y - 40, base_margin + (y_reels - y_plat)))
 
 
+def _matching_split_sub_spans(
+    start_ms: int,
+    end_ms: int,
+    split_screen_windows_ms: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return clamped split sub-intervals if chunk midpoint or majority overlaps split-screen."""
+    if not split_screen_windows_ms or end_ms <= start_ms:
+        return []
+    mid = (start_ms + end_ms) // 2
+    dur = max(1, end_ms - start_ms)
+    sub_spans: list[tuple[int, int]] = []
+    for s_ms, e_ms in split_screen_windows_ms:
+        if e_ms <= s_ms:
+            continue
+        ov = min(end_ms, e_ms) - max(start_ms, s_ms)
+        if s_ms <= mid < e_ms or (ov > 0 and ov * 2 >= dur):
+            cs = max(start_ms, s_ms)
+            ce = min(end_ms, e_ms)
+            if ce > cs:
+                sub_spans.append((cs, ce))
+    return sub_spans
+
+
 def _resolve_chunk_y_center(
     chunk: ViralCaptionChunk,
     *,
@@ -1773,17 +1922,18 @@ def _resolve_chunk_y_center(
             and duration_ms is not None
             and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
         )
-        if not in_end_card and any(
-            e_ms > s_ms
-            and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
-            for s_ms, e_ms in split_screen_windows_ms
-        ):
+        split_sub_spans = (
+            _matching_split_sub_spans(chunk.start_ms, chunk.end_ms, split_screen_windows_ms)
+            if not in_end_card
+            else []
+        )
+        if split_sub_spans:
             top_px_f, _ = _platform_card_ui_limits_px(platform_profile, width=1080, height=height)
             bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(height)))
             active_faces = [
                 (int(ft), int(fb))
                 for fs, fe, ft, fb in face_boxes_ms
-                if fe > chunk.start_ms and fs < chunk.end_ms and fb > ft
+                if fb > ft and any(fe > sub_s and fs < sub_e for sub_s, sub_e in split_sub_spans)
             ]
             return resolve_split_screen_caption_y(
                 height=height,
@@ -2002,16 +2152,29 @@ class _SkiaHarfBuzzShaper:
         return _ShapedWord(blob, pen_x, ink_l, ink_t, ink_r, ink_b)
 
     def layout_chunk(
-        self, chunk: ViralCaptionChunk, *, width: int, y_center_px: int
+        self,
+        chunk: ViralCaptionChunk,
+        *,
+        width: int,
+        y_center_px: int,
+        platform_profile: PlatformProfile = "reels",
     ) -> _LaidOutChunk:
         rtl = any(_has_rtl(w.text) for w in chunk.words)
         scale_w = min(1.0, float(width) / 1080.0)
-        max_w = max(48.0, float(width) - 152.0 * scale_w)
+        _, plat_right_px = _platform_card_ui_limits_px(platform_profile, width=width, height=1920)
+        left_safe = 64.0 * scale_w
+        right_safe = min(float(width) - 64.0 * scale_w, plat_right_px - 24.0 * scale_w)
+        if right_safe <= left_safe + 48.0:
+            left_safe = 24.0 * scale_w
+            right_safe = max(left_safe + 48.0, float(width) - 24.0 * scale_w)
+        # Fit (total_w + 2 * pad_x) * 1.07 inside the platform-safe horizontal span.
+        max_w = max(48.0, (right_safe - left_safe) / 1.07)
+        center_x = (left_safe + right_safe) * 0.5
         soft_floor = max(12.0, 46.0 * scale_w)
 
         def measure(px: float) -> tuple[list[_ShapedWord], float, float]:
             shaped = [self.shape_token(w.text, px, base_rtl=rtl) for w in chunk.words]
-            gap = px * 0.48
+            gap = px * (0.48 if rtl else 0.30)
             return shaped, gap, sum(s.advance_px for s in shaped) + gap * (len(shaped) - 1)
 
         px = float(DEFAULT_FONT_SIZE_PX) * scale_w
@@ -2028,7 +2191,7 @@ class _SkiaHarfBuzzShaper:
             pad_x = px * 0.24
 
         origins: list[float] = []
-        cursor = (width + total_w) * 0.5 if rtl else (width - total_w) * 0.5
+        cursor = center_x + total_w * 0.5 if rtl else center_x - total_w * 0.5
         for s in shaped:
             if rtl:
                 cursor -= s.advance_px
@@ -2057,7 +2220,7 @@ class _SkiaHarfBuzzShaper:
             baseline_y,
             baseline_y + ascent - px * 0.16,
             baseline_y + descent + px * 0.18,
-            width * 0.5,
+            center_x,
             float(y_center_px),
             px,
         )
@@ -2112,6 +2275,7 @@ class _SkiaHarfBuzzShaper:
             (y_top_px + box_bottom) * 0.5,
             accent_bar_rect=accent_bar,
             accent_line_index=accent_idx,
+            is_rtl=any(_has_rtl(t) for t in lines_text),
         )
 
     def layout_visual_interrupt(
@@ -2144,7 +2308,10 @@ class _SkiaHarfBuzzShaper:
         shadow_pad_x = 50.0 * (float(width) / 1080.0)
         shadow_pad_top = 34.0 * (float(height) / 1920.0)
         right_edge_max = platform_right_x_px - shadow_pad_x
-        card = _parse_visual_interrupt_card(text_ckb)
+        is_corner = position in ("upper_left", "upper_right")
+        card = _parse_visual_interrupt_card(
+            text_ckb, max_single_line_chars=16 if is_corner else None
+        )
 
         def _horizontal_bounds(inner_w: float, pad_x_val: float) -> tuple[float, float, float]:
             box_w = min(max_w, inner_w + 2.0 * pad_x_val)
@@ -2198,14 +2365,18 @@ class _SkiaHarfBuzzShaper:
         # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), VS, or Timeline
         if card.hero is not None and card.body_lines:
             is_structured = card.kind in ("checklist", "vs", "timeline")
-            if position in ("upper_left", "upper_right"):
-                max_w = max(80.0, 0.260 * float(width))
+            is_numeric_hero = (
+                card.kind == "stat"
+                and re.search(r"[0-9\u0660-\u0669\u06F0-\u06F9]", card.hero) is not None
+            )
+            if is_corner:
+                max_w = max(80.0, 0.370 * float(width))
                 pad_x = min(20.0, max_w * 0.12)
-                pad_y = 12.0
-                hero_sz = 34.0 if is_structured else 42.0
-                label_sz = 25.0 if is_structured else 28.0
-                min_hero, min_lbl = 20.0, 18.0
-                div_gap_top, div_h, div_gap_bot = 6.0, 2.5, 7.0
+                pad_y = 14.0
+                hero_sz = 52.0 if is_numeric_hero else 38.0
+                label_sz = 34.0
+                min_hero, min_lbl = 26.0, 26.0
+                div_gap_top, div_h, div_gap_bot = 12.0, 3.0, 12.0
             elif position == "lower_chest":
                 max_w = max(
                     120.0,
@@ -2436,7 +2607,7 @@ class _SkiaHarfBuzzShaper:
             box_bottom = box_top + box_h
             hero_base = box_top + pad_y - hero_s.ink_top
             div_y = box_top + pad_y + hero_h + div_gap_top
-            div_w = min(widest * 0.65, 220.0)
+            div_w = min(widest * 0.45, 130.0) if is_corner else min(widest * 0.65, 220.0)
             div_rect = (box_cx - div_w * 0.5, div_y, box_cx + div_w * 0.5, div_y + div_h)
             stat_bar_rect: tuple[float, float, float, float] | None = None
             if stat_bar_pct > 0.0:
@@ -2451,7 +2622,7 @@ class _SkiaHarfBuzzShaper:
             if num_match is not None:
                 raw_num = num_match.group(1)
                 target_f = float(raw_num)
-                if math.isfinite(target_f) and abs(target_f) <= 1e15:
+                if math.isfinite(target_f) and 3.0 <= abs(target_f) <= 1e15:
                     decimals = len(raw_num.split(".")[1]) if "." in raw_num else 0
                     pre_str = card.hero[: num_match.start(1)]
                     post_str = card.hero[num_match.end(1) :]
@@ -2507,9 +2678,9 @@ class _SkiaHarfBuzzShaper:
         lines_text = list(card.body_lines)
         if not lines_text:
             raise ValueError("visual_interrupt text_ckb has no renderable content")
-        if position in ("upper_left", "upper_right"):
-            max_w = max(80.0, 0.260 * float(width))
-            pad_x, pad_y, size, min_sz = min(20.0, max_w * 0.12), 12.0, 31.0, 20.0
+        if is_corner:
+            max_w = max(80.0, 0.370 * float(width))
+            pad_x, pad_y, size, min_sz = min(20.0, max_w * 0.12), 14.0, 34.0, 26.0
         elif position == "lower_chest":
             max_w = max(
                 120.0,
@@ -2960,10 +3131,15 @@ def _draw_hook_title(
         return
 
     corner_r = 14.0 if hook_layout == "editorial_ribbon" else 24.0
-    ed_extra_r = 14.0 if hook_layout == "editorial_ribbon" else 0.0
+    ed_extra = 14.0 if hook_layout == "editorial_ribbon" else 0.0
+    ed_extra_l = ed_extra if not hook.is_rtl else 0.0
+    ed_extra_r = ed_extra if hook.is_rtl else 0.0
     rrect = skia.RRect.MakeRectXY(
         skia.Rect.MakeLTRB(
-            hook.box_left, hook.box_top, hook.box_right + ed_extra_r, hook.box_bottom
+            hook.box_left - ed_extra_l,
+            hook.box_top,
+            hook.box_right + ed_extra_r,
+            hook.box_bottom,
         ),
         corner_r,
         corner_r,
@@ -2996,12 +3172,18 @@ def _draw_hook_title(
         ),
     )
     if hook_layout == "editorial_ribbon":
-        # Sleek vertical RTL right-edge brand ribbon (MasterClass / Bloomberg editorial feel).
+        # Vertical brand ribbon: right edge for RTL, mirrored to left edge for LTR.
+        if hook.is_rtl:
+            rib_l = hook.box_right + ed_extra_r - 16.0
+            rib_r = hook.box_right + ed_extra_r - 7.0
+        else:
+            rib_l = hook.box_left - ed_extra_l + 7.0
+            rib_r = hook.box_left - ed_extra_l + 16.0
         rib_rrect = skia.RRect.MakeRectXY(
             skia.Rect.MakeLTRB(
-                hook.box_right + ed_extra_r - 16.0,
+                rib_l,
                 hook.box_top + 16.0,
-                hook.box_right + ed_extra_r - 7.0,
+                rib_r,
                 hook.box_bottom - 16.0,
             ),
             4.5,
@@ -3042,22 +3224,79 @@ def _draw_caption_chunk(
     active_idx, p_left, p_right, rgb, pill_alpha, active_ink_rgb, is_power = _active_word_state(
         layout, t_ms, preset
     )
-    scale = spring_bounce_scale(dt) * (1.04 if is_power else 1.0)
-    fade = 1.0 if dt >= 40.0 else 0.35 + 0.65 * max(0.0, dt / 40.0)
+    chunk_scale = spring_bounce_scale(dt)
+    fade = 1.0 if dt >= 25.0 else 0.68 + 0.32 * max(0.0, dt / 25.0)
     a_full = max(0, min(255, round(fade * 255)))
     a_pill = max(0, min(255, round(fade * pill_alpha)))
     radius = min(26.0, (layout.pill_bottom - layout.pill_top) * 0.28)
-    pill = skia.RRect.MakeRectXY(
-        skia.Rect.MakeLTRB(p_left, layout.pill_top, p_right, layout.pill_bottom), radius, radius
+
+    cur_lw = layout.words[active_idx]
+    w_dt = max(0.0, t_ms - cur_lw.word.start_ms)
+    w_u = min(1.0, w_dt / 80.0)
+    w_ease = 1.0 - (1.0 - w_u) ** 3
+    w_scale = 1.0 + (0.10 if is_power else 0.06) * w_ease
+    w_lift_y = -2.5 * w_ease
+    p_cx = (p_left + p_right) * 0.5
+    p_cy = (layout.pill_top + layout.pill_bottom) * 0.5
+    cur_cx = (cur_lw.pill_left + cur_lw.pill_right) * 0.5
+    sp_half_w = (p_right - p_left) * 0.5 * w_scale
+    sp_half_h = (layout.pill_bottom - layout.pill_top) * 0.5 * w_scale
+    sp_cy = p_cy + w_lift_y
+    scaled_pill = skia.RRect.MakeRectXY(
+        skia.Rect.MakeLTRB(
+            p_cx - sp_half_w,
+            sp_cy - sp_half_h,
+            p_cx + sp_half_w,
+            sp_cy + sp_half_h,
+        ),
+        radius * w_scale,
+        radius * w_scale,
     )
+
     canvas.save()
     canvas.translate(layout.center_x, layout.center_y)
-    canvas.scale(scale, scale)
+    canvas.scale(chunk_scale, chunk_scale)
     canvas.translate(-layout.center_x, -layout.center_y)
+
+    # Soft feathered dark caption scrim + pill drop shadow clipped OUTSIDE scaled_pill so
+    # fade-in / glass pills stay pure vivid hue (never muddied by dark underlayers).
+    chunk_left = min(lw.pill_left for lw in layout.words) - 18.0
+    chunk_right = max(lw.pill_right for lw in layout.words) + 18.0
     canvas.save()
+    canvas.clipRect(
+        skia.Rect.MakeLTRB(
+            chunk_left - 80.0,
+            layout.pill_top - 64.0,
+            chunk_right + 80.0,
+            layout.pill_bottom + 64.0,
+        )
+    )
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
+    scrim_rrect = skia.RRect.MakeRectXY(
+        skia.Rect.MakeLTRB(
+            chunk_left,
+            layout.pill_top - 6.0,
+            chunk_right,
+            layout.pill_bottom + 6.0,
+        ),
+        28.0,
+        28.0,
+    )
+    canvas.drawRRect(
+        scrim_rrect,
+        skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(round(90 * fade), 6, 8, 14),
+            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 24.0),
+        ),
+    )
+    canvas.restore()
+
+    canvas.save()
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
     canvas.translate(0.0, 8.0)
     canvas.drawRRect(
-        pill,
+        scaled_pill,
         skia.Paint(
             AntiAlias=True,
             Color=skia.ColorSetARGB(round(165 * fade), 0, 0, 0),
@@ -3065,7 +3304,7 @@ def _draw_caption_chunk(
         ),
     )
     canvas.restore()
-    canvas.drawRRect(pill, skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_pill, *rgb)))
+    canvas.drawRRect(scaled_pill, skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_pill, *rgb)))
     if not is_power and preset.active_pill_border_hex is not None:
         border_rgb = _hex_to_rgb(preset.active_pill_border_hex)
         border_a = round(preset.active_pill_border_alpha * fade)
@@ -3074,7 +3313,7 @@ def _draw_caption_chunk(
         border_a = round((75 if is_power else preset.active_pill_border_alpha) * fade)
     if preset.active_pill_border_width_px > 0.0 and border_a > 0:
         canvas.drawRRect(
-            pill,
+            scaled_pill,
             skia.Paint(
                 AntiAlias=True,
                 Style=skia.Paint.kStroke_Style,
@@ -3084,48 +3323,87 @@ def _draw_caption_chunk(
         )
     outline_rgb = _hex_to_rgb(preset.inactive_outline_hex)
     white_rgb = _hex_to_rgb(preset.inactive_text_hex)
+    stroke_w = max(12.0, layout.font_size_px * 0.18)
+
+    def _inactive_paints(word_fade: float) -> tuple[Any, Any, Any]:
+        wa = max(0, min(255, round(word_fade * 255)))
+        w_sh = skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(round(215 * word_fade), 0, 0, 0),
+            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6.0),
+        )
+        w_stroke = skia.Paint(
+            AntiAlias=True,
+            Style=skia.Paint.kStroke_Style,
+            StrokeWidth=stroke_w,
+            StrokeJoin=skia.Paint.kRound_Join,
+            StrokeCap=skia.Paint.kRound_Cap,
+            Color=skia.ColorSetARGB(wa, *outline_rgb),
+        )
+        w_fill = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(wa, *white_rgb))
+        return w_sh, w_stroke, w_fill
+
+    sh_full, stroke_full, fill_full = _inactive_paints(fade)
+    sh_dim, stroke_dim, fill_dim = _inactive_paints(fade * 0.82)
+
     canvas.save()
-    canvas.clipRRect(pill, skia.ClipOp.kDifference, True)
-    sh = skia.Paint(
-        AntiAlias=True,
-        Color=skia.ColorSetARGB(round(190 * fade), 0, 0, 0),
-        MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6.0),
-    )
-    stroke = skia.Paint(
-        AntiAlias=True,
-        Style=skia.Paint.kStroke_Style,
-        StrokeWidth=max(8.0, layout.font_size_px * 0.13),
-        StrokeJoin=skia.Paint.kRound_Join,
-        StrokeCap=skia.Paint.kRound_Cap,
-        Color=skia.ColorSetARGB(a_full, *outline_rgb),
-    )
-    fill = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *white_rgb))
-    for lw in layout.words:
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
+    for k, lw in enumerate(layout.words):
         if lw.shaped.blob is None:
             continue
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.0, sh)
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, stroke)
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, fill)
+        if k == active_idx:
+            canvas.save()
+            canvas.translate(cur_cx, p_cy + w_lift_y)
+            canvas.scale(w_scale, w_scale)
+            canvas.translate(-cur_cx, -p_cy)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.5, sh_full)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, stroke_full)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, fill_full)
+            canvas.restore()
+        else:
+            w_sh, w_stroke, w_fill = (
+                (sh_dim, stroke_dim, fill_dim)
+                if k > active_idx
+                else (
+                    sh_full,
+                    stroke_full,
+                    fill_full,
+                )
+            )
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.5, w_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, w_stroke)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, w_fill)
     canvas.restore()
 
     canvas.save()
-    canvas.clipRRect(pill, skia.ClipOp.kIntersect, True)
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kIntersect, True)
     ink_luma = 0.2126 * active_ink_rgb[0] + 0.7152 * active_ink_rgb[1] + 0.0722 * active_ink_rgb[2]
-    if ink_luma > 140.0:
-        ink_sh = skia.Paint(
+    ink_sh = (
+        skia.Paint(
             AntiAlias=True,
             Color=skia.ColorSetARGB(round(145 * fade), 0, 0, 0),
             MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 3.0),
         )
-        for lw in layout.words:
-            if lw.shaped.blob is None:
-                continue
-            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+        if ink_luma > 140.0
+        else None
+    )
     ink = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *active_ink_rgb))
-    for lw in layout.words:
+    for k, lw in enumerate(layout.words):
         if lw.shaped.blob is None:
             continue
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
+        if k == active_idx:
+            canvas.save()
+            canvas.translate(cur_cx, p_cy + w_lift_y)
+            canvas.scale(w_scale, w_scale)
+            canvas.translate(-cur_cx, -p_cy)
+            if ink_sh is not None:
+                canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
+            canvas.restore()
+        else:
+            if ink_sh is not None:
+                canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
     canvas.restore()
     canvas.restore()
 
@@ -3302,10 +3580,13 @@ def _draw_visual_interrupt(
     if hero_tuple is not None:
         hero_s, hx, hy = hero_tuple
         if hero_s.blob is not None:
+            is_corner_item = item.position in ("upper_left", "upper_right")
+            glow_sigma = 4.0 if is_corner_item else 10.0
+            glow_alpha = 85 if is_corner_item else 125
             hero_glow = skia.Paint(
                 AntiAlias=True,
-                Color=skia.ColorSetARGB(round(125 * alpha), *item.border_rgb),
-                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 10.0),
+                Color=skia.ColorSetARGB(round(glow_alpha * alpha), *item.border_rgb),
+                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, glow_sigma),
             )
             hero_fg = skia.Paint(
                 AntiAlias=True,
@@ -3714,6 +3995,7 @@ def _frame_state_key(
     word_dur_ms = min(spoken_dur_ms, active_span_ms) if active_span_ms > 0.0 else spoken_dur_ms
     eff_glide_ms = _effective_pill_glide_ms(word_dur_ms)
     g_dt = t_ms - cur_lw.word.start_ms if active_w > 0 else eff_glide_ms
+    w_dt = max(0.0, t_ms - cur_lw.word.start_ms)
     return (
         hook_key,
         int_key,
@@ -3723,6 +4005,7 @@ def _frame_state_key(
         round(dt) if dt < SPRING_BOUNCE_MS else -1,
         active_w,
         round(g_dt) if g_dt < eff_glide_ms else -1,
+        round(w_dt) if w_dt < 80.0 else -1,
     )
 
 
@@ -3747,6 +4030,7 @@ def _render_single_surface(
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid frame dimensions {width}x{height}")
@@ -3843,14 +4127,25 @@ def _render_single_surface(
         )
 
     layouts = [
-        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y, platform_profile=platform_profile)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=duration_ms)
+        if norm_bio is not None
+        else None
+    )
     bio_layout = (
         shaper.layout_speaker_bio(
-            norm_bio[0], norm_bio[1], width=width, height=height, y_center_px=y_center_px
+            norm_bio[0],
+            norm_bio[1],
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            start_ms=bio_win[0],
+            end_ms=bio_win[1],
         )
-        if norm_bio is not None
+        if (norm_bio is not None and bio_win is not None)
         else None
     )
     end_card_layout: _EndCardLayout | None = None
@@ -3905,6 +4200,7 @@ def render_tiktok_frame_rgba(
     background_rgba: tuple[int, int, int, int] = (0, 0, 0, 0),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> bytes:
     """Render one 1080×1920 straight-RGBA frame at ``t_ms``."""
     eff_y = (
@@ -3928,6 +4224,7 @@ def render_tiktok_frame_rgba(
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
     out = bytearray(width * height * 4)
     unpremul = skia.ImageInfo.Make(
@@ -3958,6 +4255,7 @@ def render_tiktok_preview_png(
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> Path:
     """Render one 1080×1920 PNG preview frame directly via Skia."""
     eff_y = (
@@ -3983,6 +4281,7 @@ def render_tiktok_preview_png(
         protected_boxes_ms=protected_boxes_ms,
         face_boxes_ms=face_boxes_ms,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
     encoded = surface.makeImageSnapshot().encodeToData(skia.kPNG, 100)
     if encoded is None:
@@ -4133,6 +4432,7 @@ def render_tiktok_overlay_video(
     platform_profile: PlatformProfile = "reels",
     crop_to_active_band: bool = False,
     resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
     if duration_ms <= 0 or fps <= 0.0 or not math.isfinite(fps) or width <= 0 or height <= 0:
@@ -4249,7 +4549,7 @@ def render_tiktok_overlay_video(
         )
 
     layouts = [
-        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y, platform_profile=platform_profile)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
     if resolved_caption_bboxes_out is not None:
@@ -4265,11 +4565,22 @@ def render_tiktok_overlay_video(
                         min(height, int(chunk_y) + cap_half_px),
                     )
                 )
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=duration_ms)
+        if norm_bio is not None
+        else None
+    )
     bio_layout = (
         shaper.layout_speaker_bio(
-            norm_bio[0], norm_bio[1], width=width, height=height, y_center_px=y_center_px
+            norm_bio[0],
+            norm_bio[1],
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            start_ms=bio_win[0],
+            end_ms=bio_win[1],
         )
-        if norm_bio is not None
+        if (norm_bio is not None and bio_win is not None)
         else None
     )
     end_card_layout = (
@@ -4541,6 +4852,7 @@ def build_viral_tiktok_ass(
     end_card: tuple[str, str | None, str | None] | None = None,
     platform_profile: PlatformProfile = "reels",
     resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> str:
     """Zero-dependency ``libass`` viral TikTok subtitle fallback (0.00 px ghosting)."""
     if clip_in_ms < 0:
@@ -4590,16 +4902,35 @@ def build_viral_tiktok_ass(
         )
         ec_start = max(0, ec_total - END_CARD_DURATION_MS)
 
-    def _in_split(start_ms: int, end_ms: int) -> bool:
+    def _split_sub_spans_for(start_ms: int, end_ms: int) -> list[tuple[int, int]]:
         if not split_screen_windows_ms:
-            return False
+            return []
         mid = (start_ms + end_ms) // 2
         if ec_start is not None and mid >= ec_start:
-            return False
-        return any(
-            e_ms > s_ms and (s_ms <= mid < e_ms or min(end_ms, e_ms) - max(start_ms, s_ms) > 0)
-            for s_ms, e_ms in split_screen_windows_ms
-        )
+            return []
+        return _matching_split_sub_spans(start_ms, end_ms, split_screen_windows_ms)
+
+    def _in_split(start_ms: int, end_ms: int) -> bool:
+        return bool(_split_sub_spans_for(start_ms, end_ms))
+
+    def _rtl_mark_for(text: str) -> str:
+        return RTL_MARK if _has_rtl(text) else ""
+
+    ass_scale_w = min(1.0, float(play_res_x) / 1080.0)
+    ass_top_px_f, ass_right_px_f = _platform_card_ui_limits_px(
+        platform_profile, width=play_res_x, height=play_res_y
+    )
+    ass_margin_l = max(16, int(round(64.0 * ass_scale_w)))
+    ass_right_safe = min(
+        float(play_res_x) - float(ass_margin_l),
+        ass_right_px_f - 24.0 * ass_scale_w,
+    )
+    ass_margin_r = max(ass_margin_l, int(round(float(play_res_x) - ass_right_safe)))
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=clip_duration_ms)
+        if norm_bio is not None
+        else None
+    )
 
     hook_end_for_pos = (
         min(HOOK_DURATION_MS, clip_duration_ms)
@@ -4626,7 +4957,8 @@ def build_viral_tiktok_ass(
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{font_name},{font_size},{white},{active_bgr},{outline},&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,7.5,3.0,2,64,64,{margin_v},{ASS_ENCODING_AUTO}",
+        f"-1,0,0,0,100,100,0,0,1,7.5,3.0,2,{ass_margin_l},{ass_margin_r},{margin_v},"
+        f"{ASS_ENCODING_AUTO}",
         f"Style: HookTitle,{font_name},84,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
         f"-1,0,0,0,100,100,0,0,3,18.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
         f"Style: InterruptTop,{font_name},56,{white},{int_top_bgr},&H231C120F,&H231C120F,"
@@ -4634,7 +4966,7 @@ def build_viral_tiktok_ass(
         f"Style: InterruptChest,{font_name},56,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,2,70,70,750,{ASS_ENCODING_AUTO}",
     ]
-    if norm_bio is not None:
+    if norm_bio is not None and bio_win is not None:
         lines.append(
             f"Style: SpeakerBio,{font_name},64,{white},{active_bgr},&H2018120E,&H2018120E,"
             f"-1,0,0,0,100,100,0,0,3,16.0,0.0,3,90,136,240,{ASS_ENCODING_AUTO}"
@@ -4659,7 +4991,7 @@ def build_viral_tiktok_ass(
         )
         if h_end > 0:
             body = r"\N".join(
-                f"{RTL_MARK}{_esc_ass(t)}"
+                f"{_rtl_mark_for(t)}{_esc_ass(t)}"
                 for t in _balance_hook_lines(hook_title_ckb.strip().split())
             )
             anim = (
@@ -4689,27 +5021,26 @@ def build_viral_tiktok_ass(
         if card.hero is None and not body_lines:
             continue
         if card.hero is not None:
-            ass_parts = [rf"{{\c{int_accent}&}}{RTL_MARK}{_esc_ass(card.hero)}"]
-            ass_parts.extend(rf"{{\c{white}&}}{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
+            ass_parts = [rf"{{\c{int_accent}&}}{_rtl_mark_for(card.hero)}{_esc_ass(card.hero)}"]
+            ass_parts.extend(
+                rf"{{\c{white}&}}{_rtl_mark_for(line)}{_esc_ass(line)}" for line in body_lines
+            )
             i_body = r"\N".join(ass_parts)
         else:
-            i_body = r"\N".join(f"{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
+            i_body = r"\N".join(f"{_rtl_mark_for(line)}{_esc_ass(line)}" for line in body_lines)
         lines.append(
             f"Dialogue: 2,{_ass_ts(s_ms)},{_ass_ts(e_ms)},{style_name},,0,0,0,,{int_anim}{i_body}"
         )
 
-    if norm_bio is not None:
-        bio_start = SPEAKER_BIO_START_MS
-        bio_end = (
-            min(SPEAKER_BIO_END_MS, clip_duration_ms)
-            if clip_duration_ms is not None
-            else SPEAKER_BIO_END_MS
-        )
+    if norm_bio is not None and bio_win is not None:
+        bio_start, bio_end = bio_win
         if bio_end > bio_start:
             b_name, b_role = norm_bio
-            bio_parts = [f"{RTL_MARK}{_esc_ass(b_name)}"]
+            bio_parts = [f"{_rtl_mark_for(b_name)}{_esc_ass(b_name)}"]
             if b_role is not None:
-                bio_parts.append(rf"{{\fs46\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
+                bio_parts.append(
+                    rf"{{\fs46\c{active_bgr}&}}{_rtl_mark_for(b_role)}{_esc_ass(b_role)}"
+                )
             bio_anim = (
                 r"{\fscx88\fscy88\t(0,80,\fscx103\fscy103)\t(80,160,\fscx100\fscy100)\fad(60,260)}"
             )
@@ -4726,11 +5057,11 @@ def build_viral_tiktok_ass(
     ):
         ec_title, ec_sub, ec_handle = norm_end_card
         ec_parts = [
-            f"{RTL_MARK}{_esc_ass(t)}"
+            f"{_rtl_mark_for(t)}{_esc_ass(t)}"
             for t in _balance_hook_lines(ec_title.split(), max_single_line_chars=22)
         ]
         if ec_sub is not None:
-            ec_parts.append(rf"{{\fs34}}{RTL_MARK}{_esc_ass(ec_sub)}")
+            ec_parts.append(rf"{{\fs34}}{_rtl_mark_for(ec_sub)}{_esc_ass(ec_sub)}")
         if ec_handle is not None:
             ec_parts.append(rf"{{\fs38\c{active_bgr}&}}{_esc_ass(ec_handle)}")
         ec_anim = r"{\fscx88\fscy88\t(0,90,\fscx103\fscy103)\t(90,180,\fscx100\fscy100)\fad(140,0)}"
@@ -4742,9 +5073,6 @@ def build_viral_tiktok_ass(
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
     default_ass_y = max(1, play_res_y - margin_v)
-    ass_top_px_f, _ = _platform_card_ui_limits_px(
-        platform_profile, width=play_res_x, height=play_res_y
-    )
     ass_top_px = int(round(ass_top_px_f))
     ass_bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(play_res_y)))
 
@@ -4810,19 +5138,20 @@ def build_viral_tiktok_ass(
         resolved_caption_bboxes_out.clear()
     ass_half_h = max(32, int(round(65.0 * (play_res_y / 1920.0))))
     for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):
-        if _in_split(c_start, c_end):
+        split_sub_spans = _split_sub_spans_for(c_start, c_end)
+        if split_sub_spans:
             if c_idx < len(chunk_safe_ys):
                 split_y = chunk_safe_ys[c_idx]
             else:
                 split_obs = [
                     (int(ft), int(fb))
                     for fs, fe, ft, fb in face_boxes_ms
-                    if fe > c_start and fs < c_end and fb > ft
+                    if fb > ft
+                    and any(fe > sub_s and fs < sub_e for sub_s, sub_e in split_sub_spans)
                 ]
-                if (
-                    hook_box_ass is not None
-                    and hook_box_ass[1] > c_start
-                    and hook_box_ass[0] < c_end
+                if hook_box_ass is not None and any(
+                    hook_box_ass[1] > sub_s and hook_box_ass[0] < sub_e
+                    for sub_s, sub_e in split_sub_spans
                 ):
                     split_obs.append((hook_box_ass[2], hook_box_ass[3]))
                 split_y = resolve_split_screen_caption_y(
@@ -4857,9 +5186,10 @@ def build_viral_tiktok_ass(
             )
             lines.append(
                 f"Dialogue: 0,{_ass_ts(c_start)},{_ass_ts(c_end)},Default,,0,0,0,,"
-                f"{{{pos_tag}{solo_anim}\\c{accent}&}}{RTL_MARK}{_esc_ass(w.text)}"
+                f"{{{pos_tag}{solo_anim}\\c{accent}&}}{_rtl_mark_for(w.text)}{_esc_ass(w.text)}"
             )
             continue
+        chunk_rtl_mark = RTL_MARK if any(_has_rtl(w.text) for w in chunk.words) else ""
         prev_s = c_start
         for idx, aw in enumerate(chunk.words):
             raw_s = c_start if idx == 0 else clamp(aw.start_ms)
@@ -4883,6 +5213,6 @@ def build_viral_tiktok_ass(
             ]
             lead_tags = f"{pos_tag}{multi_anim}" if idx == 0 else pos_tag
             prefix = f"{{{lead_tags}}}" if lead_tags else ""
-            body = f"{prefix}{RTL_MARK}" + " ".join(parts)
+            body = f"{prefix}{chunk_rtl_mark}" + " ".join(parts)
             lines.append(f"Dialogue: 0,{_ass_ts(s_start)},{_ass_ts(s_end)},Default,,0,0,0,,{body}")
     return "\n".join(lines) + "\n"

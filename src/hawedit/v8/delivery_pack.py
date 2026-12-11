@@ -16,6 +16,7 @@ import html
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 import zipfile
@@ -95,6 +96,7 @@ class ClientDeliveryPack:
     overlay_face_overlap_defects: tuple[str, ...] = ()
     speech_rescue: str | None = None
     lut_applied: str | None = None
+    language: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +137,7 @@ class ClientDeliveryPack:
             "overlay_face_overlap_defects": list(self.overlay_face_overlap_defects),
             "speech_rescue": self.speech_rescue,
             "lut_applied": self.lut_applied,
+            "language": self.language,
         }
 
 
@@ -809,15 +812,21 @@ def write_client_delivery_pack(
     )
 
     resolved_platform_profile: str | None = platform_profile
-    if resolved_platform_profile is None:
-        words_sidecar = out_dir / f"{result.clip_id}.words.json"
-        if words_sidecar.is_file():
-            try:
-                w_meta = json.loads(words_sidecar.read_text(encoding="utf-8"))
-                if isinstance(w_meta, dict) and isinstance(w_meta.get("platform_profile"), str):
+    resolved_language: str | None = None
+    words_sidecar = out_dir / f"{result.clip_id}.words.json"
+    if words_sidecar.is_file():
+        try:
+            w_meta = json.loads(words_sidecar.read_text(encoding="utf-8"))
+            if isinstance(w_meta, dict):
+                if resolved_platform_profile is None and isinstance(
+                    w_meta.get("platform_profile"), str
+                ):
                     resolved_platform_profile = str(w_meta["platform_profile"])
-            except (OSError, ValueError):
-                pass
+                raw_lang = w_meta.get("language")
+                if isinstance(raw_lang, str) and raw_lang.strip():
+                    resolved_language = raw_lang.strip().lower()
+        except (OSError, ValueError):
+            pass
 
     overlap_defects = _extract_overlay_overlap_defects(grill) if grill is not None else ()
     speech_rescue_label = (
@@ -861,6 +870,7 @@ def write_client_delivery_pack(
         overlay_face_overlap_defects=overlap_defects,
         speech_rescue=speech_rescue_label,
         lut_applied=lut_applied_label,
+        language=resolved_language,
     )
     verify_client_pack_complete(pack)
     post_parts: list[str] = []
@@ -1031,6 +1041,49 @@ def _rel_href(base_dir: Path, target: Path) -> str:
     return encoded
 
 
+_RTL_SCRIPT_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_LATIN_SCRIPT_RE = re.compile(r"[A-Za-z]")
+_RTL_LANG_CODES = frozenset({"ckb", "ku", "ar", "fa", "he", "ur"})
+
+
+def _resolve_clip_lang_and_dir(
+    pack: ClientDeliveryPack,
+    *,
+    episode_language: str | None = None,
+    words_doc: dict[str, Any] | None = None,
+    director_doc: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Resolve ``(html_lang, html_dir)`` for a clip card in ``client-review.html``."""
+    for raw_cand in (
+        pack.language,
+        words_doc.get("language") if isinstance(words_doc, dict) else None,
+        director_doc.get("language") if isinstance(director_doc, dict) else None,
+        episode_language,
+    ):
+        if isinstance(raw_cand, str) and raw_cand.strip():
+            code = raw_cand.strip().lower()
+            if code != "auto":
+                primary = code.split("-")[0]
+                return code, ("rtl" if primary in _RTL_LANG_CODES else "ltr")
+
+    samples: list[str] = []
+    if pack.hook_title_ckb.strip():
+        samples.append(pack.hook_title_ckb)
+    if isinstance(words_doc, dict) and isinstance(words_doc.get("words"), list):
+        for entry in words_doc["words"][:32]:
+            if isinstance(entry, dict) and isinstance(entry.get("w"), str):
+                samples.append(entry["w"])
+    if isinstance(director_doc, dict):
+        hook_val = director_doc.get("hook_title_ckb")
+        if isinstance(hook_val, str) and hook_val.strip():
+            samples.append(hook_val)
+    if any(_RTL_SCRIPT_RE.search(s) is not None for s in samples):
+        return "ckb", "rtl"
+    if any(_LATIN_SCRIPT_RE.search(s) is not None for s in samples):
+        return "en", "ltr"
+    return "ckb", "rtl"
+
+
 def write_client_review_html(
     packs: Sequence[ClientDeliveryPack],
     output_html_path: Path,
@@ -1040,6 +1093,7 @@ def write_client_review_html(
     director_backend: str = "",
     total_wall_s: float | None = None,
     style_preset: str = "viral_gold",
+    language: str | None = None,
 ) -> Path:
     """Write a self-contained, zero-CDN, RTL Kurdish dark-studio HTML review gallery (D-390)."""
     if not packs:
@@ -1108,9 +1162,11 @@ def write_client_review_html(
             links.append(f'<a class="dl-btn" href="{cam_href}" download>Camera Plan</a>')
 
         cue_buttons: list[str] = []
+        d_raw: dict[str, Any] | None = None
         try:
-            d_raw = json.loads(pack.director_json_path.read_text(encoding="utf-8"))
-            if isinstance(d_raw, dict):
+            loaded_d = json.loads(pack.director_json_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_d, dict):
+                d_raw = loaded_d
                 for vi in d_raw.get("visual_interrupts") or []:
                     if isinstance(vi, dict) and isinstance(vi.get("start_ms"), int | float):
                         from hawedit.v8._card_wire import format_card_cue_label
@@ -1118,9 +1174,11 @@ def write_client_review_html(
                         t_s = max(0.0, float(vi["start_ms"]) / 1000.0)
                         raw_txt = format_card_cue_label(str(vi.get("text_ckb") or "Card"))
                         lbl = html.escape(raw_txt[:36], quote=True)
+                        cue_dir = "rtl" if _RTL_SCRIPT_RE.search(raw_txt) is not None else "ltr"
                         cue_buttons.append(
                             f'<button type="button" class="cue-btn" data-seek="{t_s:.2f}">'
-                            f'<span dir="ltr">{t_s:.1f}s</span> · <span dir="rtl">{lbl}</span>'
+                            f'<span dir="ltr">{t_s:.1f}s</span> · '
+                            f'<span dir="{cue_dir}">{lbl}</span>'
                             "</button>"
                         )
                 for cm in d_raw.get("camera_moves") or []:
@@ -1200,6 +1258,7 @@ def write_client_review_html(
         )
 
         word_chips: list[str] = []
+        w_doc: dict[str, Any] | None = None
         words_json_candidate: Path | None = None
         if (
             pack.clip_id
@@ -1214,8 +1273,10 @@ def write_client_review_html(
                 words_json_candidate = None
         if words_json_candidate is not None and words_json_candidate.is_file():
             try:
-                w_doc = json.loads(words_json_candidate.read_text(encoding="utf-8"))
-                raw_entries = w_doc.get("words") if isinstance(w_doc, dict) else None
+                loaded_w = json.loads(words_json_candidate.read_text(encoding="utf-8"))
+                raw_entries = loaded_w.get("words") if isinstance(loaded_w, dict) else None
+                if isinstance(loaded_w, dict):
+                    w_doc = loaded_w
                 if isinstance(raw_entries, list):
                     for entry in raw_entries:
                         if not isinstance(entry, dict):
@@ -1238,17 +1299,33 @@ def write_client_review_html(
                         )
             except (OSError, ValueError, TypeError):
                 word_chips = []
+        clip_lang, clip_dir = _resolve_clip_lang_and_dir(
+            pack,
+            episode_language=language,
+            words_doc=w_doc,
+            director_doc=d_raw,
+        )
+        clip_lang_esc = html.escape(clip_lang, quote=True)
+        clip_is_rtl = clip_dir == "rtl"
         word_drawer_html = ""
         if word_chips:
             mp4_cmd_name = html.escape(pack.mp4_path.name, quote=True)
+            words_summary_lbl = (
+                "Inspect / Fix Kurdish Words"
+                if clip_lang == "ckb"
+                else "Inspect / Fix Transcript Words"
+            )
+            word_placeholder = "وشەی دروست..." if clip_is_rtl else "Correct word..."
             word_drawer_html = f"""
         <details class="word-editor" data-clip-id="{clip_id_esc}" data-mp4="{mp4_cmd_name}">
-          <summary>Inspect / Fix Kurdish Words ({len(word_chips)} words · 15s remux-subs)</summary>
-          <div class="word-chips" dir="rtl" lang="ckb">{"".join(word_chips)}</div>
+          <summary>{words_summary_lbl} ({len(word_chips)} words · 15s remux-subs)</summary>
+          <div class="word-chips" dir="{clip_dir}" lang="{clip_lang_esc}">
+            {"".join(word_chips)}
+          </div>
           <div class="word-edit-bar" hidden>
             <span class="word-edit-label"></span>
-            <input type="text" class="word-edit-input" dir="rtl" lang="ckb"
-              placeholder="وشەی دروست...">
+            <input type="text" class="word-edit-input" dir="{clip_dir}" lang="{clip_lang_esc}"
+              placeholder="{word_placeholder}">
             <button type="button" class="dl-btn dl-primary word-save-btn">Save Fix</button>
             <button type="button" class="dl-btn word-reset-btn">Reset</button>
           </div>
@@ -1267,7 +1344,7 @@ def write_client_review_html(
           <span class="reel-rank">#{idx:02d}</span>
           <span class="badge {badge_cls}" title="{summary_esc}">{badge_txt}</span>
         </div>
-        <h2 class="hook-title" dir="rtl" lang="ckb">{hook_display}</h2>
+        <h2 class="hook-title" dir="{clip_dir}" lang="{clip_lang_esc}">{hook_display}</h2>
         <div class="clip-id">{clip_id_esc}</div>
         <div class="media-grid">
           <div class="player-wrap">
@@ -1425,7 +1502,7 @@ def write_client_review_html(
       font-weight: 700;
       font-family: "Vazirmatn", "Noto Naskh Arabic", "Segoe UI", Tahoma, sans-serif;
       color: #fff;
-      text-align: right;
+      text-align: start;
     }}
     .clip-id {{
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;

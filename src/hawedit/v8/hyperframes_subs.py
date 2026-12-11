@@ -37,10 +37,13 @@ from hawedit.v8.styles import (
     wcag_contrast_ratio,
 )
 from hawedit.v8.tiktok_subs import (
+    _UNSET,
     DEFAULT_Y_CENTER_PX,
     END_CARD_DURATION_MS,
     TikTokSubtitleError,
     ViralCaptionChunk,
+    _resolve_bio_window_arg,
+    _UnsetType,
 )
 
 __all__ = [
@@ -369,6 +372,7 @@ def _build_overlay_payload(
     cold_open_end_ms: int | None,
     progress_bar: bool = True,
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> dict[str, Any]:
     if isinstance(fps, bool) or not math.isfinite(fps) or fps <= 0.0:
         raise TikTokSubtitleError(f"fps must be a finite positive number, got {fps!r}")
@@ -385,9 +389,42 @@ def _build_overlay_payload(
         (float(e.box[3]) for e in exclusions if float(e.box[1]) <= 0.05 and float(e.box[3]) < 0.5),
         default=0.06,
     )
+    right_norm = min(
+        (float(e.box[0]) for e in exclusions if float(e.box[0]) >= 0.5 and float(e.box[2]) >= 0.95),
+        default=1.0,
+    )
+    scale_w = min(1.0, float(width) / 1080.0)
+    left_safe = 64.0 * scale_w
+    right_safe = min(float(width) - 64.0 * scale_w, right_norm * float(width) - 24.0 * scale_w)
+    if right_safe <= left_safe + 48.0:
+        left_safe = 24.0 * scale_w
+        right_safe = max(left_safe + 48.0, float(width) - 24.0 * scale_w)
+    caption_left_px = int(round(left_safe))
+    caption_right_px = max(caption_left_px, int(round(float(width) - right_safe)))
+    caption_max_w_px = max(48, int(round((right_safe - left_safe) / 1.07)))
     platform_shift_norm = bot_norm - 0.80
     platform_y_shift_px = int(round(platform_shift_norm * height))
     scale_y = height / 1920.0
+
+    rtl_samples: list[str] = [w.text for ch in chunks for w in ch.words if w.text.strip()]
+    if hook_title_ckb and hook_title_ckb.strip():
+        rtl_samples.append(hook_title_ckb)
+    for _s_ms, _e_ms, iv_txt, _pos in visual_interrupts:
+        if iv_txt and iv_txt.strip():
+            rtl_samples.append(iv_txt)
+    if speaker_bio:
+        if speaker_bio[0] and speaker_bio[0].strip():
+            rtl_samples.append(speaker_bio[0])
+        if speaker_bio[1] and speaker_bio[1].strip():
+            rtl_samples.append(speaker_bio[1])
+    if end_card:
+        if end_card[0] and end_card[0].strip():
+            rtl_samples.append(end_card[0])
+        if end_card[1] and end_card[1].strip():
+            rtl_samples.append(end_card[1])
+    doc_rtl = (
+        any(_RTL_SCRIPT_RE.search(s) is not None for s in rtl_samples) if rtl_samples else True
+    )
 
     # Resolve HookTitle Y first so caption saliency avoidance uses the real banner box.
     # On split-screen frames JS already moves the banner to y=68, so DATA.hook.y_top_px
@@ -526,18 +563,42 @@ def _build_overlay_payload(
             else (214 if kind == "vs" else (152 if kind == "insight" else 258))
         )
         card_h = max(1, int(round(card_h_1920 * scale_y)))
-        pos_norm = "chest" if pos == "chest" else "top"
-        default_y_1920 = (950 if is_chest_card else 920) if pos_norm == "chest" else 190
-        default_y = int(round(default_y_1920 * scale_y))
-        iv_y = _compute_face_safe_card_y(
-            face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
-            card_height_px=card_h,
-            y_center_px=y_center_px,
-            canvas_height=height,
-            preferred_zone=pos_norm,
-            default_y=default_y,
-            platform_y_shift_px=platform_y_shift_px,
+        pos_clean = str(pos).strip().lower()
+        pos_norm = (
+            pos_clean
+            if pos_clean in ("top", "chest", "lower_chest", "upper_left", "upper_right")
+            else "top"
         )
+        if pos_norm in ("upper_left", "upper_right"):
+            ul_top = (
+                int(round(top_norm * float(height) + 34.0 * scale_y))
+                if platform_profile != "generic"
+                else int(round(98.0 * scale_y))
+            )
+            iv_y = max(8, min(max(8, height - card_h - 16), ul_top))
+        elif pos_norm == "lower_chest":
+            default_y = int(round(1040 * scale_y))
+            iv_y = _compute_face_safe_card_y(
+                face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
+                card_height_px=card_h,
+                y_center_px=y_center_px,
+                canvas_height=height,
+                preferred_zone="chest",
+                default_y=default_y,
+                platform_y_shift_px=platform_y_shift_px,
+            )
+        else:
+            default_y_1920 = (950 if is_chest_card else 920) if pos_norm == "chest" else 190
+            default_y = int(round(default_y_1920 * scale_y))
+            iv_y = _compute_face_safe_card_y(
+                face_envelope=_face_envelope_in_window(face_boxes_ms, int(s_ms), int(e_ms)),
+                card_height_px=card_h,
+                y_center_px=y_center_px,
+                canvas_height=height,
+                preferred_zone=pos_norm,
+                default_y=default_y,
+                platform_y_shift_px=platform_y_shift_px,
+            )
         interrupt_items.append(
             {
                 "start_ms": int(s_ms),
@@ -551,16 +612,30 @@ def _build_overlay_payload(
 
     bio_data: dict[str, Any] | None = None
     if speaker_bio and speaker_bio[0] and speaker_bio[0].strip():
-        # Never overlap HookTitle in the upper band: enter 350 ms after HookTitle exits.
-        bio_start = max(hook_end_ms + 350, 2_800) if hook_end_ms > 0 else 2_800
-        bio_end = min(duration_ms - 1_500, bio_start + 3_800)
-        if bio_end > bio_start + 800:
-            bio_data = {
-                "name": speaker_bio[0].strip(),
-                "role": (speaker_bio[1] or "").strip(),
-                "start_ms": bio_start,
-                "end_ms": bio_end,
-            }
+        if speaker_bio_window_ms is None:
+            bio_data = None
+        elif isinstance(speaker_bio_window_ms, _UnsetType):
+            # Never overlap HookTitle in the upper band: enter 350 ms after HookTitle exits.
+            bio_start = max(hook_end_ms + 350, 2_800) if hook_end_ms > 0 else 2_800
+            bio_end = min(duration_ms - 1_500, bio_start + 3_800)
+            if bio_end > bio_start + 800:
+                bio_data = {
+                    "name": speaker_bio[0].strip(),
+                    "role": (speaker_bio[1] or "").strip(),
+                    "start_ms": bio_start,
+                    "end_ms": bio_end,
+                }
+        else:
+            resolved_bio_win = _resolve_bio_window_arg(
+                speaker_bio_window_ms, duration_ms=duration_ms
+            )
+            if resolved_bio_win is not None:
+                bio_data = {
+                    "name": speaker_bio[0].strip(),
+                    "role": (speaker_bio[1] or "").strip(),
+                    "start_ms": resolved_bio_win[0],
+                    "end_ms": resolved_bio_win[1],
+                }
 
     end_card_data: dict[str, Any] | None = None
     if end_card and end_card[0] and end_card[0].strip() and duration_ms >= END_CARD_DURATION_MS:
@@ -617,6 +692,10 @@ def _build_overlay_payload(
         "platform_y_shift_px": int(round(platform_shift_norm * float(height))),
         "platform_top_px": int(round(top_norm * float(height))),
         "platform_bot_px": int(round(bot_norm * float(height))),
+        "doc_rtl": doc_rtl,
+        "caption_left_px": caption_left_px,
+        "caption_right_px": caption_right_px,
+        "caption_max_w_px": caption_max_w_px,
         "pill_bg_hex": pill_bg_hex,
         "accent_hex": accent_hex,
         "accent_ink_hex": accent_ink_hex,
@@ -682,6 +761,7 @@ def build_hyperframes_overlay_html(
     cold_open_end_ms: int | None = None,
     progress_bar: bool = True,
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> str:
     """Build a self-contained deterministic HyperFrames HTML/CSS/JS Kurdish overlay document."""
     if duration_ms <= 0:
@@ -722,6 +802,7 @@ def build_hyperframes_overlay_html(
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
     duration_s = f"{duration_ms / 1000.0:.3f}"
     # Escape HTML-significant & JS line-terminator sequences inside embedded <script> JSON.
@@ -747,9 +828,18 @@ def build_hyperframes_overlay_html(
     progress_hex = html.escape(payload["progress_hex"], quote=True)
     pill_border = html.escape(payload["pill_border_hex"], quote=True)
 
+    doc_rtl = bool(payload["doc_rtl"])
+    doc_lang = "ckb" if doc_rtl else "en"
+    doc_dir = "rtl" if doc_rtl else "ltr"
+
     return _HYPERFRAMES_OVERLAY_TEMPLATE.format(
+        doc_lang=doc_lang,
+        doc_dir=doc_dir,
         width=width,
         height=height,
+        caption_left_px=payload["caption_left_px"],
+        caption_right_px=payload["caption_right_px"],
+        caption_max_w_px=payload["caption_max_w_px"],
         safe_gsap=safe_gsap,
         safe_font=safe_font,
         pill_bg=pill_bg,
@@ -773,7 +863,7 @@ def build_hyperframes_overlay_html(
 
 
 _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
-<html lang="ckb" dir="rtl">
+<html lang="{doc_lang}" dir="{doc_dir}">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width={width}, height={height}" />
@@ -822,7 +912,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         width: {width}px;
         height: {height}px;
         background: transparent !important;
-        direction: rtl;
+        direction: {doc_dir};
       }}
       /* 0. Luminous Top Progress Bar, Caption Scrim & Cold-Open Editorial Flash */
       #progress-track {{
@@ -945,6 +1035,11 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         box-shadow: 0 0 16px rgba(var(--accent-rgb), 0.72);
         pointer-events: none;
       }}
+      [dir="ltr"] #hook-underline {{
+        right: auto;
+        left: 0;
+        background: linear-gradient(90deg, var(--progress), var(--accent));
+      }}
       .card-sheen {{
         position: absolute;
         top: -20%;
@@ -1036,6 +1131,38 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         opacity: 0;
         will-change: transform, opacity;
       }}
+      #stat-wrap.pos-upper_left {{
+        left: 4.5%;
+        right: auto;
+        width: 37%;
+        justify-content: flex-start;
+      }}
+      #stat-wrap.pos-upper_right {{
+        left: auto;
+        right: 4.5%;
+        width: 37%;
+        justify-content: flex-end;
+      }}
+      #stat-wrap.pos-upper_left #stat-card,
+      #stat-wrap.pos-upper_right #stat-card {{
+        min-width: 240px;
+        max-width: 100%;
+        padding: 14px 20px 16px;
+        border-radius: 18px;
+      }}
+      #stat-wrap.pos-upper_left #stat-hero,
+      #stat-wrap.pos-upper_right #stat-hero {{
+        font-size: 52px;
+      }}
+      #stat-wrap.pos-upper_left #stat-label,
+      #stat-wrap.pos-upper_right #stat-label,
+      #stat-wrap.pos-upper_left #stat-insight-text,
+      #stat-wrap.pos-upper_right #stat-insight-text {{
+        font-size: 32px;
+      }}
+      #stat-wrap.pos-lower_chest #stat-card {{
+        max-width: 780px;
+      }}
       #stat-card {{
         min-width: 560px;
         max-width: 900px;
@@ -1117,7 +1244,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         max-width: 920px;
         padding: 20px 32px 22px 38px;
         border-radius: 24px;
-        text-align: right;
+        text-align: start;
         display: inline-flex;
         align-items: center;
         gap: 20px;
@@ -1169,7 +1296,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         max-width: 920px;
         padding: 22px 34px 26px;
         border-radius: 26px;
-        text-align: right;
+        text-align: start;
       }}
       #stat-card.mode-checklist #stat-hero-row,
       #stat-card.mode-vs #stat-hero-row,
@@ -1371,6 +1498,10 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         opacity: 0;
         will-change: transform, opacity;
       }}
+      [dir="ltr"] #bio-wrap {{
+        right: auto;
+        left: 56px;
+      }}
       #bio-bar {{
         width: 7px;
         height: 76px;
@@ -1408,8 +1539,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
       /* 4. Gliding-Pill Kinetic Kurdish Karaoke Captions (V18 D-397) */
       #caption-wrap {{
         position: absolute;
-        left: 72px;
-        right: 112px;
+        left: {caption_left_px}px;
+        right: {caption_right_px}px;
         top: {y_center_px}px;
         transform: translateY(-50%);
         display: flex;
@@ -1425,7 +1556,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         display: inline-flex;
         justify-content: center;
         align-items: center;
-        max-width: 860px;
+        max-width: {caption_max_w_px}px;
       }}
       #active-pill {{
         position: absolute;
@@ -1462,7 +1593,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         justify-content: center;
         align-items: baseline;
         gap: 6px 18px;
-        max-width: 860px;
+        max-width: {caption_max_w_px}px;
         text-align: center;
         line-height: 1.24;
       }}
@@ -1813,7 +1944,9 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           /[0-9\\u0660-\\u0669\\u06F0-\\u06F9]+(?:\\.[0-9\\u0660-\\u0669\\u06F0-\\u06F9]+)?/g,
           (match) => {{
             const target = iv.nums[idx++];
-            if (typeof target !== "number" || !Number.isFinite(target)) return match;
+            if (typeof target !== "number" || !Number.isFinite(target) || Math.abs(target) < 3) {{
+              return match;
+            }}
             const valStr = String(Math.round(target * prog));
             const c0 = match.charCodeAt(0);
             if (c0 >= 0x0660 && c0 <= 0x0669) {{
@@ -1844,11 +1977,17 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
               ? Math.max(1, DATA.platform_top_px + halfBand)
               : 1;
           const cands = [Math.floor(DATA.height / 2)];
-          if (typeof DATA.platform_bot_px === "number" && DATA.platform_bot_px < DATA.height) {{
+          const hasPlatBot =
+            typeof DATA.platform_bot_px === "number" && DATA.platform_bot_px < DATA.height;
+          if (hasPlatBot) {{
             const safeLower = Math.min(baseLower, DATA.platform_bot_px - halfBand);
             if (safeLower >= safeTop && !cands.includes(safeLower)) cands.push(safeLower);
+            if (baseLower + halfBand <= DATA.platform_bot_px && !cands.includes(baseLower)) {{
+              cands.push(baseLower);
+            }}
+          }} else if (!cands.includes(baseLower)) {{
+            cands.push(baseLower);
           }}
-          if (!cands.includes(baseLower)) cands.push(baseLower);
           const upperCand = Math.round(DATA.height * 0.427);
           if (!cands.includes(upperCand)) cands.push(upperCand);
           const obs = [];
@@ -2015,6 +2154,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           const singleTop =
             typeof activeIv.y_top_px === "number" ? activeIv.y_top_px : fallbackTop;
           const topPx = Math.round(isSplit ? 1520 * yScaleIv : singleTop);
+          statWrap.className = "clip pos-" + (activeIv.position || "top");
           statWrap.style.top = topPx + "px";
           statWrap.style.opacity = alpha.toFixed(4);
           statWrap.style.transform =
@@ -2026,7 +2166,8 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statBarTrack.style.display = "none";
             statDivider.style.display = "none";
             statLabel.style.display = "none";
-            statListKicker.textContent = activeIv.hero || "خاڵە گرنگەکان";
+            statListKicker.textContent =
+              activeIv.hero || (DATA.doc_rtl ? "خاڵە گرنگەکان" : "KEY POINTS");
             const items = activeIv.items || [];
             const key = activeIv.start_ms + ":" + items.join("|");
             if (key !== lastChecklistKey) {{
@@ -2061,7 +2202,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statBarTrack.style.display = "none";
             statDivider.style.display = "none";
             statLabel.style.display = "none";
-            statVsKicker.textContent = activeIv.hero || "بەراورد";
+            statVsKicker.textContent = activeIv.hero || (DATA.doc_rtl ? "بەراورد" : "COMPARE");
             const vsItems = activeIv.items || [];
             statVsA.textContent = vsItems[0] || "";
             statVsB.textContent = vsItems[1] || "";
@@ -2079,7 +2220,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statBarTrack.style.display = "none";
             statDivider.style.display = "none";
             statLabel.style.display = "none";
-            statTlKicker.textContent = activeIv.hero || "ڕێڕەوی کات";
+            statTlKicker.textContent = activeIv.hero || (DATA.doc_rtl ? "ڕێڕەوی کات" : "TIMELINE");
             const tlItems = activeIv.items || [];
             const tlKey = activeIv.start_ms + ":" + tlItems.join("|");
             if (tlKey !== lastTimelineKey) {{
@@ -2113,7 +2254,9 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
             statDivider.style.display = "none";
             statLabel.style.display = "none";
             statInsightIcon.innerHTML = iconHtml(activeIv.icon_kind || "sparkle");
-            statInsightKicker.textContent = activeIv.label ? activeIv.hero : "خاڵی سەرەکی";
+            statInsightKicker.textContent = activeIv.label
+              ? activeIv.hero
+              : (DATA.doc_rtl ? "خاڵی سەرەکی" : "KEY POINT");
             statInsightText.textContent = activeIv.label || activeIv.hero;
           }} else {{
             statCard.className = "";
@@ -2352,6 +2495,7 @@ def render_hyperframes_overlay_video(
     cli_path: Path | None = None,
     timeout_s: float = DEFAULT_HYPERFRAMES_TIMEOUT_S,
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> Path:
     """Render transparent alpha motion-graphics overlay via pinned Apache-2.0 HyperFrames CLI."""
     if not font_path.is_file():
@@ -2401,6 +2545,7 @@ def render_hyperframes_overlay_video(
         cold_open_end_ms=cold_open_end_ms,
         progress_bar=progress_bar,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
 
     tmp_output = output_mov_or_webm.with_name(

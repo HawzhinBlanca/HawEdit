@@ -2734,24 +2734,83 @@ class OfflineRestrainedDirector:
                 else (lang_profile.filler_tokens | lang_profile.dangling_conjunctions)
             )
 
+            _term_punct = (".", "!", "؟", "?", "؛", "…")
+            _trail_closers = " \t\n\r\"'«»()[]“”‘’"
+
+            def _norm_stop(tok: str) -> str:
+                return tok.lower() if not lang_profile.is_rtl else tok
+
+            def _trailing_term_punct(raw_w: str) -> str:
+                trimmed = raw_w.strip().rstrip(_trail_closers)
+                return trimmed[-1] if trimmed and trimmed[-1] in _term_punct else ""
+
             def _body_fallback_hook() -> str | None:
                 source_pool = repaired_words[6:] if len(repaired_words) >= 8 else repaired_words
-                body_tokens = [
-                    w.w.strip(_PUNCT_STRIP)
-                    for w in source_pool
-                    if len(w.w.strip(_PUNCT_STRIP)) >= 3
-                    and (
-                        w.w.strip(_PUNCT_STRIP).lower()
-                        if not lang_profile.is_rtl
-                        else w.w.strip(_PUNCT_STRIP)
-                    )
-                    not in stop_set
-                ]
-                if len(body_tokens) < 2:
+                # Split on terminal punctuation BEFORE stripping so hooks stay within one sentence.
+                sentences: list[tuple[list[str], str]] = []
+                cur_tokens: list[str] = []
+                for w in source_pool:
+                    raw_w = w.w.strip()
+                    cleaned = raw_w.strip(_PUNCT_STRIP)
+                    if cleaned:
+                        cur_tokens.append(cleaned)
+                    term_ch = _trailing_term_punct(raw_w)
+                    if term_ch and cur_tokens:
+                        sentences.append((cur_tokens, term_ch))
+                        cur_tokens = []
+                if cur_tokens:
+                    sentences.append((cur_tokens, ""))
+                if not sentences:
                     return None
-                cand = " ".join(body_tokens[:4])
-                is_bad, _ = is_echo_or_weak_hook(cand, opening_window, language=lang_profile.code)
-                return None if is_bad else cand
+                starts_mid_sentence = len(repaired_words) >= 8 and not _trailing_term_punct(
+                    repaired_words[5].w
+                )
+                ordered_sentences = (
+                    sentences[1:] + sentences[:1]
+                    if starts_mid_sentence and len(sentences) >= 2
+                    else sentences
+                )
+                for sent, term_ch in ordered_sentences:
+                    n_sent = len(sent)
+                    if n_sent < 3:
+                        continue
+                    unique_lens = list(
+                        dict.fromkeys(
+                            length
+                            for length in (
+                                *([n_sent] if 3 <= n_sent <= 5 else ()),
+                                4,
+                                5,
+                                3,
+                            )
+                            if length <= n_sent
+                        )
+                    )
+                    for start_i in range(n_sent - 2):
+                        if _norm_stop(sent[start_i]) in stop_set:
+                            continue
+                        for length in unique_lens:
+                            if start_i + length > n_sent:
+                                continue
+                            window = sent[start_i : start_i + length]
+                            if _norm_stop(window[-1]) in stop_set:
+                                continue
+                            content_cnt = sum(
+                                1
+                                for tok in window
+                                if len(tok) >= 3 and _norm_stop(tok) not in stop_set
+                            )
+                            if content_cnt < 2:
+                                continue
+                            cand = " ".join(window)
+                            if start_i + length == n_sent and term_ch in ("؟", "?"):
+                                cand += term_ch
+                            is_bad, _ = is_echo_or_weak_hook(
+                                cand, opening_window, language=lang_profile.code
+                            )
+                            if not is_bad:
+                                return cand
+                return None
 
             hook_words = [tok for tok in hook_stripped.split() if tok.strip(_PUNCT_STRIP)]
             if len(hook_words) < 2:

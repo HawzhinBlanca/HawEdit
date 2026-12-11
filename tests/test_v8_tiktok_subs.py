@@ -306,13 +306,14 @@ class TestSkiaHarfBuzzRenderer:
         arr_after = np.frombuffer(f_after_hook, dtype=np.uint8).reshape((1920, 1080, 4))
         assert int((arr_after[220:460, :, 3] > 0).sum()) == 0
 
-        # Power word beat (t=1200ms) renders vibrant Electric Lime (#B8FF2E) pill
+        # Power word beat (t=1200ms) renders vibrant Electric Lime (#B8FF2E) pill centered inside
+        # the Reels right-rail-safe caption span ([64, 883.2] px -> center_x ~ 473.6 px).
         f_power = render_tiktok_frame_rgba(chunks, t_ms=1200, font_path=VAZIRMATN_FONT)
         cnt_lime, x_lime = _color_centroid_x(
             f_power, width=1080, height=1920, target_hex=POWER_PILL_HEX, y_min=1200, y_max=1560
         )
         assert cnt_lime > 10_000
-        assert 480.0 < x_lime < 600.0
+        assert 440.0 < x_lime < 515.0
 
     def test_mixed_kurdish_english_loanwords_shape_cleanly(self, tmp_path: Path) -> None:
         words = [
@@ -1293,6 +1294,8 @@ def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
     )
     splits = ((0, 3_000),)
     encroaching_faces = ((0, 3_000, 200, 895), (0, 3_000, 1160, 1500))
+    # Generic canvas (bottom chrome at 1690) allows 1590; Reels (bottom chrome at 1536) excludes
+    # 1590 (1590+90=1680 > 1536) so captions never drop into Reels bottom chrome / bottom face.
     assert (
         _resolve_chunk_y_center(
             ch,
@@ -1302,6 +1305,7 @@ def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
             has_end_card=False,
             split_screen_windows_ms=splits,
             face_boxes_ms=encroaching_faces,
+            platform_profile="generic",
         )
         == 1590
     )
@@ -1310,8 +1314,22 @@ def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
         clip_duration_ms=4_000,
         split_screen_windows_ms=splits,
         face_boxes_ms=encroaching_faces,
+        platform_profile="generic",
     )
     assert r"\an5\pos(540,1590)" in ass
+    assert (
+        _resolve_chunk_y_center(
+            ch,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=4_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            face_boxes_ms=encroaching_faces,
+            platform_profile="reels",
+        )
+        != 1590
+    )
 
 
 def test_r3_pace_viral_captions_and_chunks_to_srt_never_collapse_trailing_word() -> None:
