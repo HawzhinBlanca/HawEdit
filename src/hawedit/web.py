@@ -2632,9 +2632,13 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
             self._json_reply(400, {"error": "Malformed studio identifier encoding"})
             return None
         try:
-            report_bytes, _ = _read_safe_job_file_bytes(
-                JOB_MANAGER._jobs_dir, job_id, ("report.json",), max_bytes=_V8_SMALL_ARTIFACT_LIMIT
-            )
+            with JOB_MANAGER._job_save_lock(job_id):
+                report_bytes, _ = _read_safe_job_file_bytes(
+                    JOB_MANAGER._jobs_dir,
+                    job_id,
+                    ("report.json",),
+                    max_bytes=_V8_SMALL_ARTIFACT_LIMIT,
+                )
             report_doc = json.loads(report_bytes.decode("utf-8"))
         except (ArtifactError, ValueError):
             self._json_reply(404, {"error": "V8 episode report not found for job"})
@@ -3685,9 +3689,11 @@ class HawEditWebHandler(http.server.BaseHTTPRequestHandler):
 
     def _v8_report_data(self, job_id: str) -> dict[str, Any] | None:
         try:
-            raw, _ = _read_safe_job_file_bytes(
-                JOB_MANAGER._jobs_dir, job_id, ("report.json",), max_bytes=4 * 1024 * 1024
-            )
+            validate_media_id(job_id)
+            with JOB_MANAGER._job_save_lock(job_id):
+                raw, _ = _read_safe_job_file_bytes(
+                    JOB_MANAGER._jobs_dir, job_id, ("report.json",), max_bytes=4 * 1024 * 1024
+                )
             doc = json.loads(raw.decode("utf-8"))
         except Exception:
             return None

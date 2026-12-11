@@ -266,8 +266,10 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
     t1_in_sha = threading.Event()
     t2_tried_start = threading.Event()
     orig_sha = atomic_fs.sha256_file
+    orig_read_safe = web._read_safe_job_file_bytes
     orig_update = web.HawEditWebHandler._update_v8_report_doc
     lock_states_in_update: list[bool] = []
+    report_read_lock_states: list[bool] = []
 
     class _FakeRemuxRes:
         def __init__(self, mp4_path: Path) -> None:
@@ -302,6 +304,19 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
             t2_tried_start.wait(timeout=0.4)
         return orig_sha(p)
 
+    def _spy_read_safe(
+        jobs_root: Path,
+        jid: str,
+        rel_parts: tuple[str, ...],
+        *,
+        max_bytes: int,
+    ) -> tuple[bytes, str]:
+        if rel_parts == ("report.json",):
+            with jm._save_locks_guard:
+                slk = jm._save_locks.get(jid)
+                report_read_lock_states.append(bool(slk is not None and slk.locked()))
+        return orig_read_safe(jobs_root, jid, rel_parts, max_bytes=max_bytes)
+
     def _spy_update(self: Any, *args: Any, **kwargs: Any) -> Any:
         with jm._save_locks_guard:
             clk = jm._clip_locks.get((job_id, clip_id))
@@ -331,6 +346,7 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
         )[1],
     )
     monkeypatch.setattr(web, "sha256_file", _gated_sha)
+    monkeypatch.setattr(web, "_read_safe_job_file_bytes", _spy_read_safe)
     monkeypatch.setattr(web.HawEditWebHandler, "_update_v8_report_doc", _spy_update)
 
     srv = web.ThreadingTCPServer(("127.0.0.1", 0), web.HawEditWebHandler)
@@ -354,19 +370,27 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 return cast(dict[str, Any], json.loads(resp.read().decode()))
 
+        thread_errors: list[BaseException] = []
+
         def _run1() -> None:
-            _post(
-                f"/api/jobs/{job_id}/clips/{clip_id}/revise",
-                {"hook_title_ckb": "HOOK_A", "enable_grill": False},
-            )
+            try:
+                _post(
+                    f"/api/jobs/{job_id}/clips/{clip_id}/revise",
+                    {"hook_title_ckb": "HOOK_A", "enable_grill": False},
+                )
+            except BaseException as exc:
+                thread_errors.append(exc)
 
         def _run2() -> None:
-            assert t1_in_sha.wait(timeout=3.0)
-            t2_tried_start.set()
-            _post(
-                f"/api/jobs/{job_id}/clips/{clip_id}/revise",
-                {"hook_title_ckb": "HOOK_B", "enable_grill": False},
-            )
+            try:
+                assert t1_in_sha.wait(timeout=3.0)
+                t2_tried_start.set()
+                _post(
+                    f"/api/jobs/{job_id}/clips/{clip_id}/revise",
+                    {"hook_title_ckb": "HOOK_B", "enable_grill": False},
+                )
+            except BaseException as exc:
+                thread_errors.append(exc)
 
         tr1 = threading.Thread(target=_run1)
         tr2 = threading.Thread(target=_run2)
@@ -374,6 +398,7 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
         tr2.start()
         tr1.join(timeout=5.0)
         tr2.join(timeout=5.0)
+        assert not thread_errors, f"Concurrent /revise raised: {thread_errors!r}"
 
         final_bytes = mp4.read_bytes()
         final_report = json.loads((jobs_dir / job_id / "report.json").read_text(encoding="utf-8"))
@@ -389,10 +414,22 @@ def test_p0_2_clip_revise_and_mutations_hold_lock_through_report_update(
         )
         _post(f"/api/jobs/{job_id}/clips/{clip_id}/cover", {"at_seconds": 0.5})
         _post(f"/api/jobs/{job_id}/clips/{clip_id}/export-nle", {"format": "premiere"})
+        req_get = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/jobs/{job_id}/clips/{clip_id}/artifacts/premiere_xml",
+            headers={"Host": f"127.0.0.1:{port}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req_get, timeout=5.0) as resp:
+            assert resp.status == 200
+            assert b"<xmeml/>" in resp.read()
         assert len(lock_states_in_update) == 5
         assert all(lock_states_in_update), (
             f"_clip_mutation_lock was NOT held during _update_v8_report_doc: "
             f"{lock_states_in_update}"
+        )
+        assert len(report_read_lock_states) >= 11
+        assert all(report_read_lock_states), (
+            f"_job_save_lock was NOT held during report.json reads: {report_read_lock_states}"
         )
     finally:
         srv.shutdown()
