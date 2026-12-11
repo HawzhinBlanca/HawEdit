@@ -75,6 +75,7 @@ __all__ = [
     "BRollError",
     "broll_asset_id",
     "cosine_similarity",
+    "extract_english_stat_interrupts",
     "extract_kurdish_insight_callouts",
     "extract_kurdish_stat_interrupts",
     "extract_studio_visual_mood",
@@ -813,6 +814,309 @@ def extract_kurdish_stat_interrupts(
     return tuple(chosen)
 
 
+_EN_STAT_NUMBER_WORDS: Final[dict[str, str]] = {
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "fifteen": "15",
+    "twenty": "20",
+    "thirty": "30",
+    "forty": "40",
+    "fifty": "50",
+    "sixty": "60",
+    "seventy": "70",
+    "eighty": "80",
+    "ninety": "90",
+    "hundred": "100",
+}
+_EN_SCALE_UNITS: Final[dict[str, tuple[str, str]]] = {
+    "thousand": ("thousand", "K"),
+    "thousands": ("thousand", "K"),
+    "million": ("million", "M"),
+    "millions": ("million", "M"),
+    "billion": ("billion", "B"),
+    "billions": ("billion", "B"),
+    "trillion": ("trillion", "T"),
+    "trillions": ("trillion", "T"),
+}
+_EN_TIME_UNITS: Final[dict[str, str]] = {
+    "year": "year",
+    "years": "years",
+    "month": "month",
+    "months": "months",
+    "week": "week",
+    "weeks": "weeks",
+    "day": "day",
+    "days": "days",
+    "hour": "hour",
+    "hours": "hours",
+    "minute": "minute",
+    "minutes": "minutes",
+    "second": "second",
+    "seconds": "seconds",
+}
+_EN_STAT_STOP_WORDS: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "in",
+        "on",
+        "to",
+        "for",
+        "with",
+        "from",
+        "by",
+        "at",
+        "and",
+        "or",
+        "but",
+        "so",
+        "if",
+        "that",
+        "this",
+        "these",
+        "those",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "it",
+        "its",
+        "we",
+        "you",
+        "they",
+        "he",
+        "she",
+        "um",
+        "uh",
+        "like",
+        "just",
+        "very",
+        "really",
+        "actually",
+        "basically",
+    }
+)
+_EN_PCT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?%$")
+_EN_CURRENCY_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\$\d+(?:,\d{3})*(?:\.\d+)?(?:[KMBTkmbt])?$"
+)
+_EN_MULT_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:\.\d+)?[xX]$")
+_EN_COMPACT_SCALE_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:\.\d+)?[KMBT]$")
+_EN_PLAIN_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
+
+
+def _parse_en_stat_num(raw: str) -> tuple[str, float, bool] | None:
+    cleaned = raw.strip().strip(_STAT_STRIP)
+    if not cleaned:
+        return None
+    if _EN_PLAIN_NUM_RE.match(cleaned):
+        return cleaned, float(cleaned.replace(",", "")), True
+    mapped = _EN_STAT_NUMBER_WORDS.get(cleaned.lower())
+    if mapped is not None:
+        return mapped, float(mapped), False
+    return None
+
+
+def _en_stat_context_label(words: Sequence[Word], start_idx: int, end_idx: int) -> str:
+    """Pick 2-4 crisp surrounding English context words for a numeric Stat Card label."""
+    after = [
+        words[k].w.strip().strip(_STAT_STRIP)
+        for k in range(end_idx + 1, min(len(words), end_idx + 7))
+    ]
+    meaningful = [t for t in after if len(t) >= 2 and t.lower() not in _EN_STAT_STOP_WORDS][:3]
+    if len(meaningful) >= 2:
+        chosen = meaningful
+    else:
+        before = [
+            words[k].w.strip().strip(_STAT_STRIP) for k in range(max(0, start_idx - 5), start_idx)
+        ]
+        meaningful_before = [
+            t for t in before if len(t) >= 2 and t.lower() not in _EN_STAT_STOP_WORDS
+        ][-3:]
+        chosen = meaningful_before or meaningful
+    out: list[str] = []
+    for tok in chosen:
+        candidate = " ".join((*out, tok))
+        if len(candidate) > 36 and out:
+            break
+        out.append(tok)
+    return " ".join(out)[:36].strip()
+
+
+def extract_english_stat_interrupts(
+    words: Sequence[Word],
+    *,
+    max_cards: int = 2,
+    clip_duration_ms: int | None = None,
+    duration_ms: int | None = None,
+    existing_interrupts: Sequence[VisualInterrupt] = (),
+    occupied_broll_ms: Sequence[tuple[int, int]] = (),
+    excluded_windows_ms: Sequence[tuple[int, int]] = (),
+    min_spacing_ms: int = 8_000,
+) -> tuple[VisualInterrupt, ...]:
+    """Extract crisp Stat Cards from English percentages, currency, multipliers, scales & years."""
+    eff_dur = (
+        clip_duration_ms
+        if clip_duration_ms is not None
+        else (duration_ms if duration_ms is not None else (words[-1].end_ms if words else 0))
+    )
+    if not words or eff_dur < 8_000 or max_cards <= 0:
+        return ()
+
+    excluded = tuple((int(s), int(e)) for s, e in excluded_windows_ms if int(e) > int(s))
+    candidates: list[tuple[int, int, str]] = []  # (priority, anchor_ms, "HERO | LABEL")
+    n = len(words)
+    i = 0
+    while i < n:
+        tok = words[i].w.strip().strip(_STAT_STRIP)
+        if not tok:
+            i += 1
+            continue
+
+        # 1. Explicit percentage token (e.g. '85%', '12.5%')
+        if _EN_PCT_TOKEN_RE.match(tok):
+            label = _en_stat_context_label(words, i, i)
+            if label:
+                candidates.append((3, words[i].start_ms, f"{tok} | {label}"))
+            i += 1
+            continue
+
+        # 2. Explicit currency token (e.g. '$50', '$1.5M', '$10 million')
+        if _EN_CURRENCY_TOKEN_RE.match(tok):
+            nxt_tok = words[i + 1].w.strip().strip(_STAT_STRIP).lower() if i + 1 < n else ""
+            scale = _EN_SCALE_UNITS.get(nxt_tok)
+            if scale is not None and not tok[-1].isalpha():
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"{tok}{scale[1]} | {label}"))
+                i += 2
+                continue
+            hero = f"{tok[:-1]}{tok[-1].upper()}" if tok[-1].isalpha() else tok
+            label = _en_stat_context_label(words, i, i)
+            if label:
+                candidates.append((3, words[i].start_ms, f"{hero} | {label}"))
+            i += 1
+            continue
+
+        # 3. Multiplier token (e.g. '10x', '3.5x') or compact scale ('10M', '5B', '500K')
+        if _EN_MULT_TOKEN_RE.match(tok):
+            label = _en_stat_context_label(words, i, i)
+            if label:
+                candidates.append((3, words[i].start_ms, f"{tok[:-1]}x | {label}"))
+            i += 1
+            continue
+        if _EN_COMPACT_SCALE_RE.match(tok):
+            label = _en_stat_context_label(words, i, i)
+            if label:
+                candidates.append((3, words[i].start_ms, f"{tok} | {label}"))
+            i += 1
+            continue
+
+        # 4. Plain numeral or spoken English number word followed by %, scale, $, x, or time unit.
+        parsed_num = _parse_en_stat_num(tok)
+        if parsed_num is not None:
+            num_str, num_val, is_digits = parsed_num
+            nxt_raw = words[i + 1].w.strip().strip(_STAT_STRIP) if i + 1 < n else ""
+            nxt_low = nxt_raw.lower()
+            if nxt_low in ("percent", "%"):
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"{num_str}% | {label}"))
+                i += 2
+                continue
+            scale = _EN_SCALE_UNITS.get(nxt_low)
+            if scale is not None:
+                nxt2_low = words[i + 2].w.strip().strip(_STAT_STRIP).lower() if i + 2 < n else ""
+                if nxt2_low in ("dollars", "dollar", "usd"):
+                    label = _en_stat_context_label(words, i, i + 2)
+                    if label:
+                        candidates.append((3, words[i].start_ms, f"${num_str}{scale[1]} | {label}"))
+                    i += 3
+                    continue
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"{num_str} {scale[0]} | {label}"))
+                i += 2
+                continue
+            if nxt_low in ("dollars", "dollar", "bucks", "usd"):
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"${num_str} | {label}"))
+                i += 2
+                continue
+            if nxt_low in ("x", "times") and num_val >= 2:
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((3, words[i].start_ms, f"{num_str}x | {label}"))
+                i += 2
+                continue
+            unit = _EN_TIME_UNITS.get(nxt_low)
+            if unit is not None and num_val >= 2:
+                label = _en_stat_context_label(words, i, i + 1)
+                if label:
+                    candidates.append((2, words[i].start_ms, f"{num_str} {unit} | {label}"))
+                i += 2
+                continue
+            if is_digits and "." not in num_str and "," not in num_str and 1900 <= num_val <= 2150:
+                label = _en_stat_context_label(words, i, i)
+                if label:
+                    candidates.append((2, words[i].start_ms, f"{num_str} | {label}"))
+                i += 1
+                continue
+        i += 1
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    chosen: list[VisualInterrupt] = []
+    occupied = [
+        *((vi.start_ms, vi.end_ms) for vi in existing_interrupts),
+        *occupied_broll_ms,
+    ]
+    for _prio, anchor_ms, text_en in candidates:
+        if len(chosen) >= max_cards:
+            break
+        s_ms = max(3_200, anchor_ms)
+        e_ms = min(eff_dur - 2_600, s_ms + 2_800)
+        if excluded:
+            if any(ex_s <= s_ms < ex_e for ex_s, ex_e in excluded):
+                continue
+            for ex_s, _ex_e in excluded:
+                if s_ms < ex_s < e_ms:
+                    e_ms = min(e_ms, ex_s)
+            if any(ex_s < e_ms and ex_e > s_ms for ex_s, ex_e in excluded):
+                continue
+        if e_ms - s_ms < 1_800:
+            continue
+        if any(abs(s_ms - os_) < min_spacing_ms for os_, _ in occupied):
+            continue
+        if any(abs(s_ms - c.start_ms) < min_spacing_ms for c in chosen):
+            continue
+        chosen.append(
+            VisualInterrupt(
+                start_ms=s_ms,
+                end_ms=e_ms,
+                text_ckb=text_en,
+                position="top",
+            )
+        )
+    chosen.sort(key=lambda vi: vi.start_ms)
+    return tuple(chosen)
+
+
 _INSIGHT_ANCHOR_CKB: Final[frozenset[str]] = CKB_INSIGHT_ANCHORS
 _INSIGHT_WEAK_EDGE_CKB: Final[frozenset[str]] = CKB_WEAK_EDGE_WORDS | frozenset(
     {
@@ -884,6 +1188,18 @@ _INSIGHT_BANNED_FILLERS_CKB: Final[frozenset[str]] = frozenset(
         "ئەکەن",
         "بات",
         "باتەوە",
+        "ئەگەرێکی",
+        "ئەگەرێکە",
+        "وایە",
+        "باشە",
+        "شتێکە",
+        "شتێکی",
+        "شتەکانە",
+        "ئەسڵەن",
+        "بەهەرحاڵ",
+        "وابزانم",
+        "مەسەلەن",
+        "بێگومان",
     }
 )
 
@@ -969,8 +1285,14 @@ def _extract_clean_ckb_phrase(words: Sequence[Word], idx: int) -> list[str]:
             )
             for i in range(len(raw_toks) - 1)
         )
-        has_mid_clause_junk = bool(set(raw_toks) & {"چونکە", "جیاتی", "ئا"}) or (
-            len(raw_toks) == 3 and raw_toks[1] == "و" and raw_toks[-1].endswith("انە")
+        has_mid_clause_junk = (
+            bool(set(raw_toks) & {"چونکە", "جیاتی", "ئا"})
+            or (len(raw_toks) == 3 and raw_toks[1] == "و" and raw_toks[-1].endswith("انە"))
+            or (
+                len(raw_toks) >= 2
+                and raw_toks[0] in {"ئەگەر", "ئەگەری", "ڕەنگە", "لەوانەیە", "شتێک"}
+                and raw_toks[-1] == "هەیە"
+            )
         )
         if (
             2 <= len(raw_toks) <= 4
@@ -1053,30 +1375,8 @@ _INSIGHT_CAUSE_CUES_CKB: Final[frozenset[str]] = frozenset(
 _INSIGHT_SOLUTION_CUES_CKB: Final[frozenset[str]] = frozenset(
     {"چارەسەر", "چارەسەری", "ڕێگەچارە", "ستراتیژی"}
 )
-_INSIGHT_NOTE_CUES_CKB: Final[frozenset[str]] = frozenset(
-    {
-        "تێبینی",
-        "بەراورد",
-        "گۆڕانکاری",
-        "کاریگەری",
-        "ئەنجام",
-        "دەرەنجام",
-        "مەرج",
-        "بیرۆکە",
-        "ئەگەرێکی",
-        "وردەوردە",
-        "تەنک",
-        "وێبسایت",
-        "وێبسایتێکە",
-        "فیلتەر",
-        "فیلتەریان",
-        "مەقەس",
-        "مۆبایل",
-        "مۆبایلەکە",
-        "کۆمپیوتەر",
-        "سیستەم",
-    }
-)
+_INSIGHT_RESULT_CUES_CKB: Final[frozenset[str]] = frozenset({"کاریگەری", "ئەنجام", "دەرەنجام"})
+_INSIGHT_COMPARE_CUES_CKB: Final[frozenset[str]] = frozenset({"بەراورد"})
 
 
 _INSIGHT_HISTORY_CUES_CKB: Final[frozenset[str]] = frozenset(
@@ -1110,6 +1410,17 @@ _INSIGHT_SHIFT_CUES_CKB: Final[frozenset[str]] = frozenset(
         "تەکنەلۆجیا",
         "وەرگێڕان",
         "پیشە",
+        "گۆڕانکاری",
+        "وردەوردە",
+        "تەنک",
+        "وێبسایت",
+        "وێبسایتێکە",
+        "فیلتەر",
+        "فیلتەریان",
+        "مۆبایل",
+        "مۆبایلەکە",
+        "کۆمپیوتەر",
+        "سیستەم",
     }
 )
 _INSIGHT_CRAFT_CUES_CKB: Final[frozenset[str]] = frozenset(
@@ -1118,6 +1429,7 @@ _INSIGHT_CRAFT_CUES_CKB: Final[frozenset[str]] = frozenset(
         "کەت",
         "کەتەکەش",
         "مۆنتاژ",
+        "مەقەس",
         "مەقەست",
         "مەقاست",
         "داهێنان",
@@ -1146,8 +1458,10 @@ def _derive_kurdish_insight_kicker(phrase_tokens: Sequence[str]) -> str:
         return "گۆڕانکاری"
     if tok_set & _INSIGHT_CRAFT_CUES_CKB:
         return "داهێنان"
-    if tok_set & _INSIGHT_NOTE_CUES_CKB:
-        return "تێبینی گرنگ"
+    if tok_set & _INSIGHT_RESULT_CUES_CKB:
+        return "دەرەنجام"
+    if tok_set & _INSIGHT_COMPARE_CUES_CKB:
+        return "بەراورد"
     return "خاڵی سەرەکی"
 
 
@@ -1206,7 +1520,7 @@ def extract_kurdish_insight_callouts(
             ):
                 kicker = ctx_kicker
         if kicker == "خاڵی سەرەکی" and forbid_generic_kicker:
-            kicker = "تێبینی گرنگ"
+            continue
         if is_anchor:
             score = sum(3 if t in _INSIGHT_ANCHOR_CKB else 1 for t in best_slice)
             candidates.append((score, t_ms, f"{kicker} | {phrase}"))
@@ -2401,6 +2715,7 @@ def resolve_visual_cues_to_broll(
     exclude_asset_ids: set[str] | frozenset[str] = frozenset(),
     enable_web_stock: bool = True,
     enable_ai_images: bool = True,
+    skip_wikimedia_when_ai_enabled: bool = False,
     max_ai_images: int = 2,
     blocked_windows_ms: Sequence[tuple[int, int]] = (),
     verify_with_gemini: bool = True,
@@ -2427,6 +2742,14 @@ def resolve_visual_cues_to_broll(
     state_lock = threading.Lock()
     base_excludes: frozenset[str] = frozenset(exclude_asset_ids)
     claimed_asset_ids: set[str] = set(base_excludes)
+    has_stock_api_keys = bool(
+        read_credential(PEXELS_API_KEY)
+        or (pixabay_api_key and pixabay_api_key.strip())
+        or read_credential(PIXABAY_API_KEY)
+    )
+    allow_wikimedia = not (
+        skip_wikimedia_when_ai_enabled and enable_ai_images and not has_stock_api_keys
+    )
     kb_styles: tuple[str, ...] = ("zoom_in", "pan_lr", "zoom_out", "pan_rl")
 
     def _mirage_check(cand: BRollAsset, query_en: str) -> bool:
@@ -2644,8 +2967,10 @@ def resolve_visual_cues_to_broll(
                             asset = _promote_verified_pixabay_candidate(
                                 verified_pb, cache_dir=cache_dir, key=eff_pb_key
                             )
-            if asset is None and (
-                verify_with_gemini or verify_with_local_vision or verify_with_mirage
+            if (
+                asset is None
+                and allow_wikimedia
+                and (verify_with_gemini or verify_with_local_vision or verify_with_mirage)
             ):
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 wm_key = _cache_key("wikimedia", cue.query_en, cue.layout)
