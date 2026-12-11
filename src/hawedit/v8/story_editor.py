@@ -6394,7 +6394,65 @@ def _snap_keep_spans_to_clause_bounds(
                 f"out of bounds for {n_words} words"
             )
     if language != "ckb":
-        return tuple(keep_spans)
+        if language != "en":
+            return tuple(keep_spans)
+        en_spans = list(keep_spans)
+        en_term = (".", "!", "?", "…")
+        for sp_i, sp in enumerate(en_spans):
+            min_s = (en_spans[sp_i - 1].end_word_idx + 1) if sp_i > 0 else 0
+            s = sp.start_word_idx
+            start_raw = words[s].w.lstrip(" \"'“”‘’([")
+            if (
+                s > min_s
+                and start_raw
+                and start_raw[0].isascii()
+                and start_raw[0].islower()
+                and not words[s - 1].w.rstrip(" \"'“”‘’)]").endswith(en_term)
+                and (words[s].start_ms - words[s - 1].end_ms) <= 900
+            ):
+                recovered_s: int | None = None
+                for back in range(1, min(12, s - min_s) + 1):
+                    cand = s - back
+                    if (words[cand + 1].start_ms - words[cand].end_ms) > 900:
+                        break
+                    if cand == min_s:
+                        cand_raw = words[cand].w.lstrip(" \"'“”‘’([")
+                        if cand_raw and cand_raw[0].isupper():
+                            recovered_s = cand
+                        break
+                    prev_clean = words[cand - 1].w.rstrip(" \"'“”‘’)]")
+                    if prev_clean.endswith(en_term):
+                        recovered_s = cand
+                        break
+                    cand_raw = words[cand].w.lstrip(" \"'“”‘’([")
+                    if (
+                        cand_raw
+                        and cand_raw[0].isupper()
+                        and (words[cand].start_ms - words[cand - 1].end_ms) >= 500
+                    ):
+                        recovered_s = cand
+                        break
+                if recovered_s is not None and recovered_s < s:
+                    en_spans[sp_i] = WordSpan(
+                        start_word_idx=recovered_s,
+                        end_word_idx=sp.end_word_idx,
+                        role=sp.role,
+                    )
+        last_sp = en_spans[-1]
+        e = last_sp.end_word_idx
+        if e < n_words - 1 and not words[e].w.rstrip(" \"'“”‘’)]").endswith(en_term):
+            for fwd in range(1, min(8, n_words - 1 - e) + 1):
+                cand_e = e + fwd
+                if (words[cand_e].start_ms - words[cand_e - 1].end_ms) > 900:
+                    break
+                if words[cand_e].w.rstrip(" \"'“”‘’)]").endswith(en_term):
+                    en_spans[-1] = WordSpan(
+                        start_word_idx=last_sp.start_word_idx,
+                        end_word_idx=cand_e,
+                        role=last_sp.role,
+                    )
+                    break
+        return tuple(en_spans)
     spans = list(keep_spans)
 
     # 1. Opening subject recovery: walk backward past dangling prepositions/modifiers,

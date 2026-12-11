@@ -26,6 +26,7 @@ __all__ = [
     "LanguageProfile",
     "ResolvedLanguage",
     "SupportedLanguage",
+    "default_social_hashtags",
     "detect_transcript_language",
     "get_language_profile",
 ]
@@ -399,3 +400,13 @@ def detect_transcript_language(words: Sequence[Word | str]) -> ResolvedLanguage:
     if arabic_score > sorani_score * 2 and sorani_word_hits == 0:
         return "ar"
     return "ckb"
+
+
+def default_social_hashtags(language: str = "ckb") -> str:
+    """Return default social post hashtags matching the clip's resolved language."""
+    key = language.strip().lower() if isinstance(language, str) else "ckb"
+    if key == "en":
+        return "#podcast #reels #shorts"
+    if key == "ar":
+        return "#بودكاست #ريلز"
+    return "#کوردی #پۆدکاست #ڕیلز"

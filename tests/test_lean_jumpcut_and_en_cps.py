@@ -274,3 +274,149 @@ def test_pace_viral_captions_preserves_normal_kurdish_pacing_untouched() -> None
     assert [w.text for c in chunks for w in c.words] == [w.w for w in words]
     assert all(c.words[-1].text.strip() not in {"لە", "ئەم"} for c in chunks[:-1])
     assert _p95_cps(chunks) <= 25.0
+
+
+def test_remux_preserves_language_hashtags_and_soft_breaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """English remux writes English social hashtags (never Kurdish) and forwards soft_breaks_ms."""
+    import hawedit.v8.delivery_pack as dp_mod
+
+    mp4 = tmp_path / "en01.v8.mp4"
+    clean = tmp_path / "en01.v8.clean.mp4"
+    mp4.write_bytes(b"mp4")
+    clean.write_bytes(b"clean")
+    (tmp_path / "en01.director.json").write_text(
+        json.dumps(
+            {
+                "clip_id": "en01",
+                "hook_title_ckb": "Climate Reality",
+                "word_repairs": [],
+                "camera_moves": [],
+                "visual_interrupts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "en01.words.json").write_text(
+        json.dumps(
+            {
+                "clip_id": "en01",
+                "language": "en",
+                "duration_ms": 4000,
+                "width": 1080,
+                "height": 1920,
+                "fps": 25.0,
+                "source_height": 1080,
+                "sub_engine": "skia",
+                "hard_breaks_ms": [1500],
+                "soft_breaks_ms": [1500, 2800],
+                "clean_base_mp4": clean.name,
+                "words": [{"w": "hello", "start_ms": 100, "end_ms": 600, "conf": 0.99}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_posts: list[str] = []
+    seen_soft: list[tuple[int, ...]] = []
+
+    class _FakeSub:
+        def __init__(self, ass: Path) -> None:
+            self.ass_path = ass
+            self.overlay_path = ass.with_suffix(".mov")
+            self.overlay_path.write_bytes(b"ov")
+            self.chunks: tuple[ViralCaptionChunk, ...] = ()
+
+    class _FakeSubRenderer:
+        def render_subtitles(self, *_a: Any, **_kw: Any) -> Any:
+            p = tmp_path / "s.ass"
+            p.write_text("[Script Info]\n", encoding="utf-8")
+            return _FakeSub(p)
+
+    orig_pace = pace_viral_captions
+
+    def _spy_pace(*a: Any, **kw: Any) -> tuple[ViralCaptionChunk, ...]:
+        seen_soft.append(tuple(kw.get("soft_breaks_ms", ())))
+        return orig_pace(*a, **kw)
+
+    def _spy_social(staged_mp4: Path, _srt: Path, _cov: Path, post_text: str, **_kw: Any) -> Path:
+        seen_posts.append(post_text)
+        z = staged_mp4.with_suffix(".social.zip")
+        z.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+        return z
+
+    monkeypatch.setattr(pc_mod, "pace_viral_captions", _spy_pace)
+    monkeypatch.setattr(
+        dp_mod,
+        "extract_v8_cover_png",
+        lambda _mp4, out_png, **_kw: (out_png.write_bytes(b"\x89PNG\r\n\x1a\n"), out_png)[1],
+    )
+    monkeypatch.setattr(dp_mod, "write_social_handoff", _spy_social)
+    monkeypatch.setattr(
+        comp_mod,
+        "composite_subtitle_overlay_onto_clean_base",
+        lambda _clean, _ov, out_mp4, **_kw: (out_mp4.write_bytes(b"new-mp4"), out_mp4)[1],
+    )
+    monkeypatch.setattr(pc_mod, "_c", lambda: comp_mod)
+
+    pc_mod.remux_v8_clip_subtitles(
+        mp4,
+        (),
+        hook_title_ckb="Flood Predictions",
+        enable_grill=False,
+        subtitle_renderer=_FakeSubRenderer(),
+    )
+    assert seen_soft == [(1500, 2800)]
+    assert seen_posts and "#podcast #reels #shorts" in seen_posts[0]
+    assert "#کوردی" not in seen_posts[0]
+
+
+def test_story_editor_en_snaps_mid_sentence_keep_spans_without_overlapping() -> None:
+    """English keep_spans starting mid-clause recover full sentence starts cleanly."""
+    from hawedit.v8.story_editor import WordSpan, _snap_keep_spans_to_clause_bounds
+
+    # Mirrors real EN-R2 r06-mc transcript where spans began on 'these' and 'flood,'.
+    tokens = [
+        "Earlier.",
+        "And",
+        "what",
+        "kind",
+        "of",
+        "timescales",
+        "are",
+        "you",
+        "able",
+        "to",
+        "make",
+        "these",
+        "predictions",
+        "on",
+        "now?",
+        "So",
+        "when",
+        "we're",
+        "thinking",
+        "about",
+        "an",
+        "upcoming",
+        "flood,",
+        "it's",
+        "going",
+        "to",
+        "flood",
+        "tomorrow",
+        "morning.",
+    ]
+    words = tuple(Word(tok, i * 220, i * 220 + 200, 0.99) for i, tok in enumerate(tokens))
+    # Span 0 chopped at 'these' (11..14), Span 1 chopped at 'flood,' (22..26, missing 'morning.').
+    snapped = _snap_keep_spans_to_clause_bounds(
+        words,
+        (WordSpan(11, 14, "setup"), WordSpan(22, 26, "payoff")),
+        language="en",
+    )
+    assert words[snapped[0].start_word_idx].w == "And"
+    assert words[snapped[0].end_word_idx].w == "now?"
+    assert words[snapped[1].start_word_idx].w == "So"
+    assert words[snapped[1].end_word_idx].w == "morning."
+    assert snapped[0].end_word_idx < snapped[1].start_word_idx
