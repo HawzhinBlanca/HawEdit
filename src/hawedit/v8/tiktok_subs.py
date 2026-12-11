@@ -1322,16 +1322,28 @@ def pace_viral_captions(
                     )
                     paced[-1] = replace(prv_p, words=prv_words, end_ms=wanted_start)
                     start = wanted_start
+        straddled_strict_break = False
+        for br in strict_breaks:
+            if start < br < end:
+                if (br - start) >= max(160, end - br):
+                    end = br
+                    straddled_strict_break = True
+                elif (end - br) >= 160:
+                    start = br
+                    straddled_strict_break = True
         if end <= start:
             continue
-        clamped_words = tuple(
-            replace(
-                w,
-                start_ms=max(start, min(w.start_ms, end)),
-                end_ms=max(max(start, min(w.start_ms, end)), min(w.end_ms, end)),
+        if straddled_strict_break:
+            clamped_words = _clamp_chunk_words_to_bounds(chunk.words, start, end)
+        else:
+            clamped_words = tuple(
+                replace(
+                    w,
+                    start_ms=max(start, min(w.start_ms, end)),
+                    end_ms=max(max(start, min(w.start_ms, end)), min(w.end_ms, end)),
+                )
+                for w in chunk.words
             )
-            for w in chunk.words
-        )
         paced.append(replace(chunk, words=clamped_words, start_ms=start, end_ms=end))
 
     # Bounded <= 80 ms display-boundary CPS smoothing for rapid bursts (> 26 CPS) adjacent
@@ -1389,36 +1401,39 @@ def pace_viral_captions(
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
                     paced[idx] = replace(ch, start_ms=new_b)
 
-    # Secondary emergency CPS relief for cues still > 42.0 CPS (protecting Grill's 45.0 CPS
-    # ceiling): absorb free open silence (<= 140 ms back, <= 140 ms forward) before bounded
-    # <= 100 ms borrowing from adjacent cues above 36.0 CPS / 260 ms, never crossing breaks.
+    # Open-silence CPS relief for fast cues (> 26.5 CPS -> target 25.5 CPS): absorb up to
+    # <= 140 ms backward + <= 140 ms forward of free open silence (never crossing all_breaks or
+    # overlapping neighbors). If a cue STILL exceeds 42.0 CPS (threatening Grill's 45.0 CPS
+    # ceiling), allow bounded <= 100 ms borrowing from adjacent cues above 36.0 CPS / 260 ms.
     for idx in range(len(paced)):
         ch = paced[idx]
         vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
         dur = ch.end_ms - ch.start_ms
-        if vis_len == 0 or dur <= 0 or (vis_len * 1000.0 / dur) <= 42.0:
+        if vis_len == 0 or dur <= 0 or (vis_len * 1000.0 / dur) <= 26.5:
             continue
-        need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        need_open = max(0, math.ceil(vis_len * 1000.0 / 25.5) - dur)
         prev_end = paced[idx - 1].end_ms if idx > 0 else 0
         prev_br = max((br for br in all_breaks if br <= ch.start_ms), default=prev_end)
         open_floor = max(prev_end, prev_br)
-        if need_42 > 0 and ch.start_ms > open_floor:
-            shift = min(140, need_42, ch.start_ms - open_floor)
+        if need_open > 0 and ch.start_ms > open_floor:
+            shift = min(140, need_open, ch.start_ms - open_floor)
             if shift > 0:
                 ch = replace(ch, start_ms=ch.start_ms - shift)
                 paced[idx] = ch
                 dur = ch.end_ms - ch.start_ms
-                need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+                need_open = max(0, math.ceil(vis_len * 1000.0 / 25.5) - dur)
         next_start = paced[idx + 1].start_ms if idx + 1 < len(paced) else duration_ms
         next_br = min((br for br in all_breaks if br >= ch.end_ms), default=next_start)
         open_ceil = min(next_start, next_br)
-        if need_42 > 0 and open_ceil > ch.end_ms:
-            shift = min(140, need_42, open_ceil - ch.end_ms)
+        if need_open > 0 and open_ceil > ch.end_ms:
+            shift = min(140, need_open, open_ceil - ch.end_ms)
             if shift > 0:
                 ch = replace(ch, end_ms=ch.end_ms + shift)
                 paced[idx] = ch
                 dur = ch.end_ms - ch.start_ms
-                need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        if (vis_len * 1000.0 / dur) <= 42.0:
+            continue
+        need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
         if (
             need_42 > 0
             and idx + 1 < len(paced)

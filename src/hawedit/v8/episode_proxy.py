@@ -121,11 +121,17 @@ def clear_cuda_hwdecode_probe_cache() -> None:
         _CUDA_GPU_INDICES_CACHE = None
 
 
-def detect_cuda_gpu_indices() -> tuple[int, ...]:
-    """Return available CUDA GPU indices from ``nvidia-smi``, or ``()`` on CPU-only/error hosts.
+_MIN_CUDA_FREE_VRAM_MIB: Final[int] = 1536
 
-    Cached per process against ``subprocess.run`` identity so monkeypatched runners in tests
-    never observe stale results.
+
+def detect_cuda_gpu_indices() -> tuple[int, ...]:
+    """Return available CUDA GPU indices with VRAM headroom from ``nvidia-smi``, or ``()``.
+
+    Filters out GPUs below ``1536 MiB`` free VRAM when ``memory.free`` is reported (falling back
+    to the single GPU with the most free VRAM if all are below the floor). Single-column
+    ``index``-only output remains accepted for backwards compatibility. Cached per process
+    against ``subprocess.run`` identity so monkeypatched runners in tests never observe stale
+    results.
     """
     global _CUDA_GPU_INDICES_CACHE
     runner = subprocess.run
@@ -136,10 +142,14 @@ def detect_cuda_gpu_indices() -> tuple[int, ...]:
             if cached_ref is not None and cached_ref() is runner:
                 return cached_indices
 
-    indices: list[int] = []
+    entries: list[tuple[int, int | None]] = []
     try:
         proc = runner(
-            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free",
+                "--format=csv,noheader,nounits",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -154,9 +164,25 @@ def detect_cuda_gpu_indices() -> tuple[int, ...]:
                 tok = raw_line.strip()
                 if not tok:
                     continue
-                try:
-                    idx = int(tok)
-                except ValueError:
+                parts = [p.strip() for p in tok.split(",")]
+                if len(parts) == 1:
+                    try:
+                        idx = int(parts[0])
+                    except ValueError:
+                        valid = False
+                        break
+                    free_mib: int | None = None
+                elif len(parts) == 2:
+                    try:
+                        idx = int(parts[0])
+                        free_mib = int(float(parts[1]))
+                    except ValueError:
+                        valid = False
+                        break
+                    if free_mib < 0:
+                        valid = False
+                        break
+                else:
                     valid = False
                     break
                 if idx < 0:
@@ -164,13 +190,25 @@ def detect_cuda_gpu_indices() -> tuple[int, ...]:
                     break
                 if idx not in seen:
                     seen.add(idx)
-                    indices.append(idx)
+                    entries.append((idx, free_mib))
             if not valid:
-                indices.clear()
+                entries.clear()
     except (OSError, subprocess.SubprocessError):
-        indices.clear()
+        entries.clear()
 
-    result = tuple(indices)
+    if not entries:
+        result: tuple[int, ...] = ()
+    else:
+        eligible = [
+            idx
+            for idx, free_mib in entries
+            if free_mib is None or free_mib >= _MIN_CUDA_FREE_VRAM_MIB
+        ]
+        if eligible:
+            result = tuple(eligible)
+        else:
+            best_idx = max(entries, key=lambda e: (e[1] if e[1] is not None else -1, -e[0]))[0]
+            result = (best_idx,)
     try:
         runner_ref: weakref.ReferenceType[Any] | None = weakref.ref(runner)
     except TypeError:

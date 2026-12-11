@@ -754,10 +754,15 @@ def _call_structured_llm(
         resolved_model = _resolve_local_model(
             resolved_url, model_id, tx, use_cache=transport is None
         )
+        capped_local_tokens = (
+            min(max(1, local_max_tokens), 1536)
+            if local_reasoning_effort == "none"
+            else min(max(1, local_max_tokens), 3072)
+        )
         req_obj: dict[str, Any] = {
             "model": resolved_model,
             "temperature": 0.0 if local_reasoning_effort == "none" else 0.2,
-            "max_tokens": local_max_tokens,
+            "max_tokens": capped_local_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -5575,16 +5580,31 @@ def synthesize_cold_open_span(
                 if _cold_open_preceded_by_bound_modifier(words, s_idx, language=lang_profile.code):
                     continue
                 prev_raw = words[s_idx - 1].w if s_idx > 0 else ""
+                prev_stripped = prev_raw.rstrip("""'"»”’)]""")
                 prev_tok_clean = prev_raw.strip().strip(_STRIP_PUNCT_FILLER)
                 prev_key = prev_tok_clean.lower() if not lang_profile.is_rtl else prev_tok_clean
-                at_clause_start = (
-                    s_idx == sp.start_word_idx
-                    or s_idx == 0
-                    or (s_idx - 1) in dropped
-                    or prev_key in filler_single_lexicon
-                    or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
-                    or prev_raw.rstrip("""'"»”’)]""").endswith(tuple(_HOOK_TERMINAL))
-                )
+                if lang_profile.code == "en":
+                    s_raw = words[s_idx].w.lstrip("\"'“‘([")
+                    s_low_clean = s_tok.lower()
+                    en_cap_start = (
+                        bool(s_raw)
+                        and s_raw[0].isupper()
+                        and not prev_stripped.endswith((",", ";"))
+                        and s_low_clean != "i"
+                        and not s_low_clean.startswith("i'")
+                    )
+                    at_clause_start = (
+                        s_idx == 0 or prev_stripped.endswith((".", "!", "?")) or en_cap_start
+                    )
+                else:
+                    at_clause_start = (
+                        s_idx == sp.start_word_idx
+                        or s_idx == 0
+                        or (s_idx - 1) in dropped
+                        or prev_key in filler_single_lexicon
+                        or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
+                        or prev_stripped.endswith(tuple(_HOOK_TERMINAL))
+                    )
                 if not at_clause_start:
                     continue
             # Never open a cold-open teaser on an isolated 1-word stub before a >= 420 ms gap.
@@ -5666,6 +5686,10 @@ def synthesize_cold_open_span(
                         2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdecimal()
                     )
                 else:
+                    if lang_profile.code == "en":
+                        en_end_stripped = words[e_idx].w.rstrip("""'"»”’)]""")
+                        if not en_end_stripped.endswith((".", "!", "?")):
+                            continue
                     if not _is_clean_clause_end(words, e_idx, s_idx, language=lang_profile.code):
                         continue
                     closure_ok, subject_bonus = _cold_open_subject_closure_ok(

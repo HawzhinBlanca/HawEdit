@@ -3084,17 +3084,60 @@ def compile_v8_episode(
             legacy_source_ms = probe_duration_ms(source, ffmpeg_bin)
     items: list[V8EpisodeClipItem] = []
     used_broll_legacy: set[str] = set()
+    used_broll_legacy_lock = threading.Lock()
+    progress_lock_legacy = threading.Lock()
+    cuda_gpus_legacy = detect_cuda_gpu_indices()
+    legacy_nvenc_sem = threading.Semaphore(max(3, len(cuda_gpus_legacy) * 3))
+    eff_legacy_workers = (
+        4
+        if (
+            len(cuda_gpus_legacy) >= 2
+            and cfg.pipeline_workers == 3
+            and not cfg._pipeline_workers_explicit
+        )
+        else cfg.pipeline_workers
+    )
+    abort_legacy_event = threading.Event()
 
     rejected: list[dict[str, Any]] = []
     total_arcs = min(cfg.max_clips, len(selected_arcs)) if use_reserves else len(selected_arcs)
-    for candidate_index, (sent_indices, score, reason) in enumerate(selected_arcs, start=1):
-        if use_reserves and len(items) >= cfg.max_clips:
-            break
-        rank = len(items) + 1
+
+    def _cleanup_legacy_sidecars(cid: str) -> None:
+        if not out_dir.is_dir():
+            return
+        prefix = f"{cid}."
+        for partial in sorted(
+            p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix)
+        ):
+            partial.unlink(missing_ok=True)
+
+    def _cleanup_legacy_overlay(compile_res_obj: V8CompileResult | None) -> None:
+        if compile_res_obj is None:
+            return
+        ov_p = compile_res_obj.subtitles.overlay_path
+        if ov_p is not None and ov_p.is_file():
+            ov_p.unlink(missing_ok=True)
+            overlay_band_metadata_path(ov_p).unlink(missing_ok=True)
+
+    def _compile_one_legacy_candidate(
+        candidate_index: int,
+        arc: tuple[tuple[int, ...], float, str],
+        slot_rank: int,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]:
+        def _is_cancelled() -> bool:
+            return abort_legacy_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        if _is_cancelled():
+            return None, None, set()
+        sent_indices, score, reason = arc
         clip_t0 = time.monotonic()
         if on_progress is not None:
-            start_pct = 35 + int(((rank - 1) / max(1, total_arcs)) * 55)
-            on_progress(f"v8_clip_{rank}_of_{total_arcs}", "started", start_pct)
+            start_pct = 35 + int(((slot_rank - 1) / max(1, total_arcs)) * 55)
+            with progress_lock_legacy:
+                on_progress(f"v8_clip_{slot_rank}_of_{total_arcs}", "started", start_pct)
         selected_sentences = tuple(discovery_sentences[idx] for idx in sent_indices)
         span_words = tuple(w for s in selected_sentences for w in s.words)
         clip_in_ms = max(0, span_words[0].start_ms - 120)
@@ -3129,20 +3172,24 @@ def compile_v8_episode(
                 )
             )
         )
-        clip_id = f"{media_id}-r{rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
-
-        cuda_gpus_legacy = detect_cuda_gpu_indices()
+        clip_id = f"{media_id}-r{slot_rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
         legacy_gpu_idx = (
             cuda_gpus_legacy[candidate_index % len(cuda_gpus_legacy)]
             if len(cuda_gpus_legacy) >= 2
             else None
         )
+        compile_res_opt: V8CompileResult | None = None
         try:
+            with used_broll_legacy_lock:
+                excluded_snapshot = frozenset(used_broll_legacy)
             compile_cfg_legacy = _build_compile_config(
                 cfg,
                 resolved_language=resolved_lang,
                 episode_proxy=episode_proxy,
-                exclude_broll_asset_ids=frozenset(used_broll_legacy),
+                exclude_broll_asset_ids=excluded_snapshot,
+                render_semaphore=(legacy_nvenc_sem if eff_legacy_workers > 1 else None),
+                shared_used_broll_ids=used_broll_legacy,
+                shared_used_broll_lock=used_broll_legacy_lock,
                 gpu_index=legacy_gpu_idx,
             )
             compile_res = compiler_fn(
@@ -3155,27 +3202,34 @@ def compile_v8_episode(
                 config=compile_cfg_legacy,
                 source_sentences=clamped_selected_sentences,
             )
-            used_broll_legacy.update(_collect_clip_broll_ids(compile_res, out_dir))
+            compile_res_opt = compile_res
+            new_broll_ids = _collect_clip_broll_ids(compile_res, out_dir)
+            if _is_cancelled():
+                _cleanup_legacy_sidecars(clip_id)
+                _cleanup_legacy_overlay(compile_res)
+                if new_broll_ids:
+                    with used_broll_legacy_lock:
+                        for aid in new_broll_ids:
+                            used_broll_legacy.discard(aid)
+                return None, None, set()
         except ReelQualityError as exc:
-            prefix = f"{clip_id}."
-            for partial in (
-                sorted(p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix))
-                if out_dir.is_dir()
-                else ()
-            ):
-                partial.unlink(missing_ok=True)
+            _cleanup_legacy_sidecars(clip_id)
+            _cleanup_legacy_overlay(compile_res_opt)
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None, set()
             if not use_reserves:
                 raise
-            rejected.append(
+            return (
+                None,
                 {
                     "candidate_index": candidate_index,
                     "clip_id": clip_id,
                     "clip_in_ms": clip_in_ms,
                     "clip_out_ms": clip_out_ms,
                     "error": str(exc),
-                }
+                },
+                set(),
             )
-            continue
         try:
             pack = write_client_delivery_pack(
                 compile_res,
@@ -3205,31 +3259,162 @@ def compile_v8_episode(
         except DeliveryPackError as exc:
             raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc
 
-        if on_progress is not None:
-            done_pct = 35 + int((rank / max(1, total_arcs)) * 55)
-            on_progress(f"v8_clip_{rank}_of_{total_arcs}", "completed", done_pct)
-
-        items.append(
-            V8EpisodeClipItem(
-                rank=rank,
-                clip_id=clip_id,
-                sentence_indices=sent_indices,
-                clip_in_ms=clip_in_ms,
-                clip_out_ms=clip_out_ms,
-                discovery_score=score,
-                discovery_reason=reason,
-                editorial_reason=reason,
-                source_quotes=_quote_source_spans(
-                    words,
-                    compile_res.retained_intervals_ms or ((clip_in_ms, clip_out_ms),),
-                    original_words,
-                ),
-                compile_result=compile_res,
-                delivery_pack=pack,
-                wall_time_s=round(time.monotonic() - clip_t0, 3),
-                research_metrics=_extract_research_metrics(compile_res),
-            )
+        item = V8EpisodeClipItem(
+            rank=slot_rank,
+            clip_id=clip_id,
+            sentence_indices=sent_indices,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            discovery_score=score,
+            discovery_reason=reason,
+            editorial_reason=reason,
+            source_quotes=_quote_source_spans(
+                words,
+                compile_res.retained_intervals_ms or ((clip_in_ms, clip_out_ms),),
+                original_words,
+            ),
+            compile_result=compile_res,
+            delivery_pack=pack,
+            wall_time_s=round(time.monotonic() - clip_t0, 3),
+            research_metrics=_extract_research_metrics(compile_res),
         )
+        return item, None, new_broll_ids
+
+    use_parallel_legacy = (
+        eff_legacy_workers > 1
+        and clip_compiler is None
+        and compile_v8_clip is _REAL_COMPILE_V8_CLIP
+        and len(selected_arcs) > 1
+        and cfg.max_clips > 1
+    )
+    if use_parallel_legacy:
+        accepted_legacy_by_cand: dict[int, V8EpisodeClipItem] = {}
+        accepted_legacy_broll: dict[int, set[str]] = {}
+        rejected_legacy_by_cand: dict[int, dict[str, Any]] = {}
+        legacy_cancel_events: dict[int, threading.Event] = {}
+        legacy_in_flight: dict[
+            Future[tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]],
+            int,
+        ] = {}
+        next_arc_idx = 0
+        next_legacy_slot = 1
+        max_legacy_workers = min(eff_legacy_workers, len(selected_arcs))
+        legacy_reserve_headroom = min(max_legacy_workers - 1, 2) if use_reserves else 0
+        legacy_aborted = False
+        legacy_pool = ThreadPoolExecutor(max_workers=max_legacy_workers)
+        try:
+
+            def _cancel_surplus_legacy() -> None:
+                if len(accepted_legacy_by_cand) < cfg.max_clips:
+                    return
+                cutoff_c = sorted(accepted_legacy_by_cand)[cfg.max_clips - 1]
+                for infl_fut, infl_c in list(legacy_in_flight.items()):
+                    if infl_c > cutoff_c:
+                        ev = legacy_cancel_events.get(infl_c)
+                        if ev is not None:
+                            ev.set()
+                        if infl_fut.cancel():
+                            legacy_in_flight.pop(infl_fut, None)
+
+            def _refill_legacy_window() -> None:
+                nonlocal next_arc_idx, next_legacy_slot
+                if use_reserves and len(accepted_legacy_by_cand) >= cfg.max_clips:
+                    return
+                target_in_play = (
+                    cfg.max_clips + legacy_reserve_headroom if use_reserves else len(selected_arcs)
+                )
+                while (
+                    not abort_legacy_event.is_set()
+                    and len(legacy_in_flight) < max_legacy_workers
+                    and (len(accepted_legacy_by_cand) + len(legacy_in_flight)) < target_in_play
+                    and next_arc_idx < len(selected_arcs)
+                ):
+                    c_i = next_arc_idx + 1
+                    arc_i = selected_arcs[next_arc_idx]
+                    s_rank = next_legacy_slot
+                    next_arc_idx += 1
+                    next_legacy_slot += 1
+                    c_ev = threading.Event()
+                    legacy_cancel_events[c_i] = c_ev
+                    fut = legacy_pool.submit(
+                        _compile_one_legacy_candidate, c_i, arc_i, s_rank, c_ev
+                    )
+                    legacy_in_flight[fut] = c_i
+
+            _refill_legacy_window()
+            while legacy_in_flight:
+                done_futs, _ = wait(legacy_in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    c_i = legacy_in_flight.pop(fut)
+                    item_res, rej_rec, new_ids = fut.result()
+                    if rej_rec is not None:
+                        rejected_legacy_by_cand[c_i] = rej_rec
+                    elif item_res is not None:
+                        with used_broll_legacy_lock:
+                            used_broll_legacy.update(new_ids)
+                        accepted_legacy_by_cand[c_i] = item_res
+                        accepted_legacy_broll[c_i] = set(new_ids)
+                        if on_progress is not None:
+                            done_n = min(len(accepted_legacy_by_cand), total_arcs)
+                            done_pct = 35 + int((done_n / max(1, total_arcs)) * 55)
+                            with progress_lock_legacy:
+                                on_progress(
+                                    f"v8_clip_{done_n}_of_{total_arcs}", "completed", done_pct
+                                )
+                if use_reserves:
+                    _cancel_surplus_legacy()
+                _refill_legacy_window()
+        except BaseException:
+            legacy_aborted = True
+            abort_legacy_event.set()
+            for ev in legacy_cancel_events.values():
+                ev.set()
+            for pending_fut in list(legacy_in_flight):
+                pending_fut.cancel()
+            raise
+        finally:
+            legacy_pool.shutdown(wait=not legacy_aborted, cancel_futures=True)
+
+        sorted_acc = sorted(accepted_legacy_by_cand)
+        kept_legacy = sorted_acc[: cfg.max_clips] if use_reserves else sorted_acc
+        surplus_legacy = sorted_acc[cfg.max_clips :] if use_reserves else []
+        if surplus_legacy:
+            kept_broll: set[str] = set()
+            for kc in kept_legacy:
+                kept_broll.update(accepted_legacy_broll.get(kc, ()))
+            for sc in surplus_legacy:
+                surplus_item = accepted_legacy_by_cand[sc]
+                _cleanup_legacy_sidecars(surplus_item.clip_id)
+                _cleanup_legacy_overlay(surplus_item.compile_result)
+                surplus_ids = accepted_legacy_broll.get(sc, set()) - kept_broll
+                if surplus_ids:
+                    with used_broll_legacy_lock:
+                        for aid in surplus_ids:
+                            used_broll_legacy.discard(aid)
+
+        for c_i in sorted(rejected_legacy_by_cand):
+            rejected.append(rejected_legacy_by_cand[c_i])
+        for final_rank, c_i in enumerate(kept_legacy, start=1):
+            item_res = accepted_legacy_by_cand[c_i]
+            if item_res.rank != final_rank:
+                item_res = dataclasses.replace(item_res, rank=final_rank)
+            items.append(item_res)
+    else:
+        for candidate_index, arc in enumerate(selected_arcs, start=1):
+            if use_reserves and len(items) >= cfg.max_clips:
+                break
+            rank = len(items) + 1
+            item_res, rej_rec, new_ids = _compile_one_legacy_candidate(candidate_index, arc, rank)
+            if rej_rec is not None:
+                rejected.append(rej_rec)
+                continue
+            if item_res is not None:
+                with used_broll_legacy_lock:
+                    used_broll_legacy.update(new_ids)
+                if on_progress is not None:
+                    done_pct = 35 + int((rank / max(1, total_arcs)) * 55)
+                    on_progress(f"v8_clip_{rank}_of_{total_arcs}", "completed", done_pct)
+                items.append(item_res)
 
     if not items:
         raise V8EpisodeError(f"No accepted clips. Quality results: {rejected!r}")

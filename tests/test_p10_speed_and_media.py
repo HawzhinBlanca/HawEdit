@@ -195,7 +195,11 @@ def test_detect_cuda_gpu_indices_caches_dedups_and_handles_cpu_hosts(
     assert detect_cuda_gpu_indices() == (0, 1)
     assert detect_cuda_gpu_indices() == (0, 1)
     assert len(calls) == 1
-    assert calls[0] == ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"]
+    assert calls[0] == [
+        "nvidia-smi",
+        "--query-gpu=index,memory.free",
+        "--format=csv,noheader,nounits",
+    ]
 
     # Switching subprocess.run busts cache cleanly (zero stale hits across monkeypatches).
     def _no_nvidia_smi(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:

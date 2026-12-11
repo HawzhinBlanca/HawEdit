@@ -2525,3 +2525,460 @@ def test_p10_local_omni_d383_caption_beats_hook_dash_strip_and_real_media_critiq
                 [],
             ),
         )
+
+
+def test_p10_detect_cuda_gpu_indices_filters_saturated_vram_with_highest_free_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """detect_cuda_gpu_indices filters GPUs <1536 MiB free VRAM, keeps fallback & 1-col compat."""
+    from hawedit.v8.episode_proxy import (
+        clear_cuda_hwdecode_probe_cache,
+        detect_cuda_gpu_indices,
+    )
+
+    clear_cuda_hwdecode_probe_cache()
+
+    def _run_out(stdout_text: str) -> Any:
+        def _fake(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            assert cmd == [
+                "nvidia-smi",
+                "--query-gpu=index,memory.free",
+                "--format=csv,noheader,nounits",
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout_text, stderr="")
+
+        return _fake
+
+    # Saturated GPU 1 (322 MiB free) excluded while healthy GPU 0 (14200 MiB) kept.
+    monkeypatch.setattr(subprocess, "run", _run_out("0, 14200\n1, 322\n"))
+    assert detect_cuda_gpu_indices() == (0,)
+
+    # Both GPUs have >=1536 MiB free -> both kept.
+    monkeypatch.setattr(subprocess, "run", _run_out("0, 14200\n1, 10800\n"))
+    assert detect_cuda_gpu_indices() == (0, 1)
+
+    # All GPUs below 1536 MiB -> single GPU with highest free VRAM returned (never empty).
+    monkeypatch.setattr(subprocess, "run", _run_out("0, 400\n1, 900\n"))
+    assert detect_cuda_gpu_indices() == (1,)
+
+    # Backwards-compatible 1-column output ("0\n1\n") still accepted.
+    monkeypatch.setattr(subprocess, "run", _run_out("0\n1\n"))
+    assert detect_cuda_gpu_indices() == (0, 1)
+    clear_cuda_hwdecode_probe_cache()
+
+
+def test_p10_local_omni_director_and_story_llm_cap_max_tokens_and_set_frequency_penalty(
+    tmp_path: Path,
+) -> None:
+    """LocalOmniDirector sends max_tokens<=2048 + frequency_penalty=0.15; story caps <=1536."""
+    from collections.abc import Mapping
+
+    from hawedit.v8._llm_http import MODEL_PARAM_CACHE
+    from hawedit.v8.director import LocalOmniDirector
+    from hawedit.v8.story_editor import _call_structured_llm
+
+    MODEL_PARAM_CACHE.clear()
+    seen_dir_payloads: list[dict[str, Any]] = []
+    words = (
+        Word("Flood", 0, 400, 0.98),
+        Word("risks", 450, 900, 0.98),
+    )
+
+    def _dir_transport(
+        _url: str, body: bytes | None, _headers: Mapping[str, str]
+    ) -> tuple[int, str]:
+        assert body is not None
+        req = json.loads(body.decode("utf-8"))
+        seen_dir_payloads.append(req)
+        if req["response_format"]["json_schema"]["name"] == "director_script":
+            content = json.dumps(
+                {
+                    "hook_title_ckb": "Flood Risks Explained",
+                    "word_repairs": [],
+                    "cuts": [],
+                    "camera_moves": [],
+                    "caption_beats": [],
+                    "visual_interrupts": [],
+                }
+            )
+        else:
+            content = json.dumps({"approved": True, "score": 95.0, "issues": [], "patch": None})
+        return (200, json.dumps({"choices": [{"message": {"content": content}}]}))
+
+    src = tmp_path / "dir_pen.mp4"
+    src.write_bytes(b"mp4")
+    local_dir = LocalOmniDirector(
+        base_url="http://127.0.0.1:11434/v1",
+        model_id="qwen2.5:7b",
+        modality="text",
+        include_audio=False,
+        transport=_dir_transport,
+    )
+    script = local_dir.direct_clip(
+        source_mp4=src,
+        clip_in_ms=0,
+        clip_out_ms=2_000,
+        clip_id="pen-1",
+        words=words,
+        language="en",
+    )
+    local_dir.critique_clip(
+        rendered_mp4=src,
+        script=script,
+        words=words,
+        duration_ms=2_000,
+        language="en",
+    )
+    assert len(seen_dir_payloads) == 2
+    for req in seen_dir_payloads:
+        assert req["max_tokens"] == 2048
+        assert req["frequency_penalty"] == 0.15
+
+    # Story editor caps non-reasoning local-omni max_tokens to <=1536.
+    seen_story_payloads: list[dict[str, Any]] = []
+
+    def _story_transport(
+        _url: str, body: bytes | None, _headers: Mapping[str, str]
+    ) -> tuple[int, str]:
+        assert body is not None
+        seen_story_payloads.append(json.loads(body.decode("utf-8")))
+        return (
+            200,
+            json.dumps({"choices": [{"message": {"content": json.dumps({"ok": True})}}]}),
+        )
+
+    _call_structured_llm(
+        backend="local-omni",
+        system_prompt="sys",
+        user_prompt="usr",
+        schema={"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+        schema_name="test_story",
+        model_id="qwen2.5:7b",
+        default_gemini_model="gemini-2.5-pro",
+        api_key=None,
+        base_url="http://127.0.0.1:11434/v1",
+        transport=_story_transport,
+        local_reasoning_effort="none",
+        local_max_tokens=4096,
+    )
+    assert seen_story_payloads[0]["max_tokens"] == 1536
+
+
+def test_p10_pace_viral_captions_clamps_split_overhang_and_relieves_26_5_cps_open_silence() -> None:
+    """pace_viral_captions clamps strict split-screen overhangs & relieves >26.5 CPS in silence."""
+    from hawedit.v8.tiktok_subs import ViralCaptionChunk, pace_viral_captions
+
+    def _cps(ch: ViralCaptionChunk) -> float:
+        vis = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
+        return vis * 1000.0 / (ch.end_ms - ch.start_ms)
+
+    # 1a. Trailing overhang across split-screen start at 17_000 ms clamps end_ms to 17_000.
+    words_tail = (
+        Word("flooding", 16_600, 17_240, 0.98),
+        Word("begins.", 17_300, 17_900, 0.98),
+    )
+    paced_tail = pace_viral_captions(words_tail, duration_ms=18_200, hard_breaks_ms=(17_000,))
+    assert paced_tail[0].end_ms <= 17_000
+    assert all(
+        paced_tail[0].start_ms <= w.start_ms < w.end_ms <= paced_tail[0].end_ms
+        for w in paced_tail[0].words
+    )
+
+    # 1b. Leading overhang across split-screen end at 18_080 ms clamps start_ms to 18_080.
+    words_head = (
+        Word("warning.", 17_200, 17_700, 0.98),
+        Word("recovery", 17_840, 18_480, 0.98),
+    )
+    paced_head = pace_viral_captions(words_head, duration_ms=18_600, hard_breaks_ms=(18_080,))
+    rec_ch = next(ch for ch in paced_head if ch.text == "recovery")
+    assert rec_ch.start_ms >= 18_080
+    assert all(rec_ch.start_ms <= w.start_ms < w.end_ms <= rec_ch.end_ms for w in rec_ch.words)
+
+    # 2. >26.5 CPS English burst with free open silence relieves smoothly toward <=25.5 CPS.
+    words_cps = (
+        Word("Stop.", 0, 260, 0.99),
+        Word("flooding", 1_000, 1_200, 0.99),
+        Word("homes.", 1_200, 1_400, 0.99),
+        Word("thunderstorms", 1_400, 1_650, 0.99),
+        Word("strike.", 1_650, 1_850, 0.99),
+    )
+    paced_cps = pace_viral_captions(words_cps, duration_ms=1_900)
+    fast_ch = next(ch for ch in paced_cps if ch.text == "flooding homes.")
+    assert fast_ch.start_ms >= paced_cps[0].end_ms
+    assert fast_ch.end_ms <= paced_cps[paced_cps.index(fast_ch) + 1].start_ms
+    assert _cps(fast_ch) <= 25.6
+
+
+def test_p10_english_synthesize_cold_open_enforces_sentence_start_and_terminal_punct() -> None:
+    """English synthesize_cold_open_span rejects mid-sentence fragments and requires . / ! / ?."""
+    from hawedit.v8.story_editor import MultiCutStoryRecipe, WordSpan, synthesize_cold_open_span
+
+    def _mk_words(toks: list[str], step_ms: int = 420) -> tuple[Word, ...]:
+        out: list[Word] = []
+        t = 0
+        for tok in toks:
+            out.append(Word(tok, t, t + step_ms, 0.97))
+            t += step_ms + 40
+        return tuple(out)
+
+    # 1. Rejects mid-sentence fragments like "flood risk. Yeah, I mean, it sounds"
+    #    and "engineer, I've been involved in, you" (no clean sentence-bounded span!).
+    bad_toks = [
+        "Communities",
+        "face",
+        "growing",
+        "flood",
+        "risk.",
+        "Yeah,",
+        "I",
+        "mean,",
+        "it",
+        "sounds",
+        "as",
+        "an",
+        "engineer,",
+        "I've",
+        "been",
+        "involved",
+        "in,",
+        "you",
+    ]
+    bad_words = _mk_words(bad_toks)
+    bad_rec = MultiCutStoryRecipe(
+        story_id="en-bad-co",
+        hook_title_ckb="Flood Risk Engineering",
+        keep_spans=(WordSpan(0, 3, "hook"), WordSpan(4, len(bad_words) - 1, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.9,
+    )
+    assert synthesize_cold_open_span(bad_words, bad_rec, language="en") is None
+
+    # 2. Accepts a clean sentence-bounded English climax ending in terminal '.'/'!'/'?'.
+    good_toks = [
+        "Communities",
+        "face",
+        "growing",
+        "flood",
+        "risk.",
+        "engineer,",
+        "I've",
+        "seen",
+        "damage.",
+        "Storms",
+        "destroyed",
+        "coastal",
+        "defenses",
+        "across",
+        "Devon.",
+    ]
+    good_words = _mk_words(good_toks)
+    good_rec = MultiCutStoryRecipe(
+        story_id="en-good-co",
+        hook_title_ckb="Coastal Flood Defenses Across Devon",
+        keep_spans=(WordSpan(0, 4, "hook"), WordSpan(5, len(good_words) - 1, "payoff")),
+        drop_ranges=(),
+        visual_cues=(),
+        rationale_ckb="test",
+        viral_score=0.95,
+    )
+    co = synthesize_cold_open_span(good_words, good_rec, language="en")
+    assert co is not None
+    assert good_words[co.start_word_idx].w == "Storms"
+    assert good_words[co.end_word_idx].w == "Devon."
+
+
+def test_p10_parallel_dual_gpu_offline_compilation_pool_and_surplus_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offline episode branch compiles arcs in parallel across Dual GPUs with surplus cleanup."""
+    from collections.abc import Sequence
+
+    src = tmp_path / "offline_dual.mp4"
+    src.write_bytes(b"mp4")
+    fake_ff = tmp_path / "ffmpeg.exe"
+    fake_ff.write_bytes(b"ff")
+    wav = _make_wav(tmp_path / "offline_dual.wav")
+    tx = tmp_path / "offline_dual.words.json"
+
+    # Build 3 clearly separated sentences (each ~5 s) for 3 offline arcs.
+    tx_words: list[dict[str, Any]] = []
+    t_ms = 0
+    for s_idx in range(3):
+        for w_i in range(6):
+            tok = f"word{s_idx}_{w_i}." if w_i == 5 else f"word{s_idx}_{w_i}"
+            tx_words.append({"w": tok, "start_ms": t_ms, "end_ms": t_ms + 700, "conf": 0.98})
+            t_ms += 750
+        t_ms += 1_000
+    tx.write_text(json.dumps({"words": tx_words}), encoding="utf-8")
+
+    monkeypatch.setattr(episode_mod, "detect_cuda_gpu_indices", lambda: (0, 1))
+    monkeypatch.setattr(episode_mod, "probe_duration_ms", lambda _p, _f: 25_000)
+    monkeypatch.setattr(episode_mod, "extract_audio", lambda *_a, **_kw: wav)
+    monkeypatch.setattr(
+        episode_mod,
+        "build_or_load_episode_proxy",
+        lambda *_a, **_kw: EpisodeMediaProxy(
+            source_video=src,
+            proxy_video_640p=src,
+            episode_wav_48k=wav,
+            source_width=1920,
+            source_height=1080,
+            proxy_width=640,
+            proxy_height=360,
+            fps=25.0,
+            duration_ms=25_000,
+            hwaccel_used="cuda",
+        ),
+    )
+    monkeypatch.setattr(
+        episode_mod,
+        "discover_viral_arcs_offline",
+        lambda *_a, **_kw: [
+            ((0,), 0.95, "arc-1"),
+            ((1,), 0.90, "arc-2"),
+            ((2,), 0.85, "arc-3-reserve"),
+        ],
+    )
+
+    active = 0
+    max_active = 0
+    lock = threading.Lock()
+    seen_gpus: dict[str, int | None] = {}
+    seen_sem_cap: list[int] = []
+    cand3_done = threading.Event()
+    cand12_barrier = threading.Barrier(2, timeout=3.0)
+
+    def _fake_offline_compile(**kw: Any) -> Any:
+        nonlocal active, max_active
+        cid: str = kw["clip_id"]
+        cfg_in: V8CompileConfig = kw["config"]
+        out_d: Path = kw["out_dir"]
+        out_d.mkdir(parents=True, exist_ok=True)
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+            seen_gpus[cid] = cfg_in.gpu_index
+            if cfg_in._render_semaphore is not None:
+                seen_sem_cap.append(cfg_in._render_semaphore._value)
+        try:
+            if "-r03-" in cid:
+                # Speculative reserve finishes FIRST so we verify deterministic rank & cleanup!
+                mp4_p = out_d / f"{cid}.v8.mp4"
+                ass_p = out_d / f"{cid}.v8.ass"
+                mp4_p.write_bytes(b"surplus")
+                ass_p.write_text("[Script Info]\n", encoding="utf-8")
+                res = _fake_compile_result(
+                    cid, out_d, kw["words"], kw["clip_in_ms"], kw["clip_out_ms"], mp4_p, ass_p
+                )
+                cand3_done.set()
+                return res
+            # Prove candidates 1 & 2 run truly concurrently!
+            cand12_barrier.wait()
+            cand3_done.wait(timeout=2.0)
+            mp4_p = out_d / f"{cid}.v8.mp4"
+            ass_p = out_d / f"{cid}.v8.ass"
+            mp4_p.write_bytes(b"kept")
+            ass_p.write_text("[Script Info]\n", encoding="utf-8")
+            return _fake_compile_result(
+                cid, out_d, kw["words"], kw["clip_in_ms"], kw["clip_out_ms"], mp4_p, ass_p
+            )
+        finally:
+            with lock:
+                active -= 1
+
+    def _fake_compile_result(
+        cid: str,
+        out_d: Path,
+        c_words: Sequence[Word],
+        in_ms: int,
+        out_ms: int,
+        mp4_p: Path,
+        ass_p: Path,
+    ) -> Any:
+        return types.SimpleNamespace(
+            clip_id=cid,
+            output_mp4=mp4_p,
+            script=DirectorScript(clip_id=cid, hook_title_ckb=f"Hook {cid}"),
+            script_path=out_d / f"{cid}.director.json",
+            repaired_words=tuple(c_words),
+            camera_filter="",
+            camera_jump_cuts_ms=(),
+            subtitles=SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=1),
+            locked_crops=(),
+            critique=None,
+            critique_revisions=0,
+            director_backend="offline",
+            sub_engine="libass",
+            grill_report=_passing_grill(mp4_p, duration_ms=5_000),
+            retained_intervals_ms=((in_ms, out_ms),),
+            effective_fps=25.0,
+            cold_open_end_ms=None,
+            editorial_plan_path=None,
+            otio_path=None,
+            camera_plan_path=None,
+            speech_rescue=None,
+            lut_applied=None,
+            used_broll_asset_ids=(),
+        )
+
+    def _fake_pack(compile_res: Any, **_kw: Any) -> ClientDeliveryPack:
+        cid = compile_res.clip_id
+        out_p = compile_res.output_mp4
+        for suf in (".v8.srt", ".v8.edl", ".v8.otio", ".v8.cover.png", ".v8.social.zip"):
+            out_p.with_name(f"{cid}{suf}").write_bytes(b"ok")
+        compile_res.script_path.write_text("{}", encoding="utf-8")
+        return ClientDeliveryPack(
+            clip_id=cid,
+            mp4_path=out_p,
+            srt_path=out_p.with_name(f"{cid}.v8.srt"),
+            edl_path=out_p.with_name(f"{cid}.v8.edl"),
+            otio_path=out_p.with_name(f"{cid}.v8.otio"),
+            cover_png_path=out_p.with_name(f"{cid}.v8.cover.png"),
+            director_json_path=compile_res.script_path,
+            grill_json_path=None,
+            social_zip_path=out_p.with_name(f"{cid}.v8.social.zip"),
+            hook_title_ckb=compile_res.script.hook_title_ckb,
+            duration_ms=5_000,
+            overlay_cleaned=True,
+            overlay_bytes_reclaimed=0,
+            grill_passed=True,
+        )
+
+    monkeypatch.setattr(episode_mod, "compile_v8_clip", _fake_offline_compile)
+    monkeypatch.setattr(episode_mod, "_REAL_COMPILE_V8_CLIP", _fake_offline_compile)
+    monkeypatch.setattr(episode_mod, "write_client_delivery_pack", _fake_pack)
+    monkeypatch.setattr(episode_mod, "verify_client_pack_complete", lambda _p: None)
+    monkeypatch.setattr(
+        episode_mod,
+        "write_client_review_html",
+        lambda _packs, path, **_kw: (path.write_text("<html></html>", encoding="utf-8"), path)[1],
+    )
+
+    out_dir = tmp_path / "out_parallel_offline"
+    res = compile_v8_episode(
+        source=src,
+        out_dir=out_dir,
+        transcript_path=tx,
+        config=V8EpisodeConfig(
+            director="offline",
+            language="en",
+            max_clips=2,
+            min_duration_ms=2_000,
+            max_duration_ms=15_000,
+            overgenerate_candidates=True,
+            ffmpeg=fake_ff,
+            enable_asd=False,
+            enable_local_vlm=False,
+        ),
+    )
+    assert max_active >= 2
+    assert len(res.clips) == 2
+    assert [c.rank for c in res.clips] == [1, 2]
+    assert [c.sentence_indices for c in res.clips] == [(0,), (1,)]
+    # Dual-GPU round-robin used both GPU 0 and GPU 1, and NVENC semaphore sized for 2 GPUs.
+    assert set(seen_gpus.values()) >= {0, 1}
+    assert any(v >= 6 for v in seen_sem_cap)
+    # Surplus reserve candidate 3 sidecars were cleaned up cleanly!
+    assert not any(p.name.find("-r03-") != -1 for p in out_dir.iterdir() if p.is_file())
