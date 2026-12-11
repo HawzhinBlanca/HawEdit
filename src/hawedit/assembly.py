@@ -102,8 +102,11 @@ _MID_CLAUSE_STARTERS: Final[frozenset[str]] = frozenset(
 _BAD_CLAUSE_OPENERS: Final[frozenset[str]] = _MID_CLAUSE_STARTERS | frozenset(
     {"و", "بە", "لە", "بۆ", "تا", "ئێ", "ئا", "نییە", "بوو", "بوون", "بێ", "بێت"}
 )
+# Standalone Sorani demonstrative pronouns that fail cold-open self-containment (Bit 4
+# unresolved_referent on sent_0). Excludes adnominal circumfix determiners ("ئەم"/"ئەو") so
+# cold-open extraction never splits a Kurdish "ئەم ... ە" circumfix mid-NP.
 _COLD_OPEN_UNRESOLVED_PRONOUNS: Final[frozenset[str]] = frozenset(
-    {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەم", "ئەو"}
+    {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەوانە", "ئەمانە"}
 )
 _BAD_CLAUSE_CLOSERS: Final[frozenset[str]] = KURDISH_NON_TERMINAL_WORDS | frozenset(
     {"ئێ", "ئا", "یەعنی", "یانی"}

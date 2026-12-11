@@ -1133,7 +1133,7 @@ def test_r8v2_select_cold_open_skips_unresolved_demonstrative_pronoun() -> None:
     )
     assert chosen is not None
     first_w = chosen.sentences[0].words[0].w.strip().rstrip(".,،!؟?؛;:")
-    assert first_w not in {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەم", "ئەو"}
+    assert first_w not in {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەوانە", "ئەمانە"}
 
 
 def test_r8v2_offline_ends_with_dangling_rejects_bare_be_allows_predicates() -> None:

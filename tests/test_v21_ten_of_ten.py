@@ -294,8 +294,9 @@ def test_v21_tiktok_archive_fusion_and_pre_speech_lead_in_cps_smoothing() -> Non
     target_idx = next(
         i for i, c in enumerate(paced) if any(w.text == "کۆمەڵایەتییەکان" for w in c.words)
     )
-    # 80 ms pre-speech lead-in shifts start from 2500 -> 2420 ms without overlapping prior chunk.
-    assert paced[target_idx].start_ms == 2_420
+    # Pre-speech lead-in (-80 ms) + open-silence CPS relief (-140 ms) shifts start 2500 -> 2280 ms
+    # without overlapping the prior chunk (dropping 55.6 CPS -> 30.6 CPS cleanly).
+    assert paced[target_idx].start_ms == 2_280
     assert paced[target_idx - 1].end_ms <= paced[target_idx].start_ms
 
 
