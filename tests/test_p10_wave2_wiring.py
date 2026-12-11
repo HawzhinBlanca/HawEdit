@@ -2536,6 +2536,7 @@ def test_p10_detect_cuda_gpu_indices_filters_saturated_vram_with_highest_free_fa
         detect_cuda_gpu_indices,
     )
 
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     clear_cuda_hwdecode_probe_cache()
 
     def _run_out(stdout_text: str) -> Any:

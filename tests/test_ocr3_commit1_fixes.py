@@ -579,6 +579,14 @@ def test_group_b_vignette_png_posix_uid_scoping_symlink_reparse_and_png_sig(
     )
     with pytest.raises(RenderError, match="owned by uid 9999"):
         get_or_create_vignette_png(16, 16, cache_dir=sym_root)
+
+    # 7. Non-POSIX fallback (no os.getuid) uses unsuffixed hawedit_vignette_cache dir.
+    monkeypatch.delattr(os, "getuid", raising=False)
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    render_mod._VIGNETTE_PNG_CACHE.clear()
+    p_win = get_or_create_vignette_png(16, 16)
+    assert p_win.parent == tmp_path / "hawedit_vignette_cache"
+    assert p_win.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     render_mod._VIGNETTE_PNG_CACHE.clear()
 
 

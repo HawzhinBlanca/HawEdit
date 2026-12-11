@@ -184,6 +184,7 @@ def _make_test_av_mp4(
 def test_detect_cuda_gpu_indices_caches_dedups_and_handles_cpu_hosts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     clear_cuda_hwdecode_probe_cache()
     calls: list[list[str]] = []
 
