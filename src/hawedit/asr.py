@@ -945,6 +945,37 @@ class Qwen3MultilingualAsrBackend:
         return ASRResult(text_raw=str(item.text).strip(), words=tuple(words))
 
 
+def _fast_whisper_audio_input(audio_path: Path) -> Any:
+    """Decode canonical 16 kHz mono PCM16 WAV via stdlib wave to bypass PyAV.
+
+    Newer PyAV releases removed ``av.open(..., metadata_errors="ignore")``,
+    which ``faster-whisper==1.1.1`` calls whenever given a path string.
+    Non-canonical inputs and stub test fixtures fall back to ``str(audio_path)``.
+    """
+    try:
+        with wave.open(str(audio_path), "rb") as audio:
+            if (
+                audio.getnchannels(),
+                audio.getsampwidth(),
+                audio.getframerate(),
+                audio.getcomptype(),
+            ) != (1, 2, 16_000, "NONE"):
+                return str(audio_path)
+            frames = audio.getnframes()
+            if frames <= 0:
+                return str(audio_path)
+            pcm = audio.readframes(frames)
+    except (OSError, EOFError, wave.Error):
+        return str(audio_path)
+    if len(pcm) != frames * 2:
+        return str(audio_path)
+    try:
+        import numpy as np
+    except ImportError:
+        return str(audio_path)
+    return np.frombuffer(pcm, dtype="<i2").astype(np.float32) / np.float32(32768.0)
+
+
 class FastWhisperEnglishAsrBackend:
     """Optional non-Kurdish / English ASR backend backed by ``faster-whisper`` (MIT, D-426).
 
@@ -1009,8 +1040,9 @@ class FastWhisperEnglishAsrBackend:
         if not audio_path.is_file():
             raise FileNotFoundError(f"ASR audio file is missing: {audio_path}")
         model = self._load()
+        audio_input = _fast_whisper_audio_input(audio_path)
         segments_iter, _info = model.transcribe(
-            str(audio_path),
+            audio_input,
             language=effective_lang,
             beam_size=self.beam_size,
             word_timestamps=True,

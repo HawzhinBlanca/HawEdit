@@ -1781,3 +1781,69 @@ def test_align_emissions_uses_ctc_blank_zero_not_pad_idx() -> None:
     assert words[1].start_ms == 800 and words[1].end_ms == 1000
     assert words[1].start_ms - words[0].end_ms == 300
     assert words[0].conf > 0.9 and words[1].conf > 0.9
+
+
+def test_fast_whisper_bypasses_pyav_metadata_errors_on_canonical_pcm16_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real 16 kHz mono PCM16 WAVs decode via stdlib wave so PyAV is never invoked."""
+    from array import array
+
+    import numpy as np
+
+    from hawedit.asr import FastWhisperEnglishAsrBackend, _fast_whisper_audio_input
+
+    wav_path = tmp_path / "en_16k_mono.wav"
+    samples = array("h", [0, 16384, -32768, 32767] * 4_000)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16_000)
+        wf.writeframes(samples.tobytes())
+
+    seen_inputs: list[Any] = []
+
+    class _PyAvBrokenWhisperModel:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def transcribe(self, audio: Any, **_kwargs: Any) -> tuple[list[Any], Any]:
+            seen_inputs.append(audio)
+            if isinstance(audio, str):
+                raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+            assert isinstance(audio, np.ndarray)
+            assert audio.dtype == np.float32
+            assert audio.shape == (16_000,)
+            assert float(audio[0]) == 0.0
+            assert float(audio[1]) == 0.5
+            assert float(audio[2]) == -1.0
+            assert float(audio[3]) == pytest.approx(32767.0 / 32768.0, rel=1e-5)
+            seg = SimpleNamespace(
+                text="hello world",
+                avg_logprob=-0.12,
+                words=[
+                    SimpleNamespace(word=" hello", start=0.10, end=0.45, probability=0.95),
+                    SimpleNamespace(word=" world", start=0.50, end=0.90, probability=0.92),
+                ],
+            )
+            return [seg], SimpleNamespace(language="en")
+
+    fake_fw = ModuleType("faster_whisper")
+    fake_fw.WhisperModel = _PyAvBrokenWhisperModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+
+    backend = FastWhisperEnglishAsrBackend(language="en")
+    words = backend.transcribe_file(wav_path)
+    assert [(w.w, w.start_ms, w.end_ms) for w in words] == [
+        ("hello", 100, 450),
+        ("world", 500, 900),
+    ]
+    assert len(seen_inputs) == 1
+    assert isinstance(seen_inputs[0], np.ndarray)
+
+    # Non-WAV stub fixtures still receive str(path) so mock-based tests stay intact.
+    stub_path = tmp_path / "stub.wav"
+    stub_path.write_bytes(b"wav")
+    assert _fast_whisper_audio_input(stub_path) == str(stub_path)
