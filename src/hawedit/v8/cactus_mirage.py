@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import ctypes
 import hashlib
 import hmac
 import importlib
@@ -35,9 +36,12 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
+from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -58,6 +62,7 @@ __all__ = [
     "MIRAGE_MODEL_REVISION",
     "CactusMirageError",
     "MirageBRollVerdict",
+    "MirageClipFrameCache",
     "MirageFrameAnalysis",
     "MirageObjectBox",
     "MirageRunnerProtocol",
@@ -65,8 +70,10 @@ __all__ = [
     "MirageVideoScanResult",
     "analyze_video_keyframes_with_mirage",
     "audit_broll_frame_with_mirage",
+    "close_cached_mirage_runners",
     "preflight_cactus_mirage",
     "resolve_mirage_paths",
+    "resolve_mirage_pool_size",
     "scan_episode_strip_with_mirage",
     "tag_local_broll_asset_with_mirage",
     "verify_mirage_weights",
@@ -399,6 +406,85 @@ def _resolve_cactus_python(cactus_python: Path | None = None) -> Path | None:
     return cand if cand.is_file() else None
 
 
+_HIGH_RAM_THRESHOLD_BYTES: Final[int] = 24 * 1024 * 1024 * 1024
+
+
+def _detect_total_ram_bytes() -> int | None:
+    """Return total physical system RAM in bytes, or ``None`` if unavailable."""
+    if sys.platform == "win32":
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = (
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            )
+
+        windll: Any = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        try:
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                total = int(mem.ullTotalPhys)
+                return total if total > 0 else None
+        except (OSError, AttributeError, ValueError):
+            return None
+        return None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        return kb * 1024 if kb > 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def resolve_mirage_pool_size(pool_size: int | None = None) -> int:
+    """Return bounded Cactus Mirage worker pool size scaled by RAM and logical CPUs.
+
+    - Honors explicit ``pool_size`` first, then ``HAWEDIT_MIRAGE_POOL_SIZE`` /
+      ``HAWEDIT_MIRAGE_WORKERS`` env overrides.
+    - When system RAM is ``>= 24 GiB``, scales up to ``min(8, max(1, cpus // 8))``.
+    - On lower-RAM hosts or probe failure, caps safely at ``min(3, max(1, cpus // 4))``.
+    """
+    if pool_size is not None:
+        if type(pool_size) is not int or pool_size < 1:
+            raise CactusMirageError(
+                f"Mirage worker pool_size must be a positive int, got {pool_size!r}"
+            )
+        return pool_size
+    for env_name in ("HAWEDIT_MIRAGE_POOL_SIZE", "HAWEDIT_MIRAGE_WORKERS"):
+        env_raw = (os.environ.get(env_name) or "").strip()
+        if env_raw:
+            try:
+                parsed = int(env_raw)
+            except ValueError as exc:
+                raise CactusMirageError(
+                    f"Invalid {env_name}={env_raw!r}; expected positive integer"
+                ) from exc
+            if parsed < 1:
+                raise CactusMirageError(f"{env_name} must be >= 1, got {parsed}")
+            return parsed
+    cpus = os.cpu_count() or 2
+    base = min(3, max(1, cpus // 4))
+    total_ram = _detect_total_ram_bytes()
+    if total_ram is not None and total_ram >= _HIGH_RAM_THRESHOLD_BYTES:
+        return max(base, min(8, cpus // 8))
+    return base
+
+
 class _SubprocessMirageRunner:
     """Persistent zero-telemetry CPU worker running Mirage in an isolated venv (D-424)."""
 
@@ -409,18 +495,21 @@ class _SubprocessMirageRunner:
         lib_path: Path | None,
         *,
         call_timeout_s: float = 120.0,
+        register_atexit: bool = True,
     ) -> None:
         self._python_exe = python_exe
         self._weights_path = weights_path
         self._lib_path = lib_path
         self._call_timeout_s = max(0.05, float(call_timeout_s))
         self._call_lock = threading.Lock()
+        self._closed = False
         self._proc: subprocess.Popen[str] | None = None
         self._stderr_file: IO[bytes] | None = None
         self._stderr_stack: ExitStack | None = None
         with self._call_lock:
             self._start_proc_locked()
-        atexit.register(self.close)
+        if register_atexit:
+            atexit.register(self.close)
 
     def _read_stderr_tail_locked(self) -> str:
         fh = self._stderr_file
@@ -457,7 +546,7 @@ class _SubprocessMirageRunner:
             ) from err_box[0]
         return True, (result[0] if result else "")
 
-    def _close_locked(self) -> None:
+    def _close_locked(self, *, force_kill: bool = False) -> None:
         proc = self._proc
         self._proc = None
         if proc is not None:
@@ -465,12 +554,18 @@ class _SubprocessMirageRunner:
                 with suppress(OSError, RuntimeError, ValueError):
                     if proc.stdin is not None:
                         proc.stdin.close()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+                if force_kill:
+                    with suppress(OSError):
+                        proc.kill()
                     with suppress(subprocess.TimeoutExpired):
                         proc.wait(timeout=3.0)
+                else:
+                    try:
+                        proc.wait(timeout=3.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        with suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=3.0)
             for pipe in (proc.stdin, proc.stdout):
                 if pipe is not None:
                     with suppress(OSError, RuntimeError, ValueError):
@@ -528,7 +623,7 @@ class _SubprocessMirageRunner:
         ok, ready_line = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
         if not ok:
             err = self._read_stderr_tail_locked()
-            self._close_locked()
+            self._close_locked(force_kill=True)
             raise CactusMirageError(
                 f"Cactus Mirage worker handshake timed out after {self._call_timeout_s:.1f}s: {err}"
             )
@@ -548,13 +643,19 @@ class _SubprocessMirageRunner:
             raise CactusMirageError(f"Unexpected Mirage worker handshake: {ready_doc!r}")
 
     def close(self) -> None:
+        atexit.unregister(self.close)
         with self._call_lock:
+            self._closed = True
             self._close_locked()
 
     def _call(self, payload: Mapping[str, Any]) -> Mapping[str, Any]:
         wire = json.dumps(payload, ensure_ascii=False) + "\n"
         with self._call_lock:
+            if self._closed:
+                raise CactusMirageError("Cactus Mirage worker is closed")
             for attempt in range(2):
+                if self._closed:
+                    raise CactusMirageError("Cactus Mirage worker is closed")
                 if (
                     self._proc is None
                     or self._proc.poll() is not None
@@ -578,7 +679,7 @@ class _SubprocessMirageRunner:
                 ok, resp = self._readline_with_timeout(proc.stdout, self._call_timeout_s)
                 if not ok:
                     err = self._read_stderr_tail_locked()
-                    self._close_locked()
+                    self._close_locked(force_kill=True)
                     raise CactusMirageError(
                         f"Cactus Mirage worker timed out after {self._call_timeout_s:.1f}s: {err}"
                     )
@@ -629,6 +730,143 @@ class _SubprocessMirageRunner:
                 "settings": settings,
             }
         )
+
+
+class _LockedMirageRunner:
+    """Thread-safe wrapper serializing calls into an in-process native ``cactus.Mirage``."""
+
+    def __init__(self, inner: MirageRunnerProtocol, lock: threading.Lock) -> None:
+        self._inner = inner
+        self._lock = lock
+
+    def describe(self, image: NDArray[np.uint8], **settings: Any) -> Mapping[str, Any]:
+        with self._lock:
+            return self._inner.describe(image, **settings)
+
+    def extract(
+        self, image: NDArray[np.uint8], form: Mapping[str, Any], **settings: Any
+    ) -> Mapping[str, Any]:
+        with self._lock:
+            return self._inner.extract(image, form, **settings)
+
+
+class _PooledSubprocessMirageRunner:
+    """Bounded thread-safe pool of independent ``_SubprocessMirageRunner`` workers.
+
+    Lazily spawns up to ``pool_size`` isolated subprocess workers in parallel (each with its
+    own subprocess and ``_call_lock``), avoiding global lock serialization across strip scans
+    and concurrent clip workers while ensuring clean ``atexit`` / ``close()`` teardown.
+    """
+
+    def __init__(
+        self,
+        python_exe: Path,
+        weights_path: Path,
+        lib_path: Path | None,
+        *,
+        pool_size: int | None = None,
+        call_timeout_s: float = 120.0,
+    ) -> None:
+        self._python_exe = python_exe
+        self._weights_path = weights_path
+        self._lib_path = lib_path
+        self._pool_size = resolve_mirage_pool_size(pool_size)
+        self._call_timeout_s = max(0.05, float(call_timeout_s))
+        self._slots = threading.Semaphore(self._pool_size)
+        self._state_lock = threading.Lock()
+        self._idle: list[_SubprocessMirageRunner] = []
+        self._all_workers: list[_SubprocessMirageRunner] = []
+        self._closed = False
+        atexit.register(self.close)
+
+    @property
+    def pool_size(self) -> int:
+        return self._pool_size
+
+    @property
+    def worker_count(self) -> int:
+        with self._state_lock:
+            return len(self._all_workers)
+
+    def _acquire(self) -> _SubprocessMirageRunner:
+        self._slots.acquire()
+        try:
+            with self._state_lock:
+                if self._closed:
+                    raise CactusMirageError("Cactus Mirage worker pool is closed")
+                if self._idle:
+                    return self._idle.pop()
+            # Spawn outside _state_lock so up to pool_size workers start in parallel.
+            worker = _SubprocessMirageRunner(
+                self._python_exe,
+                self._weights_path,
+                self._lib_path,
+                call_timeout_s=self._call_timeout_s,
+                register_atexit=False,
+            )
+            with self._state_lock:
+                if self._closed:
+                    worker.close()
+                    raise CactusMirageError("Cactus Mirage worker pool is closed")
+                self._all_workers.append(worker)
+            return worker
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def _release(self, worker: _SubprocessMirageRunner) -> None:
+        close_now = False
+        try:
+            with self._state_lock:
+                if self._closed:
+                    close_now = True
+                else:
+                    self._idle.append(worker)
+        finally:
+            self._slots.release()
+        if close_now:
+            worker.close()
+
+    def describe(self, image: NDArray[np.uint8], **settings: Any) -> Mapping[str, Any]:
+        worker = self._acquire()
+        try:
+            return worker.describe(image, **settings)
+        finally:
+            self._release(worker)
+
+    def extract(
+        self, image: NDArray[np.uint8], form: Mapping[str, Any], **settings: Any
+    ) -> Mapping[str, Any]:
+        worker = self._acquire()
+        try:
+            return worker.extract(image, form, **settings)
+        finally:
+            self._release(worker)
+
+    def close(self) -> None:
+        atexit.unregister(self.close)
+        with self._state_lock:
+            if self._closed and not self._all_workers:
+                return
+            self._closed = True
+            workers = list(self._all_workers)
+            self._all_workers.clear()
+            self._idle.clear()
+        for worker in workers:
+            with suppress(Exception):
+                worker.close()
+
+
+def close_cached_mirage_runners() -> None:
+    """Close and clear all cached Mirage runners/worker pools."""
+    with _RUNTIME_LOCK:
+        runners = list(_CACHED_MIRAGE.values())
+        _CACHED_MIRAGE.clear()
+    for inst in runners:
+        closer = getattr(inst, "close", None)
+        if callable(closer):
+            with suppress(Exception):
+                closer()
 
 
 def _probe_worker_cactus(python_exe: Path, *, lib_path: Path | None) -> None:
@@ -697,37 +935,45 @@ def _get_mirage_runner(
     expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
     runner: MirageRunnerProtocol | None = None,
     cactus_python: Path | None = None,
+    pool_size: int | None = None,
 ) -> MirageRunnerProtocol:
     _enforce_zero_telemetry_env(lib_path=lib_path)
     if runner is not None:
         return runner
+    eff_pool_size = resolve_mirage_pool_size(pool_size)
     resolved_w, resolved_l, _ = preflight_cactus_mirage(
         weights_path=weights_path,
         lib_path=lib_path,
         expected_sha256=expected_sha256,
         cactus_python=cactus_python,
     )
-    key = f"{resolved_w.resolve()}|{resolved_l.resolve() if resolved_l else ''}"
+    lib_key = str(resolved_l.resolve()) if resolved_l else ""
+    inproc_key = f"{resolved_w.resolve()}|{lib_key}"
+    pool_key = f"{inproc_key}|pool={eff_pool_size}"
     with _RUNTIME_LOCK:
-        cached = _CACHED_MIRAGE.get(key)
+        cached = _CACHED_MIRAGE.get(inproc_key) or _CACHED_MIRAGE.get(pool_key)
         if cached is not None:
             return cached  # type: ignore[no-any-return]
+        cache_key = inproc_key
         try:
             cactus_mod = _load_cactus_module(lib_path=resolved_l, offline=True)
             mirage_cls = getattr(cactus_mod, "Mirage", None)
             if mirage_cls is None:
                 raise CactusMirageError("Installed cactus package does not expose cactus.Mirage")
-            inst: Any = mirage_cls(weights=str(resolved_w))
+            inst: Any = _LockedMirageRunner(mirage_cls(weights=str(resolved_w)), _RUNTIME_LOCK)
         except CactusMirageError as inproc_exc:
             if "is not installed" not in str(inproc_exc):
                 raise
             worker_py = _resolve_cactus_python(cactus_python)
             if worker_py is None:
                 raise
-            inst = _SubprocessMirageRunner(worker_py, resolved_w, resolved_l)
+            inst = _PooledSubprocessMirageRunner(
+                worker_py, resolved_w, resolved_l, pool_size=eff_pool_size
+            )
+            cache_key = pool_key
         except Exception as exc:
             raise CactusMirageError(f"Failed to initialize Cactus Mirage: {exc}") from exc
-        _CACHED_MIRAGE[key] = inst
+        _CACHED_MIRAGE[cache_key] = inst
         return inst  # type: ignore[no-any-return]
 
 
@@ -740,8 +986,13 @@ def _normalize_box(
         elif all(k in raw_box for k in ("xmin", "ymin", "xmax", "ymax")):
             coords = [raw_box["xmin"], raw_box["ymin"], raw_box["xmax"], raw_box["ymax"]]
         elif all(k in raw_box for k in ("x", "y", "w", "h")):
-            x_v, y_v = float(raw_box["x"]), float(raw_box["y"])
-            coords = [x_v, y_v, x_v + float(raw_box["w"]), y_v + float(raw_box["h"])]
+            if any(isinstance(raw_box[k], bool) for k in ("x", "y", "w", "h")):
+                return None
+            try:
+                x_v, y_v = float(raw_box["x"]), float(raw_box["y"])
+                coords = [x_v, y_v, x_v + float(raw_box["w"]), y_v + float(raw_box["h"])]
+            except (TypeError, ValueError):
+                return None
         else:
             return None
     elif (
@@ -749,6 +1000,8 @@ def _normalize_box(
     ):
         coords = list(raw_box)
     else:
+        return None
+    if any(isinstance(c, bool) for c in coords):
         return None
     try:
         vals = [float(c) for c in coords]
@@ -791,12 +1044,14 @@ def _parse_mirage_describe(raw: Mapping[str, Any], width: int, height: int) -> M
             if box is None:
                 continue
             conf_raw = item.get("confidence", item.get("conf", item.get("score", 0.75)))
-            try:
-                conf = max(0.0, min(1.0, float(conf_raw)))
-            except (TypeError, ValueError):
+            if isinstance(conf_raw, bool):
                 conf = 0.75
-            if not math.isfinite(conf):
-                conf = 0.75
+            else:
+                try:
+                    conf_val = float(conf_raw)
+                except (TypeError, ValueError):
+                    conf_val = 0.75
+                conf = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.75
             objects.append(MirageObjectBox(label=label, box=box, confidence=conf))
 
     text_lines: list[str] = []
@@ -904,11 +1159,15 @@ def _extract_form_value(
         probs = entry.get("probabilities")
         if isinstance(probs, Mapping):
             raw_p = probs.get(val)
-            try:
-                if raw_p is not None and float(raw_p) < min_prob:
+            if raw_p is not None:
+                if isinstance(raw_p, bool):
                     return None
-            except (TypeError, ValueError):
-                return None
+                try:
+                    prob_val = float(raw_p)
+                except (TypeError, ValueError):
+                    return None
+                if not math.isfinite(prob_val) or prob_val < min_prob:
+                    return None
         return val.strip().lower()
     return None
 
@@ -952,18 +1211,15 @@ def audit_broll_frame_with_mirage(
         expected_sha256=expected_sha256,
         runner=runner,
     )
-    with _RUNTIME_LOCK:
-        try:
-            desc_raw = model.describe(
-                rgb,
-                sections=["objects", "text", "events"],
-                fields=["bbox"],
-            )
-            form_raw: Mapping[str, Any] = (
-                model.extract(rgb, _BROLL_QA_FORM) if use_form_extract else {}
-            )
-        except Exception as exc:
-            raise CactusMirageError(f"Mirage B-roll audit failed on {media_path}: {exc}") from exc
+    try:
+        desc_raw = model.describe(
+            rgb,
+            sections=["objects", "text", "events"],
+            fields=["bbox"],
+        )
+        form_raw: Mapping[str, Any] = model.extract(rgb, _BROLL_QA_FORM) if use_form_extract else {}
+    except Exception as exc:
+        raise CactusMirageError(f"Mirage B-roll audit failed on {media_path}: {exc}") from exc
 
     analysis = _parse_mirage_describe(desc_raw if isinstance(desc_raw, Mapping) else {}, w, h)
     form_vals = _extract_form_map(form_raw if isinstance(form_raw, Mapping) else {})
@@ -1054,11 +1310,10 @@ def tag_local_broll_asset_with_mirage(
         expected_sha256=expected_sha256,
         runner=runner,
     )
-    with _RUNTIME_LOCK:
-        try:
-            desc_raw = model.describe(rgb, sections=["objects", "events"], fields=["bbox"])
-        except Exception as exc:
-            raise CactusMirageError(f"Mirage local tagging failed on {asset_path}: {exc}") from exc
+    try:
+        desc_raw = model.describe(rgb, sections=["objects", "events"], fields=["bbox"])
+    except Exception as exc:
+        raise CactusMirageError(f"Mirage local tagging failed on {asset_path}: {exc}") from exc
     analysis = _parse_mirage_describe(desc_raw if isinstance(desc_raw, Mapping) else {}, w, h)
     tags = analysis.tags
     if persist_provenance and existing_doc is not None and tags:
@@ -1082,6 +1337,59 @@ def _classify_obstacle_kind(label: str) -> ProtectedRegionKind | None:
     return None
 
 
+def _validate_crop_source_size(
+    crop_source_size: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    if crop_source_size is None:
+        return None
+    if len(crop_source_size) != 2:
+        raise CactusMirageError(
+            f"crop_source_size must be a (width, height) pair, got {crop_source_size!r}"
+        )
+    src_w, src_h = crop_source_size
+    if type(src_w) is not int or type(src_h) is not int or src_w <= 0 or src_h <= 0:
+        raise CactusMirageError(
+            f"crop_source_size dimensions must be positive ints, got {crop_source_size!r}"
+        )
+    return (src_w, src_h)
+
+
+def _apply_mirage_crop(
+    bgr: NDArray[np.uint8],
+    active_crop: tuple[int, int, int, int, int, int],
+    crop_source_size: tuple[int, int] | None,
+) -> NDArray[np.uint8]:
+    """Apply an exact or proportionally scaled crop window, failing loudly on out-of-bounds."""
+    fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+    _, _, cx, cy, cw_px, ch_px = active_crop
+    if cx < 0 or cy < 0 or cw_px <= 0 or ch_px <= 0:
+        raise CactusMirageError(
+            f"Invalid Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}): "
+            "origin must be >= 0 and dimensions must be > 0"
+        )
+    if crop_source_size is not None:
+        src_w, src_h = crop_source_size
+        if cx + cw_px > src_w or cy + ch_px > src_h:
+            raise CactusMirageError(
+                f"Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}) exceeds "
+                f"crop_source_size ({src_w}x{src_h})"
+            )
+        sx = fw / float(src_w)
+        sy = fh / float(src_h)
+        x0 = max(0, min(fw - 1, int(round(cx * sx))))
+        y0 = max(0, min(fh - 1, int(round(cy * sy))))
+        x1 = max(x0 + 1, min(fw, int(round((cx + cw_px) * sx))))
+        y1 = max(y0 + 1, min(fh, int(round((cy + ch_px) * sy))))
+        return bgr[y0:y1, x0:x1]
+    if cx + cw_px > fw or cy + ch_px > fh:
+        raise CactusMirageError(
+            f"Mirage crop window ({cx}, {cy}, {cw_px}, {ch_px}) exceeds decoded frame size "
+            f"({fw}x{fh}); pass crop_source_size=(src_w, src_h) to scale proportionally "
+            "(zero silent clamping)"
+        )
+    return bgr[cy : cy + ch_px, cx : cx + cw_px]
+
+
 def analyze_video_keyframes_with_mirage(
     video_mp4: Path,
     duration_ms: int,
@@ -1089,107 +1397,138 @@ def analyze_video_keyframes_with_mirage(
     sample_step_ms: int = 2_000,
     max_samples: int = 24,
     crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+    crop_source_size: tuple[int, int] | None = None,
     weights_path: Path | None = None,
     lib_path: Path | None = None,
     expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
     runner: MirageRunnerProtocol | None = None,
+    pool_size: int | None = None,
 ) -> MirageVideoScanResult:
     """Sample clip keyframes on CPU with Mirage to emit safe-zone obstacles and VLM context."""
     if not video_mp4.is_file() or duration_ms <= 0:
         raise CactusMirageError(f"Invalid video input for Mirage keyframe scan: {video_mp4}")
     if sample_step_ms <= 0 or max_samples <= 0:
         raise CactusMirageError("sample_step_ms and max_samples must be positive")
+    validated_source_size = _validate_crop_source_size(crop_source_size)
 
     model = _get_mirage_runner(
         weights_path=weights_path,
         lib_path=lib_path,
         expected_sha256=expected_sha256,
         runner=runner,
+        pool_size=pool_size,
     )
     eff_step = max(sample_step_ms, int(math.ceil(duration_ms / float(max_samples))))
     sample_times = list(range(eff_step // 2, duration_ms, eff_step))[:max_samples]
     if not sample_times:
         sample_times = [duration_ms // 2]
 
+    def _run_keyframe_describe(frame_rgb: NDArray[np.uint8], t_ms_val: int) -> Mapping[str, Any]:
+        try:
+            raw = model.describe(
+                frame_rgb,
+                sections=["objects", "text", "events"],
+                fields=["bbox"],
+            )
+        except Exception as exc:
+            raise CactusMirageError(f"Mirage keyframe scan failed at {t_ms_val} ms: {exc}") from exc
+        return raw if isinstance(raw, Mapping) else {}
+
+    max_workers = model.pool_size if isinstance(model, _PooledSubprocessMirageRunner) else 1
+    use_parallel = max_workers > 1 and len(sample_times) > 1
+
     cap = cv2.VideoCapture(str(video_mp4))
     obstacles: list[ProtectedContentRegion] = []
     sv6d_lines: list[str] = []
     all_tags: list[str] = []
     frames_scanned = 0
+
+    def _consume_keyframe(idx_s: int, t_ms: int, cw: int, ch: int, raw: Mapping[str, Any]) -> None:
+        nonlocal frames_scanned
+        frames_scanned += 1
+        analysis = _parse_mirage_describe(raw, cw, ch)
+        for tag in analysis.tags:
+            if tag not in all_tags:
+                all_tags.append(tag)
+        win_s = max(0, t_ms - eff_step // 2)
+        win_e = min(duration_ms, t_ms + eff_step // 2)
+        if win_e <= win_s:
+            win_e = min(duration_ms, win_s + 1)
+        for oi, obj in enumerate(analysis.objects):
+            if obj.confidence < 0.45:
+                continue
+            kind = _classify_obstacle_kind(obj.label)
+            if kind is None:
+                continue
+            area = (obj.box[2] - obj.box[0]) * (obj.box[3] - obj.box[1])
+            if not (0.01 <= area <= 0.28):
+                continue
+            slug = re.sub(r"[^a-z0-9]+", "_", obj.label.lower()).strip("_")[:16] or "obj"
+            obstacles.append(
+                ProtectedContentRegion(
+                    region_id=f"mirage_{idx_s}_{oi}_{slug}",
+                    kind=kind,
+                    box=obj.box,
+                    importance=min(1.0, max(0.5, obj.confidence)),
+                    description=f"Mirage detected {obj.label}",
+                    start_ms=win_s,
+                    end_ms=win_e,
+                )
+            )
+        if analysis.summary and len(sv6d_lines) < 6:
+            sv6d_lines.append(f"subject | {t_ms / 1000.0:.1f} | {analysis.summary[:160]}")
+
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         if total_frames <= 0:
             raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
-        for idx_s, t_ms in enumerate(sample_times):
-            frame_no = (
-                min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
-                if fps > 0.0
-                else min(
-                    total_frames - 1, int(round((t_ms / float(duration_ms)) * (total_frames - 1)))
-                )
+        pending: deque[tuple[int, int, int, int, Future[Mapping[str, Any]]]] = deque()
+        with ExitStack() as stack:
+            executor = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=max_workers))
+                if use_parallel
+                else None
             )
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
-            ok, bgr = cap.read()
-            if not ok or bgr is None or bgr.size == 0:
-                continue
-            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
-            active_crop = next(
-                (cw for cw in crop_windows if cw[0] <= t_ms < cw[1]),
-                None,
-            )
-            if active_crop is not None:
-                _, _, cx, cy, cw_px, ch_px = active_crop
-                x0 = max(0, min(fw - 1, cx))
-                y0 = max(0, min(fh - 1, cy))
-                x1 = max(x0 + 1, min(fw, cx + cw_px))
-                y1 = max(y0 + 1, min(fh, cy + ch_px))
-                bgr = bgr[y0:y1, x0:x1]
-            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
-            ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
-            with _RUNTIME_LOCK:
-                try:
-                    raw = model.describe(
-                        rgb,
-                        sections=["objects", "text", "events"],
-                        fields=["bbox"],
+            try:
+                for idx_s, t_ms in enumerate(sample_times):
+                    frame_no = (
+                        min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
+                        if fps > 0.0
+                        else min(
+                            total_frames - 1,
+                            int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
+                        )
                     )
-                except Exception as exc:
-                    raise CactusMirageError(
-                        f"Mirage keyframe scan failed at {t_ms} ms: {exc}"
-                    ) from exc
-            frames_scanned += 1
-            analysis = _parse_mirage_describe(raw if isinstance(raw, Mapping) else {}, cw, ch)
-            for tag in analysis.tags:
-                if tag not in all_tags:
-                    all_tags.append(tag)
-            win_s = max(0, t_ms - eff_step // 2)
-            win_e = min(duration_ms, t_ms + eff_step // 2)
-            if win_e <= win_s:
-                win_e = min(duration_ms, win_s + 1)
-            for oi, obj in enumerate(analysis.objects):
-                if obj.confidence < 0.45:
-                    continue
-                kind = _classify_obstacle_kind(obj.label)
-                if kind is None:
-                    continue
-                area = (obj.box[2] - obj.box[0]) * (obj.box[3] - obj.box[1])
-                if not (0.01 <= area <= 0.28):
-                    continue
-                slug = re.sub(r"[^a-z0-9]+", "_", obj.label.lower()).strip("_")[:16] or "obj"
-                obstacles.append(
-                    ProtectedContentRegion(
-                        region_id=f"mirage_{idx_s}_{oi}_{slug}",
-                        kind=kind,
-                        box=obj.box,
-                        importance=min(1.0, max(0.5, obj.confidence)),
-                        description=f"Mirage detected {obj.label}",
-                        start_ms=win_s,
-                        end_ms=win_e,
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+                    ok, bgr = cap.read()
+                    if not ok or bgr is None or bgr.size == 0:
+                        continue
+                    active_crop = next(
+                        (cw for cw in crop_windows if cw[0] <= t_ms < cw[1]),
+                        None,
                     )
-                )
-            if analysis.summary and len(sv6d_lines) < 6:
-                sv6d_lines.append(f"subject | {t_ms / 1000.0:.1f} | {analysis.summary[:160]}")
+                    if active_crop is not None:
+                        bgr = _apply_mirage_crop(
+                            np.asarray(bgr, dtype=np.uint8), active_crop, validated_source_size
+                        )
+                    rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+                    ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+                    if executor is None:
+                        _consume_keyframe(idx_s, t_ms, cw, ch, _run_keyframe_describe(rgb, t_ms))
+                    else:
+                        fut = executor.submit(_run_keyframe_describe, rgb, t_ms)
+                        pending.append((idx_s, t_ms, cw, ch, fut))
+                        if len(pending) >= max_workers * 2:
+                            p_idx, p_t, p_cw, p_ch, p_fut = pending.popleft()
+                            _consume_keyframe(p_idx, p_t, p_cw, p_ch, p_fut.result())
+                while pending:
+                    p_idx, p_t, p_cw, p_ch, p_fut = pending.popleft()
+                    _consume_keyframe(p_idx, p_t, p_cw, p_ch, p_fut.result())
+            except BaseException:
+                for _, _, _, _, f in pending:
+                    f.cancel()
+                raise
     finally:
         cap.release()
 
@@ -1201,6 +1540,100 @@ def analyze_video_keyframes_with_mirage(
         tags=tuple(all_tags),
         frames_scanned=frames_scanned,
     )
+
+
+class MirageClipFrameCache:
+    """Thread-safe per-clip memo so awareness and saliency share ONE Mirage keyframe scan."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], MirageVideoScanResult] = {}
+        self._key_locks: dict[tuple[Any, ...], threading.Lock] = {}
+        self._generation = 0
+        self._hits = 0
+        self._misses = 0
+
+    @property
+    def hits(self) -> int:
+        with self._lock:
+            return self._hits
+
+    @property
+    def misses(self) -> int:
+        with self._lock:
+            return self._misses
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._entries.clear()
+            self._key_locks.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def get_or_analyze(
+        self,
+        video_mp4: Path,
+        duration_ms: int,
+        *,
+        sample_step_ms: int = 2_000,
+        max_samples: int = 24,
+        crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+        crop_source_size: tuple[int, int] | None = None,
+        weights_path: Path | None = None,
+        lib_path: Path | None = None,
+        expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
+        runner: MirageRunnerProtocol | None = None,
+    ) -> MirageVideoScanResult:
+        """Return cached Mirage clip scan or run ``analyze_video_keyframes_with_mirage`` once."""
+        if not video_mp4.is_file():
+            raise CactusMirageError(f"Invalid video input for Mirage keyframe scan: {video_mp4}")
+        st = video_mp4.stat()
+        key: tuple[Any, ...] = (
+            str(video_mp4.resolve()),
+            st.st_size,
+            st.st_mtime_ns,
+            duration_ms,
+            sample_step_ms,
+            max_samples,
+            tuple(crop_windows),
+            crop_source_size,
+        )
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._hits += 1
+                return cached
+            key_lock = self._key_locks.setdefault(key, threading.Lock())
+        # Serialize only identical keys so distinct clips run concurrently across the pool.
+        with key_lock:
+            with self._lock:
+                cached = self._entries.get(key)
+                if cached is not None:
+                    self._hits += 1
+                    return cached
+                gen = self._generation
+            result = analyze_video_keyframes_with_mirage(
+                video_mp4,
+                duration_ms,
+                sample_step_ms=sample_step_ms,
+                max_samples=max_samples,
+                crop_windows=crop_windows,
+                crop_source_size=crop_source_size,
+                weights_path=weights_path,
+                lib_path=lib_path,
+                expected_sha256=expected_sha256,
+                runner=runner,
+            )
+            with self._lock:
+                if self._generation == gen:
+                    self._entries[key] = result
+                    self._misses += 1
+            return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -1248,23 +1681,32 @@ def scan_episode_strip_with_mirage(
     max_width: int = 480,
     max_samples: int = 160,
     cache_dir: Path | None = None,
+    proxy_video: Path | None = None,
     weights_path: Path | None = None,
     lib_path: Path | None = None,
     expected_sha256: str | None = MIRAGE_EXPECTED_SHA256,
     runner: MirageRunnerProtocol | None = None,
+    pool_size: int | None = None,
 ) -> tuple[MirageStripEntry, ...]:
     """Scan a coarse 480p visual strip across an entire episode on CPU with atomic disk cache.
 
     Downscales keyframes to ``<= max_width`` (``INTER_AREA``) before IPC and queries only
-    ``sections=["objects", "events"]`` (skipping ``bbox`` and ``extract()``) under
-    ``_RUNTIME_LOCK`` with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425).
+    ``sections=["objects", "events"]`` (skipping ``bbox`` and ``extract()``) across the
+    bounded Mirage worker pool with ``CACTUS_TELEMETRY=0`` and 0 MB GPU VRAM (D-425). When
+    ``proxy_video`` is supplied (e.g. a 640p H.264 GOP-25 ``EpisodeMediaProxy``), frames are
+    decoded from the fast proxy while preserving the source-video cache identity.
     """
     if not video_mp4.is_file() or duration_ms <= 0:
         raise CactusMirageError(f"Invalid video input for Mirage episode strip: {video_mp4}")
+    if proxy_video is not None and not proxy_video.is_file():
+        raise CactusMirageError(
+            f"Mirage episode strip proxy video not found: {proxy_video} (zero silent fallback)"
+        )
     if step_ms <= 0 or max_samples <= 0:
         raise CactusMirageError("step_ms and max_samples must be positive")
     if max_width < 64:
         raise CactusMirageError(f"max_width must be >= 64, got {max_width}")
+    eff_pool_size = resolve_mirage_pool_size(pool_size)
 
     cache_file: Path | None = None
     source_sha: str | None = None
@@ -1312,57 +1754,114 @@ def scan_episode_strip_with_mirage(
         lib_path=lib_path,
         expected_sha256=expected_sha256,
         runner=runner,
+        pool_size=eff_pool_size,
     )
     eff_step = max(step_ms, int(math.ceil(duration_ms / float(max_samples))))
     sample_times = list(range(eff_step // 2, duration_ms, eff_step))[:max_samples]
     if not sample_times:
         sample_times = [duration_ms // 2]
 
-    cap = cv2.VideoCapture(str(video_mp4))
+    def _run_strip_describe(frame_rgb: NDArray[np.uint8], t_ms_val: int) -> Mapping[str, Any]:
+        try:
+            raw = model.describe(frame_rgb, sections=["objects", "events"])
+        except Exception as exc:
+            raise CactusMirageError(
+                f"Mirage episode strip scan failed at {t_ms_val} ms: {exc}"
+            ) from exc
+        return raw if isinstance(raw, Mapping) else {}
+
+    if isinstance(model, _PooledSubprocessMirageRunner):
+        max_workers = model.pool_size
+    elif isinstance(model, _LockedMirageRunner):
+        max_workers = 1
+    else:
+        max_workers = eff_pool_size
+    use_parallel = max_workers > 1 and len(sample_times) > 1
+
+    decode_path = proxy_video if proxy_video is not None else video_mp4
+    cap = cv2.VideoCapture(str(decode_path))
     entries: list[MirageStripEntry] = []
     frames_scanned = 0
+
+    def _append_strip_entry(t_ms_val: int, cw: int, ch: int, raw: Mapping[str, Any]) -> None:
+        nonlocal frames_scanned
+        frames_scanned += 1
+        analysis = _parse_mirage_describe(raw, cw, ch)
+        obj_labels = tuple(dict.fromkeys(o.label for o in analysis.objects if o.label))[:6]
+        entries.append(
+            MirageStripEntry(
+                t_ms=t_ms_val,
+                objects=obj_labels,
+                events=analysis.events[:4],
+                summary=analysis.summary[:120],
+            )
+        )
+
     try:
         fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         if total_frames <= 0:
-            raise CactusMirageError(f"Video contains no decodable frames: {video_mp4}")
-        for t_ms in sample_times:
-            frame_no = (
-                min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
-                if fps > 0.0
-                else min(
-                    total_frames - 1,
-                    int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
-                )
+            raise CactusMirageError(f"Video contains no decodable frames: {decode_path}")
+        cur_frame = -1
+        last_bgr: NDArray[np.uint8] | None = None
+        pending: deque[tuple[int, int, int, Future[Mapping[str, Any]]]] = deque()
+        with ExitStack() as stack:
+            executor = (
+                stack.enter_context(ThreadPoolExecutor(max_workers=max_workers))
+                if use_parallel
+                else None
             )
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
-            ok, bgr = cap.read()
-            if not ok or bgr is None or bgr.size == 0:
-                continue
-            fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
-            if fw > max_width and fh > 0:
-                new_h = max(2, int(round(fh * (max_width / float(fw)))))
-                bgr = cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA)
-            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
-            ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
-            with _RUNTIME_LOCK:
-                try:
-                    raw = model.describe(rgb, sections=["objects", "events"])
-                except Exception as exc:
-                    raise CactusMirageError(
-                        f"Mirage episode strip scan failed at {t_ms} ms: {exc}"
-                    ) from exc
-            frames_scanned += 1
-            analysis = _parse_mirage_describe(raw if isinstance(raw, Mapping) else {}, cw, ch)
-            obj_labels = tuple(dict.fromkeys(o.label for o in analysis.objects if o.label))[:6]
-            entries.append(
-                MirageStripEntry(
-                    t_ms=int(t_ms),
-                    objects=obj_labels,
-                    events=analysis.events[:4],
-                    summary=analysis.summary[:120],
-                )
-            )
+            try:
+                for t_ms in sample_times:
+                    frame_no = (
+                        min(total_frames - 1, max(0, int(round((t_ms / 1000.0) * fps))))
+                        if fps > 0.0
+                        else min(
+                            total_frames - 1,
+                            int(round((t_ms / float(duration_ms)) * (total_frames - 1))),
+                        )
+                    )
+                    if frame_no == cur_frame and last_bgr is not None:
+                        bgr = last_bgr
+                    else:
+                        if cur_frame >= 0 and 0 < frame_no - cur_frame <= 30:
+                            while cur_frame < frame_no - 1 and cap.grab():
+                                cur_frame += 1
+                        else:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, float(frame_no))
+                            cur_frame = frame_no - 1
+                        ok, raw_bgr = cap.read()
+                        if not ok or raw_bgr is None or raw_bgr.size == 0:
+                            cur_frame = -1
+                            continue
+                        cur_frame += 1
+                        bgr = np.asarray(raw_bgr, dtype=np.uint8)
+                        last_bgr = bgr
+                    fh, fw = int(bgr.shape[0]), int(bgr.shape[1])
+                    if fw > max_width and fh > 0:
+                        new_h = max(2, int(round(fh * (max_width / float(fw)))))
+                        bgr = np.asarray(
+                            cv2.resize(bgr, (max_width, new_h), interpolation=cv2.INTER_AREA),
+                            dtype=np.uint8,
+                        )
+                    rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), dtype=np.uint8)
+                    ch, cw = int(rgb.shape[0]), int(rgb.shape[1])
+                    t_int = int(t_ms)
+                    if executor is None:
+                        _append_strip_entry(t_int, cw, ch, _run_strip_describe(rgb, t_int))
+                    else:
+                        fut = executor.submit(_run_strip_describe, rgb, t_int)
+                        pending.append((t_int, cw, ch, fut))
+                        if len(pending) >= max_workers * 2:
+                            p_t, p_cw, p_ch, p_fut = pending.popleft()
+                            _append_strip_entry(p_t, p_cw, p_ch, p_fut.result())
+                while pending:
+                    p_t, p_cw, p_ch, p_fut = pending.popleft()
+                    _append_strip_entry(p_t, p_cw, p_ch, p_fut.result())
+            except BaseException:
+                for _, _, _, f in pending:
+                    f.cancel()
+                raise
     finally:
         cap.release()
 

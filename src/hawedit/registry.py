@@ -38,6 +38,7 @@ __all__ = [
     "BENCHMARK_CONTROLS",
     "EXCLUDED",
     "LICENCE_DIVERGENCES",
+    "NON_KURDISH_ASR_MODELS",
     "REGISTRY",
     "SHIPPED_ASSETS",
     "ExcludedEntry",
@@ -53,7 +54,9 @@ __all__ = [
     "assert_commercially_usable",
     "assert_registry_excludes_nothing_it_registers",
     "attribution_notices",
+    "is_kurdish_language",
     "resolve",
+    "resolve_non_kurdish_asr",
     "resolve_role",
 ]
 
@@ -477,6 +480,76 @@ BENCHMARK_CONTROLS: Final[Mapping[str, ModelEntry]] = MappingProxyType(
         )
     }
 )
+
+
+# Optional non-Kurdish / multilingual ASR engines (D-426). Deliberately outside §7's
+# Kurdish `REGISTRY` so §7 stays frozen and `"Whisper"` stays excluded for Kurdish `ckb`.
+# `resolve_non_kurdish_asr` refuses any Kurdish language tag loudly.
+NON_KURDISH_ASR_MODELS: Final[Mapping[str, ModelEntry]] = MappingProxyType(
+    {
+        "Qwen/Qwen3-ASR-1.7B": ModelEntry(
+            model_id="Qwen/Qwen3-ASR-1.7B",
+            component="Multilingual non-Kurdish ASR",
+            blueprint_model_cell="",
+            licence=APACHE_2_0,
+            role="multilingual_asr",
+            routable=False,
+            provisioning=Provisioning.WEIGHTS,
+            hf_repo="Qwen/Qwen3-ASR-1.7B",
+            notes=(
+                "D-426: Non-Kurdish (en/ar/multilingual) ASR via qwen-asr==0.0.6 (Apache-2.0). "
+                "Kurdish ckb remains strictly on OmniASR + Sorani champion LoRA."
+            ),
+        ),
+        "faster-whisper": ModelEntry(
+            model_id="faster-whisper",
+            component="Optional English/multilingual non-Kurdish ASR",
+            blueprint_model_cell="",
+            licence=MIT,
+            role="non_kurdish_asr",
+            routable=False,
+            provisioning=Provisioning.PIP,
+            notes=(
+                "D-426: Optional [en_asr] extra (faster-whisper==1.1.1, MIT) strictly for "
+                "non-Kurdish (lang != ckb). BLUEPRINT §7 keeps Whisper excluded for ckb."
+            ),
+        ),
+    }
+)
+
+_KURDISH_LANGUAGE_ALIASES: Final[frozenset[str]] = frozenset(
+    {"ckb", "ku", "kur", "kmr", "sdh", "kurdish", "sorani", "kurmanji"}
+)
+_KURDISH_LANGUAGE_PREFIXES: Final[tuple[str, ...]] = ("ckb_", "ku_", "kur_", "kmr_", "sdh_")
+
+
+def is_kurdish_language(language: str) -> bool:
+    """Return True when ``language`` names Kurdish / Sorani (ckb, ku-*, kur, kmr, sdh)."""
+    norm = language.strip().lower().replace("-", "_")
+    return norm in _KURDISH_LANGUAGE_ALIASES or norm.startswith(_KURDISH_LANGUAGE_PREFIXES)
+
+
+def resolve_non_kurdish_asr(model_id: str, *, language: str) -> ModelEntry:
+    """Resolve an optional non-Kurdish ASR engine (D-426), refusing Kurdish ckb loudly."""
+    if not isinstance(language, str) or not language.strip():
+        raise ValueError("language must be a non-empty string")
+    if is_kurdish_language(language):
+        raise ModelExcluded(
+            f"{model_id!r} is refused for Kurdish ({language!r}): BLUEPRINT §7 / D-426 "
+            "keeps Kurdish ckb strictly on OmniASR + Sorani champion LoRA (Whisper is excluded "
+            "for ckb)."
+        )
+    entry = NON_KURDISH_ASR_MODELS.get(model_id)
+    if entry is None:
+        excluded = EXCLUDED.get(model_id)
+        if excluded is not None:
+            raise ModelExcluded(f"{model_id!r} is excluded by BLUEPRINT §7: {excluded.reason}")
+        raise ModelNotInRegistry(
+            f"{model_id!r} is not in NON_KURDISH_ASR_MODELS (D-426). "
+            f"Allowed: {sorted(NON_KURDISH_ASR_MODELS)}."
+        )
+    assert_commercially_usable(entry)
+    return entry
 
 
 ASR_ROLES: Final = frozenset({"canonical_asr", "asr_emissions", "asr_validator"})

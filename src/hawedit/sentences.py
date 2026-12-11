@@ -81,15 +81,18 @@ DANGLING_CONJUNCTIONS_CKB: Final[frozenset[str]] = frozenset(
 DEFAULT_PAUSE_MS: Final = 500
 
 
+_DANGLING_STRIP_CHARS: Final = ".,،!؟?؛;:…۔"
+
+
 def _is_dangling_fragment(words: Sequence[Word]) -> bool:
     """True if words end with a dangling conjunction or open dependent clause marker."""
     if not words:
         return False
-    last_raw = words[-1].w.strip().rstrip(".,،!؟?؛;:")
+    last_raw = words[-1].w.strip().rstrip(_DANGLING_STRIP_CHARS)
     if last_raw in DANGLING_CONJUNCTIONS_CKB:
         return True
     if len(words) >= 2:
-        two_word = f"{words[-2].w.strip()} {words[-1].w.strip()}".rstrip(".,،!؟?؛;:")
+        two_word = f"{words[-2].w.strip()} {words[-1].w.strip()}".rstrip(_DANGLING_STRIP_CHARS)
         if two_word in ("لەبەر ئەوەی", "لەبەر ئەوە", "هەر بۆیە"):
             return True
     return False
@@ -143,6 +146,10 @@ def assert_deliverable_order(sentences: Sequence[Sentence]) -> None:
             that is ordinary consecutive speech, not an overlap.
     """
     for sentence in sentences:
+        if not sentence.words:
+            raise UndeliverableOrder(
+                "sentence has zero words and cannot produce a time-ordered subtitle cue."
+            )
         if sentence.end_ms <= sentence.start_ms:
             raise UndeliverableOrder(
                 f"sentence {sentence.text!r} runs {sentence.start_ms} -> {sentence.end_ms} ms, "

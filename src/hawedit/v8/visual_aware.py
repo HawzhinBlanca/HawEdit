@@ -26,10 +26,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 
 from hawedit.atomic_fs import exclusive_file_lock
 from hawedit.v8.asd import ActiveSpeakerScore, FaceDetectionFrame, LockedCropLike
@@ -160,8 +161,11 @@ def compute_two_person_split_crops(
     source_height: int,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
     """Compute exact 9:8 ``(x, y, w, h)`` top/bottom crop boxes for 1080x1920 50/50 split-screen."""
-    if source_width <= 0 or source_height <= 0:
-        raise ValueError(f"Invalid source dims: {source_width}x{source_height}")
+    if source_width < 2 or source_height < 2:
+        raise ValueError(
+            f"source dimensions must be at least 2x2 for even split crops: "
+            f"{source_width}x{source_height}"
+        )
 
     # Target pane aspect ratio is 1080 / 960 = 9 / 8 = 1.125.
     target_ar = 9.0 / 8.0
@@ -198,25 +202,144 @@ def compute_two_person_split_crops(
     )
 
 
+def _extract_hand_roi(
+    frame: NDArray[Any],
+    face_cy_norm: float,
+    face_h_norm: float,
+) -> np.ndarray[tuple[int, ...], np.dtype[np.float32]] | None:
+    if frame.ndim == 3:
+        gray_2d = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    elif frame.ndim == 2:
+        gray_2d = frame
+    else:
+        return None
+    h, w = gray_2d.shape[:2]
+    if h <= 0 or w <= 0:
+        return None
+    y0_norm = min(0.75, max(0.35, face_cy_norm + face_h_norm * 0.70))
+    y1_norm = min(0.92, max(y0_norm + 0.10, 0.86))
+    iy0, iy1 = int(h * y0_norm), max(int(h * y0_norm) + 1, int(h * y1_norm))
+    ix0, ix1 = int(w * 0.15), max(int(w * 0.15) + 1, int(w * 0.85))
+    roi = gray_2d[iy0:iy1, ix0:ix1].astype(np.float32)
+    roi /= 255.0
+    return roi
+
+
+def _measure_hand_motion_from_ram(
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]],
+    start_ms: int,
+    end_ms: int,
+    face_cy_norm: float,
+    face_h_norm: float,
+    *,
+    max_samples: int,
+    frames_fps: float | None,
+) -> float | None:
+    """Measure hand-motion saliency from pre-decoded RAM frames; returns None if unusable."""
+    if not frames_gray:
+        return None
+    n_samples = max(2, min(max_samples, (end_ms - start_ms) // 250 + 1))
+    step_ms = max(100, (end_ms - start_ms) // n_samples)
+    has_valid_fps = frames_fps is not None and math.isfinite(frames_fps) and frames_fps > 0.0
+    sampled_frames: list[NDArray[np.uint8]] = []
+
+    if isinstance(frames_gray, Mapping):
+        if has_valid_fps:
+            assert frames_fps is not None
+            sorted_keys = sorted(frames_gray.keys())
+            start_f = max(0, int(round(start_ms * frames_fps / 1000.0)))
+            end_f = max(start_f, int(round((end_ms - 1) * frames_fps / 1000.0)))
+            in_window = [k for k in sorted_keys if start_f <= k <= end_f]
+            last_key: int | None = None
+            for idx in range(n_samples):
+                t_ms = min(end_ms - 1, start_ms + idx * step_ms)
+                target_f = max(0, int(round(t_ms * frames_fps / 1000.0)))
+                chosen_k: int | None = None
+                if target_f in frames_gray:
+                    chosen_k = target_f
+                elif in_window:
+                    chosen_k = min(in_window, key=lambda k: abs(k - target_f))
+                if chosen_k is None or chosen_k == last_key:
+                    continue
+                last_key = chosen_k
+                sampled_frames.append(frames_gray[chosen_k])
+        else:
+            # Timestamp-keyed (ms) RAM frame cache.
+            in_window_ms = sorted(k for k in frames_gray if start_ms <= k < end_ms)
+            if len(in_window_ms) > n_samples:
+                idxs = [
+                    round(i * (len(in_window_ms) - 1) / float(n_samples - 1))
+                    for i in range(n_samples)
+                ]
+                in_window_ms = [in_window_ms[i] for i in dict.fromkeys(idxs)]
+            sampled_frames.extend(frames_gray[k] for k in in_window_ms)
+    else:
+        if not has_valid_fps:
+            return None
+        assert frames_fps is not None
+        n_total = len(frames_gray)
+        last_idx: int | None = None
+        for idx in range(n_samples):
+            t_ms = min(end_ms - 1, start_ms + idx * step_ms)
+            frame_idx = max(0, int(round(t_ms * frames_fps / 1000.0)))
+            if frame_idx == last_idx or not (0 <= frame_idx < n_total):
+                continue
+            last_idx = frame_idx
+            sampled_frames.append(frames_gray[frame_idx])
+
+    prev_roi: np.ndarray[tuple[int, ...], np.dtype[np.float32]] | None = None
+    diffs: list[float] = []
+    for frame in sampled_frames:
+        roi = _extract_hand_roi(frame, face_cy_norm, face_h_norm)
+        if roi is None:
+            continue
+        if prev_roi is not None and prev_roi.shape == roi.shape:
+            diffs.append(float(np.mean(np.abs(roi - prev_roi))))
+        prev_roi = roi
+    if not diffs:
+        return 0.0
+    return round(min(1.0, max(0.0, float(np.mean(diffs)) / 0.12)), 4)
+
+
 def measure_hand_motion_saliency(
-    proxy_mp4: Path,
+    proxy_mp4: Path | None,
     start_ms: int,
     end_ms: int,
     face_cy_norm: float,
     face_h_norm: float,
     *,
     max_samples: int = 8,
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]] | None = None,
+    frames_fps: float | None = None,
 ) -> float:
     """Measure normalized hand/gesture motion energy in the lower-chest band ``[0.0, 1.0]``."""
-    if not proxy_mp4.is_file() or end_ms <= start_ms:
+    if end_ms <= start_ms:
+        return 0.0
+    if frames_gray is not None:
+        ram_energy = _measure_hand_motion_from_ram(
+            frames_gray,
+            start_ms,
+            end_ms,
+            face_cy_norm,
+            face_h_norm,
+            max_samples=max_samples,
+            frames_fps=frames_fps,
+        )
+        if ram_energy is not None:
+            return ram_energy
+    if proxy_mp4 is None or not proxy_mp4.is_file():
         return 0.0
     cap = cv2.VideoCapture(str(proxy_mp4))
-    if not cap.isOpened():
-        return 0.0
     try:
+        if not cap.isOpened():
+            raise VisualAwareError(
+                f"OpenCV could not open proxy video for hand-motion saliency: {proxy_mp4}"
+            )
         fps = float(cap.get(cv2.CAP_PROP_FPS))
         if not math.isfinite(fps) or fps <= 0.0:
-            return 0.0
+            raise VisualAwareError(
+                f"Invalid FPS ({fps!r}) in proxy video for hand-motion saliency: {proxy_mp4}"
+            )
         n_samples = max(2, min(max_samples, (end_ms - start_ms) // 250 + 1))
         step_ms = max(100, (end_ms - start_ms) // n_samples)
         prev_roi: np.ndarray[tuple[int, ...], np.dtype[np.float32]] | None = None
@@ -232,13 +355,9 @@ def measure_hand_motion_saliency(
             ok, frame = cap.read()
             if not ok or frame is None:
                 continue
-            h, w = frame.shape[:2]
-            y0_norm = min(0.75, max(0.35, face_cy_norm + face_h_norm * 0.70))
-            y1_norm = min(0.92, max(y0_norm + 0.10, 0.86))
-            iy0, iy1 = int(h * y0_norm), max(int(h * y0_norm) + 1, int(h * y1_norm))
-            ix0, ix1 = int(w * 0.15), max(int(w * 0.15) + 1, int(w * 0.85))
-            gray = cv2.cvtColor(frame[iy0:iy1, ix0:ix1], cv2.COLOR_BGR2GRAY).astype(np.float32)
-            gray /= 255.0
+            gray = _extract_hand_roi(frame, face_cy_norm, face_h_norm)
+            if gray is None:
+                continue
             if prev_roi is not None and prev_roi.shape == gray.shape:
                 diffs.append(float(np.mean(np.abs(gray - prev_roi))))
             prev_roi = gray
@@ -289,6 +408,8 @@ def analyze_shot_visual_profiles(
     proxy_width: int | None = None,
     proxy_height: int | None = None,
     proxy_mp4: Path | None = None,
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]] | None = None,
+    frames_fps: float | None = None,
     banter_window_ms: int = _DEFAULT_BANTER_WINDOW_MS,
     banter_min_duration_ms: int = _DEFAULT_BANTER_MIN_DUR_MS,
 ) -> tuple[ShotVisualProfile, ...]:
@@ -404,9 +525,15 @@ def analyze_shot_visual_profiles(
         )
         hand_energy = (
             measure_hand_motion_saliency(
-                proxy_mp4, crop.start_ms, crop.end_ms, face_cy_norm, face_share
+                proxy_mp4,
+                crop.start_ms,
+                crop.end_ms,
+                face_cy_norm,
+                face_share,
+                frames_gray=frames_gray,
+                frames_fps=frames_fps,
             )
-            if proxy_mp4 is not None
+            if (proxy_mp4 is not None or frames_gray is not None)
             else 0.0
         )
 
@@ -1069,6 +1196,9 @@ def run_local_video_awareness(
     backend: VlmBackend = "cuda-4b",
     mirage_weights: Path | None = None,
     mirage_runner: object | None = None,
+    mirage_cache: object | None = None,
+    crop_windows: Sequence[tuple[int, int, int, int, int, int]] = (),
+    crop_source_size: tuple[int, int] | None = None,
 ) -> VisualGroundings | None:
     """Run pinned §7 VideoChat3-4B/TimeLens2-4B on CUDA or Cactus Mirage on CPU."""
     if backend == "off":
@@ -1076,16 +1206,29 @@ def run_local_video_awareness(
     if backend == "cactus-mirage":
         from hawedit.v8.cactus_mirage import (
             CactusMirageError,
+            MirageClipFrameCache,
             analyze_video_keyframes_with_mirage,
         )
 
         try:
-            scan = analyze_video_keyframes_with_mirage(
-                video_mp4,
-                duration_ms,
-                weights_path=mirage_weights,
-                runner=mirage_runner,  # type: ignore[arg-type]
-            )
+            if isinstance(mirage_cache, MirageClipFrameCache):
+                scan = mirage_cache.get_or_analyze(
+                    video_mp4,
+                    duration_ms,
+                    crop_windows=crop_windows,
+                    crop_source_size=crop_source_size,
+                    weights_path=mirage_weights,
+                    runner=mirage_runner,  # type: ignore[arg-type]
+                )
+            else:
+                scan = analyze_video_keyframes_with_mirage(
+                    video_mp4,
+                    duration_ms,
+                    crop_windows=crop_windows,
+                    crop_source_size=crop_source_size,
+                    weights_path=mirage_weights,
+                    runner=mirage_runner,  # type: ignore[arg-type]
+                )
         except CactusMirageError as exc:
             if strict:
                 raise VisualAwareError(str(exc)) from exc

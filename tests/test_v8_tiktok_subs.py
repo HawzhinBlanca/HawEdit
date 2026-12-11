@@ -306,13 +306,14 @@ class TestSkiaHarfBuzzRenderer:
         arr_after = np.frombuffer(f_after_hook, dtype=np.uint8).reshape((1920, 1080, 4))
         assert int((arr_after[220:460, :, 3] > 0).sum()) == 0
 
-        # Power word beat (t=1200ms) renders vibrant Electric Lime (#B8FF2E) pill
+        # Power word beat (t=1200ms) renders vibrant Electric Lime (#B8FF2E) pill centered inside
+        # the Reels right-rail-safe caption span ([64, 883.2] px -> center_x ~ 473.6 px).
         f_power = render_tiktok_frame_rgba(chunks, t_ms=1200, font_path=VAZIRMATN_FONT)
         cnt_lime, x_lime = _color_centroid_x(
             f_power, width=1080, height=1920, target_hex=POWER_PILL_HEX, y_min=1200, y_max=1560
         )
         assert cnt_lime > 10_000
-        assert 480.0 < x_lime < 600.0
+        assert 440.0 < x_lime < 515.0
 
     def test_mixed_kurdish_english_loanwords_shape_cleanly(self, tmp_path: Path) -> None:
         words = [
@@ -725,8 +726,8 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
     )
     assert "Style: HookTitle," in ass and ",8,70,70,56," in ass
     dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")]
-    assert any(r"\an5\pos(540,960)" in line and "کوردی" in line for line in dialogues)
-    assert all(r"\an5\pos(540,960)" not in line for line in dialogues if "دوای" in line)
+    assert any(r"\an5\pos(474,960)" in line and "کوردی" in line for line in dialogues)
+    assert all(r"\an5\pos(474,960)" not in line for line in dialogues if "دوای" in line)
 
     # End-card guard still suppresses split-screen centering when clip_duration_ms is None.
     ec_words = (
@@ -740,8 +741,8 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
         end_card=("بەشداری بکە", None, "@hawedit"),
     )
     ec_dialogues = [line for line in ec_ass.splitlines() if line.startswith("Dialogue: 0,")]
-    assert any(r"\an5\pos(540,960)" in line and "سەرەتا" in line for line in ec_dialogues)
-    assert all(r"\an5\pos(540,960)" not in line for line in ec_dialogues if "کۆتایی" in line)
+    assert any(r"\an5\pos(474,960)" in line and "سەرەتا" in line for line in ec_dialogues)
+    assert all(r"\an5\pos(474,960)" not in line for line in ec_dialogues if "کۆتایی" in line)
 
 
 def test_d415_atomic_numeral_unit_binding_and_display_split_fusions() -> None:
@@ -1280,3 +1281,140 @@ def test_render_tiktok_overlay_video_handles_windows_oserror_and_wait_timeout(
             ffmpeg=fake_ffmpeg,
         )
     assert killed == [True]
+
+
+def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
+    """_resolve_chunk_y_center & build_viral_tiktok_ass avoid encroaching dual-pane faces."""
+    from hawedit.v8.tiktok_subs import _resolve_chunk_y_center
+
+    ch = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "بەرنامە", 400, 1_400),),
+        start_ms=400,
+        end_ms=1_400,
+    )
+    splits = ((0, 3_000),)
+    encroaching_faces = ((0, 3_000, 200, 895), (0, 3_000, 1160, 1500))
+    # Generic canvas (bottom chrome at 1690) allows 1590; Reels (bottom chrome at 1536) excludes
+    # 1590 (1590+90=1680 > 1536) so captions never drop into Reels bottom chrome / bottom face.
+    assert (
+        _resolve_chunk_y_center(
+            ch,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=4_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            face_boxes_ms=encroaching_faces,
+            platform_profile="generic",
+        )
+        == 1590
+    )
+    ass = build_viral_tiktok_ass(
+        (ch,),
+        clip_duration_ms=4_000,
+        split_screen_windows_ms=splits,
+        face_boxes_ms=encroaching_faces,
+        platform_profile="generic",
+    )
+    assert r"\an5\pos(517,1590)" in ass
+    assert (
+        _resolve_chunk_y_center(
+            ch,
+            y_center_px=1380,
+            height=1920,
+            duration_ms=4_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            face_boxes_ms=encroaching_faces,
+            platform_profile="reels",
+        )
+        != 1590
+    )
+
+
+def test_r3_pace_viral_captions_and_chunks_to_srt_never_collapse_trailing_word() -> None:
+    """R3 r04 regression: slack stealing never collapses ('هەر', 'بەجدی') to start_ms >= end_ms."""
+    from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+
+    # Previous chunk has a long first word + ultra-short trailing word right before a fast dense
+    # next chunk that steals up to 80 ms of slack from prv.end_ms (mirroring r04 chunk[41]).
+    words = (
+        Word("هەر", 36_080, 37_680, 0.99),
+        Word("بەجدی", 37_690, 37_740, 0.98),
+        Word("کۆمپیوتەرەکانی", 37_745, 37_920, 0.99),
+        Word("داهاتوومان", 37_925, 38_100, 0.99),
+    )
+    chunks = pace_viral_captions(words, duration_ms=39_000, hard_breaks_ms=())
+    assert chunks
+    for ch in chunks:
+        for cw in ch.words:
+            assert cw.end_ms > cw.start_ms, ch
+    sents = chunks_to_srt_sentences(chunks, words)
+    assert len(sents) == len(chunks)
+    assert all(w.end_ms > w.start_ms for s in sents for w in s.words)
+
+    # Defense-in-depth: exact degenerate ('هەر', 36080..37663), ('بەجدی', 37663..37663) chunk.
+    degen = (
+        ViralCaptionChunk(
+            words=(
+                ViralCaptionWord(0, "هەر", 36_080, 37_663),
+                ViralCaptionWord(1, "بەجدی", 37_663, 37_663),
+            ),
+            start_ms=36_080,
+            end_ms=37_663,
+        ),
+    )
+    degen_sents = chunks_to_srt_sentences(degen, words)
+    assert len(degen_sents) == 1
+    assert all(w.end_ms > w.start_ms for w in degen_sents[0].words)
+
+
+def test_r4_consecutive_trailing_dangling_particles_carry_forward_together() -> None:
+    """R4 r08 regression: double dangling particles ('کە لە', 'بۆ لە', 'و لە') carry forward."""
+    from hawedit.v8.tiktok_subs import (
+        _CAPTION_NON_TRAILING,
+        _clean,
+        chunks_to_srt_sentences,
+        pace_viral_captions,
+    )
+
+    # Exact r08 cue[37..39] phrasing where 'کە لە' previously became a standalone dangling cue.
+    r08_words = (
+        Word("کۆمەڵێ", 30_551, 30_860, 0.99),
+        Word("کەسی", 30_860, 31_180, 0.99),
+        Word("ئاسایی", 31_180, 31_525, 0.99),
+        Word("کە", 31_525, 31_950, 0.99),
+        Word("لە", 31_950, 32_506, 0.99),
+        Word("ژیانیانا", 32_506, 33_007, 0.99),
+        Word("نەیانزانیوە", 33_027, 33_808, 0.99),
+    )
+    chunks = pace_viral_captions(r08_words, duration_ms=34_000, hard_breaks_ms=())
+    assert chunks
+    for ch in chunks[:-1]:
+        assert 1 <= len(ch.words) <= 3
+        assert _clean(ch.words[-1].text) not in _CAPTION_NON_TRAILING, ch.text
+    assert any("کە لە ژیانیانا" in ch.text for ch in chunks), [c.text for c in chunks]
+    sents = chunks_to_srt_sentences(chunks, r08_words)
+    assert all(not s.text.endswith("کە لە") and not s.text.endswith("کە") for s in sents[:-1])
+
+    # Also verify 'بۆ لە' and 'و لە' double-particle chains carry forward together (never split).
+    for p1, p2 in (("بۆ", "لە"), ("و", "لە"), ("کە", "لە")):
+        chain_words = (
+            Word("ئەمڕۆ", 0, 380, 0.99),
+            Word("خەڵکێک", 380, 760, 0.99),
+            Word(p1, 760, 1_020, 0.99),
+            Word(p2, 1_020, 1_280, 0.99),
+            Word("کوردستان", 1_280, 1_760, 0.99),
+            Word("کار", 1_760, 2_100, 0.99),
+            Word("دەکەن", 2_100, 2_500, 0.99),
+        )
+        chain_chunks = pace_viral_captions(chain_words, duration_ms=2_600, hard_breaks_ms=())
+        assert chain_chunks
+        for ch in chain_chunks[:-1]:
+            assert 1 <= len(ch.words) <= 3
+            assert _clean(ch.words[-1].text) not in _CAPTION_NON_TRAILING, (p1, p2, ch.text)
+        assert any(f"{p1} {p2} کوردستان" in ch.text for ch in chain_chunks), (
+            p1,
+            p2,
+            [c.text for c in chain_chunks],
+        )

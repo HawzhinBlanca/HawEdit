@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import math
 import os
 import re
 import tempfile
@@ -32,6 +33,7 @@ from hawedit.asr import (
     SoraniValidator,
     _assemble_canonical_transcript,
     _PreparedSpeechSegment,
+    _validate_asr_language,
     _validate_hard_segments,
     transcribe_prepared_segments,
 )
@@ -70,10 +72,17 @@ def assert_gpu_headroom(
     environ: Mapping[str, str] = os.environ,
 ) -> None:
     """Halt before loading anything when another process holds a Stage 1 GPU (D-260)."""
+    raw_min_gib = environ.get(MIN_FREE_GPU_GIB_ENV, DEFAULT_MIN_FREE_GPU_GIB)
+    if isinstance(raw_min_gib, bool):
+        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB")
     try:
-        need_gib = float(environ.get(MIN_FREE_GPU_GIB_ENV, DEFAULT_MIN_FREE_GPU_GIB))
-    except ValueError as exc:
-        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a number of GiB") from exc
+        need_gib = float(raw_min_gib)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB") from exc
+    if not math.isfinite(need_gib) or need_gib <= 0.0:
+        raise ValueError(
+            f"{MIN_FREE_GPU_GIB_ENV} must be a positive finite number of GiB, got {raw_min_gib!r}"
+        )
     for device in sorted(set(devices)):
         if not device.startswith("cuda:"):
             continue
@@ -263,9 +272,21 @@ def _infer_request(
             raise ValueError("ASR worker requires a current complete adapter identity")
     elif claimed_identity is not None:
         raise ValueError("ASR worker stock request cannot claim an adapter identity")
+    raw_language = payload.get("language")
+    if raw_language is None:
+        req_language = "ckb_Arab"
+    elif not isinstance(raw_language, str):
+        raise ValueError("ASR worker request language must be a non-empty string")
+    else:
+        req_language = _validate_asr_language(raw_language)
+    if backend is not None and getattr(backend, "language", "ckb_Arab") != req_language:
+        raise ValueError(
+            f"ASR worker request language {req_language!r} differs from supplied backend language"
+        )
     model = backend or OmniAsrBackend(
         lora_adapter=Path(adapter) if adapter is not None else None,
         fused_checkpoint=Path(fused) if fused is not None else None,
+        language=req_language,
     )
     expected_identity = getattr(model, "adapter_name", None)
     if claimed_identity != expected_identity:

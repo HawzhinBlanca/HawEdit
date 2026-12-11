@@ -12,6 +12,7 @@ Three strict fail-stop building blocks:
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import re
 import subprocess
@@ -28,12 +29,15 @@ from hawedit.captions import (
     ASS_ENCODING_AUTO,
     DEFAULT_CAPTION_FONT,
     RTL_MARK,
+    _escape_ass_text,
+    _is_valid_font_name,
     assert_font_covers_kurdish,
     find_ffmpeg,
 )
 from hawedit.placement_optimizer import PLATFORM_UI_EXCLUSIONS, PlatformProfile
 from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
+from hawedit.v8.face_occlusion import resolve_split_screen_caption_y
 from hawedit.v8.styles import ClientStylePreset, resolve_client_style_preset
 
 __all__ = [
@@ -61,6 +65,7 @@ __all__ = [
     "VISUAL_INTERRUPT_MIN_START_MS",
     "VISUAL_INTERRUPT_SPRING_MS",
     "VISUAL_INTERRUPT_TOP_Y_PX",
+    "OverlayBandMetadata",
     "SubtitleReadabilityMetrics",
     "TikTokSubtitleError",
     "ViralCaptionChunk",
@@ -68,11 +73,18 @@ __all__ = [
     "build_viral_tiktok_ass",
     "chunk_viral_kurdish_words",
     "chunks_to_srt_sentences",
+    "compute_active_overlay_y_band",
+    "dedup_proclitic_stutter_words",
+    "dedup_proclitic_stutter_words_with_index_map",
     "measure_subtitle_readability",
+    "overlay_band_metadata_path",
+    "pace_viral_captions",
     "pill_glide_progress",
+    "read_overlay_band_metadata",
     "render_tiktok_frame_rgba",
     "render_tiktok_overlay_video",
     "render_tiktok_preview_png",
+    "resolve_speaker_bio_window_ms",
     "spring_bounce_scale",
 ]
 
@@ -282,9 +294,10 @@ _STEM_ECHO_DEFINITE_SUFFIXES: Final[tuple[str, ...]] = (
     "انە",
 )
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
-_ASS_BRACE_RE: Final = re.compile(r"[{}]")
+_DISALLOWED_WORD_CHARS_RE: Final = re.compile(r"[\r\n\v\f\x85\u2028\u2029\0]")
 _RTL_BIDI: Final[frozenset[str]] = frozenset({"R", "AL"})
 _LTR_BIDI: Final[frozenset[str]] = frozenset({"L", "EN", "AN"})
+_NUM_BIDI: Final[frozenset[str]] = frozenset({"EN", "AN"})
 # Strictly decorative/editorial punctuation & bidi control marks that may lack glyphs in a
 # chosen Kurdish font (e.g. '✓' in Vazirmatn; '…', '—', '–', '•', '-' in NotoNaskhArabic).
 # Kurdish/Arabic letters, Latin letters, and digits are NEVER mapped here and always fail-stop.
@@ -321,6 +334,10 @@ class ViralCaptionWord:
             raise ValueError(f"word index must be >= 0, got {self.index}")
         if not self.text or not self.text.strip():
             raise ValueError("word text must be non-empty")
+        if _DISALLOWED_WORD_CHARS_RE.search(self.text):
+            raise ValueError(
+                f"word text must be single-line without control/NUL chars, got {self.text!r}"
+            )
         if self.start_ms < 0 or self.end_ms < self.start_ms:
             raise ValueError(f"invalid word range {self.start_ms}..{self.end_ms} ms")
 
@@ -607,18 +624,22 @@ def chunk_viral_kurdish_words(
             items.append(ViralCaptionWord(idx, raw, w.start_ms, w.end_ms, is_pw))
             continue
         # Expand space-separated multi-word ASR repairs (e.g. 'جوابت ئەیاتەوە') proportionally
-        # so the 1-2 word / max-3-short (<= 14 chars) law holds strictly on rendered tokens.
+        # within [w.start_ms, w.end_ms] so sub-ms slices never overflow into subsequent words.
         total_chars = sum(max(1, len(p)) for p in parts)
         span_ms = w.end_ms - w.start_ms
         cur_ms = w.start_ms
+        cum_chars = 0
         for p_idx, part in enumerate(parts):
+            cum_chars += max(1, len(part))
             if p_idx == len(parts) - 1:
                 next_ms = w.end_ms
+            elif span_ms >= len(parts):
+                target = w.start_ms + round(span_ms * (cum_chars / total_chars))
+                max_end = w.end_ms - (len(parts) - 1 - p_idx)
+                next_ms = max(cur_ms + 1, min(max_end, target))
             else:
-                share = max(1, round(span_ms * (max(1, len(part)) / total_chars)))
-                next_ms = min(w.end_ms - (len(parts) - 1 - p_idx), cur_ms + share)
-            if next_ms <= cur_ms:
-                next_ms = cur_ms + 1
+                target = w.start_ms + round(span_ms * (cum_chars / total_chars))
+                next_ms = max(cur_ms, min(w.end_ms, target))
             items.append(ViralCaptionWord(idx, part, cur_ms, next_ms, is_pw))
             cur_ms = next_ms
     n = len(items)
@@ -661,7 +682,15 @@ def chunk_viral_kurdish_words(
             group = (items[i],)
         else:
             compound_3_chain = is_bound_num_unit(i, i + 1) and is_bound_num_unit(i + 1, i + 2)
-            three_char_limit = max(max_short_3_chars, 28) if compound_3_chain else max_short_3_chars
+            double_proc_lead = (
+                _clean(items[i].text) in _CAPTION_NON_TRAILING
+                and _clean(items[i + 1].text) in _CAPTION_NON_TRAILING
+            )
+            three_char_limit = (
+                max(max_short_3_chars, 28)
+                if compound_3_chain
+                else (max(max_short_3_chars, 24) if double_proc_lead else max_short_3_chars)
+            )
             can_third = (
                 can_pair(i + 1, i + 2)
                 and len(f"{items[i].text} {items[i + 1].text} {items[i + 2].text}")
@@ -736,19 +765,103 @@ def chunk_viral_kurdish_words(
     return tuple(chunks)
 
 
+def dedup_proclitic_stutter_words_with_index_map(
+    words: Sequence[Word],
+    *,
+    hard_breaks_ms: Sequence[int] = (),
+    max_gap_ms: int = 350,
+) -> tuple[tuple[Word, ...], dict[int, tuple[int, ...]]]:
+    """Collapse consecutive identical Sorani proclitic stutters and return exact src->dst mapping.
+
+    Merges adjacent proclitic stutters (e.g. ``'لە' + 'لە' -> 'لە'`` with span
+    ``[w0.start_ms, max(w0.end_ms, w1.end_ms)]``) on the canonical ``Word`` sequence itself
+    so ``.words.json`` and ``.v8.srt`` stay in exact 1:1 token parity (Bit 3), even when adjacent
+    words share identical ``start_ms`` timestamps (e.g. 1 ms ``op="split"`` tokens).
+    """
+    if len(words) < 2:
+        return tuple(words), {i: (i,) for i in range(len(words))}
+    breaks = tuple(sorted(set(hard_breaks_ms)))
+
+    def _crosses(a_end: int, b_start: int, a_start: int, b_end: int) -> bool:
+        if not breaks:
+            return False
+        a_mid = (a_start + a_end) // 2
+        b_mid = (b_start + b_end) // 2
+        return any(
+            (a_start < br < b_end and a_end <= br + 40 and b_start >= br - 40)
+            or (a_mid < br <= b_mid)
+            for br in breaks
+        )
+
+    out: list[Word] = []
+    idx_map: dict[int, tuple[int, ...]] = {}
+    for src_i, w in enumerate(words):
+        if out:
+            prev = out[-1]
+            prev_clean = _clean(prev.w)
+            cur_clean = _clean(w.w)
+            if (
+                len(prev.w.split()) == 1
+                and len(w.w.split()) == 1
+                and not _ends_sentence(prev.w)
+                and not any(p in prev.w for p in ("،", ",", "؛", ";", ":"))
+                and not _crosses(prev.end_ms, w.start_ms, prev.start_ms, w.end_ms)
+                and (w.start_ms - prev.end_ms) <= max_gap_ms
+                and prev_clean in KURDISH_PROCLITICS
+            ):
+                norm_prev = _norm_phonological_dedup(prev_clean)
+                norm_next = _norm_phonological_dedup(cur_clean)
+                if norm_prev and norm_prev == norm_next:
+                    out[-1] = Word(
+                        w=prev.w,
+                        start_ms=prev.start_ms,
+                        end_ms=max(prev.end_ms, w.end_ms),
+                        conf=max(prev.conf, w.conf),
+                    )
+                    idx_map[src_i] = (len(out) - 1,)
+                    continue
+        idx_map[src_i] = (len(out),)
+        out.append(w)
+    return tuple(out), idx_map
+
+
+def dedup_proclitic_stutter_words(
+    words: Sequence[Word],
+    *,
+    hard_breaks_ms: Sequence[int] = (),
+    max_gap_ms: int = 350,
+) -> tuple[Word, ...]:
+    """Collapse consecutive identical Sorani proclitic stutters on canonical ``Word`` streams."""
+    deduped, _ = dedup_proclitic_stutter_words_with_index_map(
+        words, hard_breaks_ms=hard_breaks_ms, max_gap_ms=max_gap_ms
+    )
+    return deduped
+
+
 def pace_viral_captions(
     words: Sequence[Word],
     *,
     duration_ms: int,
     power_word_indices: AbstractSet[int] = frozenset(),
     hard_breaks_ms: Sequence[int] = (),
+    soft_breaks_ms: Sequence[int] = (),
 ) -> tuple[ViralCaptionChunk, ...]:
     """Give short caption phrases more reading time while their word highlight stays aligned."""
+    strict_breaks = tuple(sorted(set(hard_breaks_ms)))
+    all_breaks = (
+        tuple(sorted(set(hard_breaks_ms) | set(soft_breaks_ms)))
+        if soft_breaks_ms
+        else strict_breaks
+    )
     groups = chunk_viral_kurdish_words(
-        words, power_word_indices=power_word_indices, hard_breaks_ms=hard_breaks_ms
+        words, power_word_indices=power_word_indices, hard_breaks_ms=all_breaks
     )
 
-    def _crosses_hard(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+    def _crosses_breaks(
+        left: ViralCaptionChunk, right: ViralCaptionChunk, breaks: Sequence[int]
+    ) -> bool:
+        if not breaks:
+            return False
         l_mid = (left.start_ms + left.end_ms) // 2
         r_mid = (right.start_ms + right.end_ms) // 2
         return any(
@@ -758,8 +871,14 @@ def pace_viral_captions(
                 and right.start_ms >= br - 40
             )
             or (l_mid < br <= r_mid)
-            for br in hard_breaks_ms
+            for br in breaks
         )
+
+    def _crosses_hard(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+        return _crosses_breaks(left, right, strict_breaks)
+
+    def _crosses_any(left: ViralCaptionChunk, right: ViralCaptionChunk) -> bool:
+        return _crosses_breaks(left, right, all_breaks)
 
     target_ms = 650
     merged: list[ViralCaptionChunk] = []
@@ -767,26 +886,31 @@ def pace_viral_captions(
         if merged:
             prior = merged[-1]
             combined = prior.words + chunk.words
-            crosses_hard = _crosses_hard(prior, chunk)
+            crosses_break = _crosses_any(prior, chunk)
             has_next_close = (
                 g_idx + 1 < len(groups)
-                and not _crosses_hard(chunk, groups[g_idx + 1])
+                and not _crosses_any(chunk, groups[g_idx + 1])
                 and (groups[g_idx + 1].start_ms - chunk.end_ms) <= 450
             )
             dangles_end = has_next_close and (
                 _clean(chunk.words[-1].text) in _CAPTION_NON_TRAILING
                 or _is_bound_display_pair(chunk.words[-1].text, groups[g_idx + 1].words[0].text)
             )
+            prior_all_dangling = 1 <= len(prior.words) <= 2 and all(
+                _clean(pw.text) in _CAPTION_NON_TRAILING for pw in prior.words
+            )
             prior_is_dangling_proc = (
-                len(prior.words) == 1
-                and (
-                    _clean(prior.words[0].text) in _CAPTION_NON_TRAILING
-                    or _is_bound_display_pair(prior.words[0].text, chunk.words[0].text)
+                (
+                    prior_all_dangling
+                    or (
+                        len(prior.words) == 1
+                        and _is_bound_display_pair(prior.words[0].text, chunk.words[0].text)
+                    )
                 )
                 and len(combined) <= 3
                 and len(prior.text) + len(chunk.text) + 1 <= 24
                 and chunk.start_ms - prior.end_ms <= 450
-                and not crosses_hard
+                and not crosses_break
                 and not _ends_sentence(prior.words[-1].text)
             )
             if prior_is_dangling_proc or (
@@ -795,7 +919,7 @@ def pace_viral_captions(
                 and len(prior.text) + len(chunk.text) + 1 <= 21
                 and chunk.start_ms - prior.end_ms <= 140
                 and chunk.end_ms - prior.start_ms <= 1450
-                and not crosses_hard
+                and not crosses_break
                 and not dangles_end
                 and not _ends_sentence(prior.words[-1].text)
             ):
@@ -810,12 +934,6 @@ def pace_viral_captions(
 
     merged = [c for c in merged if c.start_ms < duration_ms]
 
-    # Force-absorb micro-orphan chunks (< 180 ms available display window) into an adjacent
-    # non-hard-break chunk via direct merge (<= 3 words) or 2-chunk rebalance (preserving the
-    # strict 1..3-word TikTok law) so 1-frame / 75 CPS flash cues can never be emitted.
-    micro_orphan_ms = 180
-    flash_floor_ms = 160
-
     def _chunk_from_words(words_seq: tuple[ViralCaptionWord, ...]) -> ViralCaptionChunk:
         return ViralCaptionChunk(
             words=words_seq,
@@ -824,16 +942,73 @@ def pace_viral_captions(
             has_power_word=any(w.is_power_word for w in words_seq),
         )
 
+    # Carry forward 1 or 2 consecutive trailing dangling particles (e.g. 'کە لە', 'و لە') from any
+    # non-final chunk into the next chunk so SRT cues never terminate on dangling particles.
+    c_idx = 0
+    while c_idx + 1 < len(merged):
+        cur_c = merged[c_idx]
+        nxt_c = merged[c_idx + 1]
+        if (
+            not _ends_sentence(cur_c.words[-1].text)
+            and not _crosses_any(cur_c, nxt_c)
+            and (nxt_c.start_ms - cur_c.end_ms) <= 450
+        ):
+            tail_n = 0
+            for cw in reversed(cur_c.words):
+                if _clean(cw.text) in _CAPTION_NON_TRAILING and tail_n < 2:
+                    tail_n += 1
+                else:
+                    break
+            if tail_n > 0:
+                if (
+                    len(cur_c.words) > tail_n
+                    and len(nxt_c.words) + tail_n <= 3
+                    and not _is_bound_display_pair(
+                        cur_c.words[-tail_n - 1].text, cur_c.words[-tail_n].text
+                    )
+                ):
+                    carry = cur_c.words[-tail_n:]
+                    merged[c_idx] = _chunk_from_words(cur_c.words[:-tail_n])
+                    merged[c_idx + 1] = _chunk_from_words(carry + nxt_c.words)
+                    c_idx += 1
+                    continue
+                if len(cur_c.words) == tail_n:
+                    comb_w = cur_c.words + nxt_c.words
+                    if len(comb_w) <= 3:
+                        merged[c_idx] = _chunk_from_words(comb_w)
+                        merged.pop(c_idx + 1)
+                        continue
+                    if (
+                        tail_n == 2
+                        and len(nxt_c.words) >= 2
+                        and _clean(nxt_c.words[0].text) not in _CAPTION_NON_TRAILING
+                        and not _is_bound_display_pair(nxt_c.words[0].text, nxt_c.words[1].text)
+                    ):
+                        # Rebalance ('کە', 'لە') + ('w0', 'w1') -> ('کە', 'لە', 'w0') + ('w1',)
+                        merged[c_idx] = _chunk_from_words((*cur_c.words, nxt_c.words[0]))
+                        merged[c_idx + 1] = _chunk_from_words(nxt_c.words[1:])
+                        c_idx += 1
+                        continue
+        c_idx += 1
+
+    # Force-absorb micro-orphan chunks (< 180 ms available display window) into an adjacent
+    # non-hard-break chunk via direct merge (<= 3 words) or 2-chunk rebalance (preserving the
+    # strict 1..3-word TikTok law) so 1-frame / 75 CPS flash cues can never be emitted.
+    micro_orphan_ms = 180
+    flash_floor_ms = 160
+
     def _window_bounds(
         c_start: int,
         c_end: int,
         prev_bound: int,
         next_start: int,
+        *,
+        breaks: Sequence[int] = all_breaks,
     ) -> tuple[int, int]:
         start = max(0, c_start, prev_bound)
         ceiling = min(next_start, duration_ms)
         near_break = next(
-            (br for br in hard_breaks_ms if 0 < br - start <= 40 and c_end > br + 40),
+            (br for br in strict_breaks if 0 < br - start <= 40 and c_end > br + 40),
             None,
         )
         if near_break is not None and near_break < ceiling:
@@ -841,7 +1016,7 @@ def pace_viral_captions(
         if start >= duration_ms or ceiling <= start:
             return start, start
         base_end = min(max(start + 1, c_end), ceiling)
-        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        next_break = min((br for br in breaks if br >= base_end), default=ceiling)
         hold_ceiling = max(base_end, min(ceiling, next_break))
         return start, hold_ceiling
 
@@ -859,6 +1034,8 @@ def pace_viral_captions(
             if avail >= micro_orphan_ms:
                 continue
             is_flash = avail < flash_floor_ms
+            allow_soft_rescue = is_flash and len(merged[pos].words) == 1
+            rescue_breaks = strict_breaks if allow_soft_rescue else all_breaks
             max_span = 3000 if is_flash else 2200
             max_gap = 600 if is_flash else 350
 
@@ -875,7 +1052,7 @@ def pace_viral_captions(
             for sl_start, sl_end in neighbors:
                 left = merged[sl_start]
                 right = merged[sl_start + 1]
-                if _crosses_hard(left, right):
+                if _crosses_breaks(left, right, rescue_breaks):
                     continue
                 gap = max(0, right.start_ms - left.end_ms)
                 if gap > max_gap:
@@ -894,11 +1071,12 @@ def pace_viral_captions(
                             merged_chunk.end_ms,
                             prev_bound,
                             next_bound,
+                            breaks=rescue_breaks,
                         )
                         new_dur = max(0, ms_end - ms_start)
                         dangles = (
                             sl_end < len(merged)
-                            and not _crosses_hard(merged_chunk, merged[sl_end])
+                            and not _crosses_any(merged_chunk, merged[sl_end])
                             and (
                                 _clean(merged_chunk.words[-1].text) in _CAPTION_NON_TRAILING
                                 or _is_bound_display_pair(
@@ -927,15 +1105,19 @@ def pace_viral_captions(
                         w2 = all_words[split_k:]
                         c1 = _chunk_from_words(w1)
                         c2 = _chunk_from_words(w2)
-                        if _crosses_hard(c1, c2):
+                        if _crosses_breaks(c1, c2, rescue_breaks):
                             continue
                         if _is_bound_display_pair(w1[-1].text, w2[0].text):
                             continue
                         if max(c1.end_ms - c1.start_ms, c2.end_ms - c2.start_ms) > max_span:
                             continue
-                        s1, e1 = _window_bounds(c1.start_ms, c1.end_ms, prev_bound, c2.start_ms)
+                        s1, e1 = _window_bounds(
+                            c1.start_ms, c1.end_ms, prev_bound, c2.start_ms, breaks=rescue_breaks
+                        )
                         d1 = max(0, e1 - s1)
-                        s2, e2 = _window_bounds(c2.start_ms, c2.end_ms, c1.end_ms, next_bound)
+                        s2, e2 = _window_bounds(
+                            c2.start_ms, c2.end_ms, c1.end_ms, next_bound, breaks=rescue_breaks
+                        )
                         d2 = max(0, e2 - s2)
                         new_min = min(d1, d2)
                         if new_min <= old_min:
@@ -967,34 +1149,102 @@ def pace_viral_captions(
 
     paced: list[ViralCaptionChunk] = []
     for index, chunk in enumerate(merged):
+        if chunk.start_ms >= duration_ms:
+            continue
         prev_end = paced[-1].end_ms if paced else 0
         start = max(0, chunk.start_ms, prev_end)
         next_start = merged[index + 1].start_ms if index + 1 < len(merged) else duration_ms
         # Never extend past the next chunk's start (prevents overlapping cues in SRT/HyperFrames).
         ceiling = min(next_start, duration_ms)
         near_break = next(
-            (br for br in hard_breaks_ms if 0 < br - start <= 40 and chunk.end_ms > br + 40),
+            (br for br in strict_breaks if 0 < br - start <= 40 and chunk.end_ms > br + 40),
             None,
         )
         if near_break is not None and near_break + flash_floor_ms <= ceiling:
             start = near_break
-        if start >= duration_ms or ceiling <= start:
-            continue
+        if start >= duration_ms:
+            # Spoken chunk began inside the clip but prior cues consumed time up to duration_ms.
+            # Preserve Invariant #1: absorb into paced[-1] if safe, else reclaim 1 ms from tail.
+            if (
+                paced
+                and len(paced[-1].words) + len(chunk.words) <= 3
+                and not _crosses_hard(paced[-1], chunk)
+            ):
+                prv_p = paced[-1]
+                comb_words = _clamp_chunk_words_to_bounds(
+                    (*prv_p.words, *chunk.words), prv_p.start_ms, prv_p.end_ms
+                )
+                paced[-1] = replace(
+                    prv_p,
+                    words=comb_words,
+                    has_power_word=prv_p.has_power_word or chunk.has_power_word,
+                )
+                continue
+            donor = next(
+                (
+                    k
+                    for k in range(len(paced) - 1, -1, -1)
+                    if paced[k].end_ms - paced[k].start_ms >= 2
+                ),
+                None,
+            )
+            if donor is None:
+                continue
+            d_chunk = paced[donor]
+            d_end = d_chunk.end_ms - 1
+            paced[donor] = replace(
+                d_chunk,
+                words=_clamp_chunk_words_to_bounds(d_chunk.words, d_chunk.start_ms, d_end),
+                end_ms=d_end,
+            )
+            for shift_i in range(donor + 1, len(paced)):
+                sc = paced[shift_i]
+                ns, ne = sc.start_ms - 1, sc.end_ms - 1
+                paced[shift_i] = replace(
+                    sc,
+                    words=_clamp_chunk_words_to_bounds(sc.words, ns, ne),
+                    start_ms=ns,
+                    end_ms=ne,
+                )
+            prev_end = paced[-1].end_ms
+            start = prev_end
+            ceiling = duration_ms
+        if ceiling <= start:
+            # Sub-ms expanded or touching chunks must NEVER be dropped (Invariant #1).
+            if (
+                paced
+                and len(paced[-1].words) + len(chunk.words) <= 3
+                and not _crosses_hard(paced[-1], chunk)
+                and not _ends_sentence(paced[-1].words[-1].text)
+            ):
+                prv_p = paced[-1]
+                new_end = max(prv_p.end_ms, min(duration_ms, chunk.end_ms))
+                comb_words = _clamp_chunk_words_to_bounds(
+                    (*prv_p.words, *chunk.words), prv_p.start_ms, new_end
+                )
+                paced[-1] = replace(
+                    prv_p,
+                    words=comb_words,
+                    end_ms=new_end,
+                    has_power_word=prv_p.has_power_word or chunk.has_power_word,
+                )
+                continue
+            ceiling = min(duration_ms, start + 1)
         base_end = min(max(start + 1, chunk.end_ms), ceiling)
-        # Never extend post-speech hold past an upcoming hard break (e.g. solo -> 50/50 split cut).
-        next_break = min((br for br in hard_breaks_ms if br >= base_end), default=ceiling)
+        # Never extend post-speech hold past an upcoming break (e.g. solo -> 50/50 split cut).
+        next_break = min((br for br in all_breaks if br >= base_end), default=ceiling)
         hold_ceiling = max(base_end, min(ceiling, next_break))
         # Reserve up to 80 ms of pre-speech lead-in headroom when next_chunk itself is CPS-tight.
         if (
             index + 1 < len(merged)
             and hold_ceiling > base_end
-            and not _crosses_hard(chunk, merged[index + 1])
+            and not _crosses_any(chunk, merged[index + 1])
         ):
             nxt_chunk = merged[index + 1]
             nxt_min_ms = _min_chunk_display_ms(nxt_chunk)
             nxt_after_start = merged[index + 2].start_ms if index + 2 < len(merged) else duration_ms
             nxt_break = min(
-                (br for br in hard_breaks_ms if br >= nxt_chunk.end_ms),
+                (br for br in all_breaks if br >= nxt_chunk.end_ms),
                 default=min(nxt_after_start, duration_ms),
             )
             nxt_ceil = max(nxt_chunk.end_ms, min(nxt_after_start, duration_ms, nxt_break))
@@ -1015,44 +1265,89 @@ def pace_viral_captions(
             end = std_end
         # D-400: Pre-speech lead-in CPS smoothing — if a rapid chunk still sits below comfortable
         # display duration (~24 CPS), borrow up to 80 ms of silence before start without crossing
-        # the prior chunk or a hard break.
-        prev_break = max((br for br in hard_breaks_ms if br <= start), default=prev_end)
+        # the prior chunk or a break.
+        prev_break = max((br for br in all_breaks if br <= start), default=prev_end)
         lead_floor = max(prev_end, prev_break)
         if end - start < min_display_ms and start > lead_floor:
             deficit = min_display_ms - (end - start)
             lead_in = min(80, deficit, start - lead_floor)
             if lead_in > 0:
                 start -= lead_in
-        # Rescue unmergeable micro-orphan locked before a 3-word atomic numeral+scale+unit group:
-        # borrow minimal ms forward so neither cue falls below flash_floor_ms (160 ms).
-        if (
-            end - start < flash_floor_ms
-            and index + 1 < len(merged)
-            and not _crosses_hard(chunk, merged[index + 1])
-        ):
-            nxt_end = min(
-                duration_ms,
-                max(merged[index + 1].end_ms, merged[index + 1].start_ms + flash_floor_ms),
-            )
-            wanted_end = min(duration_ms, start + flash_floor_ms)
-            if nxt_end - wanted_end >= flash_floor_ms and not any(
-                end < br <= wanted_end for br in hard_breaks_ms
+        # Rescue unmergeable micro-orphan (< flash_floor_ms): single-word flash cues may cross
+        # soft_breaks_ms (never hard_breaks_ms) so 140 ms flash cues like 'پێش' never ship.
+        if end - start < flash_floor_ms:
+            can_cross_soft = len(chunk.words) == 1
+            rescue_br = strict_breaks if can_cross_soft else all_breaks
+            if can_cross_soft:
+                next_hard = min((br for br in strict_breaks if br >= base_end), default=ceiling)
+                soft_hold_ceil = max(base_end, min(ceiling, next_hard))
+                if soft_hold_ceil > end:
+                    end = min(start + flash_floor_ms, soft_hold_ceil)
+            if can_cross_soft and end - start < flash_floor_ms:
+                prev_hard = max((br for br in strict_breaks if br <= start), default=prev_end)
+                soft_lead_floor = max(prev_end, prev_hard)
+                if start > soft_lead_floor:
+                    deficit = flash_floor_ms - (end - start)
+                    start -= min(deficit, start - soft_lead_floor)
+            if (
+                end - start < flash_floor_ms
+                and index + 1 < len(merged)
+                and not (
+                    _crosses_hard(chunk, merged[index + 1])
+                    if can_cross_soft
+                    else _crosses_any(chunk, merged[index + 1])
+                )
             ):
-                end = wanted_end
+                nxt_end = min(
+                    duration_ms,
+                    max(merged[index + 1].end_ms, merged[index + 1].start_ms + flash_floor_ms),
+                )
+                wanted_end = min(duration_ms, start + flash_floor_ms)
+                if nxt_end - wanted_end >= flash_floor_ms and not any(
+                    end < br <= wanted_end for br in rescue_br
+                ):
+                    end = wanted_end
+            if can_cross_soft and end - start < flash_floor_ms and paced:
+                prv_p = paced[-1]
+                wanted_start = max(0, end - flash_floor_ms)
+                if (
+                    wanted_start < start
+                    and wanted_start <= prv_p.end_ms
+                    and (wanted_start - prv_p.start_ms) >= max(flash_floor_ms, len(prv_p.words))
+                    and not _crosses_hard(prv_p, chunk)
+                    and not any(wanted_start <= br <= start for br in strict_breaks)
+                ):
+                    prv_words = _clamp_chunk_words_to_bounds(
+                        prv_p.words, prv_p.start_ms, wanted_start
+                    )
+                    paced[-1] = replace(prv_p, words=prv_words, end_ms=wanted_start)
+                    start = wanted_start
+        straddled_strict_break = False
+        for br in strict_breaks:
+            if start < br < end:
+                if (br - start) >= max(160, end - br):
+                    end = br
+                    straddled_strict_break = True
+                elif (end - br) >= 160:
+                    start = br
+                    straddled_strict_break = True
         if end <= start:
             continue
-        clamped_words = tuple(
-            replace(
-                w,
-                start_ms=max(start, min(w.start_ms, end)),
-                end_ms=max(max(start, min(w.start_ms, end)), min(w.end_ms, end)),
+        if straddled_strict_break:
+            clamped_words = _clamp_chunk_words_to_bounds(chunk.words, start, end)
+        else:
+            clamped_words = tuple(
+                replace(
+                    w,
+                    start_ms=max(start, min(w.start_ms, end)),
+                    end_ms=max(max(start, min(w.start_ms, end)), min(w.end_ms, end)),
+                )
+                for w in chunk.words
             )
-            for w in chunk.words
-        )
         paced.append(replace(chunk, words=clamped_words, start_ms=start, end_ms=end))
 
     # Bounded <= 80 ms display-boundary CPS smoothing for rapid bursts (> 26 CPS) adjacent
-    # to slow cues (<= 23 CPS, >= 360 ms), keeping hard breaks and monotonic bounds intact.
+    # to slow cues (<= 23 CPS, >= 360 ms), keeping breaks and monotonic bounds intact.
     for idx in range(len(paced)):
         ch = paced[idx]
         vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1064,7 +1359,7 @@ def pace_viral_captions(
             need > 0
             and idx + 1 < len(paced)
             and ch.end_ms == paced[idx + 1].start_ms
-            and not _crosses_hard(ch, paced[idx + 1])
+            and not _crosses_any(ch, paced[idx + 1])
         ):
             nxt = paced[idx + 1]
             nxt_vis = len(" ".join(nxt.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1073,19 +1368,13 @@ def pace_viral_captions(
             if slack > 0:
                 shift = min(80, need, slack)
                 new_b = ch.end_ms + shift
-                if new_b < nxt.end_ms and not any(ch.end_ms < br <= new_b for br in hard_breaks_ms):
+                if (
+                    new_b < nxt.end_ms
+                    and (nxt.end_ms - new_b) >= max(1, len(nxt.words))
+                    and not any(ch.end_ms < br <= new_b for br in all_breaks)
+                ):
                     paced[idx] = replace(ch, end_ms=new_b)
-                    nxt_words = tuple(
-                        replace(
-                            w,
-                            start_ms=max(new_b, min(w.start_ms, nxt.end_ms)),
-                            end_ms=max(
-                                max(new_b, min(w.start_ms, nxt.end_ms)),
-                                min(w.end_ms, nxt.end_ms),
-                            ),
-                        )
-                        for w in nxt.words
-                    )
+                    nxt_words = _clamp_chunk_words_to_bounds(nxt.words, new_b, nxt.end_ms)
                     paced[idx + 1] = replace(nxt, words=nxt_words, start_ms=new_b)
                     ch = paced[idx]
                     dur = ch.end_ms - ch.start_ms
@@ -1094,7 +1383,7 @@ def pace_viral_captions(
             need > 0
             and idx > 0
             and ch.start_ms == paced[idx - 1].end_ms
-            and not _crosses_hard(paced[idx - 1], ch)
+            and not _crosses_any(paced[idx - 1], ch)
         ):
             prv = paced[idx - 1]
             prv_vis = len(" ".join(prv.text.replace("\u200e", "").replace("\u200f", "").split()))
@@ -1103,23 +1392,117 @@ def pace_viral_captions(
             if slack > 0:
                 shift = min(80, need, slack)
                 new_b = ch.start_ms - shift
-                if new_b > prv.start_ms and not any(
-                    new_b <= br < ch.start_ms for br in hard_breaks_ms
+                if (
+                    new_b > prv.start_ms
+                    and (new_b - prv.start_ms) >= max(1, len(prv.words))
+                    and not any(new_b <= br < ch.start_ms for br in all_breaks)
                 ):
-                    prv_words = tuple(
-                        replace(
-                            w,
-                            start_ms=max(prv.start_ms, min(w.start_ms, new_b)),
-                            end_ms=max(
-                                max(prv.start_ms, min(w.start_ms, new_b)),
-                                min(w.end_ms, new_b),
-                            ),
-                        )
-                        for w in prv.words
-                    )
+                    prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
+                    paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
+                    paced[idx] = replace(ch, start_ms=new_b)
+
+    # Open-silence CPS relief for fast cues (> 26.5 CPS -> target 25.5 CPS): absorb up to
+    # <= 140 ms backward + <= 140 ms forward of free open silence (never crossing all_breaks or
+    # overlapping neighbors). If a cue STILL exceeds 42.0 CPS (threatening Grill's 45.0 CPS
+    # ceiling), allow bounded <= 100 ms borrowing from adjacent cues above 36.0 CPS / 260 ms.
+    for idx in range(len(paced)):
+        ch = paced[idx]
+        vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
+        dur = ch.end_ms - ch.start_ms
+        if vis_len == 0 or dur <= 0 or (vis_len * 1000.0 / dur) <= 26.5:
+            continue
+        need_open = max(0, math.ceil(vis_len * 1000.0 / 25.5) - dur)
+        prev_end = paced[idx - 1].end_ms if idx > 0 else 0
+        prev_br = max((br for br in all_breaks if br <= ch.start_ms), default=prev_end)
+        open_floor = max(prev_end, prev_br)
+        if need_open > 0 and ch.start_ms > open_floor:
+            shift = min(140, need_open, ch.start_ms - open_floor)
+            if shift > 0:
+                ch = replace(ch, start_ms=ch.start_ms - shift)
+                paced[idx] = ch
+                dur = ch.end_ms - ch.start_ms
+                need_open = max(0, math.ceil(vis_len * 1000.0 / 25.5) - dur)
+        next_start = paced[idx + 1].start_ms if idx + 1 < len(paced) else duration_ms
+        next_br = min((br for br in all_breaks if br >= ch.end_ms), default=next_start)
+        open_ceil = min(next_start, next_br)
+        if need_open > 0 and open_ceil > ch.end_ms:
+            shift = min(140, need_open, open_ceil - ch.end_ms)
+            if shift > 0:
+                ch = replace(ch, end_ms=ch.end_ms + shift)
+                paced[idx] = ch
+                dur = ch.end_ms - ch.start_ms
+        if (vis_len * 1000.0 / dur) <= 42.0:
+            continue
+        need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        if (
+            need_42 > 0
+            and idx + 1 < len(paced)
+            and ch.end_ms == paced[idx + 1].start_ms
+            and not _crosses_any(ch, paced[idx + 1])
+        ):
+            nxt = paced[idx + 1]
+            nxt_vis = len(" ".join(nxt.text.replace("\u200e", "").replace("\u200f", "").split()))
+            nxt_min = max(260, math.ceil(nxt_vis * 1000.0 / 36.0))
+            slack = (nxt.end_ms - nxt.start_ms) - nxt_min
+            if slack > 0:
+                shift = min(100, need_42, slack)
+                new_b = ch.end_ms + shift
+                if (
+                    new_b < nxt.end_ms
+                    and (nxt.end_ms - new_b) >= max(1, len(nxt.words))
+                    and not any(ch.end_ms <= br <= new_b for br in all_breaks)
+                ):
+                    ch = replace(ch, end_ms=new_b)
+                    paced[idx] = ch
+                    nxt_words = _clamp_chunk_words_to_bounds(nxt.words, new_b, nxt.end_ms)
+                    paced[idx + 1] = replace(nxt, words=nxt_words, start_ms=new_b)
+                    dur = ch.end_ms - ch.start_ms
+                    need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        if (
+            need_42 > 0
+            and idx > 0
+            and ch.start_ms == paced[idx - 1].end_ms
+            and not _crosses_any(paced[idx - 1], ch)
+        ):
+            prv = paced[idx - 1]
+            prv_vis = len(" ".join(prv.text.replace("\u200e", "").replace("\u200f", "").split()))
+            prv_min = max(260, math.ceil(prv_vis * 1000.0 / 36.0))
+            slack = (prv.end_ms - prv.start_ms) - prv_min
+            if slack > 0:
+                shift = min(100, need_42, slack)
+                new_b = ch.start_ms - shift
+                if (
+                    new_b > prv.start_ms
+                    and (new_b - prv.start_ms) >= max(1, len(prv.words))
+                    and not any(new_b <= br <= ch.start_ms for br in all_breaks)
+                ):
+                    prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
                     paced[idx] = replace(ch, start_ms=new_b)
     return tuple(paced)
+
+
+def _clamp_chunk_words_to_bounds(
+    chunk_words: Sequence[ViralCaptionWord],
+    lo_ms: int,
+    hi_ms: int,
+) -> tuple[ViralCaptionWord, ...]:
+    """Clamp chunk word spans into ``[lo_ms, hi_ms]`` while preserving ``start_ms < end_ms``."""
+    n = len(chunk_words)
+    if n == 0 or hi_ms <= lo_ms:
+        return tuple(chunk_words)
+    clamped: list[ViralCaptionWord] = []
+    prev_s = lo_ms
+    for i, w in enumerate(chunk_words):
+        rem = n - i
+        min_s = max(prev_s, lo_ms + i) if (hi_ms - lo_ms) >= n else lo_ms
+        max_s = max(min_s, hi_ms - rem) if (hi_ms - lo_ms) >= n else max(lo_ms, hi_ms - 1)
+        s_ms = max(min_s, min(w.start_ms, max_s))
+        max_e = max(s_ms + 1, hi_ms - (rem - 1)) if (hi_ms - lo_ms) >= n else hi_ms
+        e_ms = max(s_ms + 1, min(w.end_ms, max_e))
+        clamped.append(replace(w, start_ms=s_ms, end_ms=e_ms))
+        prev_s = s_ms
+    return tuple(clamped)
 
 
 def chunks_to_srt_sentences(
@@ -1130,26 +1513,29 @@ def chunks_to_srt_sentences(
     from hawedit.sentences import Sentence
 
     out: list[Sentence] = []
+    prev_end = 0
     for chunk in chunks:
         if not chunk.words:
             continue
+        c_start = max(chunk.start_ms, prev_end)
+        c_end = max(c_start + 1, chunk.end_ms)
         last_i = len(chunk.words) - 1
-        out.append(
-            Sentence(
-                words=tuple(
-                    Word(
-                        w.text,
-                        chunk.start_ms if i == 0 else w.start_ms,
-                        chunk.end_ms
-                        if i == last_i
-                        else max((chunk.start_ms if i == 0 else w.start_ms) + 1, w.end_ms),
-                        words[w.index].conf if 0 <= w.index < len(words) else 1.0,
-                    )
-                    for i, w in enumerate(chunk.words)
-                ),
-                complete=True,
+        sent_words: list[Word] = []
+        for i, w in enumerate(chunk.words):
+            raw_s = c_start if i == 0 else w.start_ms
+            w_start = max(c_start, min(raw_s, c_end - 1))
+            raw_e = c_end if i == last_i else w.end_ms
+            w_end = max(w_start + 1, min(raw_e, c_end) if i < last_i else raw_e)
+            sent_words.append(
+                Word(
+                    w.text,
+                    w_start,
+                    w_end,
+                    words[w.index].conf if 0 <= w.index < len(words) else 1.0,
+                )
             )
-        )
+        out.append(Sentence(words=tuple(sent_words), complete=True))
+        prev_end = sent_words[-1].end_ms
     return tuple(out)
 
 
@@ -1228,11 +1614,41 @@ def _split_directional_runs(text: str, *, base_rtl: bool) -> list[tuple[str, boo
     if all(d is None for d in strong_dirs):
         return [(text, base_rtl)]
 
-    # Attach European terminators (e.g. '%' in '100%', '$' in '$50') to adjacent EN digits.
+    # Attach European terminators (e.g. '%', '٪', '$') to adjacent EN or AN digits.
     for idx, bc in enumerate(classes):
         if bc == "ET" and (
-            (idx > 0 and classes[idx - 1] == "EN") or (idx + 1 < n and classes[idx + 1] == "EN")
+            (idx > 0 and classes[idx - 1] in _NUM_BIDI)
+            or (idx + 1 < n and classes[idx + 1] in _NUM_BIDI)
         ):
+            strong_dirs[idx] = False
+    for idx in range(1, n):
+        if (
+            classes[idx] == "ET"
+            and strong_dirs[idx] is None
+            and classes[idx - 1] == "ET"
+            and strong_dirs[idx - 1] is False
+        ):
+            strong_dirs[idx] = False
+    for idx in range(n - 2, -1, -1):
+        if (
+            classes[idx] == "ET"
+            and strong_dirs[idx] is None
+            and classes[idx + 1] == "ET"
+            and strong_dirs[idx + 1] is False
+        ):
+            strong_dirs[idx] = False
+    # Bind prefix signs ('+', '-') before EN/AN (or currency-prefixed digits) and prefix '@'/'#'
+    # before Latin/EN/AN runs to LTR so '-50', '+25%', '@handle', '#AI' never visually reverse.
+    for idx, ch in enumerate(text):
+        if strong_dirs[idx] is not None:
+            continue
+        at_token_lead = idx == 0 or strong_dirs[idx - 1] is None
+        if classes[idx] == "ES" and at_token_lead and idx + 1 < n:
+            if classes[idx + 1] in _NUM_BIDI or (
+                classes[idx + 1] == "ET" and strong_dirs[idx + 1] is False
+            ):
+                strong_dirs[idx] = False
+        elif ch in ("@", "#") and at_token_lead and idx + 1 < n and classes[idx + 1] in _LTR_BIDI:
             strong_dirs[idx] = False
 
     # Resolve remaining weak/neutral chars via nearest surrounding strong runs (UAX #9 N1/N2).
@@ -1320,6 +1736,7 @@ class _HookTitleLayout:
     center_y: float
     accent_bar_rect: tuple[float, float, float, float] | None = None
     accent_line_index: int | None = None
+    is_rtl: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1329,10 +1746,132 @@ class _ParsedInterruptCard:
     body_lines: tuple[str, ...]
 
 
-def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
+class _UnsetType:
+    """Typed sentinel distinguishing omitted optional arguments from explicit ``None``."""
+
+
+_UNSET: Final[_UnsetType] = _UnsetType()
+
+
+def resolve_speaker_bio_window_ms(
+    duration_ms: int,
+    *,
+    blocked_windows_ms: Sequence[tuple[int, int]] = (),
+    preferred_start_ms: int = SPEAKER_BIO_START_MS,
+    target_dur_ms: int = 3600,
+    min_dur_ms: int = 2000,
+    end_card_start_ms: int | None = None,
+) -> tuple[int, int] | None:
+    """Choose the earliest talking-head-only window for a speaker lower-third badge.
+
+    Subtracts ``blocked_windows_ms`` (e.g. B-roll and split-screen windows) from
+    ``[preferred_start_ms, end_limit]`` where ``end_limit`` respects ``end_card_start_ms``.
+    Prefers the earliest gap of length ``>= target_dur_ms``; otherwise selects the longest
+    (tie-breaking earliest) gap ``>= min_dur_ms``; returns ``None`` if no clean gap fits.
+    """
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise ValueError(f"duration_ms must be an int > 0, got {duration_ms!r}")
+    if (
+        isinstance(preferred_start_ms, bool)
+        or not isinstance(preferred_start_ms, int)
+        or preferred_start_ms < 0
+    ):
+        raise ValueError(f"preferred_start_ms must be an int >= 0, got {preferred_start_ms!r}")
+    if isinstance(target_dur_ms, bool) or not isinstance(target_dur_ms, int) or target_dur_ms <= 0:
+        raise ValueError(f"target_dur_ms must be an int > 0, got {target_dur_ms!r}")
+    if isinstance(min_dur_ms, bool) or not isinstance(min_dur_ms, int) or min_dur_ms <= 0:
+        raise ValueError(f"min_dur_ms must be an int > 0, got {min_dur_ms!r}")
+    if min_dur_ms > target_dur_ms:
+        raise ValueError(f"min_dur_ms ({min_dur_ms}) must be <= target_dur_ms ({target_dur_ms})")
+
+    end_limit = (
+        duration_ms
+        if end_card_start_ms is None
+        else min(duration_ms, max(0, int(end_card_start_ms)))
+    )
+    earliest = preferred_start_ms
+    if end_limit - earliest < min_dur_ms:
+        return None
+
+    clamped_blocked: list[tuple[int, int]] = []
+    for raw_s, raw_e in blocked_windows_ms:
+        s_ms = int(raw_s)
+        e_ms = int(raw_e)
+        if e_ms <= s_ms:
+            continue
+        cs = max(earliest, s_ms)
+        ce = min(end_limit, e_ms)
+        if ce > cs:
+            clamped_blocked.append((cs, ce))
+    clamped_blocked.sort()
+    merged_blocked: list[list[int]] = []
+    for bs, be in clamped_blocked:
+        if merged_blocked and bs <= merged_blocked[-1][1]:
+            merged_blocked[-1][1] = max(merged_blocked[-1][1], be)
+        else:
+            merged_blocked.append([bs, be])
+
+    free_gaps: list[tuple[int, int]] = []
+    cursor = earliest
+    for bs, be in merged_blocked:
+        if bs > cursor:
+            free_gaps.append((cursor, bs))
+        cursor = max(cursor, be)
+    if end_limit > cursor:
+        free_gaps.append((cursor, end_limit))
+
+    for f0, f1 in free_gaps:
+        if (f1 - f0) >= target_dur_ms:
+            return (f0, f0 + target_dur_ms)
+
+    qualifying = [(f0, f1) for f0, f1 in free_gaps if (f1 - f0) >= min_dur_ms]
+    if not qualifying:
+        return None
+    best_f0, best_f1 = max(qualifying, key=lambda span: (span[1] - span[0], -span[0]))
+    return (best_f0, min(best_f1, best_f0 + target_dur_ms))
+
+
+def _resolve_bio_window_arg(
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType,
+    *,
+    default_start_ms: int = SPEAKER_BIO_START_MS,
+    default_end_ms: int = SPEAKER_BIO_END_MS,
+    duration_ms: int | None = None,
+) -> tuple[int, int] | None:
+    """Resolve explicit/omitted ``speaker_bio_window_ms``; ``None`` suppresses the badge."""
+    if speaker_bio_window_ms is None:
+        return None
+    if isinstance(speaker_bio_window_ms, _UnsetType):
+        s_ms = default_start_ms
+        e_ms = min(default_end_ms, duration_ms) if duration_ms is not None else default_end_ms
+        return (s_ms, e_ms) if e_ms > s_ms else None
+    if not isinstance(speaker_bio_window_ms, tuple) or len(speaker_bio_window_ms) != 2:
+        raise ValueError("speaker_bio_window_ms must be a (start_ms, end_ms) 2-tuple or None")
+    raw_s, raw_e = speaker_bio_window_ms
+    if (
+        isinstance(raw_s, bool)
+        or isinstance(raw_e, bool)
+        or not isinstance(raw_s, int)
+        or not isinstance(raw_e, int)
+        or raw_s < 0
+        or raw_e <= raw_s
+    ):
+        raise ValueError(
+            "speaker_bio_window_ms must have ints 0 <= start_ms < end_ms, "
+            f"got {speaker_bio_window_ms!r}"
+        )
+    e_ms = min(raw_e, duration_ms) if duration_ms is not None else raw_e
+    return (raw_s, e_ms) if e_ms > raw_s else None
+
+
+def _parse_visual_interrupt_card(
+    text_ckb: str, *, max_single_line_chars: int | None = None
+) -> _ParsedInterruptCard:
     """Parse ``LIST:``, ``VS:``, ``TIMELINE:``, ``HERO | LABEL``, or plain interrupt text."""
     from hawedit.v8._card_wire import parse_card_wire
 
+    stat_wrap = max_single_line_chars if max_single_line_chars is not None else 24
+    plain_wrap = max_single_line_chars if max_single_line_chars is not None else 26
     card = parse_card_wire(text_ckb)
     if card.kind == "checklist":
         return _ParsedInterruptCard(
@@ -1354,7 +1893,9 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         return _ParsedInterruptCard(
             kind="stat",
             hero=card.title,
-            body_lines=tuple(_balance_hook_lines(card.items[0].split(), max_single_line_chars=24)),
+            body_lines=tuple(
+                _balance_hook_lines(card.items[0].split(), max_single_line_chars=stat_wrap)
+            ),
         )
     if card.items:
         return _ParsedInterruptCard(kind="plain", hero=None, body_lines=card.items)
@@ -1362,7 +1903,7 @@ def _parse_visual_interrupt_card(text_ckb: str) -> _ParsedInterruptCard:
         kind="plain",
         hero=None,
         body_lines=(
-            tuple(_balance_hook_lines(card.title.split(), max_single_line_chars=26))
+            tuple(_balance_hook_lines(card.title.split(), max_single_line_chars=plain_wrap))
             if card.title
             else ()
         ),
@@ -1416,6 +1957,29 @@ def _platform_default_ass_margin_v(platform_profile: PlatformProfile, play_res_y
     return max(40, min(play_res_y - 40, base_margin + (y_reels - y_plat)))
 
 
+def _matching_split_sub_spans(
+    start_ms: int,
+    end_ms: int,
+    split_screen_windows_ms: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return clamped split sub-intervals if chunk midpoint or majority overlaps split-screen."""
+    if not split_screen_windows_ms or end_ms <= start_ms:
+        return []
+    mid = (start_ms + end_ms) // 2
+    dur = max(1, end_ms - start_ms)
+    sub_spans: list[tuple[int, int]] = []
+    for s_ms, e_ms in split_screen_windows_ms:
+        if e_ms <= s_ms:
+            continue
+        ov = min(end_ms, e_ms) - max(start_ms, s_ms)
+        if s_ms <= mid < e_ms or (ov > 0 and ov * 2 >= dur):
+            cs = max(start_ms, s_ms)
+            ce = min(end_ms, e_ms)
+            if ce > cs:
+                sub_spans.append((cs, ce))
+    return sub_spans
+
+
 def _resolve_chunk_y_center(
     chunk: ViralCaptionChunk,
     *,
@@ -1449,12 +2013,25 @@ def _resolve_chunk_y_center(
             and duration_ms is not None
             and mid >= max(0, duration_ms - END_CARD_DURATION_MS)
         )
-        if not in_end_card and any(
-            e_ms > s_ms
-            and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
-            for s_ms, e_ms in split_screen_windows_ms
-        ):
-            return height // 2
+        split_sub_spans = (
+            _matching_split_sub_spans(chunk.start_ms, chunk.end_ms, split_screen_windows_ms)
+            if not in_end_card
+            else []
+        )
+        if split_sub_spans:
+            top_px_f, _ = _platform_card_ui_limits_px(platform_profile, width=1080, height=height)
+            bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(height)))
+            active_faces = [
+                (int(ft), int(fb))
+                for fs, fe, ft, fb in face_boxes_ms
+                if fb > ft and any(fe > sub_s and fs < sub_e for sub_s, sub_e in split_sub_spans)
+            ]
+            return resolve_split_screen_caption_y(
+                height=height,
+                obstacles=active_faces,
+                platform_top_px=int(round(top_px_f)),
+                platform_bot_px=bot_px,
+            )
     return y_center_px
 
 
@@ -1611,6 +2188,7 @@ class _SkiaHarfBuzzShaper:
         runs = _split_directional_runs(clean_text, base_rtl=base_rtl)
         glyphs: list[int] = []
         positions: list[Any] = []
+        coords: list[tuple[float, float]] = []
         pen_x = 0.0
         for run_text, run_rtl in reversed(runs) if base_rtl else runs:
             buf = hb.Buffer()
@@ -1623,42 +2201,88 @@ class _SkiaHarfBuzzShaper:
                 gid = int(info.codepoint)
                 if gid == 0:
                     raise TikTokSubtitleError(f"HarfBuzz emitted .notdef for {run_text!r}")
+                gx = pen_x + pos.x_offset * scale
+                gy = -pos.y_offset * scale
                 glyphs.append(gid)
-                positions.append(skia.Point(pen_x + pos.x_offset * scale, -pos.y_offset * scale))
+                positions.append(skia.Point(gx, gy))
+                coords.append((gx, gy))
                 pen_x += pos.x_advance * scale
         if not glyphs:
             raise TikTokSubtitleError(f"HarfBuzz shaped zero glyphs for {text!r}")
+        sk_font = self._sk_font(size_px)
         builder = skia.TextBlobBuilder()
-        builder.allocRunPos(self._sk_font(size_px), glyphs, positions)
+        builder.allocRunPos(sk_font, glyphs, positions)
         blob = builder.make()
         if blob is None:
             raise TikTokSubtitleError(f"Skia TextBlobBuilder returned None for {text!r}")
-        b = blob.bounds()
-        return _ShapedWord(
-            blob, pen_x, float(b.left()), float(b.top()), float(b.right()), float(b.bottom())
-        )
+        # Compute tight per-glyph ink bounds instead of blob.bounds() (which uses conservative
+        # font-table xMax and blows out active-word pills by 500+ px on NotoNaskhArabic).
+        ink_l: float | None = None
+        ink_t: float | None = None
+        ink_r: float | None = None
+        ink_b: float | None = None
+        for rect, (gx, gy) in zip(sk_font.getBounds(glyphs), coords, strict=True):
+            if rect.isEmpty():
+                continue
+            rl = float(rect.left()) + gx
+            rt = float(rect.top()) + gy
+            rr = float(rect.right()) + gx
+            rb = float(rect.bottom()) + gy
+            ink_l = rl if ink_l is None else min(ink_l, rl)
+            ink_t = rt if ink_t is None else min(ink_t, rt)
+            ink_r = rr if ink_r is None else max(ink_r, rr)
+            ink_b = rb if ink_b is None else max(ink_b, rb)
+        if ink_l is None or ink_t is None or ink_r is None or ink_b is None:
+            b = blob.bounds()
+            ink_l, ink_t, ink_r, ink_b = (
+                float(b.left()),
+                float(b.top()),
+                float(b.right()),
+                float(b.bottom()),
+            )
+        return _ShapedWord(blob, pen_x, ink_l, ink_t, ink_r, ink_b)
 
     def layout_chunk(
-        self, chunk: ViralCaptionChunk, *, width: int, y_center_px: int
+        self,
+        chunk: ViralCaptionChunk,
+        *,
+        width: int,
+        y_center_px: int,
+        platform_profile: PlatformProfile = "reels",
     ) -> _LaidOutChunk:
         rtl = any(_has_rtl(w.text) for w in chunk.words)
-        max_w = float(width - 152)
+        scale_w = min(1.0, float(width) / 1080.0)
+        _, plat_right_px = _platform_card_ui_limits_px(platform_profile, width=width, height=1920)
+        left_safe = 64.0 * scale_w
+        right_safe = min(float(width) - 64.0 * scale_w, plat_right_px - 24.0 * scale_w)
+        if right_safe <= left_safe + 48.0:
+            left_safe = 24.0 * scale_w
+            right_safe = max(left_safe + 48.0, float(width) - 24.0 * scale_w)
+        # Fit (total_w + 2 * pad_x) * 1.07 inside the platform-safe horizontal span.
+        max_w = max(48.0, (right_safe - left_safe) / 1.07)
+        center_x = (left_safe + right_safe) * 0.5
+        soft_floor = max(12.0, 46.0 * scale_w)
 
         def measure(px: float) -> tuple[list[_ShapedWord], float, float]:
             shaped = [self.shape_token(w.text, px, base_rtl=rtl) for w in chunk.words]
-            gap = px * 0.48
+            gap = px * (0.48 if rtl else 0.30)
             return shaped, gap, sum(s.advance_px for s in shaped) + gap * (len(shaped) - 1)
 
-        px = float(DEFAULT_FONT_SIZE_PX)
+        px = float(DEFAULT_FONT_SIZE_PX) * scale_w
         shaped, gap, total_w = measure(px)
         pad_x = px * 0.24
         if total_w + 2.0 * pad_x > max_w and total_w > 0.0:
-            px = max(46.0, px * ((max_w - 2.0 * pad_x) / total_w))
+            px = max(soft_floor, px * ((max_w - 2.0 * pad_x) / total_w))
+            shaped, gap, total_w = measure(px)
+            pad_x = px * 0.24
+        if total_w + 2.0 * pad_x > max_w and total_w > 0.0:
+            avail_w = max(16.0, max_w - 2.0 * pad_x)
+            px = max(12.0, px * (avail_w / total_w))
             shaped, gap, total_w = measure(px)
             pad_x = px * 0.24
 
         origins: list[float] = []
-        cursor = (width + total_w) * 0.5 if rtl else (width - total_w) * 0.5
+        cursor = center_x + total_w * 0.5 if rtl else center_x - total_w * 0.5
         for s in shaped:
             if rtl:
                 cursor -= s.advance_px
@@ -1687,7 +2311,7 @@ class _SkiaHarfBuzzShaper:
             baseline_y,
             baseline_y + ascent - px * 0.16,
             baseline_y + descent + px * 0.18,
-            width * 0.5,
+            center_x,
             float(y_center_px),
             px,
         )
@@ -1701,12 +2325,20 @@ class _SkiaHarfBuzzShaper:
         lines_text = _balance_hook_lines(
             tokens, max_single_line_chars=16 if len(tokens) >= 3 else 24
         )
-        max_w, pad_x, pad_y, size = float(width - 180), 34.0, 22.0, 54.0
-        accent_h, accent_gap = 5.0, 12.0
+        scale_w = min(1.0, float(width) / 1080.0)
+        max_w = max(64.0, float(width) - 180.0 * scale_w)
+        pad_x, pad_y, size = 34.0 * scale_w, 22.0 * scale_w, 54.0 * scale_w
+        soft_floor = max(12.0, 34.0 * scale_w)
+        accent_h, accent_gap = 5.0 * scale_w, 12.0 * scale_w
         shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
         widest = max(s.advance_px for s in shaped)
         if widest + 2.0 * pad_x > max_w and widest > 0.0:
-            size = max(34.0, size * ((max_w - 2.0 * pad_x) / widest))
+            size = max(soft_floor, size * ((max_w - 2.0 * pad_x) / widest))
+            shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
+            widest = max(s.advance_px for s in shaped)
+        if widest + 2.0 * pad_x > max_w and widest > 0.0:
+            avail_w = max(16.0, max_w - 2.0 * pad_x)
+            size = max(12.0, size * (avail_w / widest))
             shaped = [self.shape_token(t, size, base_rtl=_has_rtl(t)) for t in lines_text]
             widest = max(s.advance_px for s in shaped)
         accent_w = max(84.0, min(widest * 0.44, 150.0))
@@ -1734,6 +2366,7 @@ class _SkiaHarfBuzzShaper:
             (y_top_px + box_bottom) * 0.5,
             accent_bar_rect=accent_bar,
             accent_line_index=accent_idx,
+            is_rtl=any(_has_rtl(t) for t in lines_text),
         )
 
     def layout_visual_interrupt(
@@ -1754,7 +2387,7 @@ class _SkiaHarfBuzzShaper:
             raise ValueError("visual_interrupt text_ckb must not be empty")
         border_hex = (
             preset.interrupt_top_border_hex
-            if position in ("top", "upper_left")
+            if position in ("top", "upper_left", "upper_right")
             else preset.interrupt_chest_border_hex
         )
         border_rgb = _hex_to_rgb(border_hex)
@@ -1766,13 +2399,22 @@ class _SkiaHarfBuzzShaper:
         shadow_pad_x = 50.0 * (float(width) / 1080.0)
         shadow_pad_top = 34.0 * (float(height) / 1920.0)
         right_edge_max = platform_right_x_px - shadow_pad_x
-        card = _parse_visual_interrupt_card(text_ckb)
+        is_corner = position in ("upper_left", "upper_right")
+        card = _parse_visual_interrupt_card(
+            text_ckb, max_single_line_chars=16 if is_corner else None
+        )
 
         def _horizontal_bounds(inner_w: float, pad_x_val: float) -> tuple[float, float, float]:
             box_w = min(max_w, inner_w + 2.0 * pad_x_val)
+            if position in ("upper_left", "upper_right"):
+                box_w = min(max_w, max(box_w, 0.240 * float(width)))
             if position == "upper_left":
                 b_left = 0.045 * float(width)
                 b_right = b_left + box_w
+                return b_left, b_right, (b_left + b_right) * 0.5
+            if position == "upper_right":
+                b_right = 0.955 * float(width)
+                b_left = max(0.045 * float(width), b_right - box_w)
                 return b_left, b_right, (b_left + b_right) * 0.5
             b_left = (width - box_w) * 0.5
             b_right = b_left + box_w
@@ -1784,11 +2426,11 @@ class _SkiaHarfBuzzShaper:
             return b_left, b_right, (b_left + b_right) * 0.5
 
         def _vertical_top(box_h_val: float, structured: bool) -> float:
-            if position == "upper_left":
+            if position in ("upper_left", "upper_right"):
                 ul_top = (
                     (platform_top_y_px + shadow_pad_top)
                     if platform_profile != "generic"
-                    else (platform_top_y_px + 8.0)
+                    else max(8.0, 98.0 * (float(height) / 1920.0))
                 )
                 return max(8.0, min(float(height) - box_h_val - 16.0, ul_top))
             if position == "lower_chest":
@@ -1814,14 +2456,18 @@ class _SkiaHarfBuzzShaper:
         # Structured card mode: Stat ('HERO | LABEL'), Checklist ('LIST:...'), VS, or Timeline
         if card.hero is not None and card.body_lines:
             is_structured = card.kind in ("checklist", "vs", "timeline")
-            if position == "upper_left":
-                max_w = max(80.0, 0.255 * float(width))
-                pad_x = min(18.0, max_w * 0.12)
-                pad_y = 11.0
-                hero_sz = 30.0 if is_structured else 38.0
-                label_sz = 22.0 if is_structured else 24.0
-                min_hero, min_lbl = 18.0, 16.0
-                div_gap_top, div_h, div_gap_bot = 6.0, 2.5, 7.0
+            is_numeric_hero = (
+                card.kind == "stat"
+                and re.search(r"[0-9\u0660-\u0669\u06F0-\u06F9]", card.hero) is not None
+            )
+            if is_corner:
+                max_w = max(80.0, 0.370 * float(width))
+                pad_x = min(20.0, max_w * 0.12)
+                pad_y = 14.0
+                hero_sz = 52.0 if is_numeric_hero else 38.0
+                label_sz = 34.0
+                min_hero, min_lbl = 26.0, 26.0
+                div_gap_top, div_h, div_gap_bot = 12.0, 3.0, 12.0
             elif position == "lower_chest":
                 max_w = max(
                     120.0,
@@ -2052,7 +2698,7 @@ class _SkiaHarfBuzzShaper:
             box_bottom = box_top + box_h
             hero_base = box_top + pad_y - hero_s.ink_top
             div_y = box_top + pad_y + hero_h + div_gap_top
-            div_w = min(widest * 0.65, 220.0)
+            div_w = min(widest * 0.45, 130.0) if is_corner else min(widest * 0.65, 220.0)
             div_rect = (box_cx - div_w * 0.5, div_y, box_cx + div_w * 0.5, div_y + div_h)
             stat_bar_rect: tuple[float, float, float, float] | None = None
             if stat_bar_pct > 0.0:
@@ -2067,7 +2713,7 @@ class _SkiaHarfBuzzShaper:
             if num_match is not None:
                 raw_num = num_match.group(1)
                 target_f = float(raw_num)
-                if math.isfinite(target_f) and abs(target_f) <= 1e15:
+                if math.isfinite(target_f) and 3.0 <= abs(target_f) <= 1e15:
                     decimals = len(raw_num.split(".")[1]) if "." in raw_num else 0
                     pre_str = card.hero[: num_match.start(1)]
                     post_str = card.hero[num_match.end(1) :]
@@ -2123,9 +2769,9 @@ class _SkiaHarfBuzzShaper:
         lines_text = list(card.body_lines)
         if not lines_text:
             raise ValueError("visual_interrupt text_ckb has no renderable content")
-        if position == "upper_left":
-            max_w = max(80.0, 0.255 * float(width))
-            pad_x, pad_y, size, min_sz = min(18.0, max_w * 0.12), 11.0, 28.0, 18.0
+        if is_corner:
+            max_w = max(80.0, 0.370 * float(width))
+            pad_x, pad_y, size, min_sz = min(20.0, max_w * 0.12), 14.0, 34.0, 26.0
         elif position == "lower_chest":
             max_w = max(
                 120.0,
@@ -2576,10 +3222,15 @@ def _draw_hook_title(
         return
 
     corner_r = 14.0 if hook_layout == "editorial_ribbon" else 24.0
-    ed_extra_r = 14.0 if hook_layout == "editorial_ribbon" else 0.0
+    ed_extra = 14.0 if hook_layout == "editorial_ribbon" else 0.0
+    ed_extra_l = ed_extra if not hook.is_rtl else 0.0
+    ed_extra_r = ed_extra if hook.is_rtl else 0.0
     rrect = skia.RRect.MakeRectXY(
         skia.Rect.MakeLTRB(
-            hook.box_left, hook.box_top, hook.box_right + ed_extra_r, hook.box_bottom
+            hook.box_left - ed_extra_l,
+            hook.box_top,
+            hook.box_right + ed_extra_r,
+            hook.box_bottom,
         ),
         corner_r,
         corner_r,
@@ -2612,12 +3263,18 @@ def _draw_hook_title(
         ),
     )
     if hook_layout == "editorial_ribbon":
-        # Sleek vertical RTL right-edge brand ribbon (MasterClass / Bloomberg editorial feel).
+        # Vertical brand ribbon: right edge for RTL, mirrored to left edge for LTR.
+        if hook.is_rtl:
+            rib_l = hook.box_right + ed_extra_r - 16.0
+            rib_r = hook.box_right + ed_extra_r - 7.0
+        else:
+            rib_l = hook.box_left - ed_extra_l + 7.0
+            rib_r = hook.box_left - ed_extra_l + 16.0
         rib_rrect = skia.RRect.MakeRectXY(
             skia.Rect.MakeLTRB(
-                hook.box_right + ed_extra_r - 16.0,
+                rib_l,
                 hook.box_top + 16.0,
-                hook.box_right + ed_extra_r - 7.0,
+                rib_r,
                 hook.box_bottom - 16.0,
             ),
             4.5,
@@ -2658,22 +3315,79 @@ def _draw_caption_chunk(
     active_idx, p_left, p_right, rgb, pill_alpha, active_ink_rgb, is_power = _active_word_state(
         layout, t_ms, preset
     )
-    scale = spring_bounce_scale(dt) * (1.04 if is_power else 1.0)
-    fade = 1.0 if dt >= 40.0 else 0.35 + 0.65 * max(0.0, dt / 40.0)
+    chunk_scale = spring_bounce_scale(dt)
+    fade = 1.0 if dt >= 25.0 else 0.68 + 0.32 * max(0.0, dt / 25.0)
     a_full = max(0, min(255, round(fade * 255)))
     a_pill = max(0, min(255, round(fade * pill_alpha)))
     radius = min(26.0, (layout.pill_bottom - layout.pill_top) * 0.28)
-    pill = skia.RRect.MakeRectXY(
-        skia.Rect.MakeLTRB(p_left, layout.pill_top, p_right, layout.pill_bottom), radius, radius
+
+    cur_lw = layout.words[active_idx]
+    w_dt = max(0.0, t_ms - cur_lw.word.start_ms)
+    w_u = min(1.0, w_dt / 80.0)
+    w_ease = 1.0 - (1.0 - w_u) ** 3
+    w_scale = 1.0 + (0.10 if is_power else 0.06) * w_ease
+    w_lift_y = -2.5 * w_ease
+    p_cx = (p_left + p_right) * 0.5
+    p_cy = (layout.pill_top + layout.pill_bottom) * 0.5
+    cur_cx = (cur_lw.pill_left + cur_lw.pill_right) * 0.5
+    sp_half_w = (p_right - p_left) * 0.5 * w_scale
+    sp_half_h = (layout.pill_bottom - layout.pill_top) * 0.5 * w_scale
+    sp_cy = p_cy + w_lift_y
+    scaled_pill = skia.RRect.MakeRectXY(
+        skia.Rect.MakeLTRB(
+            p_cx - sp_half_w,
+            sp_cy - sp_half_h,
+            p_cx + sp_half_w,
+            sp_cy + sp_half_h,
+        ),
+        radius * w_scale,
+        radius * w_scale,
     )
+
     canvas.save()
     canvas.translate(layout.center_x, layout.center_y)
-    canvas.scale(scale, scale)
+    canvas.scale(chunk_scale, chunk_scale)
     canvas.translate(-layout.center_x, -layout.center_y)
+
+    # Soft feathered dark caption scrim + pill drop shadow clipped OUTSIDE scaled_pill so
+    # fade-in / glass pills stay pure vivid hue (never muddied by dark underlayers).
+    chunk_left = min(lw.pill_left for lw in layout.words) - 18.0
+    chunk_right = max(lw.pill_right for lw in layout.words) + 18.0
     canvas.save()
+    canvas.clipRect(
+        skia.Rect.MakeLTRB(
+            chunk_left - 80.0,
+            layout.pill_top - 64.0,
+            chunk_right + 80.0,
+            layout.pill_bottom + 64.0,
+        )
+    )
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
+    scrim_rrect = skia.RRect.MakeRectXY(
+        skia.Rect.MakeLTRB(
+            chunk_left,
+            layout.pill_top - 6.0,
+            chunk_right,
+            layout.pill_bottom + 6.0,
+        ),
+        28.0,
+        28.0,
+    )
+    canvas.drawRRect(
+        scrim_rrect,
+        skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(round(90 * fade), 6, 8, 14),
+            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 24.0),
+        ),
+    )
+    canvas.restore()
+
+    canvas.save()
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
     canvas.translate(0.0, 8.0)
     canvas.drawRRect(
-        pill,
+        scaled_pill,
         skia.Paint(
             AntiAlias=True,
             Color=skia.ColorSetARGB(round(165 * fade), 0, 0, 0),
@@ -2681,7 +3395,7 @@ def _draw_caption_chunk(
         ),
     )
     canvas.restore()
-    canvas.drawRRect(pill, skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_pill, *rgb)))
+    canvas.drawRRect(scaled_pill, skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_pill, *rgb)))
     if not is_power and preset.active_pill_border_hex is not None:
         border_rgb = _hex_to_rgb(preset.active_pill_border_hex)
         border_a = round(preset.active_pill_border_alpha * fade)
@@ -2690,7 +3404,7 @@ def _draw_caption_chunk(
         border_a = round((75 if is_power else preset.active_pill_border_alpha) * fade)
     if preset.active_pill_border_width_px > 0.0 and border_a > 0:
         canvas.drawRRect(
-            pill,
+            scaled_pill,
             skia.Paint(
                 AntiAlias=True,
                 Style=skia.Paint.kStroke_Style,
@@ -2700,48 +3414,87 @@ def _draw_caption_chunk(
         )
     outline_rgb = _hex_to_rgb(preset.inactive_outline_hex)
     white_rgb = _hex_to_rgb(preset.inactive_text_hex)
+    stroke_w = max(12.0, layout.font_size_px * 0.18)
+
+    def _inactive_paints(word_fade: float) -> tuple[Any, Any, Any]:
+        wa = max(0, min(255, round(word_fade * 255)))
+        w_sh = skia.Paint(
+            AntiAlias=True,
+            Color=skia.ColorSetARGB(round(215 * word_fade), 0, 0, 0),
+            MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6.0),
+        )
+        w_stroke = skia.Paint(
+            AntiAlias=True,
+            Style=skia.Paint.kStroke_Style,
+            StrokeWidth=stroke_w,
+            StrokeJoin=skia.Paint.kRound_Join,
+            StrokeCap=skia.Paint.kRound_Cap,
+            Color=skia.ColorSetARGB(wa, *outline_rgb),
+        )
+        w_fill = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(wa, *white_rgb))
+        return w_sh, w_stroke, w_fill
+
+    sh_full, stroke_full, fill_full = _inactive_paints(fade)
+    sh_dim, stroke_dim, fill_dim = _inactive_paints(fade * 0.82)
+
     canvas.save()
-    canvas.clipRRect(pill, skia.ClipOp.kDifference, True)
-    sh = skia.Paint(
-        AntiAlias=True,
-        Color=skia.ColorSetARGB(round(190 * fade), 0, 0, 0),
-        MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 6.0),
-    )
-    stroke = skia.Paint(
-        AntiAlias=True,
-        Style=skia.Paint.kStroke_Style,
-        StrokeWidth=max(8.0, layout.font_size_px * 0.13),
-        StrokeJoin=skia.Paint.kRound_Join,
-        StrokeCap=skia.Paint.kRound_Cap,
-        Color=skia.ColorSetARGB(a_full, *outline_rgb),
-    )
-    fill = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *white_rgb))
-    for lw in layout.words:
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kDifference, True)
+    for k, lw in enumerate(layout.words):
         if lw.shaped.blob is None:
             continue
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.0, sh)
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, stroke)
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, fill)
+        if k == active_idx:
+            canvas.save()
+            canvas.translate(cur_cx, p_cy + w_lift_y)
+            canvas.scale(w_scale, w_scale)
+            canvas.translate(-cur_cx, -p_cy)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.5, sh_full)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, stroke_full)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, fill_full)
+            canvas.restore()
+        else:
+            w_sh, w_stroke, w_fill = (
+                (sh_dim, stroke_dim, fill_dim)
+                if k > active_idx
+                else (
+                    sh_full,
+                    stroke_full,
+                    fill_full,
+                )
+            )
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 5.5, w_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, w_stroke)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, w_fill)
     canvas.restore()
 
     canvas.save()
-    canvas.clipRRect(pill, skia.ClipOp.kIntersect, True)
+    canvas.clipRRect(scaled_pill, skia.ClipOp.kIntersect, True)
     ink_luma = 0.2126 * active_ink_rgb[0] + 0.7152 * active_ink_rgb[1] + 0.0722 * active_ink_rgb[2]
-    if ink_luma > 140.0:
-        ink_sh = skia.Paint(
+    ink_sh = (
+        skia.Paint(
             AntiAlias=True,
             Color=skia.ColorSetARGB(round(145 * fade), 0, 0, 0),
             MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 3.0),
         )
-        for lw in layout.words:
-            if lw.shaped.blob is None:
-                continue
-            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+        if ink_luma > 140.0
+        else None
+    )
     ink = skia.Paint(AntiAlias=True, Color=skia.ColorSetARGB(a_full, *active_ink_rgb))
-    for lw in layout.words:
+    for k, lw in enumerate(layout.words):
         if lw.shaped.blob is None:
             continue
-        canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
+        if k == active_idx:
+            canvas.save()
+            canvas.translate(cur_cx, p_cy + w_lift_y)
+            canvas.scale(w_scale, w_scale)
+            canvas.translate(-cur_cx, -p_cy)
+            if ink_sh is not None:
+                canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
+            canvas.restore()
+        else:
+            if ink_sh is not None:
+                canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y + 2.5, ink_sh)
+            canvas.drawTextBlob(lw.shaped.blob, lw.x_origin, layout.baseline_y, ink)
     canvas.restore()
     canvas.restore()
 
@@ -2757,10 +3510,10 @@ def _normalize_visual_interrupts(
         cleaned = " ".join(text_ckb.strip().split())
         if not cleaned:
             raise ValueError("visual_interrupt text_ckb must not be empty")
-        if position not in ("top", "chest", "lower_chest", "upper_left"):
+        if position not in ("top", "chest", "lower_chest", "upper_left", "upper_right"):
             raise ValueError(
-                "visual_interrupt position must be 'top', 'chest', 'lower_chest', or "
-                f"'upper_left', got {position!r}"
+                "visual_interrupt position must be 'top', 'chest', 'lower_chest', "
+                f"'upper_left', or 'upper_right', got {position!r}"
             )
         eff_start = max(start_ms, VISUAL_INTERRUPT_MIN_START_MS)
         if end_ms <= eff_start:
@@ -2863,7 +3616,7 @@ def _draw_visual_interrupt(
     else:
         alpha = 1.0
 
-    corner_r = 16.0 if item.position in ("lower_chest", "upper_left") else 22.0
+    corner_r = 16.0 if item.position in ("lower_chest", "upper_left", "upper_right") else 22.0
     rrect = skia.RRect.MakeRectXY(
         skia.Rect.MakeLTRB(item.box_left, item.box_top, item.box_right, item.box_bottom),
         corner_r,
@@ -2918,10 +3671,13 @@ def _draw_visual_interrupt(
     if hero_tuple is not None:
         hero_s, hx, hy = hero_tuple
         if hero_s.blob is not None:
+            is_corner_item = item.position in ("upper_left", "upper_right")
+            glow_sigma = 4.0 if is_corner_item else 10.0
+            glow_alpha = 85 if is_corner_item else 125
             hero_glow = skia.Paint(
                 AntiAlias=True,
-                Color=skia.ColorSetARGB(round(125 * alpha), *item.border_rgb),
-                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, 10.0),
+                Color=skia.ColorSetARGB(round(glow_alpha * alpha), *item.border_rgb),
+                MaskFilter=skia.MaskFilter.MakeBlur(skia.kNormal_BlurStyle, glow_sigma),
             )
             hero_fg = skia.Paint(
                 AntiAlias=True,
@@ -3330,6 +4086,7 @@ def _frame_state_key(
     word_dur_ms = min(spoken_dur_ms, active_span_ms) if active_span_ms > 0.0 else spoken_dur_ms
     eff_glide_ms = _effective_pill_glide_ms(word_dur_ms)
     g_dt = t_ms - cur_lw.word.start_ms if active_w > 0 else eff_glide_ms
+    w_dt = max(0.0, t_ms - cur_lw.word.start_ms)
     return (
         hook_key,
         int_key,
@@ -3339,6 +4096,7 @@ def _frame_state_key(
         round(dt) if dt < SPRING_BOUNCE_MS else -1,
         active_w,
         round(g_dt) if g_dt < eff_glide_ms else -1,
+        round(w_dt) if w_dt < 80.0 else -1,
     )
 
 
@@ -3361,7 +4119,9 @@ def _render_single_surface(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> tuple[Any, Any]:
     if width <= 0 or height <= 0:
         raise ValueError(f"invalid frame dimensions {width}x{height}")
@@ -3374,19 +4134,49 @@ def _render_single_surface(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
+    hook = (
+        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
+        if hook_title_ckb and hook_title_ckb.strip()
+        else None
+    )
+    interrupt_layouts = [
+        shaper.layout_visual_interrupt(
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
+        )
+        for s, e, txt, pos in norm_interrupts
+    ]
+    hook_pad = int(round(36 * (height / 1920.0)))
     hook_box: tuple[int, int, int, int] | None = None
-    if hook_title_ckb and hook_title_ckb.strip():
+    if hook is not None:
         h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
         if h_end > 0:
-            h_top = max(0, int(round(hook_y_top_px)))
-            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            h_top = max(0, int(math.floor(hook.box_top)))
+            h_bot = min(height, int(math.ceil(hook.box_bottom)) + hook_pad)
             hook_box = (0, h_end, h_top, h_bot)
+    card_avoid_boxes: list[tuple[int, int, int, int]] = [
+        (
+            int(iv.start_ms),
+            int(iv.end_ms),
+            max(0, int(math.floor(iv.box_top)) - 12),
+            min(height, int(math.ceil(iv.box_bottom)) + 12),
+        )
+        for iv in interrupt_layouts
+        if iv.end_ms > iv.start_ms
+    ]
     cap_half = int(round(115 * (height / 1920.0)))
     hook_collides_default = (
         hook_box is not None
         and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
     )
-    if protected_boxes_ms or hook_collides_default:
+    if protected_boxes_ms or hook_collides_default or card_avoid_boxes or extra_avoid_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         eff_protected = (
@@ -3394,7 +4184,11 @@ def _render_single_surface(
             if (hook_collides_default and hook_box is not None)
             else protected_boxes_ms
         )
-        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        avoid_boxes: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *card_avoid_boxes,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box is not None and not hook_collides_default:
             avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
@@ -3417,39 +4211,32 @@ def _render_single_surface(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                face_boxes_ms=face_boxes_ms,
                 platform_profile=platform_profile,
             )
             for c in chunks
         )
 
     layouts = [
-        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y, platform_profile=platform_profile)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
-    hook = (
-        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
-        if hook_title_ckb and hook_title_ckb.strip()
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=duration_ms)
+        if norm_bio is not None
         else None
     )
-    interrupt_layouts = [
-        shaper.layout_visual_interrupt(
-            s,
-            e,
-            txt,
-            pos,
+    bio_layout = (
+        shaper.layout_speaker_bio(
+            norm_bio[0],
+            norm_bio[1],
             width=width,
             height=height,
             y_center_px=y_center_px,
-            preset=preset,
-            platform_profile=platform_profile,
+            start_ms=bio_win[0],
+            end_ms=bio_win[1],
         )
-        for s, e, txt, pos in norm_interrupts
-    ]
-    bio_layout = (
-        shaper.layout_speaker_bio(
-            norm_bio[0], norm_bio[1], width=width, height=height, y_center_px=y_center_px
-        )
-        if norm_bio is not None
+        if (norm_bio is not None and bio_win is not None)
         else None
     )
     end_card_layout: _EndCardLayout | None = None
@@ -3504,6 +4291,7 @@ def render_tiktok_frame_rgba(
     background_rgba: tuple[int, int, int, int] = (0, 0, 0, 0),
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> bytes:
     """Render one 1080×1920 straight-RGBA frame at ``t_ms``."""
     eff_y = (
@@ -3527,6 +4315,7 @@ def render_tiktok_frame_rgba(
         background_rgba=background_rgba,
         split_screen_windows_ms=split_screen_windows_ms,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
     out = bytearray(width * height * 4)
     unpremul = skia.ImageInfo.Make(
@@ -3557,6 +4346,7 @@ def render_tiktok_preview_png(
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     platform_profile: PlatformProfile = "reels",
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> Path:
     """Render one 1080×1920 PNG preview frame directly via Skia."""
     eff_y = (
@@ -3582,6 +4372,7 @@ def render_tiktok_preview_png(
         protected_boxes_ms=protected_boxes_ms,
         face_boxes_ms=face_boxes_ms,
         platform_profile=platform_profile,
+        speaker_bio_window_ms=speaker_bio_window_ms,
     )
     encoded = surface.makeImageSnapshot().encodeToData(skia.kPNG, 100)
     if encoded is None:
@@ -3589,6 +4380,123 @@ def render_tiktok_preview_png(
     output_png.parent.mkdir(parents=True, exist_ok=True)
     output_png.write_bytes(bytes(encoded))
     return output_png
+
+
+@dataclass(frozen=True, slots=True)
+class OverlayBandMetadata:
+    """Vertical active-band metadata for compositing cropped Skia overlays via ``overlay=0:y``."""
+
+    canvas_width: int
+    canvas_height: int
+    band_y_offset_px: int
+    band_height_px: int
+    cropped: bool
+
+    def __post_init__(self) -> None:
+        for name, val, lo in (
+            ("canvas_width", self.canvas_width, 1),
+            ("canvas_height", self.canvas_height, 1),
+            ("band_y_offset_px", self.band_y_offset_px, 0),
+            ("band_height_px", self.band_height_px, 1),
+        ):
+            if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+                raise ValueError(f"{name} must be an int >= {lo}, got {val!r}")
+        if self.band_y_offset_px + self.band_height_px > self.canvas_height:
+            raise ValueError(
+                f"band [{self.band_y_offset_px}, "
+                f"{self.band_y_offset_px + self.band_height_px}) exceeds "
+                f"canvas_height={self.canvas_height}"
+            )
+
+    @property
+    def overlay_y_offset_px(self) -> int:
+        return self.band_y_offset_px
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "canvas_width": self.canvas_width,
+            "canvas_height": self.canvas_height,
+            "overlay_y_offset_px": self.band_y_offset_px,
+            "band_y_offset_px": self.band_y_offset_px,
+            "band_height_px": self.band_height_px,
+            "cropped": self.cropped,
+        }
+
+
+def overlay_band_metadata_path(overlay_path: Path) -> Path:
+    """Return the sibling JSON sidecar path storing active-band metadata for ``overlay_path``."""
+    return overlay_path.with_name(f"{overlay_path.name}.band.json")
+
+
+def read_overlay_band_metadata(overlay_path: Path) -> OverlayBandMetadata | None:
+    """Read and validate the active-band sidecar metadata for ``overlay_path`` if present."""
+    meta_path = overlay_band_metadata_path(overlay_path)
+    if not meta_path.is_file():
+        return None
+    try:
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("sidecar root must be a JSON object")
+        for key in ("canvas_width", "canvas_height", "overlay_y_offset_px", "band_height_px"):
+            val = raw.get(key)
+            if type(val) is not int:
+                raise ValueError(f"{key} must be an integer, got {val!r}")
+        raw_cropped = raw.get("cropped")
+        if type(raw_cropped) is not bool:
+            raise ValueError(f"cropped must be a boolean, got {raw_cropped!r}")
+        return OverlayBandMetadata(
+            canvas_width=raw["canvas_width"],
+            canvas_height=raw["canvas_height"],
+            band_y_offset_px=raw["overlay_y_offset_px"],
+            band_height_px=raw["band_height_px"],
+            cropped=raw_cropped,
+        )
+    except Exception as exc:
+        raise TikTokSubtitleError(
+            f"Invalid overlay band metadata sidecar {meta_path}: {exc}"
+        ) from exc
+
+
+def compute_active_overlay_y_band(
+    bands: Sequence[tuple[int, int]],
+    *,
+    canvas_height: int,
+    pad_px: int = 0,
+    align_even: bool = True,
+) -> tuple[int, int]:
+    """Compute the clamped ``(y_top, y_bottom)`` active vertical pixel strip for Skia overlays.
+
+    Returns ``(0, canvas_height)`` when ``bands`` has no non-empty intervals so FFmpeg always
+    receives a valid frame height. When ``align_even=True`` (default), expands to even pixel
+    boundaries so both ``y_top`` and strip height ``y_bottom - y_top`` are even.
+    """
+    if isinstance(canvas_height, bool) or not isinstance(canvas_height, int) or canvas_height <= 0:
+        raise ValueError(f"canvas_height must be an int > 0, got {canvas_height!r}")
+    if isinstance(pad_px, bool) or not isinstance(pad_px, int) or pad_px < 0:
+        raise ValueError(f"pad_px must be an int >= 0, got {pad_px!r}")
+
+    valid = [
+        (max(0, min(canvas_height, int(y0))), max(0, min(canvas_height, int(y1))))
+        for y0, y1 in bands
+        if y1 > y0
+    ]
+    valid = [(y0, y1) for y0, y1 in valid if y1 > y0]
+    if not valid:
+        return (0, canvas_height)
+
+    y0 = max(0, min(b0 for b0, _ in valid) - pad_px)
+    y1 = min(canvas_height, max(b1 for _, b1 in valid) + pad_px)
+    if align_even and canvas_height >= 2:
+        max_even = canvas_height - (canvas_height % 2)
+        y0 = min(y0 - (y0 % 2), max_even - 2)
+        y1 = min(max_even, y1 + (y1 % 2))
+        if (y1 - y0) < 2:
+            if y0 + 2 <= max_even:
+                y1 = y0 + 2
+            else:
+                y0 = max(0, max_even - 2)
+                y1 = max_even
+    return (y0, y1)
 
 
 def render_tiktok_overlay_video(
@@ -3610,8 +4518,12 @@ def render_tiktok_overlay_video(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     ffmpeg: Path | None = None,
     platform_profile: PlatformProfile = "reels",
+    crop_to_active_band: bool = False,
+    resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> Path:
     """Pipe a 1080×1920 transparent-alpha Skia+HarfBuzz subtitle stream into FFmpeg."""
     if duration_ms <= 0 or fps <= 0.0 or not math.isfinite(fps) or width <= 0 or height <= 0:
@@ -3644,19 +4556,49 @@ def render_tiktok_overlay_video(
     shaper = _SkiaHarfBuzzShaper(font_path)
     skia = shaper.skia
 
+    hook = (
+        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
+        if hook_title_ckb and hook_title_ckb.strip()
+        else None
+    )
+    interrupt_layouts = [
+        shaper.layout_visual_interrupt(
+            s,
+            e,
+            txt,
+            pos,
+            width=width,
+            height=height,
+            y_center_px=y_center_px,
+            preset=preset,
+            platform_profile=platform_profile,
+        )
+        for s, e, txt, pos in norm_interrupts
+    ]
+    hook_pad = int(round(36 * (height / 1920.0)))
     hook_box: tuple[int, int, int, int] | None = None
-    if hook_title_ckb and hook_title_ckb.strip():
+    if hook is not None:
         h_end = min(HOOK_DURATION_MS, duration_ms) if duration_ms is not None else HOOK_DURATION_MS
         if h_end > 0:
-            h_top = max(0, int(round(hook_y_top_px)))
-            h_bot = min(height, h_top + int(round(180 * (height / 1920.0))))
+            h_top = max(0, int(math.floor(hook.box_top)))
+            h_bot = min(height, int(math.ceil(hook.box_bottom)) + hook_pad)
             hook_box = (0, h_end, h_top, h_bot)
+    card_avoid_boxes: list[tuple[int, int, int, int]] = [
+        (
+            int(iv.start_ms),
+            int(iv.end_ms),
+            max(0, int(math.floor(iv.box_top)) - 12),
+            min(height, int(math.ceil(iv.box_bottom)) + 12),
+        )
+        for iv in interrupt_layouts
+        if iv.end_ms > iv.start_ms
+    ]
     cap_half = int(round(115 * (height / 1920.0)))
     hook_collides_default = (
         hook_box is not None
         and min(y_center_px + cap_half, hook_box[3]) - max(y_center_px - cap_half, hook_box[2]) > 0
     )
-    if protected_boxes_ms or hook_collides_default:
+    if protected_boxes_ms or hook_collides_default or card_avoid_boxes or extra_avoid_boxes_ms:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         eff_protected = (
@@ -3664,7 +4606,11 @@ def render_tiktok_overlay_video(
             if (hook_collides_default and hook_box is not None)
             else protected_boxes_ms
         )
-        avoid_boxes: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        avoid_boxes: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *card_avoid_boxes,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box is not None and not hook_collides_default:
             avoid_boxes.append(hook_box)
         chunk_y_centers = resolve_chunk_safe_y_centers(
@@ -3687,39 +4633,45 @@ def render_tiktok_overlay_video(
                 duration_ms=duration_ms,
                 has_end_card=norm_end_card is not None,
                 split_screen_windows_ms=split_screen_windows_ms,
+                face_boxes_ms=face_boxes_ms,
                 platform_profile=platform_profile,
             )
             for c in chunks
         )
 
     layouts = [
-        shaper.layout_chunk(c, width=width, y_center_px=chunk_y)
+        shaper.layout_chunk(c, width=width, y_center_px=chunk_y, platform_profile=platform_profile)
         for c, chunk_y in zip(chunks, chunk_y_centers, strict=True)
     ]
-    hook = (
-        shaper.layout_hook_title(hook_title_ckb, width=width, y_top_px=hook_y_top_px)
-        if hook_title_ckb and hook_title_ckb.strip()
+    if resolved_caption_bboxes_out is not None:
+        resolved_caption_bboxes_out.clear()
+        cap_half_px = max(32, int(round(65.0 * (height / 1920.0))))
+        for c, chunk_y in zip(chunks, chunk_y_centers, strict=True):
+            if c.end_ms > c.start_ms:
+                resolved_caption_bboxes_out.append(
+                    (
+                        int(c.start_ms),
+                        int(c.end_ms),
+                        max(0, int(chunk_y) - cap_half_px),
+                        min(height, int(chunk_y) + cap_half_px),
+                    )
+                )
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=duration_ms)
+        if norm_bio is not None
         else None
     )
-    interrupt_layouts = [
-        shaper.layout_visual_interrupt(
-            s,
-            e,
-            txt,
-            pos,
+    bio_layout = (
+        shaper.layout_speaker_bio(
+            norm_bio[0],
+            norm_bio[1],
             width=width,
             height=height,
             y_center_px=y_center_px,
-            preset=preset,
-            platform_profile=platform_profile,
+            start_ms=bio_win[0],
+            end_ms=bio_win[1],
         )
-        for s, e, txt, pos in norm_interrupts
-    ]
-    bio_layout = (
-        shaper.layout_speaker_bio(
-            norm_bio[0], norm_bio[1], width=width, height=height, y_center_px=y_center_px
-        )
-        if norm_bio is not None
+        if (norm_bio is not None and bio_win is not None)
         else None
     )
     end_card_layout = (
@@ -3745,9 +4697,6 @@ def render_tiktok_overlay_video(
         raise TikTokSubtitleError(f"Skia failed to allocate {width}x{height} surface")
     canvas = surface.getCanvas()
 
-    row_bytes, total_frames = width * 4, max(1, math.ceil((duration_ms / 1000.0) * fps))
-    frame_buf = bytearray(row_bytes * height)
-    frame_view, blank = memoryview(frame_buf), bytes(row_bytes * height)
     cap_band = (
         (
             max(0, math.floor(min(x.pill_top for x in layouts) - 80)),
@@ -3761,6 +4710,26 @@ def render_tiktok_overlay_video(
         if hook is not None
         else None
     )
+    if crop_to_active_band:
+        static_bands: list[tuple[int, int]] = []
+        if cap_band is not None:
+            static_bands.append(cap_band)
+        if hook_band is not None:
+            static_bands.append(hook_band)
+        for it_lay in interrupt_layouts:
+            static_bands.append(it_lay.dirty_band)
+        if bio_layout is not None:
+            static_bands.append(bio_layout.dirty_band)
+        if end_card_layout is not None:
+            static_bands.append(end_card_layout.dirty_band)
+        band_y0, band_y1 = compute_active_overlay_y_band(static_bands, canvas_height=height)
+    else:
+        band_y0, band_y1 = 0, height
+    pipe_height = band_y1 - band_y0
+
+    row_bytes, total_frames = width * 4, max(1, math.ceil((duration_ms / 1000.0) * fps))
+    frame_buf = bytearray(row_bytes * pipe_height)
+    frame_view, blank = memoryview(frame_buf), bytes(row_bytes * pipe_height)
     band_infos: dict[int, Any] = {}
     output_mov_or_mkv.parent.mkdir(parents=True, exist_ok=True)
     stage_stem = output_mov_or_mkv.stem[:24]
@@ -3779,7 +4748,7 @@ def render_tiktok_overlay_video(
         "-pix_fmt",
         "rgba",
         "-s",
-        f"{width}x{height}",
+        f"{width}x{pipe_height}",
         "-r",
         f"{fps:g}",
         "-i",
@@ -3808,8 +4777,10 @@ def render_tiktok_overlay_video(
                             last_payload = blank
                         else:
                             for y0, y1 in dirty:
-                                frame_buf[y0 * row_bytes : y1 * row_bytes] = blank[
-                                    : (y1 - y0) * row_bytes
+                                ry0 = y0 - band_y0
+                                ry1 = y1 - band_y0
+                                frame_buf[ry0 * row_bytes : ry1 * row_bytes] = blank[
+                                    : (ry1 - ry0) * row_bytes
                                 ]
                             canvas.clear(0)
                             bands: list[tuple[int, int]] = []
@@ -3846,8 +4817,15 @@ def render_tiktok_overlay_video(
                                     merged[-1] = (merged[-1][0], max(merged[-1][1], y1))
                                 else:
                                     merged.append((y0, y1))
+                            clipped_merged: list[tuple[int, int]] = []
                             for y0, y1 in merged:
-                                h = y1 - y0
+                                cy0 = max(band_y0, y0)
+                                cy1 = min(band_y1, y1)
+                                if cy1 <= cy0:
+                                    continue
+                                h = cy1 - cy0
+                                ry0 = cy0 - band_y0
+                                ry1 = cy1 - band_y0
                                 info = band_infos.setdefault(
                                     h,
                                     skia.ImageInfo.Make(
@@ -3859,15 +4837,16 @@ def render_tiktok_overlay_video(
                                 )
                                 if not surface.readPixels(
                                     info,
-                                    frame_view[y0 * row_bytes : y1 * row_bytes],
+                                    frame_view[ry0 * row_bytes : ry1 * row_bytes],
                                     row_bytes,
                                     0,
-                                    y0,
+                                    cy0,
                                 ):
                                     raise TikTokSubtitleError(
                                         f"Skia readPixels failed at frame {f_idx}"
                                     )
-                            dirty, last_payload = merged, frame_buf
+                                clipped_merged.append((cy0, cy1))
+                            dirty, last_payload = clipped_merged, frame_buf
                         last_key = key
                     try:
                         proc.stdin.write(last_payload)
@@ -3896,7 +4875,34 @@ def render_tiktok_overlay_video(
                 raise
         if not tmp_output.is_file() or tmp_output.stat().st_size == 0:
             raise TikTokSubtitleError(f"FFmpeg produced empty overlay: {output_mov_or_mkv}")
-        tmp_output.replace(output_mov_or_mkv)
+        meta_path = overlay_band_metadata_path(output_mov_or_mkv)
+        tmp_meta: Path | None = None
+        if crop_to_active_band:
+            band_meta = OverlayBandMetadata(
+                canvas_width=width,
+                canvas_height=height,
+                band_y_offset_px=band_y0,
+                band_height_px=pipe_height,
+                cropped=True,
+            )
+            tmp_meta = meta_path.with_name(f"{meta_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp_meta.write_text(
+                    json.dumps(band_meta.to_dict(), indent=2) + "\n", encoding="utf-8"
+                )
+            except BaseException:
+                tmp_meta.unlink(missing_ok=True)
+                raise
+        try:
+            tmp_output.replace(output_mov_or_mkv)
+            if tmp_meta is not None:
+                tmp_meta.replace(meta_path)
+            else:
+                meta_path.unlink(missing_ok=True)
+        except BaseException:
+            if tmp_meta is not None:
+                tmp_meta.unlink(missing_ok=True)
+            raise
         committed = True
     finally:
         if not committed:
@@ -3911,12 +4917,8 @@ def _ass_ts(ms: int) -> str:
     return f"{hours}:{minutes:02d}:{sec:02d}.{cs:02d}"
 
 
-_ASS_ESCAPE_SEQ_RE: Final[re.Pattern[str]] = re.compile(r"\\[Nnh]")
-
-
 def _esc_ass(text: str) -> str:
-    cleaned = _ASS_BRACE_RE.sub("", text).replace("\n", " ").replace("\r", " ")
-    return _ASS_ESCAPE_SEQ_RE.sub(" ", cleaned)
+    return _escape_ass_text(text)
 
 
 def build_viral_tiktok_ass(
@@ -3934,17 +4936,26 @@ def build_viral_tiktok_ass(
     split_screen_windows_ms: Sequence[tuple[int, int]] = (),
     protected_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     face_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
+    extra_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     visual_interrupts: Sequence[tuple[int, int, str, str]] = (),
     style_preset: ClientStylePreset | str | None = None,
     speaker_bio: tuple[str, str | None] | None = None,
     end_card: tuple[str, str | None, str | None] | None = None,
     platform_profile: PlatformProfile = "reels",
+    resolved_caption_bboxes_out: list[tuple[int, int, int, int]] | None = None,
+    speaker_bio_window_ms: tuple[int, int] | None | _UnsetType = _UNSET,
 ) -> str:
     """Zero-dependency ``libass`` viral TikTok subtitle fallback (0.00 px ghosting)."""
     if clip_in_ms < 0:
         raise ValueError(f"clip_in_ms must be >= 0, got {clip_in_ms}")
     if clip_duration_ms is not None and clip_duration_ms <= 0:
         raise ValueError(f"clip_duration_ms must be > 0, got {clip_duration_ms}")
+    if not _is_valid_font_name(font_name):
+        raise ValueError(f"Invalid ASS font_name: {font_name!r}")
+    if isinstance(play_res_x, bool) or not isinstance(play_res_x, int) or play_res_x <= 0:
+        raise ValueError(f"play_res_x must be > 0, got {play_res_x!r}")
+    if isinstance(play_res_y, bool) or not isinstance(play_res_y, int) or play_res_y <= 0:
+        raise ValueError(f"play_res_y must be > 0, got {play_res_y!r}")
     if font_size <= 0:
         raise ValueError(f"font_size must be > 0, got {font_size}")
     if not math.isfinite(hook_y_top_px) or not 0 <= hook_y_top_px < play_res_y:
@@ -3982,16 +4993,36 @@ def build_viral_tiktok_ass(
         )
         ec_start = max(0, ec_total - END_CARD_DURATION_MS)
 
-    def _in_split(start_ms: int, end_ms: int) -> bool:
+    def _split_sub_spans_for(start_ms: int, end_ms: int) -> list[tuple[int, int]]:
         if not split_screen_windows_ms:
-            return False
+            return []
         mid = (start_ms + end_ms) // 2
         if ec_start is not None and mid >= ec_start:
-            return False
-        return any(
-            e_ms > s_ms and (s_ms <= mid < e_ms or min(end_ms, e_ms) - max(start_ms, s_ms) > 0)
-            for s_ms, e_ms in split_screen_windows_ms
-        )
+            return []
+        return _matching_split_sub_spans(start_ms, end_ms, split_screen_windows_ms)
+
+    def _in_split(start_ms: int, end_ms: int) -> bool:
+        return bool(_split_sub_spans_for(start_ms, end_ms))
+
+    def _rtl_mark_for(text: str) -> str:
+        return RTL_MARK if _has_rtl(text) else ""
+
+    ass_scale_w = min(1.0, float(play_res_x) / 1080.0)
+    ass_top_px_f, ass_right_px_f = _platform_card_ui_limits_px(
+        platform_profile, width=play_res_x, height=play_res_y
+    )
+    ass_margin_l = max(16, int(round(64.0 * ass_scale_w)))
+    ass_right_safe = min(
+        float(play_res_x) - float(ass_margin_l),
+        ass_right_px_f - 24.0 * ass_scale_w,
+    )
+    ass_margin_r = max(ass_margin_l, int(round(float(play_res_x) - ass_right_safe)))
+    ass_center_x = int(round((float(ass_margin_l) + ass_right_safe) * 0.5))
+    bio_win = (
+        _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=clip_duration_ms)
+        if norm_bio is not None
+        else None
+    )
 
     hook_end_for_pos = (
         min(HOOK_DURATION_MS, clip_duration_ms)
@@ -4018,7 +5049,8 @@ def build_viral_tiktok_ass(
         "BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
         f"Style: Default,{font_name},{font_size},{white},{active_bgr},{outline},&H80000000,"
-        f"-1,0,0,0,100,100,0,0,1,7.5,3.0,2,64,64,{margin_v},{ASS_ENCODING_AUTO}",
+        f"-1,0,0,0,100,100,0,0,1,7.5,3.0,2,{ass_margin_l},{ass_margin_r},{margin_v},"
+        f"{ASS_ENCODING_AUTO}",
         f"Style: HookTitle,{font_name},84,{hook_bgr},{hook_bgr},{outline},&HB40F0B0B,"
         f"-1,0,0,0,100,100,0,0,3,18.0,0.0,8,70,70,{effective_hook_margin},{ASS_ENCODING_AUTO}",
         f"Style: InterruptTop,{font_name},56,{white},{int_top_bgr},&H231C120F,&H231C120F,"
@@ -4026,7 +5058,7 @@ def build_viral_tiktok_ass(
         f"Style: InterruptChest,{font_name},56,{white},{int_chest_bgr},&H231C120F,&H231C120F,"
         f"-1,0,0,0,100,100,0,0,3,16.0,0.0,2,70,70,750,{ASS_ENCODING_AUTO}",
     ]
-    if norm_bio is not None:
+    if norm_bio is not None and bio_win is not None:
         lines.append(
             f"Style: SpeakerBio,{font_name},64,{white},{active_bgr},&H2018120E,&H2018120E,"
             f"-1,0,0,0,100,100,0,0,3,16.0,0.0,3,90,136,240,{ASS_ENCODING_AUTO}"
@@ -4051,7 +5083,7 @@ def build_viral_tiktok_ass(
         )
         if h_end > 0:
             body = r"\N".join(
-                f"{RTL_MARK}{_esc_ass(t)}"
+                f"{_rtl_mark_for(t)}{_esc_ass(t)}"
                 for t in _balance_hook_lines(hook_title_ckb.strip().split())
             )
             anim = (
@@ -4068,8 +5100,10 @@ def build_viral_tiktok_ass(
         e_ms = clamp(i_end)
         if e_ms <= s_ms:
             continue
-        style_name = "InterruptTop" if i_pos in ("top", "upper_left") else "InterruptChest"
-        int_accent = int_top_bgr if i_pos in ("top", "upper_left") else int_chest_bgr
+        style_name = (
+            "InterruptTop" if i_pos in ("top", "upper_left", "upper_right") else "InterruptChest"
+        )
+        int_accent = int_top_bgr if i_pos in ("top", "upper_left", "upper_right") else int_chest_bgr
         card = _parse_visual_interrupt_card(i_text)
         body_lines = tuple(
             cleaned
@@ -4079,27 +5113,26 @@ def build_viral_tiktok_ass(
         if card.hero is None and not body_lines:
             continue
         if card.hero is not None:
-            ass_parts = [rf"{{\c{int_accent}&}}{RTL_MARK}{_esc_ass(card.hero)}"]
-            ass_parts.extend(rf"{{\c{white}&}}{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
+            ass_parts = [rf"{{\c{int_accent}&}}{_rtl_mark_for(card.hero)}{_esc_ass(card.hero)}"]
+            ass_parts.extend(
+                rf"{{\c{white}&}}{_rtl_mark_for(line)}{_esc_ass(line)}" for line in body_lines
+            )
             i_body = r"\N".join(ass_parts)
         else:
-            i_body = r"\N".join(f"{RTL_MARK}{_esc_ass(line)}" for line in body_lines)
+            i_body = r"\N".join(f"{_rtl_mark_for(line)}{_esc_ass(line)}" for line in body_lines)
         lines.append(
             f"Dialogue: 2,{_ass_ts(s_ms)},{_ass_ts(e_ms)},{style_name},,0,0,0,,{int_anim}{i_body}"
         )
 
-    if norm_bio is not None:
-        bio_start = SPEAKER_BIO_START_MS
-        bio_end = (
-            min(SPEAKER_BIO_END_MS, clip_duration_ms)
-            if clip_duration_ms is not None
-            else SPEAKER_BIO_END_MS
-        )
+    if norm_bio is not None and bio_win is not None:
+        bio_start, bio_end = bio_win
         if bio_end > bio_start:
             b_name, b_role = norm_bio
-            bio_parts = [f"{RTL_MARK}{_esc_ass(b_name)}"]
+            bio_parts = [f"{_rtl_mark_for(b_name)}{_esc_ass(b_name)}"]
             if b_role is not None:
-                bio_parts.append(rf"{{\fs46\c{active_bgr}&}}{RTL_MARK}{_esc_ass(b_role)}")
+                bio_parts.append(
+                    rf"{{\fs46\c{active_bgr}&}}{_rtl_mark_for(b_role)}{_esc_ass(b_role)}"
+                )
             bio_anim = (
                 r"{\fscx88\fscy88\t(0,80,\fscx103\fscy103)\t(80,160,\fscx100\fscy100)\fad(60,260)}"
             )
@@ -4116,11 +5149,11 @@ def build_viral_tiktok_ass(
     ):
         ec_title, ec_sub, ec_handle = norm_end_card
         ec_parts = [
-            f"{RTL_MARK}{_esc_ass(t)}"
+            f"{_rtl_mark_for(t)}{_esc_ass(t)}"
             for t in _balance_hook_lines(ec_title.split(), max_single_line_chars=22)
         ]
         if ec_sub is not None:
-            ec_parts.append(rf"{{\fs34}}{RTL_MARK}{_esc_ass(ec_sub)}")
+            ec_parts.append(rf"{{\fs34}}{_rtl_mark_for(ec_sub)}{_esc_ass(ec_sub)}")
         if ec_handle is not None:
             ec_parts.append(rf"{{\fs38\c{active_bgr}&}}{_esc_ass(ec_handle)}")
         ec_anim = r"{\fscx88\fscy88\t(0,90,\fscx103\fscy103)\t(90,180,\fscx100\fscy100)\fad(140,0)}"
@@ -4131,8 +5164,9 @@ def build_viral_tiktok_ass(
 
     solo_anim = r"\fscx84\fscy84\t(0,65,\fscx108\fscy108)\t(65,130,\fscx100\fscy100)"
     multi_anim = r"\fscx88\fscy88\t(0,65,\fscx106\fscy106)\t(65,130,\fscx100\fscy100)"
-    split_pos = rf"\an5\pos({play_res_x // 2},{play_res_y // 2})"
     default_ass_y = max(1, play_res_y - margin_v)
+    ass_top_px = int(round(ass_top_px_f))
+    ass_bot_px = int(round(_platform_bottom_chrome_norm(platform_profile) * float(play_res_y)))
 
     @dataclass(frozen=True, slots=True)
     class _ClampedChunkSpan:
@@ -4163,7 +5197,7 @@ def build_viral_tiktok_ass(
         > 0
     )
     chunk_safe_ys: tuple[int, ...] = ()
-    if (protected_boxes_ms or hook_collides_ass) and active_chunks:
+    if (protected_boxes_ms or hook_collides_ass or extra_avoid_boxes_ms) and active_chunks:
         from hawedit.visual_saliency import resolve_chunk_safe_y_centers
 
         clamped_spans = tuple(
@@ -4174,7 +5208,10 @@ def build_viral_tiktok_ass(
             if (hook_collides_ass and hook_box_ass is not None)
             else protected_boxes_ms
         )
-        ass_avoid: list[tuple[int, int, int, int]] = list(face_boxes_ms)
+        ass_avoid: list[tuple[int, int, int, int]] = [
+            *face_boxes_ms,
+            *extra_avoid_boxes_ms,
+        ]
         if hook_box_ass is not None and not hook_collides_ass:
             ass_avoid.append(hook_box_ass)
         chunk_safe_ys = resolve_chunk_safe_y_centers(
@@ -4189,13 +5226,49 @@ def build_viral_tiktok_ass(
             platform_profile=platform_profile,
         )
 
+    if resolved_caption_bboxes_out is not None:
+        resolved_caption_bboxes_out.clear()
+    ass_half_h = max(32, int(round(65.0 * (play_res_y / 1920.0))))
     for c_idx, (chunk, c_start, c_end) in enumerate(active_chunks):
-        if _in_split(c_start, c_end):
-            pos_tag = split_pos
+        split_sub_spans = _split_sub_spans_for(c_start, c_end)
+        if split_sub_spans:
+            if c_idx < len(chunk_safe_ys):
+                split_y = chunk_safe_ys[c_idx]
+            else:
+                split_obs = [
+                    (int(ft), int(fb))
+                    for fs, fe, ft, fb in face_boxes_ms
+                    if fb > ft
+                    and any(fe > sub_s and fs < sub_e for sub_s, sub_e in split_sub_spans)
+                ]
+                if hook_box_ass is not None and any(
+                    hook_box_ass[1] > sub_s and hook_box_ass[0] < sub_e
+                    for sub_s, sub_e in split_sub_spans
+                ):
+                    split_obs.append((hook_box_ass[2], hook_box_ass[3]))
+                split_y = resolve_split_screen_caption_y(
+                    height=play_res_y,
+                    obstacles=split_obs,
+                    platform_top_px=ass_top_px,
+                    platform_bot_px=ass_bot_px,
+                )
+            resolved_cy = split_y
+            pos_tag = rf"\an5\pos({ass_center_x},{split_y})"
         elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:
-            pos_tag = rf"\an5\pos({play_res_x // 2},{chunk_safe_ys[c_idx]})"
+            resolved_cy = chunk_safe_ys[c_idx]
+            pos_tag = rf"\an5\pos({ass_center_x},{chunk_safe_ys[c_idx]})"
         else:
+            resolved_cy = default_ass_y
             pos_tag = ""
+        if resolved_caption_bboxes_out is not None and c_end > c_start:
+            resolved_caption_bboxes_out.append(
+                (
+                    int(c_start),
+                    int(c_end),
+                    max(0, int(resolved_cy) - ass_half_h),
+                    min(play_res_y, int(resolved_cy) + ass_half_h),
+                )
+            )
         if len(chunk.words) == 1:
             w = chunk.words[0]
             accent = (
@@ -4205,16 +5278,20 @@ def build_viral_tiktok_ass(
             )
             lines.append(
                 f"Dialogue: 0,{_ass_ts(c_start)},{_ass_ts(c_end)},Default,,0,0,0,,"
-                f"{{{pos_tag}{solo_anim}\\c{accent}&}}{RTL_MARK}{_esc_ass(w.text)}"
+                f"{{{pos_tag}{solo_anim}\\c{accent}&}}{_rtl_mark_for(w.text)}{_esc_ass(w.text)}"
             )
             continue
+        chunk_rtl_mark = RTL_MARK if any(_has_rtl(w.text) for w in chunk.words) else ""
+        prev_s = c_start
         for idx, aw in enumerate(chunk.words):
-            s_start = c_start if idx == 0 else clamp(aw.start_ms)
+            raw_s = c_start if idx == 0 else clamp(aw.start_ms)
+            s_start = max(prev_s, min(c_end, raw_s))
             s_end = (
                 max(s_start, min(c_end, clamp(chunk.words[idx + 1].start_ms)))
                 if idx + 1 < len(chunk.words)
                 else c_end
             )
+            prev_s = s_end
             if s_end <= s_start:
                 continue
             accent = (
@@ -4228,6 +5305,6 @@ def build_viral_tiktok_ass(
             ]
             lead_tags = f"{pos_tag}{multi_anim}" if idx == 0 else pos_tag
             prefix = f"{{{lead_tags}}}" if lead_tags else ""
-            body = f"{prefix}{RTL_MARK}" + " ".join(parts)
+            body = f"{prefix}{chunk_rtl_mark}" + " ".join(parts)
             lines.append(f"Dialogue: 0,{_ass_ts(s_start)},{_ass_ts(s_end)},Default,,0,0,0,,{body}")
     return "\n".join(lines) + "\n"

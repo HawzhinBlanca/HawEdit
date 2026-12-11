@@ -985,11 +985,11 @@ def test_v11_1_stumble_dedup_emphatic_preserve_dangling_end_and_split_seam_capti
     assert seam_alpha_normal == 0
     assert seam_alpha_split > 10_000
     assert low_alpha_split == 0
-    # Chunk straddling a split-screen start (>=1/3 overlap) also snaps to seam.
+    # Chunk straddling a split-screen start (midpoint / >=50% overlap) snaps to seam.
     straddle_chunk = ViralCaptionChunk(
-        words=(ViralCaptionWord(0, "بەڵێ", 500, 830, is_power_word=False),),
+        words=(ViralCaptionWord(0, "بەڵێ", 500, 860, is_power_word=False),),
         start_ms=500,
-        end_ms=830,
+        end_ms=860,
     )
     straddle_rgba = render_tiktok_frame_rgba(
         (straddle_chunk,),
@@ -2603,7 +2603,7 @@ def test_d415_deterministic_clause_integrity_and_context_graph_gate_plus_90s_tim
     hardened, vres = verify_story_meaning_preservation(
         words, recipe, backend="gemini", api_key="test-key"
     )
-    assert seen_timeouts == [90.0]
+    assert seen_timeouts == [35.0]
     assert seen_urls and "gemini-4-hydrogen:generateContent" in seen_urls[0]
     assert vres.restored_drop_indices == (0, 1, 2)
     assert vres.approved is False
@@ -2692,9 +2692,11 @@ def test_d415_seam_tail_stripping_chapter_jump_island_and_900ms_closing_verb() -
         "کارەکە",
         "بکات",
     ]
-    # Trailing < 900 ms span carrying closing verb 'دەگۆڕێت.' is preserved!
+    # Trailing < 900 ms closing verb 'دەگۆڕێت.' is preserved AND coalesced into a continuous span
+    # (zero < 900 ms spliced tail fragment!).
     assert comp_jump.remapped_words[-1].w == "دەگۆڕێت."
-    assert comp_jump.assembly_spans[-1].duration_ms < 900
+    assert len(comp_jump.assembly_spans) == 2
+    assert comp_jump.assembly_spans[-1].duration_ms >= 900
 
 
 def test_d415_r5_micro_span_coalesce_pcm_fragment_floor_and_sorani_craft() -> None:

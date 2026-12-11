@@ -965,3 +965,51 @@ def test_hyperframes_rtl_hero_kicker_css_script_escape_and_private_lock() -> Non
     # Lock file never lives directly in shared system tempdir.
     lock_p = _hyperframes_lock_path()
     assert lock_p.parent.resolve() != Path(tempfile.gettempdir()).resolve()
+
+
+def test_hyperframes_split_hook_stays_in_top_safe_band_and_js_evaluates_dual_pane_bands() -> None:
+    """HyperFrames keeps split_y_top_px in top safe band & evaluates [960, 1590, 820] in JS."""
+    from hawedit.v8.hyperframes_subs import _build_overlay_payload, build_hyperframes_overlay_html
+    from hawedit.v8.styles import get_client_style_preset
+
+    chunk = ViralCaptionChunk(
+        words=(ViralCaptionWord(0, "بەڵام", 400, 1_200),),
+        start_ms=400,
+        end_ms=1_200,
+    )
+    payload = _build_overlay_payload(
+        (chunk,),
+        duration_ms=5_000,
+        hook_title_ckb="بۆچی ئەمە گرنگە؟",
+        visual_interrupts=(),
+        style=get_client_style_preset("viral_gold"),
+        speaker_bio=None,
+        end_card=None,
+        fps=25.0,
+        width=1080,
+        height=1920,
+        y_center_px=1380,
+        hook_y_top_px=1310.0,
+        split_screen_windows_ms=((0, 3_000),),
+        face_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
+        protected_boxes_ms=((0, 3_000, 850, 1060),),
+        cold_open_end_ms=None,
+        platform_profile="generic",
+    )
+    assert payload["hook"] is not None
+    assert 110 <= payload["hook"]["split_y_top_px"] <= 150
+    assert payload["protected_boxes"] == [[0, 3000, 850, 1060]]
+    assert payload["platform_top_px"] == int(round(0.06 * 1920))
+    assert payload["platform_bot_px"] == int(round(0.88 * 1920))
+
+    doc = build_hyperframes_overlay_html(
+        (chunk,),
+        duration_ms=5_000,
+        hook_title_ckb="بۆچی ئەمە گرنگە؟",
+        hook_y_top_px=1310.0,
+        split_screen_windows_ms=((0, 3_000),),
+        face_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
+        platform_profile="generic",
+    )
+    assert "0.828" in doc and "0.427" in doc
+    assert "DATA.protected_boxes" in doc

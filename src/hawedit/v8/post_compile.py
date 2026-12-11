@@ -21,7 +21,11 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final, Literal
 
 from hawedit.assembly import AssemblySpan
-from hawedit.atomic_fs import replace_atomic, write_text_atomic
+from hawedit.atomic_fs import (
+    replace_atomic,
+    validate_zip_member_name,
+    write_text_atomic,
+)
 from hawedit.render import BRollItem, assert_asset_provenance
 from hawedit.sentences import Sentence
 from hawedit.silence import SilencePlan
@@ -29,7 +33,11 @@ from hawedit.transcripts import Word
 from hawedit.v8.broll import DEFAULT_BROLL_CACHE_DIR
 from hawedit.v8.schema import CAMERA_MIN_SCALE, DirectorScript, DirectorScriptError, WordRepair
 from hawedit.v8.styles import get_client_style_preset
-from hawedit.v8.tiktok_subs import chunks_to_srt_sentences, pace_viral_captions
+from hawedit.v8.tiktok_subs import (
+    chunks_to_srt_sentences,
+    overlay_band_metadata_path,
+    pace_viral_captions,
+)
 
 if TYPE_CHECKING:
     from hawedit.placement_optimizer import PlatformProfile
@@ -410,16 +418,8 @@ _SOCIAL_ZIP_CORE_ENTRIES: Final[frozenset[str]] = frozenset(
 
 
 def _safe_social_zip_member(name: str) -> PurePosixPath | None:
-    """Validate an archive entry path against zip-slip; return normalized path or None."""
-    if not name or "\x00" in name or "\\" in name or name.startswith("/") or name.endswith("/"):
-        return None
-    rel = PurePosixPath(name)
-    if rel.is_absolute() or not rel.parts or rel.as_posix() != name:
-        return None
-    for part in rel.parts:
-        if part in ("", ".", "..") or ":" in part:
-            return None
-    return rel
+    """Validate an archive entry path against zip-slip and Windows device names."""
+    return validate_zip_member_name(name, allow_dirs=False)
 
 
 def _parse_pos_int_meta(
@@ -752,9 +752,20 @@ def remux_v8_clip_subtitles(
         if validated_repairs
         else base_hook_title
     )
+    updated_beats = (
+        _c().remap_caption_beats_after_repairs(
+            script.caption_beats,
+            {i: (i,) for i in range(len(new_words))},
+            len(new_words),
+            repaired_words=new_words,
+        )
+        if validated_repairs and any(len(b.word_indices) == 3 for b in script.caption_beats)
+        else script.caption_beats
+    )
     updated_script = replace(
         script,
         hook_title_ckb=synced_hook_title,
+        caption_beats=updated_beats,
         word_repairs=tuple(merged_repairs_map[k] for k in sorted(merged_repairs_map)),
     )
 
@@ -1002,6 +1013,7 @@ def remux_v8_clip_subtitles(
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
             show_cards=eff_show_cards,
             platform_profile=platform_profile,
+            crop_to_active_band=bool(meta.get("crop_skia_overlay_band", True)),
         )
         default_sub.protect_outro_faces(
             locked_crops, source_width, source_height, duration_ms, split_timings
@@ -1165,12 +1177,19 @@ def remux_v8_clip_subtitles(
                 final_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if overlay_path.is_file() and overlay_path.resolve() != final_overlay.resolve():
                     _c()._replace_with_retry(overlay_path, final_overlay)
+                    src_band = overlay_band_metadata_path(overlay_path)
+                    dst_band = overlay_band_metadata_path(final_overlay)
+                    if src_band.is_file():
+                        _c()._replace_with_retry(src_band, dst_band)
+                    else:
+                        dst_band.unlink(missing_ok=True)
         finally:
             staged_mp4.unlink(missing_ok=True)
             if staged_social_zip is not None:
                 staged_social_zip.unlink(missing_ok=True)
             if not keep_overlay:
                 overlay_path.unlink(missing_ok=True)
+                overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
 
     if grill_report is not None:
         grill_report = replace(grill_report, mp4_path=mp4_path)
@@ -1463,8 +1482,14 @@ def export_v8_clip_master(
                 op=sr.op,
             )
         new_beats = (
-            _c().remap_caption_beats_after_repairs(script.caption_beats, master_idx_map, len(words))
-            if script.caption_beats and any(r.op != "replace" for r in sanitized_master_repairs)
+            _c().remap_caption_beats_after_repairs(
+                script.caption_beats, master_idx_map, len(words), repaired_words=words
+            )
+            if script.caption_beats
+            and (
+                any(r.op != "replace" for r in sanitized_master_repairs)
+                or any(len(b.word_indices) == 3 for b in script.caption_beats)
+            )
             else script.caption_beats
         )
         script = replace(
@@ -1785,6 +1810,7 @@ def export_v8_clip_master(
             show_hook_banner=bool(meta.get("show_hook_banner", False)),
             show_cards=eff_show_cards,
             platform_profile=platform_profile,
+            crop_to_active_band=bool(meta.get("crop_skia_overlay_band", True)),
         )
         default_sub.protect_outro_faces(
             locked_crops, source_width, source_height, duration_ms, split_timings_master

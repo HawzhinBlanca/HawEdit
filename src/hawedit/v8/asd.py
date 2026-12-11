@@ -17,7 +17,7 @@ import subprocess
 import threading
 import wave
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from hawedit.assembly import AssemblySpan
 from hawedit.captions import find_ffmpeg
 from hawedit.reframe import FocusPoint
 
@@ -64,6 +65,7 @@ __all__ = [
     "LockedCropLike",
     "LockedShotCrop",
     "compute_locked_shot_crops",
+    "cuda_onnx_available",
     "detect_exact_assembled_cuts_ms",
     "detect_exact_shot_cuts_ms",
     "locked_crops_to_focus_points",
@@ -620,6 +622,21 @@ def _load_onnx_session(
         return sess
 
 
+def cuda_onnx_available() -> bool:
+    """Return True when ``onnxruntime`` is importable and exposes ``CUDAExecutionProvider``."""
+    try:
+        ort = importlib.import_module("onnxruntime")
+    except ImportError:
+        return False
+    get_providers = getattr(ort, "get_available_providers", None)
+    if not callable(get_providers):
+        return False
+    try:
+        return "CUDAExecutionProvider" in set(get_providers())
+    except Exception:
+        return False
+
+
 def preflight_asd_onnx(
     path: Path | str,
     *,
@@ -719,6 +736,68 @@ def _score_with_light_asd_onnx(
     return tuple(item for item in out if item is not None)
 
 
+def _validate_gray_frame(frame: object, label: str) -> NDArray[np.uint8]:
+    if not isinstance(frame, np.ndarray) or frame.ndim != 2 or frame.size == 0:
+        raise ActiveSpeakerError(f"Supplied gray frame ({label}) must be a non-empty 2D ndarray")
+    if frame.dtype != np.uint8:
+        raise ActiveSpeakerError(
+            f"Supplied gray frame ({label}) must have dtype uint8, got {frame.dtype}"
+        )
+    return frame
+
+
+def _normalize_supplied_gray_frames(
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]],
+    timestamps_ms: Sequence[int],
+    *,
+    frames_fps: float | None = None,
+) -> dict[int, NDArray[np.uint8]]:
+    """Resolve pre-decoded grayscale frames without re-opening the video file."""
+    fps = (
+        _req_float(frames_fps, "frames_fps", min_val=0.0, gt=True)
+        if frames_fps is not None
+        else None
+    )
+    unique_ts = sorted(set(timestamps_ms))
+    if isinstance(frames_gray, Mapping):
+        resolved: dict[int, NDArray[np.uint8]] = {}
+        for at_ms in unique_ts:
+            if at_ms not in frames_gray:
+                raise ActiveSpeakerError(
+                    f"Supplied frames_gray mapping is missing timestamp {at_ms} ms"
+                )
+            resolved[at_ms] = _validate_gray_frame(frames_gray[at_ms], f"at_ms={at_ms}")
+        return resolved
+    if isinstance(frames_gray, str | bytes) or not isinstance(frames_gray, Sequence):
+        raise TypeError(
+            "frames_gray must be a Sequence of 2D uint8 ndarrays or a {at_ms: ndarray} Mapping"
+        )
+    if not unique_ts:
+        return {}
+    if fps is not None:
+        resolved = {}
+        n_frames = len(frames_gray)
+        for at_ms in unique_ts:
+            idx = max(0, int(round(at_ms * fps / 1000.0)))
+            if idx >= n_frames:
+                raise ActiveSpeakerError(
+                    f"Supplied frames_gray has {n_frames} frames, insufficient for "
+                    f"{at_ms} ms at {fps:.2f} fps (index {idx})"
+                )
+            resolved[at_ms] = _validate_gray_frame(frames_gray[idx], f"index={idx}")
+        return resolved
+    if len(frames_gray) != len(unique_ts):
+        raise ActiveSpeakerError(
+            f"Supplied frames_gray sequence has {len(frames_gray)} frames for "
+            f"{len(unique_ts)} unique detection timestamps; pass frames_fps=... or a "
+            "{at_ms: frame} mapping"
+        )
+    return {
+        at_ms: _validate_gray_frame(frame, f"index={idx}")
+        for idx, (at_ms, frame) in enumerate(zip(unique_ts, frames_gray, strict=True))
+    }
+
+
 def score_active_speakers(
     video_path: Path | str,
     audio_wav_path: Path | str,
@@ -731,6 +810,8 @@ def score_active_speakers(
     max_lag_ms: int = DEFAULT_MAX_LAG_MS,
     speaking_threshold: float | None = None,
     min_speech_rms: float = DEFAULT_MIN_SPEECH_RMS,
+    frames_gray: Mapping[int, NDArray[np.uint8]] | Sequence[NDArray[np.uint8]] | None = None,
+    frames_fps: float | None = None,
 ) -> tuple[ActiveSpeakerScore, ...]:
     """Score per-face active speaking via ONNX Light-ASD or local mouth-ROI AV correlation."""
     if use_gpu is not None and type(use_gpu) is not bool:
@@ -749,7 +830,15 @@ def score_active_speakers(
         else None
     )
     audio_16k = _load_wav_mono_16k(Path(audio_wav_path))
-    gray_frames = _decode_gray_frames(Path(video_path), [d.at_ms for d in detections])
+    gray_frames = (
+        _normalize_supplied_gray_frames(
+            frames_gray,
+            [d.at_ms for d in detections],
+            frames_fps=frames_fps,
+        )
+        if frames_gray is not None
+        else _decode_gray_frames(Path(video_path), [d.at_ms for d in detections])
+    )
     if not detections:
         return ()
     if session is not None:
@@ -1045,7 +1134,7 @@ def detect_exact_shot_cuts_ms(
 
 def detect_exact_assembled_cuts_ms(
     video_path: Path | str,
-    assembly_spans_ms: Sequence[tuple[int, int]],
+    assembly_spans_ms: Sequence[tuple[int, int] | AssemblySpan],
     *,
     fps: float = 25.0,
     threshold: float = 0.25,
@@ -1057,9 +1146,18 @@ def detect_exact_assembled_cuts_ms(
     """Detect exact ``[v_cfr]`` shot/splice cuts on an assembled multi-span clip (D-387).
 
     Replicates ``render.py``'s single-input ``assembly_seek_args`` + ``trim=start:end`` +
-    ``setpts=PTS-STARTPTS`` + ``concat`` + ``fps`` framing semantics so every splice and internal
-    shot cut lands on the exact ``[v_cfr]`` frame without opening N simultaneous 4K demuxers.
+    ``setpts=PTS-STARTPTS`` + ``concat`` + ``fps`` framing semantics (including ``tpad``
+    head/tail freezes when ``AssemblySpan`` entries carry freeze margins) so every splice and
+    internal shot cut lands on the exact ``[v_cfr]`` frame.
     """
+    from hawedit.assembly import (
+        AssemblySpan as _AssemblySpan,
+    )
+    from hawedit.assembly import (
+        assembled_splice_filter,
+        clustered_span_input_args,
+    )
+
     src = Path(video_path)
     if not src.is_file():
         raise FileNotFoundError(f"Video file not found: {src}")
@@ -1071,10 +1169,19 @@ def detect_exact_assembled_cuts_ms(
     binary = _resolve_ffmpeg_binary(ffmpeg)
 
     validated: list[tuple[int, int]] = []
-    for raw_in, raw_out in assembly_spans_ms:
-        s_in = _req_int(raw_in, "assembly_spans_ms start")
-        s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
-        validated.append((s_in, s_out))
+    has_tpad = False
+    for item in assembly_spans_ms:
+        if isinstance(item, _AssemblySpan):
+            s_in = _req_int(item.source_in_ms, "assembly_spans_ms start")
+            s_out = _req_int(item.source_out_ms, "assembly_spans_ms end", min_val=s_in + 1)
+            validated.append((s_in, s_out))
+            if item.video_head_freeze_ms > 0 or item.video_tail_freeze_ms > 0:
+                has_tpad = True
+        else:
+            raw_in, raw_out = item
+            s_in = _req_int(raw_in, "assembly_spans_ms start")
+            s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
+            validated.append((s_in, s_out))
 
     if assembled_proxy_mp4 is not None:
         proxy_src = Path(assembled_proxy_mp4)
@@ -1108,6 +1215,71 @@ def detect_exact_assembled_cuts_ms(
                 f"{proxy_proc.stderr.strip()[-400:]}"
             )
         return _parse_showinfo_cuts_ms(proxy_proc.stderr, min_shot_gap_ms=gap_ms)
+
+    if has_tpad:
+        from hawedit.sentences import Sentence as _Sentence
+        from hawedit.transcripts import Word as _Word
+
+        span_objs: list[_AssemblySpan] = []
+        for idx, (item, (s_in, s_out)) in enumerate(zip(assembly_spans_ms, validated, strict=True)):
+            if isinstance(item, _AssemblySpan):
+                span_objs.append(item)
+            else:
+                sentinel_sent = _Sentence(
+                    words=(_Word(".", s_in, s_out, 1.0),),
+                    complete=True,
+                )
+                span_objs.append(
+                    _AssemblySpan(
+                        span_index=idx,
+                        source_in_ms=s_in,
+                        source_out_ms=s_out,
+                        duration_ms=s_out - s_in,
+                        sentences=(sentinel_sent,),
+                    )
+                )
+        input_args, span_input_indices, span_offsets_ms = clustered_span_input_args(span_objs, src)
+        splice_fc = assembled_splice_filter(
+            span_objs,
+            input_offsets_ms=span_offsets_ms,
+            input_indices=span_input_indices,
+            fps=fps_val,
+            video_only=not include_audio,
+        )
+        audio_sink = ";[a_concat]anullsink" if include_audio else ""
+        tpad_fc = (
+            f"{splice_fc}{audio_sink};"
+            f"[v_concat]scale=320:-2,fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo[vo]"
+        )
+        tpad_cmd = [
+            str(binary),
+            "-hide_banner",
+            *input_args,
+            "-filter_complex",
+            tpad_fc,
+            "-map",
+            "[vo]",
+            "-f",
+            "null",
+            "-",
+        ]
+        total_dur_s = sum((s_out - s_in) / 1000.0 for s_in, s_out in validated)
+        span_window_s = total_dur_s + 2.0 * len(validated)
+        tpad_proc = subprocess.run(
+            tpad_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=max(60.0, total_dur_s * 4.0, span_window_s * 1.5),
+        )
+        if tpad_proc.returncode != 0:
+            raise ActiveSpeakerError(
+                f"Assembled CFR shot-cut detection failed on {src}: "
+                f"{tpad_proc.stderr.strip()[-400:]}"
+            )
+        return _parse_showinfo_cuts_ms(tpad_proc.stderr, min_shot_gap_ms=gap_ms)
 
     n = len(validated)
     from itertools import pairwise
@@ -1242,6 +1414,11 @@ def snap_locked_crops_to_cuts(
             face_height_px=c.face_height_px,
             active_track_id=c.active_track_id,
         )
+        if merged and item.start_ms < merged[-1].end_ms:
+            raise ValueError(
+                f"crops must be non-overlapping and in ascending order: "
+                f"crop end_ms ({merged[-1].end_ms}) > next start_ms ({item.start_ms})"
+            )
         if (
             merged
             and merged[-1].end_ms == item.start_ms
@@ -1267,12 +1444,16 @@ def snap_locked_crops_to_cuts(
     snap_tol = _req_int(max_snap_ms, "max_snap_ms")
     valid_cuts = sorted({_req_int(c, "exact_cuts_ms element") for c in exact_cuts_ms})
 
-    boundaries = [merged[0].start_ms, *(c.end_ms for c in merged)]
+    starts = [c.start_ms for c in merged]
+    ends = [c.end_ms for c in merged]
     used_cuts: set[int] = set()
-    for idx in range(1, len(boundaries) - 1):
-        cur = boundaries[idx]
-        lo = boundaries[idx - 1] + 1
-        hi = boundaries[idx + 1] - 1
+    for i in range(len(merged) - 1):
+        if ends[i] != starts[i + 1]:
+            # Preserve per-crop bounds across non-contiguous gaps.
+            continue
+        cur = ends[i]
+        lo = starts[i] + 1
+        hi = ends[i + 1] - 1
         candidates = [
             cut
             for cut in valid_cuts
@@ -1280,13 +1461,14 @@ def snap_locked_crops_to_cuts(
         ]
         if candidates:
             best = min(candidates, key=lambda cut: (abs(cut - cur), cut))
-            boundaries[idx] = best
+            ends[i] = best
+            starts[i + 1] = best
             used_cuts.add(best)
 
     return tuple(
         LockedShotCrop(
-            start_ms=boundaries[i],
-            end_ms=boundaries[i + 1],
+            start_ms=starts[i],
+            end_ms=ends[i],
             focus_x_px=crop.focus_x_px,
             face_center_y_px=crop.face_center_y_px,
             face_height_px=crop.face_height_px,

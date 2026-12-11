@@ -24,6 +24,8 @@ from hawedit.sentences import Sentence, segment_sentences
 from hawedit.transcripts import Word
 from hawedit.v8.asd import ActiveSpeakerError
 from hawedit.v8.broll import BRollError
+from hawedit.v8.cactus_mirage import CactusMirageError
+from hawedit.v8.color_harmony import ColorHarmonyError
 from hawedit.v8.compiler import (
     CachedDirectorScriptBrain,
     DirectorBackend,
@@ -52,11 +54,13 @@ from hawedit.v8.director import DirectorUnavailable, LocalDirectorModality
 from hawedit.v8.doctor import format_doctor_report, run_v8_doctor
 from hawedit.v8.editorial_polish import EditorialPolishError
 from hawedit.v8.episode import V8EpisodeConfig, V8EpisodeError, compile_v8_episode
+from hawedit.v8.episode_proxy import EpisodeProxyError
 from hawedit.v8.localization import translate_sidecar
 from hawedit.v8.omni_http_asr import OmniHttpAsrError
 from hawedit.v8.retention_loop import RetentionLoopError
-from hawedit.v8.schema import DirectorScriptError
+from hawedit.v8.schema import DirectorScriptError, resolve_platform_duration_budget
 from hawedit.v8.story_editor import StoryEditorError
+from hawedit.v8.style_cloner import StyleClonerError
 from hawedit.v8.styles import CLIENT_STYLE_PRESETS
 from hawedit.v8.tiktok_subs import TikTokSubtitleError
 from hawedit.v8.visual_aware import VisualAwareError
@@ -66,6 +70,7 @@ from hawedit.visual_saliency import VisualSaliencyError
 __all__ = [
     "build_bom_audit_parser",
     "build_calibrate_parser",
+    "build_compile_parser",
     "build_doctor_parser",
     "build_episode_parser",
     "build_otio_export_parser",
@@ -85,13 +90,16 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     AudioCraftError,
     BRollError,
     BlindEvalError,
+    CactusMirageError,
     CausalTasteError,
+    ColorHarmonyError,
     DeliveryError,
     DeliveryPackError,
     DirectorScriptError,
     DirectorUnavailable,
     EditorialPolishError,
     EditorialVerificationError,
+    EpisodeProxyError,
     GpuScheduleError,
     IngestError,
     OmniHttpAsrError,
@@ -101,6 +109,7 @@ _V8_CLI_ERRORS: tuple[type[Exception], ...] = (
     RenderError,
     RetentionLoopError,
     StoryEditorError,
+    StyleClonerError,
     TikTokSubtitleError,
     V8CompileError,
     V8EpisodeError,
@@ -117,6 +126,55 @@ def _has_explicit_flag(argv: Sequence[str], flag: str) -> bool:
         if tok == flag or tok.startswith(prefix):
             return True
     return False
+
+
+def _validate_contradictory_flags(args: argparse.Namespace) -> None:
+    """Fail-stop when mutually exclusive CLI flags are combined."""
+    contradictions: tuple[tuple[bool, str, str], ...] = (
+        (
+            bool(getattr(args, "no_local_vlm", False))
+            and getattr(args, "vlm_backend", None) not in (None, "off"),
+            "--no-local-vlm",
+            f"--vlm-backend {getattr(args, 'vlm_backend', None)}",
+        ),
+        (
+            bool(getattr(args, "show_cards", False)) and bool(getattr(args, "no_cards", False)),
+            "--show-cards",
+            "--no-cards",
+        ),
+        (
+            bool(getattr(args, "show_hook_banner", False))
+            and bool(getattr(args, "no_hook_banner", False)),
+            "--show-hook-banner",
+            "--no-hook-banner",
+        ),
+        (
+            bool(getattr(args, "mirage_qa", False)) and bool(getattr(args, "no_mirage_qa", False)),
+            "--mirage-qa",
+            "--no-mirage-qa",
+        ),
+        (
+            bool(getattr(args, "audio_proofread", False))
+            and bool(getattr(args, "no_audio_proofread", False)),
+            "--audio-proofread",
+            "--no-audio-proofread",
+        ),
+        (
+            bool(getattr(args, "allow_web_stock", False))
+            and bool(getattr(args, "no_web_stock", False)),
+            "--allow-web-stock",
+            "--no-web-stock",
+        ),
+        (
+            bool(getattr(args, "progress_bar", False))
+            and bool(getattr(args, "no_progress_bar", False)),
+            "--progress-bar",
+            "--no-progress-bar",
+        ),
+    )
+    for conflict, a_flag, b_flag in contradictions:
+        if conflict:
+            raise ValueError(f"Contradictory CLI flags cannot be combined: {a_flag} and {b_flag}")
 
 
 def _resolve_cli_style_preset(args: argparse.Namespace) -> str:
@@ -338,6 +396,41 @@ def _add_shared_v9_style_flags(p: argparse.ArgumentParser) -> None:
         default="reels",
         help="Target short-form platform UI safe-zone profile (default: reels).",
     )
+    p.add_argument(
+        "--lang",
+        choices=("ckb", "en", "ar", "auto"),
+        default="ckb",
+        help="Editorial language profile: ckb (Sorani Kurdish), en, ar, or auto (default: ckb).",
+    )
+    p.add_argument(
+        "--speech-rescue",
+        choices=("off", "auto", "wpe", "gtcrn"),
+        default="auto",
+        help="Adaptive speech rescue mode: off, auto (clean passthrough), wpe, or gtcrn.",
+    )
+    p.add_argument(
+        "--gtcrn-onnx",
+        type=Path,
+        default=None,
+        help="Optional Apache-2.0 GTCRN ONNX denoiser path for --speech-rescue gtcrn/auto.",
+    )
+    p.add_argument(
+        "--hwdecode",
+        choices=("auto", "cuda", "off"),
+        default="auto",
+        help="Input video hardware decode mode (auto, cuda fail-stop, or off).",
+    )
+    p.add_argument(
+        "--lut-path",
+        type=Path,
+        default=None,
+        help="Optional provenance-verified Adobe .cube brand look LUT applied pre-subtitles.",
+    )
+    p.add_argument(
+        "--no-defer-split-hook",
+        action="store_true",
+        help="Allow 50/50 split-screen during 0..2.6s hook banner (uses safe top-band 110px).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -396,6 +489,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit full ClientDeliveryPack (.srt, .edl, .otio, .cover.png, client-review.html).",
     )
     p.add_argument(
+        "--broll-dir",
+        type=Path,
+        default=None,
+        help="Optional local commercial B-roll folder for content-aware visual cutaways.",
+    )
+    p.add_argument(
         "--pro",
         action="store_true",
         help=(
@@ -406,6 +505,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_shared_v9_style_flags(p)
     return p
+
+
+build_compile_parser = build_parser
 
 
 def build_episode_parser() -> argparse.ArgumentParser:
@@ -424,6 +526,24 @@ def build_episode_parser() -> argparse.ArgumentParser:
         "--use-omni-asr",
         action="store_true",
         help="Run Stage 0/1 WSL OmniASR automatically when --transcript is omitted.",
+    )
+    p.add_argument(
+        "--asr-backend",
+        choices=("auto", "omni-wsl", "omni-http", "faster-whisper"),
+        default="auto",
+        help=(
+            "Stage-1 ASR backend when --transcript is omitted: auto (uses faster-whisper "
+            "for --lang en when installed), omni-wsl, omni-http, or faster-whisper."
+        ),
+    )
+    p.add_argument(
+        "--asr-model",
+        type=str,
+        default=None,
+        help=(
+            "Optional ASR model override for --asr-backend omni-http "
+            "(default: kurdish-omniasr-7b) or faster-whisper (default: large-v3-turbo)."
+        ),
     )
     p.add_argument(
         "--asr-url",
@@ -537,6 +657,15 @@ def build_episode_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional bounded ±15%% retention calibration profile JSON (D-401).",
+    )
+    p.add_argument(
+        "--pipeline-workers",
+        type=int,
+        default=3,
+        help=(
+            "Bounded concurrent clip pipeline workers with NVENC semaphore gate "
+            "(default: 3; auto-scales to 4 on >=2 GPUs when not explicitly set)."
+        ),
     )
     p.add_argument(
         "--pro",
@@ -755,6 +884,71 @@ def build_nle_export_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _load_nle_metadata_from_words_json(
+    clip_target: Path,
+) -> tuple[tuple[Any, ...], tuple[Any, ...], Path | None]:
+    """Load persisted NLE camera punches, J/L-cut offsets, and LUT path from ``.words.json``."""
+    from hawedit.v8.nle_export import NLECameraPunch, NLEJLCutOffset
+
+    name = clip_target.name
+    clip_id = clip_target.stem
+    for suffix in (".v8.clean.mp4", ".v8.mp4", ".words.json", ".director.json", ".v8.srt"):
+        if name.endswith(suffix):
+            clip_id = name[: -len(suffix)]
+            break
+    words_path = clip_target.parent / f"{clip_id}.words.json"
+    if not words_path.is_file():
+        return (), (), None
+    try:
+        meta = json.loads(words_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return (), (), None
+    if not isinstance(meta, dict):
+        return (), (), None
+
+    punches: list[NLECameraPunch] = []
+    raw_punches = meta.get("nle_camera_punches")
+    if isinstance(raw_punches, list):
+        for item in raw_punches:
+            if not isinstance(item, dict):
+                continue
+            try:
+                s_ms = int(item["start_ms"])
+                e_ms = int(item["end_ms"])
+                if e_ms > s_ms >= 0:
+                    punches.append(
+                        NLECameraPunch(
+                            start_ms=s_ms,
+                            end_ms=e_ms,
+                            scale_start=float(item.get("scale_start", 1.0)),
+                            scale_end=float(item.get("scale_end", 1.12)),
+                            kind=str(item.get("kind", "punch_in")),
+                        )
+                    )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    jl_offsets: list[NLEJLCutOffset] = []
+    raw_jl = meta.get("nle_jl_cut_offsets_ms")
+    if isinstance(raw_jl, list):
+        for item in raw_jl:
+            if not isinstance(item, dict):
+                continue
+            try:
+                jl_offsets.append(
+                    NLEJLCutOffset(
+                        cut_ms=int(item["cut_ms"]),
+                        offset_ms=int(item["offset_ms"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+    raw_lut = meta.get("lut_path")
+    lut_p = Path(raw_lut) if isinstance(raw_lut, str) and raw_lut.strip() else None
+    return tuple(punches), tuple(jl_offsets), lut_p
+
+
 def _run_nle_export_cli(argv: Sequence[str]) -> int:
     from hawedit.v8.nle_export import (
         NLEExportError,
@@ -765,12 +959,16 @@ def _run_nle_export_cli(argv: Sequence[str]) -> int:
     args = build_nle_export_parser().parse_args(list(argv))
     with machine_readable_stdout() as report_stream:
         try:
+            punches, jl_offsets, lut_p = _load_nle_metadata_from_words_json(args.target)
             if args.format == "all":
                 results = export_all_nle_projects(
                     args.target,
                     out_dir=args.out_dir,
                     write_capcut_draft=bool(args.write_capcut_draft),
                     capcut_drafts_root=args.capcut_drafts_root,
+                    camera_punches=punches,
+                    jl_cut_offsets_ms=jl_offsets,
+                    lut_path=lut_p,
                 )
                 payload: dict[str, Any] = {"exports": [r.to_dict() for r in results]}
             else:
@@ -780,6 +978,9 @@ def _run_nle_export_cli(argv: Sequence[str]) -> int:
                     out_dir=args.out_dir,
                     write_capcut_draft=bool(args.write_capcut_draft),
                     capcut_drafts_root=args.capcut_drafts_root,
+                    camera_punches=punches,
+                    jl_cut_offsets_ms=jl_offsets,
+                    lut_path=lut_p,
                 )
                 payload = res.to_dict()
         except (NLEExportError, OSError, ValueError) as exc:
@@ -1079,21 +1280,32 @@ def _run_bom_audit_cli(argv: Sequence[str]) -> int:
                 raw_assets = raw.get("assets")
                 if not isinstance(raw_assets, list):
                     raise ReleaseBomError(f"BOM manifest missing 'assets' list: {args.manifest}")
-                assets = tuple(
-                    BomAsset(
-                        name=str(item["name"]),
-                        version=str(item["version"]),
-                        category=item["category"],
-                        license_spdx=str(item["license_spdx"]),
-                        sha256=str(item["sha256"]),
-                        source_commit=(
-                            str(item["source_commit"]) if "source_commit" in item else "manifest"
-                        ),
-                        training_data_cleared=bool(item.get("training_data_cleared", True)),
-                        redistribution_profile=item.get("redistribution_profile", resolved_profile),
-                    )
-                    for item in raw_assets
-                )
+                parsed_assets: list[BomAsset] = []
+                for idx_a, item in enumerate(raw_assets):
+                    if not isinstance(item, dict):
+                        raise ReleaseBomError(
+                            f"BOM manifest asset[{idx_a}] must be a JSON object: {args.manifest}"
+                        )
+                    try:
+                        parsed_assets.append(
+                            BomAsset(
+                                name=item["name"],
+                                version=item["version"],
+                                category=item["category"],
+                                license_spdx=item["license_spdx"],
+                                sha256=item["sha256"],
+                                source_commit=item.get("source_commit", "manifest"),
+                                training_data_cleared=item.get("training_data_cleared", True),
+                                redistribution_profile=item.get(
+                                    "redistribution_profile", resolved_profile
+                                ),
+                            )
+                        )
+                    except (KeyError, TypeError, ValueError, ReleaseBomError) as exc:
+                        raise ReleaseBomError(
+                            f"Invalid BOM manifest asset[{idx_a}] in {args.manifest}: {exc}"
+                        ) from exc
+                assets = tuple(parsed_assets)
                 manifest = ReleaseBomManifest(
                     release_id=str(raw.get("release_id") or args.manifest.stem),
                     profile=resolved_profile,
@@ -1272,13 +1484,9 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
     story_mode: Any = (
         "semantic-multicut" if (args.pro and args.story_mode == "auto") else args.story_mode
     )
-    # In --pro mode, target tight 38-65 s viral Shorts/Reels unless explicitly overridden.
-    explicit_max_dur = _has_explicit_flag(argv, "--max-duration-ms")
-    max_duration_ms = (
-        min(args.max_duration_ms, 65_000)
-        if (args.pro and not explicit_max_dur)
-        else args.max_duration_ms
-    )
+    # Bind duration defaults from the platform retention budget unless explicitly overridden.
+    min_duration_explicit = _has_explicit_flag(argv, "--min-duration-ms")
+    max_duration_explicit = _has_explicit_flag(argv, "--max-duration-ms")
     from hawedit.v8.cactus_mirage import resolve_mirage_paths
 
     mirage_staged = resolve_mirage_paths()[0] is not None
@@ -1317,6 +1525,14 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
 
     with machine_readable_stdout() as report_stream:
         try:
+            _validate_contradictory_flags(args)
+            min_duration_ms, _target_duration_ms, max_duration_ms = (
+                resolve_platform_duration_budget(
+                    args.platform_profile,
+                    min_duration_ms=args.min_duration_ms if min_duration_explicit else None,
+                    max_duration_ms=args.max_duration_ms if max_duration_explicit else None,
+                )
+            )
             if args.confidential and "://" in args.source:
                 raise V8EpisodeError(
                     "V8 confidential mode refuses external YouTube/URL source download"
@@ -1335,7 +1551,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 director=director_backend,
                 sub_engine=sub_engine,
                 max_clips=args.max_clips,
-                min_duration_ms=args.min_duration_ms,
+                min_duration_ms=min_duration_ms,
                 max_duration_ms=max_duration_ms,
                 min_separation_ms=args.min_separation_ms,
                 condense=condense,
@@ -1388,6 +1604,8 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 measure_vmaf=bool(args.measure_vmaf),
                 asr_urls=tuple(args.asr_url),
                 align_urls=tuple(args.align_url),
+                asr_backend=args.asr_backend,
+                asr_model=args.asr_model,
                 calibration_profile=args.calibration_profile,
                 confidential=bool(args.confidential),
                 graphic_det_onnx=args.graphic_det_onnx,
@@ -1398,6 +1616,15 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 camera_planner=camera_planner,
                 export_otio=bool(args.export_otio),
                 platform_profile=args.platform_profile,
+                language=args.lang,
+                defer_split_during_hook=not args.no_defer_split_hook,
+                speech_rescue=args.speech_rescue,
+                gtcrn_onnx_path=args.gtcrn_onnx,
+                hwdecode=args.hwdecode,
+                lut_path=args.lut_path,
+                local_broll_dir=args.broll_dir,
+                pipeline_workers=args.pipeline_workers,
+                _pipeline_workers_explicit=_has_explicit_flag(argv, "--pipeline-workers"),
             )
             result = compile_v8_episode(
                 source=source,
@@ -1504,6 +1731,8 @@ def main(
 
     with machine_readable_stdout() as report_stream:
         try:
+            _validate_contradictory_flags(args)
+            resolved_style_preset = _resolve_cli_style_preset(args)
             words = load_transcript_words(args.transcript)
             sentence_indices = parse_sentence_indices(args.sentences)
             source_ms: int | None = None
@@ -1600,7 +1829,7 @@ def main(
                     fast_model=args.fast_model,
                     omni_url=args.omni_url,
                     local_modality=local_modality,
-                    style_preset=_resolve_cli_style_preset(args),
+                    style_preset=resolved_style_preset,
                     brand_accent_hex=args.brand_accent_hex,
                     speaker_name_ckb=args.speaker_name,
                     speaker_role_ckb=args.speaker_role,
@@ -1637,8 +1866,17 @@ def main(
                     ),
                     export_otio=bool(args.export_otio),
                     platform_profile=args.platform_profile,
+                    language=args.lang,
+                    defer_split_during_hook=not args.no_defer_split_hook,
+                    speech_rescue=args.speech_rescue,
+                    gtcrn_onnx_path=args.gtcrn_onnx,
+                    hwdecode=args.hwdecode,
+                    lut_path=args.lut_path,
+                    broll_dir=args.broll_dir,
+                    local_broll_dir=args.broll_dir,
                     # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                     keep_overlay=True if args.client_pack else args.keep_overlay,
+                    _stage_overlay_in_temp=((not args.keep_overlay) if args.client_pack else None),
                 ),
                 director=effective_director,
                 subtitle_renderer=subtitle_renderer,
@@ -1649,42 +1887,55 @@ def main(
             pack_dict: dict[str, Any] | None = None
             review_html: Path | None = None
             if args.client_pack:
-                vnext_otio_text = (
-                    result.otio_path.read_text(encoding="utf-8")
-                    if result.otio_path is not None and result.otio_path.is_file()
-                    else None
-                )
-                pack = write_client_delivery_pack(
-                    result,
-                    source_mp4=args.source,
-                    clip_in_ms=clip_in_ms,
-                    clip_out_ms=clip_out_ms,
-                    fps=result.effective_fps,
-                    media_id=args.source.stem,
-                    hook_title_ckb=result.script.hook_title_ckb,
-                    cold_open_end_ms=result.cold_open_end_ms,
-                    post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
-                    retained_intervals_ms=result.retained_intervals_ms,
-                    keep_overlay=args.keep_overlay,
-                    platform_profile=args.platform_profile,
-                )
-                if vnext_otio_text is not None:
-                    written_otio = (
-                        pack.otio_path.read_text(encoding="utf-8")
-                        if pack.otio_path.is_file()
-                        else ""
+                try:
+                    vnext_otio_text = (
+                        result.otio_path.read_text(encoding="utf-8")
+                        if result.otio_path is not None and result.otio_path.is_file()
+                        else None
                     )
-                    if '"otio_target_version"' not in written_otio:
-                        write_text_atomic(pack.otio_path, vnext_otio_text)
-                review_html = write_client_review_html(
-                    [pack],
-                    args.out_dir / "client-review.html",
-                    episode_title=f"HawEdit V9 — {clip_id}",
-                    source_name=args.source.name,
-                    director_backend=result.director_backend,
-                    style_preset=_resolve_cli_style_preset(args),
-                )
-                pack_dict = pack.to_dict()
+                    pack = write_client_delivery_pack(
+                        result,
+                        source_mp4=args.source,
+                        clip_in_ms=clip_in_ms,
+                        clip_out_ms=clip_out_ms,
+                        fps=result.effective_fps,
+                        media_id=args.source.stem,
+                        hook_title_ckb=result.script.hook_title_ckb,
+                        cold_open_end_ms=result.cold_open_end_ms,
+                        post_cta=(
+                            args.end_card_title,
+                            args.end_card_subtitle,
+                            args.end_card_handle,
+                        ),
+                        retained_intervals_ms=result.retained_intervals_ms,
+                        keep_overlay=args.keep_overlay,
+                        platform_profile=args.platform_profile,
+                    )
+                    if vnext_otio_text is not None:
+                        written_otio = (
+                            pack.otio_path.read_text(encoding="utf-8")
+                            if pack.otio_path.is_file()
+                            else ""
+                        )
+                        if '"otio_target_version"' not in written_otio:
+                            write_text_atomic(pack.otio_path, vnext_otio_text)
+                    review_html = write_client_review_html(
+                        [pack],
+                        args.out_dir / "client-review.html",
+                        episode_title=f"HawEdit V9 — {clip_id}",
+                        source_name=args.source.name,
+                        director_backend=result.director_backend,
+                        style_preset=resolved_style_preset,
+                    )
+                    pack_dict = pack.to_dict()
+                finally:
+                    if not args.keep_overlay and result.subtitles.overlay_path is not None:
+                        from hawedit.v8.tiktok_subs import overlay_band_metadata_path
+
+                        ov_p = result.subtitles.overlay_path
+                        if ov_p.exists():
+                            ov_p.unlink(missing_ok=True)
+                        overlay_band_metadata_path(ov_p).unlink(missing_ok=True)
         except _V8_CLI_ERRORS as exc:
             print(f"hawedit.v8 error: {exc}", file=sys.stderr)
             return 2
@@ -1695,7 +1946,7 @@ def main(
             "script_path": str(result.script_path),
             "director_backend": result.director_backend,
             "sub_engine": result.sub_engine,
-            "style_preset": args.style_preset,
+            "style_preset": resolved_style_preset,
             "platform_profile": args.platform_profile,
             "camera_moves": len(result.script.camera_moves),
             "word_repairs": len(result.script.word_repairs),

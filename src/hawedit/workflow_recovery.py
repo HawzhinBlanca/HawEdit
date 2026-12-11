@@ -708,6 +708,10 @@ def publish_visual_package_idempotent(
     )
 
 
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
 class VisualWorkflowRecoveryManager:
     """Manages persistent checkpoints and state recovery across workflow interruptions."""
 
@@ -722,11 +726,16 @@ class VisualWorkflowRecoveryManager:
         "package_delivery",
     )
 
+    SUPPORTED_SCHEMA_VERSIONS: Final[frozenset[int]] = frozenset({1, 2})
+    DEFAULT_SCHEMA_VERSION: Final[int] = 2
+
     def __init__(self, work_dir: Path, run_id: str) -> None:
+        safe_run_id = validate_media_id(run_id)
         self.work_dir = work_dir
-        self.run_id = run_id
-        self.checkpoint_path = work_dir / f"checkpoints_{run_id}.json"
-        self.retry_budget_path = work_dir / f"retry_budgets_{run_id}.json"
+        self.run_id = safe_run_id
+        self.checkpoint_path = work_dir / f"checkpoints_{safe_run_id}.json"
+        self.retry_budget_path = work_dir / f"retry_budgets_{safe_run_id}.json"
+        self._schema_version: int = self.DEFAULT_SCHEMA_VERSION
         self._checkpoints: dict[str, VisualWorkflowCheckpoint] = {}
         self._retry_budgets: dict[str, PersistentRetryBudget] = {}
         self._load_checkpoints()
@@ -743,7 +752,11 @@ class VisualWorkflowRecoveryManager:
             ) from exc
 
         try:
-            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+            raw = json.loads(
+                text,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
         except ValueError as exc:
             raise WorkflowRecoveryError(
                 f"Corrupt checkpoint JSON in {self.checkpoint_path}: {exc}"
@@ -754,13 +767,25 @@ class VisualWorkflowRecoveryManager:
                 f"Checkpoint file {self.checkpoint_path} must contain a JSON object"
             )
 
-        if "checkpoints" in raw:
-            items = raw["checkpoints"]
+        if "schema_version" in raw or "checkpoints" in raw:
+            if "schema_version" in raw:
+                raw_ver = raw["schema_version"]
+                if type(raw_ver) is not int or raw_ver not in self.SUPPORTED_SCHEMA_VERSIONS:
+                    raise WorkflowRecoveryError(
+                        f"Unsupported checkpoint schema_version {raw_ver!r} in "
+                        f"{self.checkpoint_path} "
+                        f"(supported: {sorted(self.SUPPORTED_SCHEMA_VERSIONS)})"
+                    )
+                self._schema_version = raw_ver
+            else:
+                self._schema_version = 1
+            items = raw.get("checkpoints")
             if not isinstance(items, dict):
                 raise WorkflowRecoveryError(
                     f"Checkpoint file {self.checkpoint_path} 'checkpoints' field must be an object"
                 )
         else:
+            self._schema_version = 1
             items = raw
 
         loaded: dict[str, VisualWorkflowCheckpoint] = {}
@@ -795,7 +820,11 @@ class VisualWorkflowRecoveryManager:
             ) from exc
 
         try:
-            raw = json.loads(text, object_pairs_hook=reject_duplicate_json_keys)
+            raw = json.loads(
+                text,
+                object_pairs_hook=reject_duplicate_json_keys,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
         except ValueError as exc:
             raise WorkflowRecoveryError(
                 f"Corrupt retry budget JSON in {self.retry_budget_path}: {exc}"
@@ -830,25 +859,39 @@ class VisualWorkflowRecoveryManager:
         self, budget_id: str, default_max_retries: int = 3
     ) -> PersistentRetryBudget:
         if budget_id not in self._retry_budgets:
-            self._retry_budgets[budget_id] = PersistentRetryBudget(
+            created = PersistentRetryBudget(
                 budget_id=budget_id,
                 max_retries=default_max_retries,
                 used_retries=0,
                 exhausted=False,
             )
-            self._save_retry_budgets()
+            updated_budgets = {**self._retry_budgets, budget_id: created}
+            self._save_retry_budgets(updated_budgets)
+            self._retry_budgets = updated_budgets
         return self._retry_budgets[budget_id]
 
     def consume_retry(self, budget_id: str, default_max_retries: int = 3) -> PersistentRetryBudget:
         budget = self.get_retry_budget(budget_id, default_max_retries=default_max_retries)
         updated = budget.record_attempt()
-        self._retry_budgets[budget_id] = updated
-        self._save_retry_budgets()
+        updated_budgets = {**self._retry_budgets, budget_id: updated}
+        self._save_retry_budgets(updated_budgets)
+        self._retry_budgets = updated_budgets
         return updated
 
-    def _save_retry_budgets(self) -> None:
-        serialized = {k: v.to_dict() for k, v in self._retry_budgets.items()}
-        write_text_atomic(self.retry_budget_path, json.dumps(serialized, indent=2))
+    def _save_retry_budgets(self, budgets: dict[str, PersistentRetryBudget] | None = None) -> None:
+        source = self._retry_budgets if budgets is None else budgets
+        serialized = {k: v.to_dict() for k, v in source.items()}
+        write_text_atomic(self.retry_budget_path, json.dumps(serialized, indent=2, allow_nan=False))
+
+    def _save_checkpoints(
+        self, checkpoints: dict[str, VisualWorkflowCheckpoint] | None = None
+    ) -> None:
+        source = self._checkpoints if checkpoints is None else checkpoints
+        payload = {
+            "schema_version": self._schema_version,
+            "checkpoints": {k: v.to_dict() for k, v in source.items()},
+        }
+        write_text_atomic(self.checkpoint_path, json.dumps(payload, indent=2, allow_nan=False))
 
     def save_checkpoint(
         self,
@@ -894,10 +937,9 @@ class VisualWorkflowRecoveryManager:
             evidence_hashes=hashes,
             timestamp_iso="2026-09-06T12:00:00Z",
         )
-        self._checkpoints[step_name] = checkpoint
-
-        serialized = {k: v.to_dict() for k, v in self._checkpoints.items()}
-        write_text_atomic(self.checkpoint_path, json.dumps(serialized, indent=2))
+        updated_checkpoints = {**self._checkpoints, step_name: checkpoint}
+        self._save_checkpoints(updated_checkpoints)
+        self._checkpoints = updated_checkpoints
 
     def plan_resumption(self) -> WorkflowResumePlan:
         """Inspects verified checkpoints and evidence on disk to form a recovery plan."""
@@ -984,11 +1026,12 @@ class VisualWorkflowRecoveryManager:
     ) -> tuple[str, ...]:
         """Invalidates only affected workflow steps, preserving unrelated verified work."""
         affected = get_affected_steps(changed_dependencies)
+        updated_checkpoints = dict(self._checkpoints)
         invalidated: list[str] = []
         for step in self.ALL_STEPS:
-            if step in affected and step in self._checkpoints:
-                cp = self._checkpoints[step]
-                self._checkpoints[step] = VisualWorkflowCheckpoint(
+            if step in affected and step in updated_checkpoints:
+                cp = updated_checkpoints[step]
+                updated_checkpoints[step] = VisualWorkflowCheckpoint(
                     step_name=step,
                     status=WorkflowStepStatus.PENDING,
                     state_payload={"invalidated_by": list(changed_dependencies)},
@@ -998,8 +1041,8 @@ class VisualWorkflowRecoveryManager:
                 invalidated.append(step)
 
         if invalidated:
-            serialized = {k: v.to_dict() for k, v in self._checkpoints.items()}
-            write_text_atomic(self.checkpoint_path, json.dumps(serialized, indent=2))
+            self._save_checkpoints(updated_checkpoints)
+            self._checkpoints = updated_checkpoints
 
         return tuple(invalidated)
 
@@ -1063,22 +1106,93 @@ def migrate_checkpoint_schema(
     target_version: int = 2,
 ) -> tuple[dict[str, Any], CheckpointSchemaMigrationResult]:
     """Migrates schema versions while preserving historical evidence and release integrity."""
-    orig_version = int(raw_data.get("schema_version", 1))
-    checkpoints = raw_data.get("checkpoints", raw_data)
+    if not isinstance(raw_data, Mapping):
+        raise WorkflowRecoveryError("Checkpoint migration input must be a JSON object")
+    supported = VisualWorkflowRecoveryManager.SUPPORTED_SCHEMA_VERSIONS
+    if type(target_version) is not int or target_version not in supported:
+        raise WorkflowRecoveryError(
+            f"Unsupported target checkpoint schema_version {target_version!r} "
+            f"(supported: {sorted(supported)})"
+        )
+    raw_ver = raw_data.get("schema_version", 1)
+    if type(raw_ver) is not int or raw_ver not in supported:
+        raise WorkflowRecoveryError(
+            f"Unsupported source checkpoint schema_version {raw_ver!r} "
+            f"(supported: {sorted(supported)})"
+        )
+    orig_version = raw_ver
+    if "checkpoints" in raw_data or "schema_version" in raw_data:
+        checkpoints = raw_data.get("checkpoints")
+        if not isinstance(checkpoints, Mapping):
+            raise WorkflowRecoveryError(
+                "Checkpoint migration input 'checkpoints' field must be a JSON object"
+            )
+    else:
+        checkpoints = raw_data
+
     migrated: dict[str, Any] = {}
     total_hashes = 0
 
     for step_name, data in checkpoints.items():
-        if not isinstance(data, dict):
-            continue
-        hashes = dict(data.get("evidence_hashes", {}))
+        if not isinstance(step_name, str) or not step_name.strip():
+            raise WorkflowRecoveryError(f"Invalid checkpoint step name {step_name!r}")
+        if not isinstance(data, Mapping):
+            raise WorkflowRecoveryError(
+                f"Invalid checkpoint entry for step {step_name!r}: expected a JSON object"
+            )
+        if "step_name" in data:
+            raw_step_name = data["step_name"]
+            if not isinstance(raw_step_name, str) or raw_step_name != step_name:
+                raise WorkflowRecoveryError(
+                    f"Checkpoint key {step_name!r} does not match embedded step_name "
+                    f"{raw_step_name!r}"
+                )
+        raw_status = data.get("status", WorkflowStepStatus.PENDING.value)
+        if not isinstance(raw_status, str):
+            raise WorkflowRecoveryError(
+                f"Invalid checkpoint status for step {step_name!r}: expected string, "
+                f"got {raw_status!r}"
+            )
+        try:
+            validated_status = WorkflowStepStatus(raw_status)
+        except ValueError as exc:
+            raise WorkflowRecoveryError(
+                f"Invalid checkpoint status {raw_status!r} for step {step_name!r}"
+            ) from exc
+        raw_payload = data.get("state_payload", {})
+        if not isinstance(raw_payload, Mapping) or not all(isinstance(k, str) for k in raw_payload):
+            raise WorkflowRecoveryError(
+                f"Invalid state_payload for step {step_name!r}: expected JSON object "
+                "with string keys"
+            )
+        raw_hashes = data.get("evidence_hashes", {})
+        if not isinstance(raw_hashes, Mapping):
+            raise WorkflowRecoveryError(
+                f"Invalid evidence_hashes for step {step_name!r}: expected JSON object"
+            )
+        hashes: dict[str, str] = {}
+        for fname, digest in raw_hashes.items():
+            try:
+                _validate_evidence_key(fname, label=f"checkpoint evidence path for '{step_name}'")
+            except ValueError as exc:
+                raise WorkflowRecoveryError(str(exc)) from exc
+            if not isinstance(digest, str) or not digest.strip():
+                raise WorkflowRecoveryError(
+                    f"Invalid evidence hash for {fname!r} in step {step_name!r}"
+                )
+            hashes[fname] = digest
+        timestamp_iso = data.get("timestamp_iso", "2026-09-06T12:00:00Z")
+        if not isinstance(timestamp_iso, str) or not timestamp_iso.strip():
+            raise WorkflowRecoveryError(
+                f"Invalid timestamp_iso for step {step_name!r}: {timestamp_iso!r}"
+            )
         total_hashes += len(hashes)
         migrated[step_name] = {
             "step_name": step_name,
-            "status": str(data.get("status", "pending")),
-            "state_payload": dict(data.get("state_payload", {})),
+            "status": validated_status.value,
+            "state_payload": dict(raw_payload),
             "evidence_hashes": hashes,
-            "timestamp_iso": str(data.get("timestamp_iso", "2026-09-06T12:00:00Z")),
+            "timestamp_iso": timestamp_iso,
             "schema_version": target_version,
         }
 

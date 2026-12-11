@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any, Final, Literal
 
 __all__ = [
@@ -31,6 +32,9 @@ __all__ = [
 HookBannerLayout = Literal["pill_card", "editorial_ribbon", "kinetic_headline"]
 _HOOK_BANNER_LAYOUTS: Final[frozenset[str]] = frozenset(
     {"pill_card", "editorial_ribbon", "kinetic_headline"}
+)
+_VALID_LUT_INTERPS: Final[frozenset[str]] = frozenset(
+    {"nearest", "trilinear", "tetrahedral", "prism", "pyramid"}
 )
 DEFAULT_STYLE_PRESET_NAME: Final[str] = "viral_gold"
 _HEX_COLOR_RE: Final = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -112,6 +116,8 @@ class ClientStylePreset:
     allow_camera_moves: bool
     max_camera_scale: float
     hook_layout: HookBannerLayout = "pill_card"
+    lut_path: Path | None = None
+    lut_interp: str = "tetrahedral"
 
     def __post_init__(self) -> None:
         if not self.name.strip():
@@ -159,6 +165,12 @@ class ClientStylePreset:
                 f"hook_layout must be one of {sorted(_HOOK_BANNER_LAYOUTS)}, "
                 f"got {self.hook_layout!r}"
             )
+        if self.lut_path is not None and not isinstance(self.lut_path, Path):
+            raise TypeError(f"lut_path must be Path or None, got {type(self.lut_path).__name__}")
+        if not isinstance(self.lut_interp, str) or self.lut_interp not in _VALID_LUT_INTERPS:
+            raise ValueError(
+                f"lut_interp must be one of {sorted(_VALID_LUT_INTERPS)}, got {self.lut_interp!r}"
+            )
 
     @property
     def accent_hex(self) -> str:
@@ -187,6 +199,8 @@ class ClientStylePreset:
             "allow_camera_moves": self.allow_camera_moves,
             "max_camera_scale": self.max_camera_scale,
             "hook_layout": self.hook_layout,
+            "lut_path": str(self.lut_path) if self.lut_path is not None else None,
+            "lut_interp": self.lut_interp,
             "swatches": [self.active_pill_hex, self.power_pill_hex, self.progress_bar_hex],
             "active_contrast_ratio": round(
                 wcag_contrast_ratio(self.active_text_hex, self.active_pill_hex), 2
@@ -219,6 +233,8 @@ class ClientStylePreset:
             "allow_camera_moves": self.allow_camera_moves,
             "max_camera_scale": self.max_camera_scale,
             "hook_layout": self.hook_layout,
+            "lut_path": str(self.lut_path) if self.lut_path is not None else None,
+            "lut_interp": self.lut_interp,
         }
 
     @classmethod
@@ -256,6 +272,13 @@ class ClientStylePreset:
         else:
             raise ValueError(
                 f"hook_layout must be one of {sorted(_HOOK_BANNER_LAYOUTS)}, got {raw_layout!r}"
+            )
+        raw_lut_path = data.get("lut_path")
+        lut_path = Path(str(raw_lut_path)) if raw_lut_path not in (None, "") else None
+        raw_lut_interp = data.get("lut_interp", "tetrahedral")
+        if not isinstance(raw_lut_interp, str) or raw_lut_interp not in _VALID_LUT_INTERPS:
+            raise ValueError(
+                f"lut_interp must be one of {sorted(_VALID_LUT_INTERPS)}, got {raw_lut_interp!r}"
             )
         return cls(
             name=str(data["name"]),
@@ -305,6 +328,8 @@ class ClientStylePreset:
             allow_camera_moves=allow_moves,
             max_camera_scale=raw_scale,
             hook_layout=hook_layout,
+            lut_path=lut_path,
+            lut_interp=raw_lut_interp,
         )
 
 

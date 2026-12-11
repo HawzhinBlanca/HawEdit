@@ -703,12 +703,12 @@ def test_omni_http_asr_20_segment_pool_aborts_immediately_on_first_error(
 
 
 def test_omni_http_asr_parse_segment_words_clamps_overflow_and_rejects_nonfinite() -> None:
-    """C5b: _parse_segment_words clamps overflowing timestamps and rejects NaN/inf."""
+    """C5b: _parse_segment_words clamps slight edge drift and rejects out-of-window/non-finite."""
     clamped = _parse_segment_words(
         {
             "words": [
-                {"word": "پێش", "start": -5.0, "end": -1.0, "confidence": 1.4},
-                {"word": "کۆتایی", "start": 99.0, "end": 120.0, "confidence": float("nan")},
+                {"word": "پێش", "start": -0.1, "end": 0.9, "confidence": 1.4},
+                {"word": "کۆتایی", "start": 1.1, "end": 2.2, "confidence": float("nan")},
             ]
         },
         seg_start_ms=1_000,
@@ -718,6 +718,14 @@ def test_omni_http_asr_parse_segment_words_clamps_overflow_and_rejects_nonfinite
     for w in clamped:
         assert 1_000 <= w.start_ms < w.end_ms <= 3_000
         assert 0.0 <= w.conf <= 1.0
+
+    for bad_item in (
+        {"word": "پێش", "start": -5.0, "end": -1.0},
+        {"word": "کۆتایی", "start": 99.0, "end": 120.0},
+        {"word": "پێچەوانە", "start": 1.5, "end": 0.5},
+    ):
+        with pytest.raises(OmniHttpAsrError, match="outside segment duration"):
+            _parse_segment_words({"words": [bad_item]}, seg_start_ms=1_000, seg_end_ms=3_000)
 
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(OmniHttpAsrError, match="non-finite"):

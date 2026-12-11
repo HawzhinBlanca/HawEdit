@@ -1098,7 +1098,7 @@ def test_d415_gemini4_tiered_models_critique_fast_model_camera_emphasis_and_fast
 
     assert DEFAULT_GEMINI_DIRECTOR_MODEL == "gemini-4-carbon"
     assert DEFAULT_GEMINI_FAST_MODEL == "gemini-4-hydrogen"
-    assert DEFAULT_GEMINI_TEXT_TIMEOUT_S == 90.0
+    assert DEFAULT_GEMINI_TEXT_TIMEOUT_S == 35.0
 
     # 1) GeminiVideoDirector / create_director_brain: direct -> Carbon, critique -> Hydrogen
     dummy_mp4 = tmp_path / "proxy.mp4"

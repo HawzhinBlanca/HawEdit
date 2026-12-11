@@ -127,6 +127,11 @@ agentic = [
 cactus = [
     "cactus-compute==4.3.0",
 ]
+# Optional non-Kurdish / English ASR extra (D-426). MIT licence (faster-whisper + ctranslate2).
+# Strictly scoped to non-Kurdish (lang != "ckb"); Kurdish ckb remains on OmniASR + Sorani LoRA.
+en_asr = [
+    "faster-whisper==1.1.1", # MIT — optional non-Kurdish (en/ar/multilingual) ASR only (D-426)
+]
 
 [build-system]
 requires = ["setuptools==84.0.0"]
@@ -249,5 +254,8 @@ module = [
   # Optional `cactus` extra (D-424): imported lazily inside hawedit.v8.cactus_mirage after
   # enforcing CACTUS_TELEMETRY=0 and DO_NOT_TRACK=1; absent in bare CI environments.
   "cactus.*",
+  # Optional `en_asr` extra (D-426): imported lazily inside FastWhisperEnglishAsrBackend strictly
+  # for non-Kurdish (lang != "ckb"); absent in bare CI and Kurdish-only environments.
+  "faster_whisper.*",
 ]
 ignore_missing_imports = true

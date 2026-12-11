@@ -3669,21 +3669,22 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
     for ch in split_paced:
         assert not (ch.start_ms < 9_960 < ch.end_ms), f"Chunk straddled split cut: {ch}"
 
-    # 2. Defensive >= 80 ms overlap Y-snap: even if a single chunk straddles 9960 ms for 355 ms
-    #    (< 1/3 of 1161 ms, mid=9734 < 9960), Skia, visual_saliency, & ASS ALL snap to y=960!
-    straddle_r3 = ViralCaptionChunk(
+    # 2. Midpoint/majority-overlap split-screen Y-snap: a chunk whose midpoint or >=50% duration
+    #    falls inside (9960, 16280) snaps to y=960 across Skia, visual_saliency, & ASS, while
+    #    brief boundary grazes (<50% overlap, midpoint outside split) stay at solo y=1380.
+    straddle_majority = ViralCaptionChunk(
         words=(
-            ViralCaptionWord(0, "کاغەزی", 9_154, 9_540),
-            ViralCaptionWord(1, "تەنک", 9_560, 9_890),
-            ViralCaptionWord(2, "پارچە", 9_955, 10_315),
+            ViralCaptionWord(0, "کاغەزی", 9_700, 9_960),
+            ViralCaptionWord(1, "تەنک", 9_960, 10_240),
+            ViralCaptionWord(2, "پارچە", 10_250, 10_600),
         ),
-        start_ms=9_154,
-        end_ms=10_315,
+        start_ms=9_700,
+        end_ms=10_600,
     )
     splits = ((9_960, 16_280),)
     assert (
         _resolve_chunk_y_center(
-            straddle_r3,
+            straddle_majority,
             y_center_px=1380,
             height=1920,
             duration_ms=35_244,
@@ -3693,7 +3694,7 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
         == 960
     )
     assert resolve_chunk_safe_y_centers(
-        (straddle_r3,),
+        (straddle_majority,),
         y_center_px=1380,
         height=1920,
         duration_ms=35_244,
@@ -3702,13 +3703,13 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
         protected_boxes_ms=((0, 1_000, 100, 200),),
     ) == (960,)
     ass_txt = build_viral_tiktok_ass(
-        (straddle_r3,),
+        (straddle_majority,),
         clip_duration_ms=35_244,
         split_screen_windows_ms=splits,
     )
-    assert r"\an5\pos(540,960)" in ass_txt
+    assert r"\an5\pos(474,960)" in ass_txt
 
-    # Any positive overlap (ov > 0) snaps to 960; exact boundary touch (ov == 0) stays at solo 1380.
+    # Brief grazes (85 ms / 20 ms / 0 ms) do NOT hijack solo captions onto the split seam.
     ov_85 = ViralCaptionChunk(
         words=(ViralCaptionWord(0, "باشە", 9_060, 10_045),), start_ms=9_060, end_ms=10_045
     )
@@ -3727,7 +3728,7 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
             has_end_card=False,
             split_screen_windows_ms=splits,
         )
-        == 960
+        == 1380
     )
     assert (
         _resolve_chunk_y_center(
@@ -3738,7 +3739,7 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
             has_end_card=False,
             split_screen_windows_ms=splits,
         )
-        == 960
+        == 1380
     )
     assert (
         _resolve_chunk_y_center(
@@ -4037,15 +4038,40 @@ def test_d414_hard_break_micro_orphan_and_zero_deadzone_split_y_snap() -> None:
     assert repro_1b[0].end_ms <= 9_960
     assert repro_1b[1].start_ms >= 9_960
 
-    # Repro 2a (Exit 65 ms) & Repro 2b (Entry 55 ms): ov > 0 snaps to y=960 (never solo 1420).
+    # Repro 2a (Exit 65 ms graze) & Repro 2b (Entry 55 ms graze) stay at solo y=1420;
+    # majority-inside split chunks snap to y=960 when clear and shift off 960 on dual obstacles.
     splits = ((9_960, 15_000),)
-    repro_2a = pace_viral_captions(
+    repro_2a_graze = pace_viral_captions(
         [Word("کۆمپیوتەرەکە", 14_935, 15_600, 0.95)],
         duration_ms=20_000,
         hard_breaks_ms=(9_960, 15_000),
     )
-    repro_2b = pace_viral_captions(
+    repro_2b_graze = pace_viral_captions(
         [Word("کۆمپیوتەرەکە", 9_350, 10_015, 0.95)],
+        duration_ms=20_000,
+        hard_breaks_ms=(9_960, 15_000),
+    )
+    for graze_seq in (repro_2a_graze, repro_2b_graze):
+        assert len(graze_seq) == 1
+        assert (
+            _resolve_chunk_y_center(
+                graze_seq[0],
+                y_center_px=1420,
+                height=1920,
+                duration_ms=20_000,
+                has_end_card=False,
+                split_screen_windows_ms=splits,
+            )
+            == 1420
+        )
+
+    repro_2a = pace_viral_captions(
+        [Word("کۆمپیوتەرەکە", 14_500, 15_200, 0.95)],
+        duration_ms=20_000,
+        hard_breaks_ms=(9_960, 15_000),
+    )
+    repro_2b = pace_viral_captions(
+        [Word("کۆمپیوتەرەکە", 9_800, 10_400, 0.95)],
         duration_ms=20_000,
         hard_breaks_ms=(9_960, 15_000),
     )
@@ -4071,12 +4097,32 @@ def test_d414_hard_break_micro_orphan_and_zero_deadzone_split_y_snap() -> None:
             split_screen_windows_ms=splits,
             protected_boxes_ms=((0, 1_000, 100, 200),),
         ) == (960,)
+        # When dual-pane faces/obstacles cover the divider (870..1050), shift off y=960 safely.
+        shifted_y = _resolve_chunk_y_center(
+            ch_seq[0],
+            y_center_px=1420,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            face_boxes_ms=((9_000, 16_000, 880, 1_040),),
+        )
+        assert shifted_y != 960
+        assert resolve_chunk_safe_y_centers(
+            ch_seq,
+            y_center_px=1420,
+            height=1920,
+            duration_ms=20_000,
+            has_end_card=False,
+            split_screen_windows_ms=splits,
+            avoid_boxes_ms=((9_000, 16_000, 880, 1_040),),
+        ) == (shifted_y,)
         ass_str = build_viral_tiktok_ass(
             ch_seq,
             clip_duration_ms=20_000,
             split_screen_windows_ms=splits,
         )
-        assert r"\an5\pos(540,960)" in ass_str
+        assert r"\an5\pos(474,960)" in ass_str
 
 
 def test_d415_fast_model_tiered_routing_and_non_asr_wav_speedup(
@@ -5076,7 +5122,6 @@ def test_d416_r7_hyphen_revision_parity_split_hook_y_filler_strip_and_monitor_su
     from hawedit.editorial import EditorialPlan, compile_editorial_plan, verify_editorial_plan
     from hawedit.v8.compiler import (
         V8CompileConfig,
-        _platform_clamp_hook_y_top_px,
         compile_v8_clip,
     )
     from hawedit.v8.schema import CaptionBeat, DirectorScript, WordRepair
@@ -5135,17 +5180,39 @@ def test_d416_r7_hyphen_revision_parity_split_hook_y_filler_strip_and_monitor_su
     assert verify_editorial_plan(ep).passed
     compile_editorial_plan(ep)
 
-    # --- 2. Split-screen hook Y (1310.0) & _source_quote_hook trailing filler strip ---
-    assert _platform_clamp_hook_y_top_px(1310.0, "reels", 1920) == 1310.0
-    assert 1280.0 <= _platform_clamp_hook_y_top_px(1310.0, "tiktok", 1920) <= 1310.0
-    ass_split_lower = build_viral_tiktok_ass(
+    # --- 2. Split-screen safe top-band hook Y (110.0) & zero bottom-pane face overlap ---
+    from hawedit.v8.face_occlusion import (
+        SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX,
+        audit_overlay_face_occlusion,
+    )
+
+    assert SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX == 110.0
+    occ_top = audit_overlay_face_occlusion(
+        duration_ms=2_000,
+        canvas_w=1080,
+        canvas_h=1920,
+        hook_bbox_ms=(0, 2_000, 110, 230),
+        split_screen_windows_ms=((0, 2_000),),
+    )
+    assert occ_top.passed is True
+    assert occ_top.defects == ()
+    occ_legacy = audit_overlay_face_occlusion(
+        duration_ms=2_000,
+        canvas_w=1080,
+        canvas_h=1920,
+        hook_bbox_ms=(0, 2_000, 1310, 1490),
+        split_screen_windows_ms=((0, 2_000),),
+    )
+    assert occ_legacy.passed is False
+    ass_split_top = build_viral_tiktok_ass(
         chunk_viral_kurdish_words(clip_words),
         clip_duration_ms=2_000,
         hook_title_ckb="ئێستا بی وای دییەکەم کڕیوە",
-        hook_y_top_px=1310.0,
+        hook_y_top_px=SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX,
         split_screen_windows_ms=((0, 2_000),),
     )
-    assert ",8,70,70,1310," in ass_split_lower
+    assert ",8,70,70,56," in ass_split_top
+    assert ",8,70,70,1310," not in ass_split_top
 
     filler_words = (
         *(
@@ -5483,7 +5550,7 @@ def test_ocr_review_fixes_flash_fps_split_and_assembly_bounds(
         silence_plan=None,
         assembly_spans=None,
         clip_wav_path=tmp_path / "b.wav",
-        proxy_mp4_path=fake_proxy,
+        proxy_mp4_path=tmp_path / "b_proxy.mp4",
         director_proxy_mp4=None,
     )
     monkeypatch.setattr(compiler_mod, "_prepare_real_timeline", lambda **_kw: prep_banter)

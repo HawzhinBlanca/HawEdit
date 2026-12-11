@@ -20,7 +20,7 @@ from typing import Any, Final, Literal
 import cv2
 import numpy as np
 
-from hawedit.atomic_fs import replace_atomic
+from hawedit.atomic_fs import replace_atomic, validate_zip_member, write_bytes_atomic
 from hawedit.v8.styles import (
     ClientStylePreset,
     pick_contrasting_ink,
@@ -291,7 +291,7 @@ def clone_style_from_video(
     preview_sidecar: Path | None = None
     if write_preview_png:
         preview_sidecar = out_zip.with_suffix(".preview.png")
-        preview_sidecar.write_bytes(preview_bytes)
+        write_bytes_atomic(preview_sidecar, preview_bytes)
 
     manifest = {
         "schema": "hawedit_style_pack_v1",
@@ -336,7 +336,7 @@ def load_style_pack_zip(pack_zip: Path) -> ClientStylePreset:
     try:
         with zipfile.ZipFile(pack_zip, "r") as zf:
             for info in zf.infolist():
-                if ".." in Path(info.filename).parts or info.filename.startswith(("/", "\\")):
+                if validate_zip_member(info, allow_dirs=True) is None:
                     raise StyleClonerError(
                         f"Refusing unsafe member path in style pack: {info.filename}"
                     )

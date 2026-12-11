@@ -33,13 +33,31 @@ def main(argv: list[str] | None = None) -> int:
     use_utf8_streams()
     raw = list(argv if argv is not None else sys.argv[1:])
     run_id: str | None = None
-    if "--run-id" in raw:
-        at = raw.index("--run-id")
-        if at + 1 >= len(raw):
-            print("✗ --run-id requires a value", file=sys.stderr)
-            return 2
-        run_id = raw[at + 1]
-        del raw[at : at + 2]
+    filtered: list[str] = []
+    idx = 0
+    while idx < len(raw):
+        arg = raw[idx]
+        if arg == "--":
+            filtered.extend(raw[idx:])
+            break
+        if arg == "--run-id":
+            if idx + 1 >= len(raw) or not raw[idx + 1].strip():
+                print("✗ --run-id requires a value", file=sys.stderr)
+                return 2
+            run_id = raw[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--run-id="):
+            value = arg.split("=", 1)[1]
+            if not value.strip():
+                print("✗ --run-id requires a value", file=sys.stderr)
+                return 2
+            run_id = value
+            idx += 1
+            continue
+        filtered.append(arg)
+        idx += 1
+    raw = filtered
 
     # `-h`/`--help` — and any argparse-level usage error — must exit here, before anything
     # touches DBOS (or even imports it). `build_parser()`'s own `prog` names `hawedit.pipeline`

@@ -271,8 +271,8 @@ def test_v18_gliding_pill_hyperframes_subtitles_and_tight_chunking() -> None:
     assert 'id="caption-stage"' in html_doc
     assert 'id="active-pill"' in html_doc
     assert "border: 2px solid transparent;" in html_doc
-    assert "left: 72px;" in html_doc
-    assert "right: 112px;" in html_doc
+    assert "left: 64px;" in html_doc
+    assert "right: 197px;" in html_doc
     assert "resolveActiveWordIndex" in html_doc
     assert "resolveCaptionY" in html_doc
     assert "settleP" in html_doc

@@ -14,15 +14,17 @@ import hashlib
 import importlib
 import json
 import os
+import random
 import shutil
 import stat
 import threading
 import time
 import uuid
+import zipfile
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Final
 
 __all__ = [
@@ -31,6 +33,7 @@ __all__ = [
     "exclusive_file_lock",
     "file_identity",
     "is_reparse_point",
+    "is_windows_reserved_name",
     "read_bound_file",
     "reject_duplicate_json_keys",
     "rename_directory_noreplace",
@@ -40,11 +43,23 @@ __all__ = [
     "sha256_file",
     "stream_bound_file",
     "strict_json_object",
+    "validate_zip_member",
+    "validate_zip_member_name",
     "write_bytes_atomic",
     "write_text_atomic",
 ]
 
 _DEFAULT_WINDOWS_LOCK_RETRY_ERRNOS: Final[tuple[int, ...]] = (errno.EACCES, 36)
+_WINDOWS_REPLACE_TRANSIENT_WINERRORS: Final[frozenset[int]] = frozenset({5, 32, 33})
+_WINDOWS_REPLACE_MAX_ATTEMPTS: Final[int] = 120
+_WINDOWS_REPLACE_DEADLINE_S: Final[float] = 2.5
+_REPLACE_STRIPE_LOCKS: Final[tuple[threading.Lock, ...]] = tuple(
+    threading.Lock() for _ in range(64)
+)
+_WINDOWS_RESERVED_STEMS: Final[frozenset[str]] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"{prefix}{num}" for prefix in ("COM", "LPT") for num in range(1, 10)}
+)
 _FAST_DIGEST_THRESHOLD_BYTES: Final = 16 * 1024 * 1024
 _EDGE_SAMPLE_BYTES: Final = 64 * 1024
 _DIGEST_CACHE_MAX: Final = 256
@@ -145,16 +160,89 @@ def cached_file_sha256(path: Path, *, force_full: bool = False) -> str:
     return digest
 
 
+def is_windows_reserved_name(segment: str) -> bool:
+    """Return True when ``segment`` targets a Windows reserved DOS device stem."""
+    if not segment:
+        return False
+    stem = segment.split(".", 1)[0].rstrip(" ").upper()
+    return stem in _WINDOWS_RESERVED_STEMS
+
+
+def validate_zip_member_name(name: str, *, allow_dirs: bool = False) -> PurePosixPath | None:
+    """Validate a ZIP member path against zip-slip, drive/ADS paths, and Windows device names."""
+    if not isinstance(name, str) or not name:
+        return None
+    if "\x00" in name or "\\" in name or ":" in name or name.startswith("/"):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return None
+    if name.endswith("/"):
+        if not allow_dirs:
+            return None
+        check_name = name[:-1]
+        if not check_name or check_name.endswith("/"):
+            return None
+    else:
+        check_name = name
+    rel = PurePosixPath(check_name)
+    if rel.is_absolute() or not rel.parts or rel.as_posix() != check_name:
+        return None
+    for part in rel.parts:
+        if part in ("", ".", "..") or part.endswith((".", " ")) or is_windows_reserved_name(part):
+            return None
+    return rel
+
+
+def validate_zip_member(info: zipfile.ZipInfo, *, allow_dirs: bool = False) -> PurePosixPath | None:
+    """Validate a :class:`zipfile.ZipInfo` entry against symlinks, special modes, and zip-slip."""
+    unix_type = (info.external_attr >> 16) & 0o170000
+    if unix_type == 0o120000 or (unix_type != 0 and unix_type not in (0o100000, 0o040000)):
+        return None
+    if info.is_dir() and not allow_dirs:
+        return None
+    return validate_zip_member_name(info.filename, allow_dirs=allow_dirs)
+
+
+def _is_non_symlink_dir(path: Path) -> bool:
+    """Return True iff ``path`` is a real directory (not a symlink or reparse point)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not is_reparse_point(st)
+
+
 def replace_atomic(staging: Path, destination: Path) -> None:
     """Atomically replace ``destination`` with ``staging``, retrying Windows sharing conflicts."""
-    for attempt in range(8):
-        try:
-            os.replace(staging, destination)
-            return
-        except PermissionError:
-            if os.name != "nt" or attempt == 7:
-                raise
-            time.sleep(0.005 * (attempt + 1))
+    if os.name != "nt":
+        os.replace(staging, destination)
+        return
+    stripe_idx = hash(os.path.normcase(os.path.abspath(destination))) & 63
+    with _REPLACE_STRIPE_LOCKS[stripe_idx]:
+        deadline = time.monotonic() + _WINDOWS_REPLACE_DEADLINE_S
+        for attempt in range(_WINDOWS_REPLACE_MAX_ATTEMPTS):
+            try:
+                os.replace(staging, destination)
+                return
+            except OSError as exc:
+                is_win_transient = (
+                    isinstance(exc, PermissionError)
+                    or getattr(exc, "winerror", None) in _WINDOWS_REPLACE_TRANSIENT_WINERRORS
+                )
+                if (
+                    not is_win_transient
+                    or _is_non_symlink_dir(destination)
+                    or attempt == _WINDOWS_REPLACE_MAX_ATTEMPTS - 1
+                    or (attempt >= 32 and time.monotonic() >= deadline)
+                ):
+                    raise
+                if attempt < 32:
+                    time.sleep(0.0)
+                elif attempt < 64:
+                    time.sleep(0.0005 + random.random() * 0.0015)
+                else:
+                    base = min(0.04, 0.003 * (1.15 ** (attempt - 64)))
+                    time.sleep(base * (0.5 + random.random()))
 
 
 def is_reparse_point(info: os.stat_result) -> bool:

@@ -20,6 +20,7 @@ __all__ = [
     "CAMERA_MOVE_STEP_MS",
     "CAPTION_MAX_SHORT_3_CHARS",
     "CAPTION_MAX_WORDS",
+    "PLATFORM_DURATION_BUDGETS",
     "SLOW_PUSH_EASE_OUT_MS",
     "STUDIO_GRADE_FILTER",
     "CameraMove",
@@ -37,13 +38,14 @@ __all__ = [
     "compile_restrained_camera_filter",
     "extract_native_punch_ins",
     "max_camera_moves_for_duration",
+    "resolve_platform_duration_budget",
     "snap_camera_moves_to_cuts",
     "validate_director_script",
 ]
 
 CutKind = Literal["filler", "silence", "tangent", "cold_open"]
 CameraMoveKind = Literal["locked", "punch_cut", "slow_push", "wide_release"]
-VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left"]
+VisualInterruptPosition = Literal["top", "chest", "lower_chest", "upper_left", "upper_right"]
 WordRepairOp = Literal["replace", "merge", "split", "delete"]
 
 _CUT_KINDS: Final[frozenset[str]] = frozenset({"filler", "silence", "tangent", "cold_open"})
@@ -52,7 +54,7 @@ _CAMERA_MOVE_KINDS: Final[frozenset[str]] = frozenset(
     {"locked", "punch_cut", "slow_push", "wide_release"}
 )
 _VISUAL_INTERRUPT_POSITIONS: Final[frozenset[str]] = frozenset(
-    {"top", "chest", "lower_chest", "upper_left"}
+    {"top", "chest", "lower_chest", "upper_left", "upper_right"}
 )
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _T = TypeVar("_T")
@@ -71,9 +73,16 @@ _MIN_SNAPPED_PUNCH_MS: Final[int] = 250
 _CUT_ALIGN_TOLERANCE_MS: Final[int] = 50
 
 STUDIO_GRADE_FILTER: Final[str] = (
-    "eq=contrast=1.07:saturation=1.10:gamma=0.98:brightness=0.005,"
-    "unsharp=5:5:0.42:5:5:0.0,vignette=PI/6.5:eval=init"
+    "eq=contrast=1.07:saturation=1.10:gamma=0.98:brightness=0.005,unsharp=5:5:0.42:5:5:0.0"
 )
+
+# Platform-calibrated reel duration budgets: (min_ms, target_ms, max_ms).
+PLATFORM_DURATION_BUDGETS: Final[dict[str, tuple[int, int, int]]] = {
+    "reels": (30_000, 46_000, 58_000),
+    "shorts": (28_000, 44_000, 58_000),
+    "tiktok": (30_000, 48_000, 60_000),
+    "generic": (30_000, 52_000, 68_000),
+}
 
 
 class DirectorScriptError(ValueError):
@@ -154,6 +163,38 @@ def max_camera_moves_for_duration(duration_ms: int) -> int:
     """Return the maximum permitted active camera moves for ``duration_ms`` (D-382)."""
     _req_int(duration_ms, "duration_ms", min_value=1)
     return max(2, math.ceil(duration_ms / CAMERA_MOVE_STEP_MS))
+
+
+def resolve_platform_duration_budget(
+    platform_profile: str,
+    *,
+    min_duration_ms: int | None = None,
+    max_duration_ms: int | None = None,
+) -> tuple[int, int, int]:
+    """Resolve ``(min_ms, target_ms, max_ms)`` for ``platform_profile`` with optional overrides."""
+    if not isinstance(platform_profile, str):
+        raise ValueError(f"Unsupported platform_profile {platform_profile!r}")
+    key = platform_profile.strip().lower()
+    if key not in PLATFORM_DURATION_BUDGETS:
+        raise ValueError(
+            f"Unsupported platform_profile {platform_profile!r}; "
+            f"choose one of {sorted(PLATFORM_DURATION_BUDGETS)}"
+        )
+    base_min, base_target, base_max = PLATFORM_DURATION_BUDGETS[key]
+    lo = (
+        _req_int(min_duration_ms, "min_duration_ms", min_value=1)
+        if min_duration_ms is not None
+        else base_min
+    )
+    hi = (
+        _req_int(max_duration_ms, "max_duration_ms", min_value=1)
+        if max_duration_ms is not None
+        else base_max
+    )
+    if lo > hi:
+        raise ValueError(f"min_duration_ms ({lo}) must be <= max_duration_ms ({hi})")
+    target = max(lo, min(hi, base_target))
+    return (lo, target, hi)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,9 +1100,9 @@ def compile_restrained_camera_filter(
             segments.append((s0, s1, z0, z1))
 
     jumps: list[int] = []
-    exprs: list[str] = []
-    end_frames: list[int] = []
-    for idx, (s0, s1, z0, z1) in enumerate(segments):
+    frame_ranges: list[tuple[int, int]] = []
+    cur_f = 0
+    for idx, (s0, s1, z0, _z1) in enumerate(segments):
         if idx > 0:
             delta = z0 - segments[idx - 1][3]
             if (
@@ -1070,8 +1111,65 @@ def compile_restrained_camera_filter(
                 else delta >= _JUMP_CUT_DELTA_THRESHOLD
             ):
                 jumps.append(s0)
-        f0 = round(s0 * fps / 1000.0)
+        f0 = cur_f if idx > 0 else round(s0 * fps / 1000.0)
         f1 = max(f0 + 1, round(s1 * fps / 1000.0))
+        frame_ranges.append((f0, f1))
+        cur_f = f1
+
+    eff_x = max(0.30, min(0.70, float(anchor_x)))
+    eff_y = max(0.24, min(0.46, float(anchor_y)))
+    x_expr = (
+        "iw/2-(iw/zoom/2)" if abs(eff_x - 0.5) < 1e-4 else f"iw*{eff_x:.3f}-(iw/zoom*{eff_x:.3f})"
+    )
+    y_expr = f"ih*{eff_y:.3f}-(ih/zoom*{eff_y:.3f})"
+
+    has_stationary = any(abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4 for _, _, z0, z1 in segments)
+    all_moving_ge2 = all(
+        (abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4) or (f1 - f0) >= 2
+        for (_, _, z0, z1), (f0, f1) in zip(segments, frame_ranges, strict=True)
+    )
+    if supersample and len(segments) > 1 and has_stationary and all_moving_ge2:
+        n_segs = len(segments)
+        split_outs = "".join(f"[cm_in_{i}]" for i in range(n_segs))
+        clauses: list[str] = [f"split={n_segs}{split_outs}"]
+        for idx, ((_s0, _s1, z0, z1), (f0, f1)) in enumerate(
+            zip(segments, frame_ranges, strict=True)
+        ):
+            trim_expr = (
+                f"trim=start_frame={f0}"
+                if idx == n_segs - 1
+                else f"trim=start_frame={f0}:end_frame={f1}"
+            )
+            if abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4:
+                clauses.append(
+                    f"[cm_in_{idx}]{trim_expr},setpts=PTS-STARTPTS,"
+                    f"scale={width}:{height}:flags=lanczos,setsar=1[cm_out_{idx}]"
+                )
+            else:
+                dz = z1 - z0
+                span_f = max(1, f1 - f0)
+                if abs(dz) < 1e-4:
+                    seg_z = f"{z0:.4f}"
+                    seg_prefix = ""
+                else:
+                    sign = "+" if dz >= 0.0 else "-"
+                    seg_z = (
+                        f"{z0:.4f}{sign}{abs(dz):.4f}*(0.5-0.5*cos(PI*min(1,max(0,in/{span_f}))))"
+                    )
+                    seg_prefix = f"scale={width * 2}:{height * 2}:flags=lanczos,"
+                clauses.append(
+                    f"[cm_in_{idx}]{trim_expr},setpts=PTS-STARTPTS,"
+                    f"{seg_prefix}zoompan=z='{seg_z}':x='{x_expr}'"
+                    f":y='{y_expr}':d=1:s={width}x{height}:fps={fps:g},setsar=1[cm_out_{idx}]"
+                )
+        concat_in = "".join(f"[cm_out_{i}]" for i in range(n_segs))
+        grade_suffix = f",{STUDIO_GRADE_FILTER}" if cinema_grade else ""
+        clauses.append(f"{concat_in}concat=n={n_segs}:v=1:a=0,setsar=1{grade_suffix}")
+        return ";".join(clauses), tuple(jumps)
+
+    exprs: list[str] = []
+    end_frames: list[int] = []
+    for (_s0, _s1, z0, z1), (f0, f1) in zip(segments, frame_ranges, strict=True):
         dz = z1 - z0
         if abs(dz) < 1e-4:
             expr = f"{z0:.4f}"
@@ -1087,14 +1185,9 @@ def compile_restrained_camera_filter(
     for ef, expr in reversed(list(zip(end_frames[:-1], exprs[:-1], strict=True))):
         z_expr = f"if(lt(in,{ef}),{expr},{z_expr})"
 
-    eff_x = max(0.30, min(0.70, float(anchor_x)))
-    eff_y = max(0.24, min(0.46, float(anchor_y)))
-    x_expr = (
-        "iw/2-(iw/zoom/2)" if abs(eff_x - 0.5) < 1e-4 else f"iw*{eff_x:.3f}-(iw/zoom*{eff_x:.3f})"
-    )
     ss_prefix = f"scale={width * 2}:{height * 2}:flags=lanczos," if supersample else ""
     zp = (
         f"{ss_prefix}zoompan=z='{z_expr}':x='{x_expr}'"
-        f":y='ih*{eff_y:.3f}-(ih/zoom*{eff_y:.3f})':d=1:s={width}x{height}:fps={fps:g},setsar=1"
+        f":y='{y_expr}':d=1:s={width}x{height}:fps={fps:g},setsar=1"
     )
     return (f"{zp},{STUDIO_GRADE_FILTER}" if cinema_grade else zp), tuple(jumps)

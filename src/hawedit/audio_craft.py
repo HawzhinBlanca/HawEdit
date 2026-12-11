@@ -43,15 +43,19 @@ __all__ = [
     "AudioCraftError",
     "CutPickerMode",
     "CutSnapResult",
+    "GainGuardScope",
     "NarrativeBeat",
     "NarrativeBeatKind",
     "RoomToneSample",
+    "SpeechRescueMode",
+    "SpeechRescueReport",
     "SpliceBlendResult",
     "SpliceSolution",
     "StemAutomationPlan",
     "StemGainBreakpoint",
     "TruePeakPolicy",
     "WpeDereverbResult",
+    "apply_adaptive_speech_rescue",
     "assemble_seamless_dialogue_wav",
     "blend_audio_splice",
     "extract_local_room_tone",
@@ -63,20 +67,28 @@ __all__ = [
 ]
 
 CutPickerMode = Literal["stock", "guarded", "unrestricted"]
+GainGuardScope = Literal["none", "local", "uniform"]
 NarrativeBeatKind = Literal["hook", "setup", "escalation", "payoff", "laugh"]
 TruePeakPolicy = Literal["gain_guard", "refuse"]
+SpeechRescueMode = Literal["off", "auto", "wpe", "gtcrn"]
+SpeechRescueAction = Literal[
+    "bypass_off", "bypass_clean", "bypass_no_gtcrn", "wpe", "gtcrn", "wpe+gtcrn"
+]
 
 DEFAULT_GUARDED_RMS_CAP_RATIO: Final[float] = 1.10
 DEFAULT_MIN_HANDLE_MS: Final[float] = 10.0
 DEFAULT_MAX_HANDLE_MS: Final[float] = 80.0
 DEFAULT_TRUE_PEAK_CEILING_DBFS: Final[float] = -1.0
 DEFAULT_SPEECH_INTELLIGIBILITY_MARGIN_DB: Final[float] = 18.0
+DEFAULT_SNR_BYPASS_DB: Final[float] = 22.0
+DEFAULT_REVERB_TAIL_THRESHOLD: Final[float] = 0.06
 
 _VALID_CUT_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
 _VALID_BEAT_KINDS: Final[frozenset[str]] = frozenset(
     {"hook", "setup", "escalation", "payoff", "laugh"}
 )
 _VALID_TRUE_PEAK_POLICIES: Final[frozenset[str]] = frozenset({"gain_guard", "refuse"})
+_VALID_SPEECH_RESCUE_MODES: Final[frozenset[str]] = frozenset({"off", "auto", "wpe", "gtcrn"})
 
 # Beat-aligned music-stem target gain curves (dB relative to dialogue reference)
 # for active-speech beats vs non-speech / breathing moments.
@@ -162,6 +174,7 @@ class SpliceBlendResult:
     true_peak_ceiling_dbfs: float
     gain_guard_applied: bool
     applied_gain_db: float
+    gain_guard_scope: GainGuardScope = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +190,36 @@ class WpeDereverbResult:
     wall_s: float
     audio_s: float
     rtf: float
+
+
+@dataclass(frozen=True, slots=True)
+class SpeechRescueReport:
+    """Telemetry record from ``apply_adaptive_speech_rescue``."""
+
+    mode_requested: SpeechRescueMode
+    action_taken: SpeechRescueAction
+    estimated_snr_db: float
+    reverb_tail_ratio: float
+    bypassed: bool
+    wpe_applied: bool
+    gtcrn_applied: bool
+    wall_s: float
+    sample_rate: int
+    channels: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode_requested": self.mode_requested,
+            "action_taken": self.action_taken,
+            "estimated_snr_db": round(self.estimated_snr_db, 2),
+            "reverb_tail_ratio": round(self.reverb_tail_ratio, 4),
+            "bypassed": self.bypassed,
+            "wpe_applied": self.wpe_applied,
+            "gtcrn_applied": self.gtcrn_applied,
+            "wall_s": round(self.wall_s, 4),
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -1042,6 +1085,61 @@ def _fit_room_tone_length(rt_2d: NDArray[np.float64], target_len: int) -> NDArra
     return np.tile(rt_2d, (reps, 1))[:target_len]
 
 
+def _smooth_high_flux_splice_transients(
+    blended_2d: NDArray[np.float64],
+    overlap_start: int,
+    overlap_end: int,
+    sample_rate: int,
+) -> NDArray[np.float64]:
+    """Apply zero-phase mild HF transient smoothing only on high-flux consonant splice spikes."""
+    import numpy as np
+
+    n_total = int(blended_2d.shape[0])
+    if n_total < 8 or overlap_end <= overlap_start:
+        return blended_2d
+
+    collar = max(4, int(round(0.004 * sample_rate)))
+    z_lo = max(1, overlap_start - collar)
+    z_hi = min(n_total - 1, overlap_end + collar)
+    if z_hi - z_lo < 3:
+        return blended_2d
+
+    ctx = max(collar * 4, int(round(0.05 * sample_rate)))
+    b_lo = max(0, overlap_start - ctx)
+    b_hi = min(n_total, overlap_end + ctx)
+    base_diffs = np.abs(np.diff(blended_2d[b_lo:b_hi], axis=0))
+    if base_diffs.size == 0:
+        return blended_2d
+    med_diff = max(float(np.median(base_diffs)), 1e-5)
+
+    out = blended_2d
+    # Smooth up to 3 gentle zero-phase 3-tap [0.25, 0.50, 0.25] passes only if the splice
+    # zone still shows a high-flux impulse (> 3.0x local median diff, ~9.5 dB).
+    z_len = z_hi - z_lo
+    ramp = min(collar, z_len // 2)
+    mask = np.ones((z_len, 1), dtype=np.float64)
+    if ramp > 0:
+        u = (np.arange(ramp, dtype=np.float64) + 0.5) / float(ramp)
+        w = 0.5 * (1.0 - np.cos(math.pi * u))[:, np.newaxis]
+        mask[:ramp] = w
+        mask[-ramp:] = w[::-1]
+
+    for _ in range(3):
+        zone_diffs = np.abs(np.diff(out[z_lo - 1 : z_hi + 1], axis=0))
+        peak_diff = float(np.max(zone_diffs))
+        if peak_diff <= 3.0 * med_diff or peak_diff <= 1e-4:
+            break
+        if out is blended_2d:
+            out = blended_2d.copy()
+        smoothed = (
+            0.25 * out[z_lo - 1 : z_hi - 1]
+            + 0.50 * out[z_lo:z_hi]
+            + 0.25 * out[z_lo + 1 : z_hi + 1]
+        )
+        out[z_lo:z_hi] = out[z_lo:z_hi] * (1.0 - mask) + smoothed * mask
+    return out
+
+
 def blend_audio_splice(
     left_pcm: ArrayLike,
     right_pcm: ArrayLike,
@@ -1056,6 +1154,7 @@ def blend_audio_splice(
     room_tone_mix: float = 0.5,
     true_peak_ceiling_dbfs: float = DEFAULT_TRUE_PEAK_CEILING_DBFS,
     on_true_peak_exceed: TruePeakPolicy = "gain_guard",
+    zero_cross_snap_ms: float = 3.0,
 ) -> SpliceBlendResult:
     """Blend two buffers with equal-power ``cos``/``sin`` crossfade and BS.1770-5 peak guard."""
     import numpy as np
@@ -1072,6 +1171,14 @@ def blend_audio_splice(
         raise AudioCraftError(f"bridge_gap_ms must be finite and >= 0, got {bridge_gap_ms!r}")
     if not math.isfinite(room_tone_mix) or not (0.0 <= room_tone_mix <= 1.0):
         raise AudioCraftError(f"room_tone_mix must be finite in [0.0, 1.0], got {room_tone_mix!r}")
+    if (
+        isinstance(zero_cross_snap_ms, bool)
+        or not math.isfinite(zero_cross_snap_ms)
+        or zero_cross_snap_ms < 0.0
+    ):
+        raise AudioCraftError(
+            f"zero_cross_snap_ms must be finite and >= 0, got {zero_cross_snap_ms!r}"
+        )
 
     eff_left_cut_ms: float | None
     eff_right_cut_ms: float | None
@@ -1121,8 +1228,8 @@ def blend_audio_splice(
             raise AudioCraftError(
                 f"left_pcm ({left.shape[0]} samples) shorter than handle ({h_samples} samples)"
             )
-        left_pre = left[: left.shape[0] - h_samples]
-        left_handle = left[left.shape[0] - h_samples :]
+        l0 = left.shape[0] - h_samples
+        l1 = left.shape[0]
     else:
         l_idx = int(round(eff_left_cut_ms * sample_rate / 1000.0))
         l0 = l_idx - half_h
@@ -1131,16 +1238,14 @@ def blend_audio_splice(
             raise AudioCraftError(
                 f"left handle [{l0}, {l1}] out of left_pcm bounds [0, {left.shape[0]}]"
             )
-        left_pre = left[:l0]
-        left_handle = left[l0:l1]
 
     if eff_right_cut_ms is None:
         if right.shape[0] < h_samples:
             raise AudioCraftError(
                 f"right_pcm ({right.shape[0]} samples) shorter than handle ({h_samples} samples)"
             )
-        right_handle = right[:h_samples]
-        right_post = right[h_samples:]
+        r0 = 0
+        r1 = h_samples
     else:
         r_idx = int(round(eff_right_cut_ms * sample_rate / 1000.0))
         r0 = r_idx - half_h
@@ -1149,8 +1254,36 @@ def blend_audio_splice(
             raise AudioCraftError(
                 f"right handle [{r0}, {r1}] out of right_pcm bounds [0, {right.shape[0]}]"
             )
-        right_handle = right[r0:r1]
-        right_post = right[r1:]
+
+    # Common-offset zero-crossing / minimum-energy snap within +-zero_cross_snap_ms.
+    # Shifting BOTH handles by identical delta preserves exact output sample count (0.000 ms drift)
+    # and relative stereo/inter-buffer phase.
+    if zero_cross_snap_ms > 0.0 and bridge_gap_ms == 0.0:
+        max_snap = int(round(zero_cross_snap_ms * sample_rate / 1000.0))
+        d_lo = max(-max_snap, -l0, -r0)
+        d_hi = min(max_snap, left.shape[0] - l1, right.shape[0] - r1)
+        if d_lo < d_hi:
+            ds = np.arange(d_lo, d_hi + 1, dtype=np.intp)
+            l_mid = left[l0 + half_h + ds]
+            r_mid = right[r0 + half_h + ds]
+            l_edge = left[l0 + ds]
+            r_edge = right[r1 - 1 + ds]
+            snap_cost = (
+                np.mean(np.abs(l_mid - r_mid), axis=1)
+                + 0.35 * np.mean(np.abs(l_mid) + np.abs(r_mid), axis=1)
+                + 0.25 * np.mean(np.abs(l_edge) + np.abs(r_edge), axis=1)
+                + 1e-9 * np.abs(ds)
+            )
+            best_d = int(ds[int(np.argmin(snap_cost))])
+            l0 += best_d
+            l1 += best_d
+            r0 += best_d
+            r1 += best_d
+
+    left_pre = left[:l0]
+    left_handle = left[l0:l1]
+    right_handle = right[r0:r1]
+    right_post = right[r1:]
 
     rt_2d: NDArray[np.float64] | None = None
     if room_tone is not None:
@@ -1194,9 +1327,13 @@ def blend_audio_splice(
         overlap_start = left_pre.shape[0]
         blended_2d = np.concatenate((left_pre, xfade, right_post), axis=0)
         overlap_end = overlap_start + h_samples
+        blended_2d = _smooth_high_flux_splice_transients(
+            blended_2d, overlap_start, overlap_end, sample_rate
+        )
 
     raw_tp = measure_true_peak_dbfs(blended_2d, sample_rate)
     gain_guard_applied = False
+    gain_guard_scope: GainGuardScope = "none"
     applied_gain_db = 0.0
     final_tp = raw_tp
 
@@ -1231,12 +1368,14 @@ def blend_audio_splice(
             blended_2d = candidate_2d
             final_tp = cand_tp
             applied_gain_db = needed_db
+            gain_guard_scope = "local"
         else:
             # Peak outside splice window also exceeds ceiling -> apply exact uniform linear guard.
             uniform_db = true_peak_ceiling_dbfs - raw_tp - headroom_margin_db
             blended_2d = blended_2d * (10.0 ** (uniform_db / 20.0))
             final_tp = measure_true_peak_dbfs(blended_2d, sample_rate)
             applied_gain_db = uniform_db
+            gain_guard_scope = "uniform"
 
         if final_tp > true_peak_ceiling_dbfs:
             raise AudioCraftError(
@@ -1257,6 +1396,7 @@ def blend_audio_splice(
         true_peak_ceiling_dbfs=true_peak_ceiling_dbfs,
         gain_guard_applied=gain_guard_applied,
         applied_gain_db=applied_gain_db,
+        gain_guard_scope=gain_guard_scope,
     )
 
 
@@ -1310,13 +1450,17 @@ def wpe_dereverb_numpy(
     t0 = time.perf_counter()
 
     # Periodic Hann window satisfies exact COLA overlap-add when hop_size <= fft_size // 2.
-    win = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(fft_size, dtype=np.float64) / fft_size)
-    win_sq = win * win
+    win64 = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(fft_size, dtype=np.float64) / fft_size)
+    win = win64.astype(np.float32)
+    win_sq = (win64 * win64).astype(np.float32)
 
     pad_left = fft_size
     rem = n_samples % hop_size
     pad_right = fft_size + ((hop_size - rem) % hop_size)
-    padded = np.pad(data, ((pad_left, pad_right), (0, 0)), mode="constant")
+    with np.errstate(over="ignore", invalid="ignore"):
+        padded = np.pad(data.astype(np.float32), ((pad_left, pad_right), (0, 0)), mode="constant")
+    if not bool(np.all(np.isfinite(padded))):
+        raise AudioCraftError("WPE STFT overflowed to non-finite values")
     padded_len = padded.shape[0]
     n_frames = (padded_len - fft_size) // hop_size + 1
 
@@ -1328,96 +1472,134 @@ def wpe_dereverb_numpy(
         )
 
     starts = np.arange(n_frames, dtype=np.intp) * hop_size
-    frame_idx = starts[:, np.newaxis] + np.arange(fft_size, dtype=np.intp)[np.newaxis, :]
-    frames = padded[frame_idx]  # (T, fft_size, C)
-    spec = np.fft.rfft(frames * win[np.newaxis, :, np.newaxis], axis=1)  # (T, F, C)
-    y_stft = np.transpose(spec, (1, 2, 0)).astype(np.complex128, copy=False)  # (F, C, T)
+    # Zero-copy strided window view: (T, C, fft_size) -> complex64 STFT (F, C, T).
+    win_frames = np.lib.stride_tricks.sliding_window_view(padded, fft_size, axis=0)[::hop_size]
+    with np.errstate(over="ignore", invalid="ignore"):
+        spec = np.fft.rfft(win_frames * win[np.newaxis, np.newaxis, :], axis=-1).astype(
+            np.complex64, copy=False
+        )
+    y_stft = np.transpose(spec, (2, 1, 0)).copy()  # (F, C, T) contiguous complex64
     if not bool(np.all(np.isfinite(y_stft))):
         raise AudioCraftError("WPE STFT overflowed to non-finite values")
 
     n_freq = y_stft.shape[0]
+    # Solve WPE across active speech frequencies (<= 8 kHz); pass higher bins through cleanly.
+    solve_bins = min(n_freq, max(1, int(math.floor(8_000.0 * fft_size / float(sample_rate))) + 1))
+    y_sub = y_stft[:solve_bins]  # (Fs, C, T)
     kc = taps * channels
-    y_tilde = np.zeros((n_freq, kc, n_frames), dtype=np.complex128)
+    y_tilde = np.zeros((solve_bins, kc, n_frames), dtype=np.complex64)
     for k in range(taps):
         lag = delay + k
         if lag < n_frames:
-            y_tilde[:, k * channels : (k + 1) * channels, lag:] = y_stft[:, :, : n_frames - lag]
+            y_tilde[:, k * channels : (k + 1) * channels, lag:] = y_sub[:, :, : n_frames - lag]
 
     eye_kc = np.eye(kc, dtype=np.complex128)[np.newaxis, :, :]
-    # Fit WPE linear prediction weights strictly over active signal frames (excluding
-    # zero-padded boundaries and digital-black silence frames so G never collapses toward 0).
+    # Exclude unpopulated lag onset frames so step-edge leakage cannot collapse corr_r.
     frame_centers = starts + (fft_size // 2)
-    active_mask = (frame_centers >= pad_left) & (frame_centers < pad_left + n_samples)
-    y_act = y_stft[:, :, active_mask]
+    active_mask = (frame_centers >= pad_left + delay * hop_size) & (
+        frame_centers < pad_left + n_samples
+    )
+    if not bool(np.any(active_mask)):
+        active_mask = (frame_centers >= pad_left) & (frame_centers < pad_left + n_samples)
+    y_act = y_sub[:, :, active_mask]
     y_tilde_act = y_tilde[:, :, active_mask]
-    y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (F, Ta, KC)
-    y_act_h = np.swapaxes(y_act.conj(), -1, -2)  # (F, Ta, C)
+    y_tilde_act_h = np.swapaxes(y_tilde_act.conj(), -1, -2)  # (Fs, Ta, KC)
+    y_act_h = np.swapaxes(y_act.conj(), -1, -2)  # (Fs, Ta, C)
 
     with np.errstate(over="ignore", invalid="ignore"):
-        obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (F, Ta)
+        obs_power = np.mean(y_act.real * y_act.real + y_act.imag * y_act.imag, axis=1)  # (Fs, Ta)
         obs_mean = np.mean(obs_power, axis=1, keepdims=True)
     if not bool(np.all(np.isfinite(obs_power))) or not bool(np.all(np.isfinite(obs_mean))):
         raise AudioCraftError("WPE observation power overflowed to non-finite values")
-    obs_active = (obs_power > np.maximum(1e-12, 1e-6 * obs_mean)).astype(np.float64)
+    obs_active = (obs_power > np.maximum(np.float32(1e-12), np.float32(1e-6) * obs_mean)).astype(
+        np.float32
+    )
 
-    x_stft = y_stft.copy()
+    x_sub = y_sub.copy()
 
     for _ in range(iterations):
-        x_act = x_stft[:, :, active_mask]
+        x_act = x_sub[:, :, active_mask]
         with np.errstate(over="ignore", invalid="ignore"):
-            power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (F, Ta)
+            power = np.mean(x_act.real * x_act.real + x_act.imag * x_act.imag, axis=1)  # (Fs, Ta)
         if not bool(np.all(np.isfinite(power))):
             raise AudioCraftError("WPE iteration power overflowed to non-finite values")
         if psd_context > 0:
             kernel_len = 2 * psd_context + 1
-            pad_p = np.pad(power, ((0, 0), (psd_context, psd_context)), mode="edge")
+            pad_p = np.pad(
+                power.astype(np.float64), ((0, 0), (psd_context, psd_context)), mode="edge"
+            )
             csum = np.cumsum(
                 np.pad(pad_p, ((0, 0), (1, 0)), mode="constant"),
                 axis=1,
             )
-            power = (csum[:, kernel_len:] - csum[:, :-kernel_len]) / float(kernel_len)
+            power = ((csum[:, kernel_len:] - csum[:, :-kernel_len]) / float(kernel_len)).astype(
+                np.float32
+            )
 
         mean_pow = np.mean(power, axis=1, keepdims=True)
-        floor = np.maximum(1e-10, psd_floor_ratio * mean_pow)
-        inv_power = obs_active / np.maximum(power, floor)  # (F, Ta)
+        floor = np.maximum(np.float32(1e-10), np.float32(psd_floor_ratio) * mean_pow)
+        inv_power = obs_active / np.maximum(power, floor)  # (Fs, Ta)
 
         with np.errstate(over="ignore", invalid="ignore"):
-            y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (F, KC, Ta)
-            corr_r = y_tilde_w @ y_tilde_act_h  # (F, KC, KC)
-            corr_p = y_tilde_w @ y_act_h  # (F, KC, C)
+            y_tilde_w = y_tilde_act * inv_power[:, np.newaxis, :]  # (Fs, KC, Ta)
+            corr_r = (y_tilde_w @ y_tilde_act_h).astype(np.complex128)  # (Fs, KC, KC)
+            corr_p = (y_tilde_w @ y_act_h).astype(np.complex128)  # (Fs, KC, C)
         if not bool(np.all(np.isfinite(corr_r))) or not bool(np.all(np.isfinite(corr_p))):
             raise AudioCraftError("WPE correlation matrices overflowed to non-finite values")
 
+        target_scale = np.sum(obs_power * inv_power, axis=1, dtype=np.float64) / float(kc)
         trace_scale = np.maximum(
-            np.real(np.trace(corr_r, axis1=-2, axis2=-1)) / float(kc),
+            np.maximum(
+                np.real(np.trace(corr_r, axis1=-2, axis2=-1)) / float(kc),
+                target_scale,
+            ),
             1e-12,
         )
         reg = (reg_eps * trace_scale)[:, np.newaxis, np.newaxis] * eye_kc
         try:
-            weights_g = np.linalg.solve(corr_r + reg, corr_p)  # (F, KC, C)
+            weights_g64 = np.linalg.solve(corr_r + reg, corr_p)  # (Fs, KC, C)
         except np.linalg.LinAlgError as exc:
             raise AudioCraftError(
                 f"WPE correlation matrix is singular (reg_eps={reg_eps!r}); "
                 "increase reg_eps or check for linearly dependent channels"
             ) from exc
-        if not bool(np.all(np.isfinite(weights_g))):
+        if not bool(np.all(np.isfinite(weights_g64))):
             raise AudioCraftError(f"WPE solver produced non-finite weights (reg_eps={reg_eps!r})")
-        x_stft = y_stft - (np.swapaxes(weights_g.conj(), -1, -2) @ y_tilde)  # (F, C, T)
+        weights_g = weights_g64.astype(np.complex64, copy=False)
+        x_sub = y_sub - (np.swapaxes(weights_g.conj(), -1, -2) @ y_tilde)  # (Fs, C, T)
 
-    # Overlap-add COLA ISTFT back to exact original length.
-    out_spec = np.transpose(x_stft, (2, 0, 1))  # (T, F, C)
-    time_frames = np.fft.irfft(out_spec, n=fft_size, axis=1) * win[np.newaxis, :, np.newaxis]
-    out_padded = np.zeros((padded_len, channels), dtype=np.float64)
-    norm = np.zeros(padded_len, dtype=np.float64)
-    for idx in range(n_frames):
-        s = int(starts[idx])
-        out_padded[s : s + fft_size] += time_frames[idx]
-        norm[s : s + fft_size] += win_sq
+    # Write dereverberated <= 8 kHz bins back in place; higher bins pass through unchanged.
+    y_stft[:solve_bins] = x_sub
+
+    # Vectorized overlap-add COLA ISTFT back to exact original length.
+    out_spec = np.transpose(y_stft, (2, 1, 0))  # (T, C, F)
+    time_frames = np.fft.irfft(out_spec, n=fft_size, axis=-1).astype(np.float32, copy=False)
+    time_frames *= win[np.newaxis, np.newaxis, :]
+    time_frames_tfc = np.transpose(time_frames, (0, 2, 1))  # (T, fft_size, C)
+
+    out_padded = np.zeros((padded_len, channels), dtype=np.float32)
+    norm = np.zeros(padded_len, dtype=np.float32)
+    if fft_size % hop_size == 0:
+        overlap = fft_size // hop_size
+        blocks = time_frames_tfc.reshape(n_frames, overlap, hop_size, channels)
+        win_blocks = win_sq.reshape(overlap, hop_size)
+        span = n_frames * hop_size
+        for k in range(overlap):
+            s = k * hop_size
+            out_padded[s : s + span] += blocks[:, k].reshape(span, channels)
+            norm[s : s + span] += np.tile(win_blocks[k], n_frames)
+    else:
+        frame_idx = starts[:, np.newaxis] + np.arange(fft_size, dtype=np.intp)[np.newaxis, :]
+        np.add.at(out_padded, frame_idx, time_frames_tfc)
+        np.add.at(norm, frame_idx, np.broadcast_to(win_sq[np.newaxis, :], frame_idx.shape))
 
     valid_norm = norm[pad_left : pad_left + n_samples]
     if bool(np.any(valid_norm <= 1e-12)):
         raise AudioCraftError("ISTFT COLA normalization floor collapsed to zero")
-    out_2d = out_padded[pad_left : pad_left + n_samples] / valid_norm[:, np.newaxis]
+    out_2d = (
+        out_padded[pad_left : pad_left + n_samples].astype(np.float64)
+        / valid_norm.astype(np.float64)[:, np.newaxis]
+    )
     if not bool(np.all(np.isfinite(out_2d))):
         raise AudioCraftError("WPE dereverberation produced non-finite samples")
 
@@ -1757,6 +1939,49 @@ def _detect_quiet_room_tone_intervals(
     return quiet
 
 
+def _slice_wav_48k_pcm(
+    wf: wave.Wave_read,
+    start_ms: float,
+    target_samples: int,
+    *,
+    sample_rate: int,
+    channels: int,
+    total_frames: int,
+    source_wav: Path,
+) -> NDArray[np.float64]:
+    """Slice exact 16-bit PCM frames directly from an open WAV handle (zero FFmpeg)."""
+    import numpy as np
+
+    start_frame = max(0, int(round(start_ms * sample_rate / 1000.0)))
+    if start_frame >= total_frames:
+        raise AudioCraftError(
+            f"Slice start {start_ms:.1f} ms (frame {start_frame}) exceeds WAV length "
+            f"({total_frames} frames) in {source_wav}"
+        )
+    avail = min(target_samples, total_frames - start_frame)
+    try:
+        wf.setpos(start_frame)
+        raw = wf.readframes(avail)
+    except (wave.Error, EOFError, OSError) as exc:
+        raise AudioCraftError(f"Failed to read WAV slice from {source_wav}: {exc}") from exc
+
+    expected_bytes = avail * channels * 2
+    if len(raw) != expected_bytes:
+        raise AudioCraftError(
+            f"Corrupt or truncated WAV data in {source_wav}: expected {expected_bytes} bytes, "
+            f"got {len(raw)}"
+        )
+    pcm_i16 = np.frombuffer(raw, dtype="<i2").reshape(-1, channels)
+    pcm: NDArray[np.float64] = np.asarray(pcm_i16, dtype=np.float64) / np.float64(32768.0)
+    if pcm.shape[0] < target_samples:
+        pad_n = target_samples - pcm.shape[0]
+        tail_val = pcm[-1:, :]
+        taper = np.linspace(1.0, 0.0, pad_n, dtype=np.float64)[:, np.newaxis]
+        pad = np.repeat(tail_val, pad_n, axis=0) * taper
+        return np.concatenate((pcm, pad), axis=0).astype(np.float64, copy=False)
+    return np.array(pcm, dtype=np.float64, copy=True)
+
+
 def assemble_seamless_dialogue_wav(
     source_media: Path,
     spans: Sequence[Any],
@@ -1767,6 +1992,7 @@ def assemble_seamless_dialogue_wav(
     handle_ms: float = 24.0,
     room_tone_mix: float = 0.35,
     ffmpeg: Path | None = None,
+    source_wav_48k: Path | None = None,
 ) -> Path:
     """Assemble multi-span dialogue via equal-power room-tone crossfades with 0.000 ms drift.
 
@@ -1774,6 +2000,9 @@ def assemble_seamless_dialogue_wav(
     delegates seam blending to :func:`extract_local_room_tone` + :func:`blend_audio_splice`,
     guaranteeing exact sample-accurate duration ``sum(span_samples)`` with zero fade-to-zero
     silence suck-out and BS.1770-5 ``-1.0 dBTP`` true-peak safety (D-425).
+
+    When ``source_wav_48k`` is provided, slices 16-bit PCM directly via stdlib ``wave`` + NumPy
+    with zero FFmpeg subprocesses and strict fail-stop on corrupt/missing/mismatched WAVs.
     """
     import numpy as np
 
@@ -1790,18 +2019,23 @@ def assemble_seamless_dialogue_wav(
         raise AudioCraftError(f"handle_ms must be finite and >= 4.0, got {handle_ms!r}")
     if not math.isfinite(room_tone_mix) or not (0.0 <= room_tone_mix <= 1.0):
         raise AudioCraftError(f"room_tone_mix must be finite in [0.0, 1.0], got {room_tone_mix!r}")
-    if not source_media.is_file():
-        raise AudioCraftError(f"Source media file not found: {source_media}")
 
-    ffmpeg_bin = ffmpeg if ffmpeg is not None else find_ffmpeg()
-    if ffmpeg_bin is None:
-        raise AudioCraftError("FFmpeg binary is required for assemble_seamless_dialogue_wav")
+    ffmpeg_bin: Path | None = None
+    if source_wav_48k is not None:
+        if not source_wav_48k.is_file() or source_wav_48k.stat().st_size == 0:
+            raise AudioCraftError(f"Source 48k WAV file not found or empty: {source_wav_48k}")
+    else:
+        if not source_media.is_file():
+            raise AudioCraftError(f"Source media file not found: {source_media}")
+        ffmpeg_bin = ffmpeg if ffmpeg is not None else find_ffmpeg()
+        if ffmpeg_bin is None:
+            raise AudioCraftError("FFmpeg binary is required for assemble_seamless_dialogue_wav")
 
     half_h_samples = max(2, int(round((handle_ms / 2.0) * sample_rate / 1000.0)))
     half_h_ms = half_h_samples * 1000.0 / sample_rate
     n_spans = len(spans)
 
-    decoded_slices: list[tuple[NDArray[np.float64], int, int, int]] = []
+    span_specs: list[tuple[float, int, int, int, int]] = []
     total_expected_samples = 0
     for idx, span in enumerate(spans):
         in_ms = int(span.source_in_ms)
@@ -1816,27 +2050,69 @@ def assemble_seamless_dialogue_wav(
         req_pre_ms = min(half_h_ms, float(in_ms)) if idx > 0 else 0.0
         pre_n = int(round(req_pre_ms * sample_rate / 1000.0))
         req_pre_ms = pre_n * 1000.0 / sample_rate
-
         post_n = half_h_samples if idx < n_spans - 1 else 0
-
         slice_start_ms = max(0.0, float(in_ms) - req_pre_ms)
-        slice_dur_ms = (pre_n + span_n + post_n) * 1000.0 / sample_rate
-        pcm = _decode_media_audio_slice(
-            source_media,
-            slice_start_ms,
-            slice_dur_ms,
-            sample_rate=sample_rate,
-            channels=channels,
-            ffmpeg_bin=ffmpeg_bin,
-        )
-        # Ensure exact buffer length = pre_n + span_n + post_n.
         want_n = pre_n + span_n + post_n
-        if pcm.shape[0] > want_n:
-            pcm = pcm[:want_n]
-        elif pcm.shape[0] < want_n:
-            pad = np.zeros((want_n - pcm.shape[0], channels), dtype=np.float64)
-            pcm = np.concatenate((pcm, pad), axis=0)
-        decoded_slices.append((pcm, pre_n, span_n, post_n))
+        span_specs.append((slice_start_ms, want_n, pre_n, span_n, post_n))
+
+    decoded_slices: list[tuple[NDArray[np.float64], int, int, int]] = []
+    if source_wav_48k is not None:
+        try:
+            with wave.open(str(source_wav_48k), "rb") as wf_in:
+                wav_sr = wf_in.getframerate()
+                wav_ch = wf_in.getnchannels()
+                wav_sw = wf_in.getsampwidth()
+                wav_frames = wf_in.getnframes()
+                if wav_sr != sample_rate:
+                    raise AudioCraftError(
+                        f"source_wav_48k sample_rate mismatch: "
+                        f"expected {sample_rate} Hz, got {wav_sr} Hz"
+                    )
+                if wav_ch != channels:
+                    raise AudioCraftError(
+                        f"source_wav_48k channel mismatch: expected {channels}, got {wav_ch}"
+                    )
+                if wav_sw != 2:
+                    raise AudioCraftError(
+                        f"source_wav_48k must be 16-bit PCM (sampwidth=2), got sampwidth={wav_sw}"
+                    )
+                if wav_frames <= 0:
+                    raise AudioCraftError(
+                        f"source_wav_48k contains 0 audio frames: {source_wav_48k}"
+                    )
+                for slice_start_ms, want_n, pre_n, span_n, post_n in span_specs:
+                    pcm = _slice_wav_48k_pcm(
+                        wf_in,
+                        slice_start_ms,
+                        want_n,
+                        sample_rate=sample_rate,
+                        channels=channels,
+                        total_frames=wav_frames,
+                        source_wav=source_wav_48k,
+                    )
+                    decoded_slices.append((pcm, pre_n, span_n, post_n))
+        except AudioCraftError:
+            raise
+        except (wave.Error, EOFError, OSError) as exc:
+            raise AudioCraftError(f"Corrupt or unreadable WAV {source_wav_48k}: {exc}") from exc
+    else:
+        assert ffmpeg_bin is not None
+        for slice_start_ms, want_n, pre_n, span_n, post_n in span_specs:
+            slice_dur_ms = want_n * 1000.0 / sample_rate
+            pcm = _decode_media_audio_slice(
+                source_media,
+                slice_start_ms,
+                slice_dur_ms,
+                sample_rate=sample_rate,
+                channels=channels,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if pcm.shape[0] > want_n:
+                pcm = pcm[:want_n]
+            elif pcm.shape[0] < want_n:
+                pad = np.zeros((want_n - pcm.shape[0], channels), dtype=np.float64)
+                pcm = np.concatenate((pcm, pad), axis=0)
+            decoded_slices.append((pcm, pre_n, span_n, post_n))
 
     # Extract genuine local room tone from quiet valleys across the decoded spans.
     room_tone: RoomToneSample | None = None
@@ -1904,10 +2180,14 @@ def assemble_seamless_dialogue_wav(
             tail_buf = np.asarray(blended.pcm, dtype=np.float64)
             if tail_buf.ndim == 1:
                 tail_buf = tail_buf[:, np.newaxis]
-            # If uniform gain_guard scaled tail_buf outside the splice ramp, propagate that
-            # same linear gain to already-flushed pieces unconditionally (even if tail_buf[0]
-            # sits in a quiet breath) so keep_start never sees a gain step.
-            if pieces and blended.gain_guard_applied and blended.applied_gain_db < 0.0:
+            # Only propagate gain to already-flushed pieces when blend_audio_splice applied
+            # uniform scaling across tail_buf; local seam dips leave non-seam audio at 1.0x.
+            if (
+                pieces
+                and blended.gain_guard_applied
+                and blended.gain_guard_scope == "uniform"
+                and blended.applied_gain_db < 0.0
+            ):
                 scale_lin = 10.0 ** (blended.applied_gain_db / 20.0)
                 pieces = [p * scale_lin for p in pieces]
             tail_cut_idx += right_span_n
@@ -1953,3 +2233,340 @@ def assemble_seamless_dialogue_wav(
         tmp_path.unlink(missing_ok=True)
         raise
     return dest_wav
+
+
+def _estimate_room_snr_and_reverb(
+    pcm_2d: NDArray[np.float64], sample_rate: int
+) -> tuple[float, float]:
+    """Estimate speech SNR (dB) and forward-smearing reverberation tail ratio in pure NumPy."""
+    import numpy as np
+
+    mono = np.mean(pcm_2d, axis=1)
+    frame_n = max(16, int(round(0.020 * sample_rate)))
+    hop_n = max(8, frame_n // 2)
+    n_samples = int(mono.shape[0])
+    if n_samples < frame_n:
+        rms = float(np.sqrt(np.mean(mono * mono)))
+        return (60.0 if rms <= 1e-6 else 30.0), 0.0
+
+    n_frames = 1 + (n_samples - frame_n) // hop_n
+    starts = np.arange(n_frames, dtype=np.intp) * hop_n
+    idx = starts[:, np.newaxis] + np.arange(frame_n, dtype=np.intp)[np.newaxis, :]
+    frames = mono[idx]
+    powers = np.mean(frames * frames, axis=1)
+    max_pow = float(np.max(powers))
+    if max_pow <= 1e-12:
+        return 60.0, 0.0
+
+    p_speech = float(np.percentile(powers, 90))
+    p_noise = float(np.percentile(powers, 15))
+    if p_noise <= 1e-12:
+        snr_db = 60.0
+    else:
+        snr_db = max(-20.0, min(60.0, 10.0 * math.log10(max(p_speech, 1e-12) / p_noise)))
+
+    # Causal forward-smearing reverberation estimator:
+    # Compare post-peak tail energy (+20..+140 ms past the burst's >=55% core) against
+    # symmetric pre-onset energy (-140..-20 ms before the core). Stationary noise and symmetric
+    # dry speech cancel out (post ~= pre), while causal RIR smears energy forward (post >> pre).
+    env = np.sqrt(np.maximum(powers, 0.0))
+    speech_rms = math.sqrt(max(p_speech, 1e-12))
+    noise_rms = math.sqrt(max(p_noise, 0.0))
+    core_thresh = max(0.55 * speech_rms, noise_rms * 2.5 + 1e-5)
+    active = env >= core_thresh
+
+    excess_ratios: list[float] = []
+    k = 0
+    while k < n_frames:
+        if not active[k]:
+            k += 1
+            continue
+        run_s = k
+        while k < n_frames and active[k]:
+            k += 1
+        run_e = k
+        burst_peak = float(np.max(env[run_s:run_e]))
+        if burst_peak <= 1e-6:
+            continue
+        post_lo = run_e + 2
+        post_hi = min(n_frames, run_e + 14)
+        if post_lo < post_hi:
+            for p_i in range(post_lo, post_hi):
+                if active[p_i]:
+                    post_hi = p_i
+                    break
+        if post_hi - post_lo < 3:
+            continue
+        post_rms = float(np.mean(env[post_lo:post_hi]))
+        pre_hi = max(0, run_s - 2)
+        pre_lo = max(0, run_s - 14)
+        if pre_lo < pre_hi:
+            for p_i in range(pre_hi - 1, pre_lo - 1, -1):
+                if active[p_i]:
+                    pre_lo = p_i + 1
+                    break
+        pre_rms = float(np.mean(env[pre_lo:pre_hi])) if pre_hi - pre_lo >= 3 else noise_rms
+        excess = max(0.0, post_rms - pre_rms) / burst_peak
+        excess_ratios.append(excess)
+
+    reverb_ratio = float(np.median(excess_ratios)) if excess_ratios else 0.0
+    return snr_db, reverb_ratio
+
+
+def _resample_1d_bandlimited(sig: NDArray[np.float64], target_len: int) -> NDArray[np.float64]:
+    """Bandlimited real-FFT resampling (eliminates 8-24 kHz aliasing around 16 kHz GTCRN)."""
+    import numpy as np
+
+    n = int(sig.shape[0])
+    if n == target_len:
+        return sig.copy()
+    if target_len <= 1 or n <= 1:
+        return np.zeros(target_len, dtype=np.float64)
+    spec = np.fft.rfft(sig)
+    out_bins = target_len // 2 + 1
+    out_spec = np.zeros(out_bins, dtype=np.complex128)
+    n_copy = min(spec.shape[0], out_bins)
+    out_spec[:n_copy] = spec[:n_copy]
+    # Split/double the Nyquist bin symmetrically when transitioning across even lengths.
+    if n < target_len and n % 2 == 0 and n_copy > 1:
+        out_spec[n_copy - 1] *= 0.5
+    elif n > target_len and target_len % 2 == 0 and n_copy > 1:
+        out_spec[n_copy - 1] = 2.0 * out_spec[n_copy - 1].real + 0.0j
+    resampled = np.fft.irfft(out_spec, n=target_len) * (float(target_len) / float(n))
+    return np.asarray(resampled, dtype=np.float64)
+
+
+def _run_gtcrn_onnx(
+    pcm_2d: NDArray[np.float64],
+    sample_rate: int,
+    model_path: Path,
+) -> NDArray[np.float64]:
+    """Run an Apache-2.0 GTCRN ONNX speech-enhancement checkpoint via ``onnxruntime``."""
+    import numpy as np
+
+    if not model_path.is_file() or model_path.stat().st_size == 0:
+        raise AudioCraftError(f"GTCRN ONNX model not found or empty: {model_path}")
+    try:
+        import onnxruntime as ort  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise AudioCraftError(f"onnxruntime is required for GTCRN speech rescue: {exc}") from exc
+
+    try:
+        session = ort.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    except Exception as exc:
+        raise AudioCraftError(f"Failed to load GTCRN ONNX model {model_path}: {exc}") from exc
+
+    inputs = session.get_inputs()
+    if not inputs:
+        raise AudioCraftError(f"GTCRN ONNX model {model_path} declares zero inputs")
+    primary = inputs[0]
+    p_shape = list(primary.shape)
+    n_samples, channels = pcm_2d.shape
+    out_2d = np.empty_like(pcm_2d)
+
+    # Support both STFT 4D GTCRN checkpoints (1, 257, T_or_1, 2) + optional caches
+    # and direct 2D/3D waveform ONNX denoisers.
+    if len(p_shape) == 4:
+        gtcrn_sr = 16_000
+        n_fft = 512
+        hop = 256
+        win = np.sqrt(
+            0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n_fft, dtype=np.float64) / n_fft)
+        )
+        time_dim = p_shape[2]
+        streaming = isinstance(time_dim, int) and time_dim == 1
+
+        for ch in range(channels):
+            sig_16k_len = max(n_fft, int(round(n_samples * gtcrn_sr / float(sample_rate))))
+            sig_16k = (
+                _resample_1d_bandlimited(pcm_2d[:, ch], sig_16k_len)
+                if sample_rate != gtcrn_sr
+                else pcm_2d[:, ch].copy()
+            )
+            pad_r = (hop - (sig_16k.shape[0] % hop)) % hop
+            padded = np.pad(sig_16k, (n_fft, n_fft + pad_r), mode="constant")
+            n_frames = (padded.shape[0] - n_fft) // hop + 1
+            starts = np.arange(n_frames, dtype=np.intp) * hop
+            frames = padded[starts[:, np.newaxis] + np.arange(n_fft, dtype=np.intp)[np.newaxis, :]]
+            spec = np.fft.rfft(frames * win[np.newaxis, :], axis=1)  # (T, F)
+            ri = np.stack((spec.real, spec.imag), axis=-1).transpose(1, 0, 2).astype(np.float32)
+
+            caches: dict[str, NDArray[np.float32]] = {}
+            for inp in inputs[1:]:
+                c_shape = [int(d) if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
+                caches[inp.name] = np.zeros(c_shape, dtype=np.float32)
+
+            try:
+                if streaming:
+                    enh_frames = np.empty_like(ri)
+                    for t_i in range(n_frames):
+                        feed: dict[str, Any] = {primary.name: ri[:, t_i : t_i + 1, :][np.newaxis]}
+                        feed.update(caches)
+                        outs = session.run(None, feed)
+                        enh_frames[:, t_i : t_i + 1, :] = np.asarray(outs[0], dtype=np.float32)[0]
+                        for c_idx, inp in enumerate(inputs[1:], start=1):
+                            if c_idx < len(outs):
+                                caches[inp.name] = np.asarray(outs[c_idx], dtype=np.float32)
+                else:
+                    feed = {primary.name: ri[np.newaxis]}
+                    feed.update(caches)
+                    outs = session.run(None, feed)
+                    enh_frames = np.asarray(outs[0], dtype=np.float32)[0]
+            except Exception as exc:
+                raise AudioCraftError(f"GTCRN ONNX inference failed: {exc}") from exc
+
+            enh_spec = (enh_frames[:, :, 0] + 1j * enh_frames[:, :, 1]).T  # (T, F)
+            time_frames = np.fft.irfft(enh_spec, n=n_fft, axis=1) * win[np.newaxis, :]
+            recon = np.zeros(padded.shape[0], dtype=np.float64)
+            norm = np.zeros(padded.shape[0], dtype=np.float64)
+            win_sq = win * win
+            for t_i in range(n_frames):
+                s = int(starts[t_i])
+                recon[s : s + n_fft] += time_frames[t_i]
+                norm[s : s + n_fft] += win_sq
+            valid = recon[n_fft : n_fft + sig_16k.shape[0]] / np.maximum(
+                norm[n_fft : n_fft + sig_16k.shape[0]], 1e-12
+            )
+            out_2d[:, ch] = (
+                _resample_1d_bandlimited(valid, n_samples) if sample_rate != gtcrn_sr else valid
+            )
+    else:
+        for ch in range(channels):
+            sig = pcm_2d[:, ch].astype(np.float32)
+            tensor = sig[np.newaxis, np.newaxis, :] if len(p_shape) == 3 else sig[np.newaxis, :]
+            try:
+                outs = session.run(None, {primary.name: tensor})
+            except Exception as exc:
+                raise AudioCraftError(f"GTCRN ONNX inference failed: {exc}") from exc
+            enh: NDArray[np.float64] = np.asarray(outs[0], dtype=np.float64).ravel()
+            if enh.shape[0] != n_samples:
+                enh = _resample_1d_bandlimited(enh, n_samples)
+            out_2d[:, ch] = enh
+
+    if not bool(np.all(np.isfinite(out_2d))):
+        raise AudioCraftError("GTCRN ONNX produced non-finite audio samples")
+    return out_2d
+
+
+def apply_adaptive_speech_rescue(
+    pcm: ArrayLike,
+    sample_rate: int,
+    *,
+    mode: SpeechRescueMode = "auto",
+    gtcrn_onnx_path: Path | None = None,
+    snr_bypass_db: float = DEFAULT_SNR_BYPASS_DB,
+    reverb_tail_threshold: float = DEFAULT_REVERB_TAIL_THRESHOLD,
+) -> tuple[NDArray[np.float64], SpeechRescueReport]:
+    """Adaptively bypass clean studio mics or engage WPE dereverb / optional GTCRN ONNX.
+
+    - ``mode="off"``: transparent passthrough (zero modification).
+    - ``mode="auto"``: measures room SNR & causal reverberation tail; cleanly bypasses clean
+      studio mics (``snr >= snr_bypass_db`` and non-reverberant), engages ``wpe_dereverb_numpy``
+      when reverberant, and runs optional Apache-2.0 GTCRN ONNX when ``gtcrn_onnx_path`` is
+      provided & noisy.
+    - ``mode="wpe"``: forces ``wpe_dereverb_numpy`` dereverberation.
+    - ``mode="gtcrn"``: strict fail-stop requiring an existing ``gtcrn_onnx_path``.
+    """
+    import numpy as np
+
+    if sample_rate <= 0:
+        raise AudioCraftError(f"sample_rate must be positive, got {sample_rate}")
+    if mode not in _VALID_SPEECH_RESCUE_MODES:
+        raise AudioCraftError(
+            f"Unsupported speech rescue mode {mode!r}; expected one of "
+            f"{sorted(_VALID_SPEECH_RESCUE_MODES)}"
+        )
+    if not math.isfinite(snr_bypass_db):
+        raise AudioCraftError(f"snr_bypass_db must be finite, got {snr_bypass_db!r}")
+    if not math.isfinite(reverb_tail_threshold) or reverb_tail_threshold < 0.0:
+        raise AudioCraftError(
+            f"reverb_tail_threshold must be finite and >= 0, got {reverb_tail_threshold!r}"
+        )
+
+    gtcrn_path = Path(gtcrn_onnx_path) if gtcrn_onnx_path is not None else None
+    if mode == "gtcrn":
+        if gtcrn_path is None or not gtcrn_path.is_file():
+            raise AudioCraftError(
+                f"Speech rescue mode='gtcrn' requires an existing gtcrn_onnx_path, got {gtcrn_path}"
+            )
+    elif gtcrn_path is not None and not gtcrn_path.is_file():
+        raise AudioCraftError(f"Configured gtcrn_onnx_path does not exist: {gtcrn_path}")
+
+    t0 = time.perf_counter()
+    data_2d, was_1d = _as_pcm_2d(pcm, name="pcm")
+    channels = data_2d.shape[1]
+    snr_db, reverb_ratio = _estimate_room_snr_and_reverb(data_2d, sample_rate)
+
+    if mode == "off":
+        out = data_2d[:, 0].copy() if was_1d else data_2d.copy()
+        return out, SpeechRescueReport(
+            mode_requested="off",
+            action_taken="bypass_off",
+            estimated_snr_db=snr_db,
+            reverb_tail_ratio=reverb_ratio,
+            bypassed=True,
+            wpe_applied=False,
+            gtcrn_applied=False,
+            wall_s=time.perf_counter() - t0,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
+
+    # Clean studio mics (SNR >= 25 dB) require a stricter reverb tail threshold so natural room
+    # breath isn't over-processed by WPE, while genuinely reverberant rooms still engage cleanly.
+    effective_reverb_threshold = (
+        max(reverb_tail_threshold, 0.085) if snr_db >= 25.0 else reverb_tail_threshold
+    )
+    run_wpe = mode == "wpe" or (mode == "auto" and reverb_ratio >= effective_reverb_threshold)
+    run_gtcrn = mode == "gtcrn" or (
+        mode == "auto" and snr_db < snr_bypass_db and gtcrn_path is not None
+    )
+
+    if not run_wpe and not run_gtcrn:
+        action: SpeechRescueAction = (
+            "bypass_clean" if snr_db >= snr_bypass_db else "bypass_no_gtcrn"
+        )
+        out = data_2d[:, 0].copy() if was_1d else data_2d.copy()
+        return out, SpeechRescueReport(
+            mode_requested=mode,
+            action_taken=action,
+            estimated_snr_db=snr_db,
+            reverb_tail_ratio=reverb_ratio,
+            bypassed=True,
+            wpe_applied=False,
+            gtcrn_applied=False,
+            wall_s=time.perf_counter() - t0,
+            sample_rate=sample_rate,
+            channels=channels,
+        )
+
+    work = data_2d
+    if run_wpe:
+        wpe_res = wpe_dereverb_numpy(work, sample_rate)
+        work = np.asarray(wpe_res.pcm, dtype=np.float64)
+        if work.ndim == 1:
+            work = work[:, np.newaxis]
+    if run_gtcrn:
+        assert gtcrn_path is not None
+        work = _run_gtcrn_onnx(work, sample_rate, gtcrn_path)
+
+    if run_wpe and run_gtcrn:
+        taken: SpeechRescueAction = "wpe+gtcrn"
+    elif run_wpe:
+        taken = "wpe"
+    else:
+        taken = "gtcrn"
+
+    out = work[:, 0] if was_1d else work
+    return out, SpeechRescueReport(
+        mode_requested=mode,
+        action_taken=taken,
+        estimated_snr_db=snr_db,
+        reverb_tail_ratio=reverb_ratio,
+        bypassed=False,
+        wpe_applied=run_wpe,
+        gtcrn_applied=run_gtcrn,
+        wall_s=time.perf_counter() - t0,
+        sample_rate=sample_rate,
+        channels=channels,
+    )

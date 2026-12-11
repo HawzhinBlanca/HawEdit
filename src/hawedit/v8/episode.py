@@ -10,23 +10,28 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import importlib.util
+import inspect
 import json
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final, Literal
 
 from hawedit.atomic_fs import write_text_atomic
-from hawedit.audio_craft import AudioCraftError
+from hawedit.audio_craft import AudioCraftError, SpeechRescueMode
 from hawedit.audio_signals import (
+    ProsodyHighlightPeak,
     SentenceAudioMetrics,
     analyze_sentence_audio,
     detect_laughter_and_reaction_spans,
+    extract_prosody_highlight_peaks,
 )
 from hawedit.captions import find_ffmpeg
 from hawedit.editorial import EditorialVerificationError, OtioAdapterError
@@ -36,6 +41,8 @@ from hawedit.render import assert_asset_provenance
 from hawedit.sentences import DANGLING_CONJUNCTIONS_CKB, Sentence, segment_sentences
 from hawedit.transcripts import NormalizedTranscript, TranscriptStore, Word
 from hawedit.v8.asd import ActiveSpeakerError, preflight_asd_onnx
+from hawedit.v8.broll import broll_asset_id
+from hawedit.v8.color_harmony import VALID_LUT_INTERPS
 from hawedit.v8.compiler import (
     CameraPlannerMode,
     CutPickerMode,
@@ -60,7 +67,18 @@ from hawedit.v8.delivery_pack import (
     write_client_delivery_pack,
     write_client_review_html,
 )
-from hawedit.v8.omni_http_asr import OmniHttpAsrError, transcribe_episode_via_omni_http
+from hawedit.v8.episode_proxy import (
+    EpisodeMediaProxy,
+    EpisodeProxyError,
+    build_or_load_episode_proxy,
+    detect_cuda_gpu_indices,
+)
+from hawedit.v8.lang_profile import detect_transcript_language, get_language_profile
+from hawedit.v8.omni_http_asr import (
+    DEFAULT_OMNI_ASR_ENDPOINTS,
+    OmniHttpAsrError,
+    transcribe_episode_via_omni_http,
+)
 from hawedit.v8.schema import WordRepair
 from hawedit.v8.story_editor import (
     MultiCutStoryRecipe,
@@ -76,6 +94,7 @@ from hawedit.v8.story_editor import (
     trim_recipe_to_max_duration,
     verify_story_meaning_preservation,
 )
+from hawedit.v8.tiktok_subs import overlay_band_metadata_path
 from hawedit.v8.visual_aware import (
     VisualAwareError,
     VlmBackend,
@@ -97,6 +116,10 @@ _SUBTITLE_ENGINES: Final[frozenset[str]] = frozenset({"skia", "libass", "hyperfr
 _CUT_PICKER_MODES: Final[frozenset[str]] = frozenset({"stock", "guarded", "unrestricted"})
 _CAMERA_PLANNERS: Final[frozenset[str]] = frozenset({"locked", "semi-markov"})
 _PLATFORM_PROFILES: Final[frozenset[str]] = frozenset({"reels", "tiktok", "shorts", "generic"})
+_ASR_BACKENDS: Final[frozenset[str]] = frozenset(
+    {"auto", "omni-wsl", "omni-http", "faster-whisper"}
+)
+AsrBackendChoice = Literal["auto", "omni-wsl", "omni-http", "faster-whisper"]
 _HEX_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^#[0-9A-Fa-f]{6}$")
 _DIGIT_RE: Final[re.Pattern[str]] = re.compile(r"[0-9\u0660-\u0669\u06F0-\u06F9]+")
 _PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…"
@@ -188,6 +211,7 @@ _UNRESOLVED_OPENERS_CKB: Final[frozenset[str]] = frozenset(
 
 
 HAWEDIT_ENGINE_VERSION: Final[str] = "V13"
+_REAL_COMPILE_V8_CLIP = compile_v8_clip
 
 
 class V8EpisodeError(V8CompileError):
@@ -259,6 +283,8 @@ class V8EpisodeConfig:
     measure_vmaf: bool = False
     asr_urls: tuple[str, ...] = ()
     align_urls: tuple[str, ...] = ()
+    asr_backend: AsrBackendChoice = "auto"
+    asr_model: str | None = None
     calibration_profile: Path | None = None
     confidential: bool = False
     graphic_det_onnx: Path | None = None
@@ -269,8 +295,56 @@ class V8EpisodeConfig:
     camera_planner: CameraPlannerMode = "locked"
     export_otio: bool = False
     platform_profile: PlatformProfile = "reels"
+    language: str = "ckb"
+    defer_split_during_hook: bool = True
+    speech_rescue: SpeechRescueMode = "auto"
+    gtcrn_onnx_path: Path | None = None
+    hwdecode: Literal["auto", "cuda", "off"] = "auto"
+    lut_path: Path | None = None
+    lut_interp: str = "tetrahedral"
+    auto_match_broll_lut: bool = True
+    crop_skia_overlay_band: bool = True
+    local_broll_dir: Path | None = None
+    pipeline_workers: int = 3
+    _pipeline_workers_explicit: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.language not in ("ckb", "en", "ar", "auto"):
+            raise V8EpisodeError(f"Unsupported language: {self.language!r}")
+        if self.asr_backend not in _ASR_BACKENDS:
+            raise V8EpisodeError(f"Unsupported asr_backend: {self.asr_backend!r}")
+        if self.asr_model is not None and (
+            not isinstance(self.asr_model, str) or not self.asr_model.strip()
+        ):
+            raise V8EpisodeError(f"asr_model must be a non-empty string, got {self.asr_model!r}")
+        if self.asr_backend == "faster-whisper" and self.language == "ckb":
+            raise V8EpisodeError(
+                "asr_backend='faster-whisper' is only supported for non-Kurdish languages "
+                "(BLUEPRINT §7 excludes Whisper for ckb)"
+            )
+        if self.speech_rescue not in ("off", "auto", "wpe", "gtcrn"):
+            raise V8EpisodeError(f"Unsupported speech_rescue: {self.speech_rescue!r}")
+        if self.speech_rescue == "gtcrn" and (
+            self.gtcrn_onnx_path is None or not self.gtcrn_onnx_path.is_file()
+        ):
+            raise V8EpisodeError(
+                f"speech_rescue='gtcrn' requires existing gtcrn_onnx_path, "
+                f"got {self.gtcrn_onnx_path!r}"
+            )
+        if self.hwdecode not in ("auto", "cuda", "off"):
+            raise V8EpisodeError(f"Unsupported hwdecode: {self.hwdecode!r}")
+        if self.lut_path is not None and not self.lut_path.is_file():
+            raise V8EpisodeError(f"Brand LUT file not found: {self.lut_path}")
+        if self.lut_interp not in VALID_LUT_INTERPS:
+            raise V8EpisodeError(f"Unsupported lut_interp: {self.lut_interp!r}")
+        if self.broll_dir is not None and not self.broll_dir.is_dir():
+            raise V8EpisodeError(f"B-roll directory not found: {self.broll_dir}")
+        if self.local_broll_dir is not None and not self.local_broll_dir.is_dir():
+            raise V8EpisodeError(f"Local B-roll directory not found: {self.local_broll_dir}")
+        if type(self.pipeline_workers) is not int or self.pipeline_workers < 1:
+            raise V8EpisodeError(
+                f"pipeline_workers must be an int >= 1, got {self.pipeline_workers!r}"
+            )
         if self.director not in _DIRECTOR_BACKENDS:
             raise V8EpisodeError(f"Unsupported director backend: {self.director!r}")
         if self.sub_engine not in _SUBTITLE_ENGINES:
@@ -459,6 +533,8 @@ class V8EpisodeConfig:
             "measure_vmaf": self.measure_vmaf,
             "asr_urls": list(self.asr_urls),
             "align_urls": list(self.align_urls),
+            "asr_backend": self.asr_backend,
+            "asr_model": self.asr_model,
             "calibration_profile": (
                 str(self.calibration_profile) if self.calibration_profile else None
             ),
@@ -469,6 +545,16 @@ class V8EpisodeConfig:
             "camera_planner": self.camera_planner,
             "export_otio": self.export_otio,
             "platform_profile": self.platform_profile,
+            "language": self.language,
+            "defer_split_during_hook": self.defer_split_during_hook,
+            "speech_rescue": self.speech_rescue,
+            "hwdecode": self.hwdecode,
+            "lut_path": str(self.lut_path) if self.lut_path else None,
+            "lut_interp": self.lut_interp,
+            "auto_match_broll_lut": self.auto_match_broll_lut,
+            "crop_skia_overlay_band": self.crop_skia_overlay_band,
+            "local_broll_dir": str(self.local_broll_dir) if self.local_broll_dir else None,
+            "pipeline_workers": self.pipeline_workers,
         }
 
 
@@ -728,12 +814,21 @@ _OFFLINE_DANGLING_PAIRS_CKB: Final[frozenset[str]] = frozenset(
 )
 
 
+_BE_COMPLETE_PREVS_CKB: Final[frozenset[str]] = frozenset(
+    {"چی", "چۆن", "باش", "خۆش", "ساڵ", "کێ", "کوێ", "چەند", "بۆچی", "تەواو", "ڕاست"}
+)
+
+
 def _ends_with_dangling(sentence: Sentence) -> bool:
     if not sentence.words:
         return True
     last = _clean_token(sentence.words[-1].w)
     if last in _OFFLINE_DANGLING_TAILS_CKB:
         return True
+    if last == "بێ":
+        prev_be = _clean_token(sentence.words[-2].w) if len(sentence.words) >= 2 else ""
+        if prev_be not in _BE_COMPLETE_PREVS_CKB:
+            return True
     if len(sentence.words) >= 2:
         prev = _clean_token(sentence.words[-2].w)
         if prev in {"ئەڵێ", "دەڵێ", "ئەڵێت", "دەڵێت", "وتی", "وتم", "گوتی"}:
@@ -926,6 +1021,8 @@ def discover_viral_arcs_offline(
     min_duration_ms: int = 28_000,
     max_duration_ms: int = 68_000,
     min_separation_ms: int = 30_000,
+    language: str = "ckb",
+    condense_target_max_ms: int | None = None,
 ) -> tuple[tuple[tuple[int, ...], float, str], ...]:
     """Deterministically discover top non-overlapping complete-sentence viral arcs locally.
 
@@ -980,17 +1077,20 @@ def discover_viral_arcs_offline(
             )
         )
         valid_ctx_ids.add(nid)
+    resolved_dialect = get_language_profile(language).code if language != "auto" else "ckb"
     ctx_graph: StoryContextGraph | None = None
     if ctx_nodes:
         try:
             ctx_graph = StoryContextGraph(
                 ctx_nodes,
-                dialect="ckb",
+                dialect=resolved_dialect,
                 infer_discourse_edges=True,
                 max_adjacent_gap_ms=4_000,
             )
-        except StoryContextGraphError:
-            ctx_graph = None
+        except StoryContextGraphError as exc:
+            raise V8EpisodeError(
+                f"StoryContextGraph construction failed (strict fail-stop): {exc}"
+            ) from exc
 
     # Precompute O(n) sentence prefix tables so scoring all (i, j) spans runs in O(1) per span.
     excite_pref = [0.0] * (n + 1)
@@ -1075,15 +1175,23 @@ def discover_viral_arcs_offline(
         base_bonus, base_tags = sent_opening_meta[i]
         peak_excite = metrics[i].excitement_score
         for j in range(i, n):
+            s_end = sentences[j]
+            if not s_end.complete:
+                break
             if j > i and metrics[j].excitement_score > peak_excite:
                 peak_excite = metrics[j].excitement_score
-            s_end = sentences[j]
             span_ms = s_end.end_ms - start_ms
             if span_ms > max_duration_ms:
                 break
+            if (
+                condense_target_max_ms is not None
+                and (j - i + 1) < 3
+                and span_ms > condense_target_max_ms
+            ):
+                break
             if span_ms < min_duration_ms:
                 continue
-            if not s_end.complete or _ends_with_dangling(s_end):
+            if _ends_with_dangling(s_end):
                 continue
 
             span_n = j - i + 1
@@ -1342,14 +1450,58 @@ def _trim_opening_filler(
     return cur, tail
 
 
+_REAL_STORY_EDITOR_FNS: Final[dict[str, Callable[..., Any]]] = {
+    "rank_local_source_spans": rank_local_source_spans,
+    "verify_story_meaning_preservation": verify_story_meaning_preservation,
+    "snap_story_bookends_with_llm": snap_story_bookends_with_llm,
+    "compile_story_to_assembly_spans": compile_story_to_assembly_spans,
+    "trim_recipe_to_max_duration": trim_recipe_to_max_duration,
+    "synthesize_cold_open_span": synthesize_cold_open_span,
+}
+
+
+def _call_with_optional_language(
+    fn: Callable[..., Any],
+    *args: Any,
+    language: str,
+    real_fn: Callable[..., Any] | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Pass ``language=...`` when ``fn`` (or its wrapped real target) accepts it."""
+    try:
+        sig = inspect.signature(fn)
+        accepts_lang = "language" in sig.parameters
+        if not accepts_lang and any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            target = real_fn if real_fn is not None else fn
+            accepts_lang = "language" in inspect.signature(target).parameters
+        if accepts_lang:
+            kwargs["language"] = language
+    except (TypeError, ValueError):
+        pass
+    return fn(*args, **kwargs)
+
+
 def _rank_local_episode(
     words: Sequence[Word],
     discovery_sentences: Sequence[Sentence],
     audio_wav: Path,
     plan_count: int,
     cfg: V8EpisodeConfig,
+    *,
+    language: str | None = None,
 ) -> tuple[MultiCutStoryRecipe, ...]:
     """Scan complete sentences, then have the local editor compare exact, measured excerpts."""
+    eff_lang = (
+        language
+        if language is not None
+        else (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+    )
     arcs = discover_viral_arcs_offline(
         discovery_sentences,
         audio_wav,
@@ -1357,6 +1509,7 @@ def _rank_local_episode(
         min_duration_ms=cfg.min_duration_ms,
         max_duration_ms=cfg.max_duration_ms,
         min_separation_ms=cfg.min_separation_ms,
+        language=eff_lang,
     )
     positions = {id(word): i for i, word in enumerate(words)}
     proposals = [
@@ -1369,16 +1522,30 @@ def _rank_local_episode(
         )
         for indices, _, _ in arcs
     ]
-    return rank_local_source_spans(
+    ranked: tuple[MultiCutStoryRecipe, ...] = _call_with_optional_language(
+        rank_local_source_spans,
         words,
         proposals,
+        language=eff_lang,
+        real_fn=_REAL_STORY_EDITOR_FNS["rank_local_source_spans"],
         max_stories=plan_count,
         model_id=cfg.director_model,
         base_url=cfg.omni_url,
     )
+    return ranked
 
 
-def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
+def _build_compile_config(
+    cfg: V8EpisodeConfig,
+    *,
+    resolved_language: str | None = None,
+    episode_proxy: EpisodeMediaProxy | None = None,
+    exclude_broll_asset_ids: frozenset[str] = frozenset(),
+    render_semaphore: threading.Semaphore | None = None,
+    shared_used_broll_ids: set[str] | None = None,
+    shared_used_broll_lock: threading.Lock | None = None,
+    gpu_index: int | None = None,
+) -> V8CompileConfig:
     kwargs: dict[str, Any] = {
         "director_backend": cfg.director,
         "sub_engine": cfg.sub_engine,
@@ -1416,6 +1583,8 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "allow_web_stock": cfg.allow_web_stock,
         "enable_broll": cfg.enable_broll,
         "broll_dir": cfg.broll_dir,
+        "local_broll_dir": cfg.local_broll_dir or cfg.broll_dir,
+        "exclude_broll_asset_ids": exclude_broll_asset_ids,
         "enable_banter_split": cfg.enable_banter_split,
         "music_mood": cfg.music_mood,
         "music_stem_path": cfg.music_stem_path,
@@ -1438,6 +1607,21 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         "camera_planner": cfg.camera_planner,
         "export_otio": cfg.export_otio,
         "platform_profile": cfg.platform_profile,
+        "language": resolved_language if resolved_language is not None else cfg.language,
+        "defer_split_during_hook": cfg.defer_split_during_hook,
+        "speech_rescue": cfg.speech_rescue,
+        "gtcrn_onnx_path": cfg.gtcrn_onnx_path,
+        "hwdecode": cfg.hwdecode,
+        "lut_path": cfg.lut_path,
+        "lut_interp": cfg.lut_interp,
+        "auto_match_broll_lut": cfg.auto_match_broll_lut,
+        "crop_skia_overlay_band": cfg.crop_skia_overlay_band,
+        "episode_proxy": episode_proxy,
+        "gpu_index": gpu_index,
+        "_stage_overlay_in_temp": not cfg.keep_overlay,
+        "_render_semaphore": render_semaphore,
+        "_shared_used_broll_ids": shared_used_broll_ids,
+        "_shared_used_broll_lock": shared_used_broll_lock,
         # Keep .v8.overlay.mov until write_client_delivery_pack verifies & reclaims it (D-390).
         "keep_overlay": True,
     }
@@ -1445,6 +1629,34 @@ def _build_compile_config(cfg: V8EpisodeConfig) -> V8CompileConfig:
         if key in supported:
             kwargs[key] = val
     return V8CompileConfig(**kwargs)
+
+
+def _collect_clip_broll_ids(compile_res: V8CompileResult, out_dir: Path) -> set[str]:
+    ids: set[str] = {
+        str(bid)
+        for bid in getattr(compile_res, "used_broll_asset_ids", ())
+        if isinstance(bid, str) and bid.strip()
+    }
+    words_meta = out_dir / f"{compile_res.clip_id}.words.json"
+    if words_meta.is_file():
+        try:
+            doc = json.loads(words_meta.read_text(encoding="utf-8"))
+            raw_br = doc.get("b_roll") if isinstance(doc, dict) else None
+            if isinstance(raw_br, list):
+                for entry in raw_br:
+                    if isinstance(entry, Mapping) and isinstance(entry.get("path"), str):
+                        p = Path(entry["path"])
+                        ids.add(broll_asset_id(p))
+        except (OSError, ValueError):
+            pass
+    return ids
+
+
+_OMNI_ASR_LANG_TAGS: Final[dict[str, str]] = {
+    "ckb": "ckb_Arab",
+    "en": "eng_Latn",
+    "ar": "arb_Arab",
+}
 
 
 def _run_stage1_omni_asr(
@@ -1465,15 +1677,22 @@ def _run_stage1_omni_asr(
         raise V8EpisodeError("No ffmpeg binary available for Stage 0/1 OmniASR ingest")
 
     media_id = _safe_media_id(source.stem)
+    is_kurdish = cfg.language in ("ckb", "auto")
+    asr_language = _OMNI_ASR_LANG_TAGS.get(cfg.language, "ckb_Arab")
     try:
         ingested = ingest(source, work_dir / "stage0", ffmpeg=ffmpeg_bin)
-        checkpoint = resolve_champion_checkpoint() or discover_default_champion_checkpoint()
-        adapter = resolve_champion_adapter() if checkpoint is None else None
+        checkpoint = (
+            (resolve_champion_checkpoint() or discover_default_champion_checkpoint())
+            if is_kurdish
+            else None
+        )
+        adapter = resolve_champion_adapter() if (is_kurdish and checkpoint is None) else None
         producer = create_omni_asr_producer(
             cfg.omni_asr_runtime,
             distro=cfg.wsl_distro,
             lora_adapter=adapter,
             fused_checkpoint=checkpoint,
+            language=asr_language,
         )
         raw = producer.transcribe(
             media_id,
@@ -1495,6 +1714,68 @@ def _run_stage1_omni_asr(
     return tuple(raw.words), raw_path, Path(ingested.audio_path)
 
 
+def _is_faster_whisper_installed() -> bool:
+    """Return True iff optional ``faster_whisper`` package is importable."""
+    return importlib.util.find_spec("faster_whisper") is not None
+
+
+def _run_stage1_faster_whisper_asr(
+    source: Path,
+    work_dir: Path,
+    cfg: V8EpisodeConfig,
+) -> tuple[tuple[Word, ...], Path, Path]:
+    """Run Stage 0 audio extraction + Stage 1 FastWhisperEnglishAsrBackend (strict fail-stop)."""
+    from hawedit.asr import FastWhisperEnglishAsrBackend
+
+    ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
+    if ffmpeg_bin is None:
+        raise V8EpisodeError("No ffmpeg binary available for Stage 0/1 Faster-Whisper ingest")
+
+    fw_lang = "en" if cfg.language == "auto" else cfg.language
+    model_size = cfg.asr_model.strip() if cfg.asr_model is not None else "large-v3-turbo"
+    has_gpu = bool(detect_cuda_gpu_indices())
+    fw_device = "cuda" if has_gpu else "cpu"
+    fw_compute = "float16" if has_gpu else "int8"
+
+    stage0_dir = work_dir / "stage0"
+    stage0_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        audio_wav = extract_audio(source, stage0_dir / "audio.wav", ffmpeg=ffmpeg_bin)
+        backend = FastWhisperEnglishAsrBackend(
+            model_size=model_size,
+            device=fw_device,
+            compute_type=fw_compute,
+            language=fw_lang,
+        )
+        words = backend.transcribe_file(audio_wav, language=fw_lang)
+    except Exception as exc:
+        raise V8EpisodeError(f"Stage 1 Faster-Whisper ASR failed for {source}: {exc}") from exc
+
+    if not words:
+        raise V8EpisodeError(f"Stage 1 Faster-Whisper returned zero words for {source}")
+
+    safe_id = _safe_clip_media_id(_safe_media_id(source.stem), default="episode")
+    tx_dir = work_dir / "transcripts"
+    tx_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = tx_dir / f"{safe_id}.faster_whisper.transcript.json"
+    payload_dict: dict[str, Any] = {
+        "media_id": safe_id,
+        "text_ckb": " ".join(w.w for w in words),
+        "words": [
+            {"w": w.w, "start_ms": w.start_ms, "end_ms": w.end_ms, "conf": w.conf} for w in words
+        ],
+        "asr": {
+            "backend": "faster-whisper",
+            "model": model_size,
+            "language": fw_lang,
+            "device": fw_device,
+            "timing_source": "faster_whisper_word_timestamps",
+        },
+    }
+    write_text_atomic(raw_path, json.dumps(payload_dict, ensure_ascii=False, indent=2) + "\n")
+    return tuple(words), raw_path, audio_wav
+
+
 def _discover_arcs_gemini_path_a(
     *,
     media_id: str,
@@ -1503,12 +1784,22 @@ def _discover_arcs_gemini_path_a(
     audio_wav_path: Path | None,
     cfg: V8EpisodeConfig,
     gemini_discoverer: Callable[..., Sequence[Any]] | None = None,
+    language: str | None = None,
 ) -> tuple[tuple[tuple[int, ...], float, str], ...]:
     """Discover viral arcs via Gemini Path A (strict fail-stop; never falls back to offline)."""
     from hawedit.path_a import PathADiscovery
 
+    eff_lang = (
+        language
+        if language is not None
+        else (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+    )
     raw_text = " ".join(w.w for w in words)
-    norm_text = normalize_sorani(raw_text)
+    norm_text = normalize_sorani(raw_text) if eff_lang == "ckb" else raw_text
     digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     norm_transcript = NormalizedTranscript(
         media_id=_safe_media_id(media_id),
@@ -1553,7 +1844,7 @@ def _discover_arcs_gemini_path_a(
         )
         if not indices:
             continue
-        if not sentences[indices[0]].complete or not sentences[indices[-1]].complete:
+        if any(not sentences[idx].complete for idx in indices):
             continue
         span_start = sentences[indices[0]].start_ms
         span_end = sentences[indices[-1]].end_ms
@@ -1590,6 +1881,7 @@ def _build_episode_pulse_annotations(
     src_dur_ms: int | None,
     work_dir: Path,
     enable_mirage_strip: bool,
+    proxy_video: Path | None = None,
 ) -> tuple[tuple[int, int, str], ...]:
     """Fuse CPU acoustic peaks/laughter + optional cached Mirage 480p strip (D-425)."""
     events: list[tuple[int, int, str]] = []
@@ -1614,6 +1906,7 @@ def _build_episode_pulse_annotations(
                 step_ms=15_000,
                 max_width=480,
                 cache_dir=work_dir / "mirage-strip",
+                proxy_video=proxy_video,
             )
         except CactusMirageError as exc:
             raise V8EpisodeError(f"Mirage episode pulse strip failed: {exc}") from exc
@@ -1666,14 +1959,33 @@ def compile_v8_episode(
 
     if not source.is_file():
         raise V8EpisodeError(f"Source video not found: {source}")
-    if transcript_path is None and not use_omni_asr and not cfg.asr_urls:
+    stage1_asr_mode: Literal["none", "runner", "faster-whisper", "omni-http", "omni-wsl"]
+    if transcript_path is not None:
+        stage1_asr_mode = "none"
+    elif asr_runner is not None:
+        stage1_asr_mode = "runner"
+    elif cfg.asr_backend == "faster-whisper":
+        stage1_asr_mode = "faster-whisper"
+    elif cfg.asr_backend == "omni-http":
+        stage1_asr_mode = "omni-http"
+    elif cfg.asr_backend == "omni-wsl":
+        stage1_asr_mode = "omni-wsl"
+    elif cfg.asr_urls:
+        stage1_asr_mode = "omni-http"
+    elif use_omni_asr:
+        stage1_asr_mode = "omni-wsl"
+    elif cfg.language == "en" and _is_faster_whisper_installed():
+        stage1_asr_mode = "faster-whisper"
+    else:
         raise V8EpisodeError(
             "Must specify either transcript_path or use_omni_asr=True "
-            "(or asr_urls; zero silent fallbacks)"
+            "(or asr_urls / asr_backend; zero silent fallbacks)"
         )
     if transcript_path is not None and not transcript_path.is_file():
         raise V8EpisodeError(f"Transcript file not found: {transcript_path}")
 
+    if cfg.lut_path is not None:
+        assert_asset_provenance(cfg.lut_path)
     if cfg.music_stem_path is not None:
         assert_asset_provenance(cfg.music_stem_path)
     if cfg.music_stem_path is None and cfg.music_stem_dir is not None:
@@ -1744,43 +2056,125 @@ def compile_v8_episode(
     work_dir = out_dir / ".work"
     media_id = _safe_media_id(source.stem)
 
-    # 1. Acquire aligned episode words + Stage 0 WAV.
+    # 1. Acquire episode words + Stage 0 WAV, overlapping proxy build during Stage-1 ASR.
     resolved_transcript_path: Path | None = transcript_path
     resolved_wav_path: Path | None = audio_wav_path
-    if transcript_path is not None:
-        words = load_transcript_words(transcript_path)
-    elif asr_runner is not None:
-        raw_words, resolved_transcript_path = asr_runner(source, work_dir)
-        words = tuple(raw_words)
-        if not words:
-            raise V8EpisodeError("ASR runner returned zero words")
-    elif cfg.asr_urls:
-        try:
-            words, resolved_transcript_path, stage0_wav = transcribe_episode_via_omni_http(
-                source,
-                work_dir,
-                endpoints=cfg.asr_urls,
-                align_endpoints=cfg.align_urls,
-                ffmpeg=cfg.ffmpeg,
-            )
-        except OmniHttpAsrError as exc:
-            raise V8EpisodeError(f"Live HTTP OmniASR failed for {source}: {exc}") from exc
-        if resolved_wav_path is None:
-            resolved_wav_path = stage0_wav
-    else:
-        words, resolved_transcript_path, stage0_wav = _run_stage1_omni_asr(source, work_dir, cfg)
-        if resolved_wav_path is None:
-            resolved_wav_path = stage0_wav
-
-    original_words = words
-    if cfg.transcript_corrections:
-        words = _correct_source_words(words, cfg.transcript_corrections)
-    all_sentences = segment_sentences(words)
-    if not all_sentences:
-        raise V8EpisodeError("Transcript segmented into zero sentences")
-    discovery_sentences = (
-        all_sentences if sentence_ranges is not None else _subsegment_long_utterances(all_sentences)
+    episode_proxy: EpisodeMediaProxy | None = None
+    ffmpeg_bin_top = cfg.ffmpeg or find_ffmpeg()
+    want_episode_proxy = (
+        clip_compiler is None
+        and compile_v8_clip is _REAL_COMPILE_V8_CLIP
+        and ffmpeg_bin_top is not None
+        and source.is_file()
+        and source.stat().st_size > 0
     )
+
+    def _build_episode_proxy_checked() -> EpisodeMediaProxy | None:
+        assert ffmpeg_bin_top is not None
+        try:
+            return build_or_load_episode_proxy(
+                source,
+                work_dir / "episode-proxy",
+                ffmpeg=ffmpeg_bin_top,
+                target_height=640,
+                fps=25.0,
+                hwdecode=cfg.hwdecode,
+            )
+        except EpisodeProxyError as exc:
+            err_l = str(exc).lower()
+            is_missing_stub_ffprobe = (
+                not ffmpeg_bin_top.is_file() and "ffprobe not found beside ffmpeg" in err_l
+            )
+            if (
+                cfg.hwdecode == "cuda"
+                or "symlink" in err_l
+                or "reparse" in err_l
+                or not is_missing_stub_ffprobe
+            ):
+                raise V8EpisodeError(
+                    f"Episode media proxy failed for {source.name}: {exc}"
+                ) from exc
+            return None
+
+    proxy_overlap_pool: ThreadPoolExecutor | None = None
+    proxy_overlap_fut: Future[EpisodeMediaProxy | None] | None = None
+    stage1_aborted = False
+    try:
+        if stage1_asr_mode != "none" and want_episode_proxy:
+            proxy_overlap_pool = ThreadPoolExecutor(max_workers=1)
+            proxy_overlap_fut = proxy_overlap_pool.submit(_build_episode_proxy_checked)
+
+        if stage1_asr_mode == "none":
+            assert transcript_path is not None
+            words = load_transcript_words(transcript_path)
+        elif stage1_asr_mode == "runner":
+            assert asr_runner is not None
+            raw_words, resolved_transcript_path = asr_runner(source, work_dir)
+            words = tuple(raw_words)
+            if not words:
+                raise V8EpisodeError("ASR runner returned zero words")
+        elif stage1_asr_mode == "faster-whisper":
+            words, resolved_transcript_path, stage0_wav = _run_stage1_faster_whisper_asr(
+                source, work_dir, cfg
+            )
+            if resolved_wav_path is None:
+                resolved_wav_path = stage0_wav
+        elif stage1_asr_mode == "omni-http":
+            try:
+                asr_lang = None if cfg.language in ("ckb", "auto") else cfg.language
+                http_asr_kwargs: dict[str, Any] = {
+                    "endpoints": cfg.asr_urls or DEFAULT_OMNI_ASR_ENDPOINTS,
+                    "align_endpoints": cfg.align_urls,
+                    "ffmpeg": cfg.ffmpeg,
+                    "language": asr_lang,
+                }
+                if cfg.asr_model is not None:
+                    http_asr_kwargs["model"] = cfg.asr_model
+                words, resolved_transcript_path, stage0_wav = transcribe_episode_via_omni_http(
+                    source,
+                    work_dir,
+                    **http_asr_kwargs,
+                )
+            except OmniHttpAsrError as exc:
+                raise V8EpisodeError(f"Live HTTP OmniASR failed for {source}: {exc}") from exc
+            if resolved_wav_path is None:
+                resolved_wav_path = stage0_wav
+        else:
+            words, resolved_transcript_path, stage0_wav = _run_stage1_omni_asr(
+                source, work_dir, cfg
+            )
+            if resolved_wav_path is None:
+                resolved_wav_path = stage0_wav
+
+        resolved_lang = (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+        original_words = words
+        if cfg.transcript_corrections:
+            words = _correct_source_words(words, cfg.transcript_corrections)
+        all_sentences = segment_sentences(words)
+        if not all_sentences:
+            raise V8EpisodeError("Transcript segmented into zero sentences")
+        discovery_sentences = (
+            all_sentences
+            if sentence_ranges is not None
+            else _subsegment_long_utterances(all_sentences)
+        )
+
+        # Join overlapped episode proxy (or build synchronously when --transcript was supplied).
+        if proxy_overlap_fut is not None:
+            episode_proxy = proxy_overlap_fut.result()
+        elif want_episode_proxy:
+            episode_proxy = _build_episode_proxy_checked()
+    except BaseException:
+        stage1_aborted = True
+        raise
+    finally:
+        if proxy_overlap_pool is not None:
+            proxy_overlap_pool.shutdown(wait=not stage1_aborted, cancel_futures=True)
+            proxy_overlap_pool = None
 
     # 2. Select top viral arcs (override | V10.2 semantic-multicut | legacy Path A / offline).
     if use_semantic_multicut:
@@ -1793,18 +2187,42 @@ def compile_v8_episode(
                 "story_mode='semantic-multicut' requires --director gemini or --director local-omni"
             )
         if resolved_wav_path is None:
-            ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
+            ffmpeg_bin = ffmpeg_bin_top
             if ffmpeg_bin is not None:
                 work_dir.mkdir(parents=True, exist_ok=True)
+                audio_extract_src = (
+                    episode_proxy.episode_wav_48k
+                    if (episode_proxy is not None and episode_proxy.episode_wav_48k.is_file())
+                    else source
+                )
                 resolved_wav_path = extract_audio(
-                    source,
+                    audio_extract_src,
                     work_dir / "audio.wav",
                     ffmpeg=ffmpeg_bin,
                     normalize=transcript_path is None,
                 )
-        ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
-        src_dur_ms = probe_duration_ms(source, ffmpeg_bin) if ffmpeg_bin is not None else None
-        plan_count = cfg.max_clips + 2 if cfg.overgenerate_candidates else cfg.max_clips
+        ffmpeg_bin = ffmpeg_bin_top
+        src_dur_ms = (
+            episode_proxy.duration_ms
+            if episode_proxy is not None
+            else (probe_duration_ms(source, ffmpeg_bin) if ffmpeg_bin is not None else None)
+        )
+        prosody_peaks: tuple[ProsodyHighlightPeak, ...] = ()
+        if (
+            story_recipes is None
+            and resolved_wav_path is not None
+            and resolved_wav_path.is_file()
+            and words
+        ):
+            prosody_peaks = extract_prosody_highlight_peaks(resolved_wav_path, words)
+        if cfg.overgenerate_candidates:
+            plan_count = (
+                min(16, max(cfg.max_clips + 4, int(round(cfg.max_clips * 1.5))))
+                if cfg.max_clips >= 4
+                else cfg.max_clips + 2
+            )
+        else:
+            plan_count = cfg.max_clips
         try:
             if story_recipes is not None:
                 recipes = tuple(story_recipes)
@@ -1814,7 +2232,12 @@ def compile_v8_episode(
                         "Full-episode local ranking requires measured source audio"
                     )
                 recipes = _rank_local_episode(
-                    words, discovery_sentences, resolved_wav_path, plan_count, cfg
+                    words,
+                    discovery_sentences,
+                    resolved_wav_path,
+                    plan_count,
+                    cfg,
+                    language=resolved_lang,
                 )
             elif cfg.story_mode == "semantic-multicut" and story_backend == "local-omni":
                 cal_mults: dict[str, float] | None = None
@@ -1834,7 +2257,10 @@ def compile_v8_episode(
                         ) from exc
                 block_motion: tuple[float, ...] | None = None
                 if src_dur_ms is not None and src_dur_ms > 0:
-                    block_motion = compute_block_visual_motion(source, words)
+                    motion_src = (
+                        episode_proxy.proxy_video_640p if episode_proxy is not None else source
+                    )
+                    block_motion = compute_block_visual_motion(motion_src, words)
                 recipes = plan_local_block_multicut_stories(
                     words,
                     max_stories=plan_count,
@@ -1845,6 +2271,8 @@ def compile_v8_episode(
                     model_id=cfg.director_model,
                     base_url=cfg.omni_url,
                     calibration_multipliers=cal_mults,
+                    prosody_peaks=prosody_peaks,
+                    language=resolved_lang,
                 )
             else:
                 pulse_annotations = _build_episode_pulse_annotations(
@@ -1855,6 +2283,9 @@ def compile_v8_episode(
                     src_dur_ms=src_dur_ms,
                     work_dir=work_dir,
                     enable_mirage_strip=(clip_compiler is None and cfg.enable_mirage_qa),
+                    proxy_video=(
+                        episode_proxy.proxy_video_640p if episode_proxy is not None else None
+                    ),
                 )
                 plan_kwargs: dict[str, Any] = {
                     "backend": story_backend,
@@ -1865,6 +2296,8 @@ def compile_v8_episode(
                     "checkpoint_dir": work_dir / "story-nominations",
                     "model_id": cfg.director_model,
                     "base_url": cfg.omni_url,
+                    "prosody_peaks": prosody_peaks,
+                    "language": resolved_lang,
                 }
                 if pulse_annotations:
                     plan_kwargs["pulse_annotations"] = pulse_annotations
@@ -1872,24 +2305,48 @@ def compile_v8_episode(
         except StoryEditorError as exc:
             raise V8EpisodeError(f"V11 semantic multi-cut planning failed: {exc}") from exc
 
+        if not recipes:
+            raise V8EpisodeError("Zero story recipes supplied or discovered for V8 episode compile")
+
         from hawedit.visual_saliency import VisualSaliencyError
 
-        compile_cfg = _build_compile_config(cfg)
         compiler_fn = clip_compiler if clip_compiler is not None else compile_v8_clip
         sem_items: list[V8EpisodeClipItem] = []
         quarantined_items: list[dict[str, Any]] = []
+        used_broll_asset_ids: set[str] = set()
+        used_broll_lock = threading.Lock()
+        progress_lock = threading.Lock()
+        cuda_gpus = detect_cuda_gpu_indices()
+        nvenc_semaphore = threading.Semaphore(max(3, len(cuda_gpus) * 3))
+        effective_pipeline_workers = (
+            4
+            if (
+                len(cuda_gpus) >= 2
+                and cfg.pipeline_workers == 3
+                and not cfg._pipeline_workers_explicit
+            )
+            else cfg.pipeline_workers
+        )
         total_arcs = len(recipes)
 
-        # For Gemini backend with multiple candidate recipes, parallelize per-recipe pruning +
-        # meaning verification upfront while keeping deterministic candidate order (D-425).
-        pre_verified: dict[int, tuple[MultiCutStoryRecipe, Any]] = {}
-        pre_errors: dict[int, Exception] = {}
+        abort_event = threading.Event()
+        prep_stop_event = threading.Event()
+
+        # For Gemini backend with multiple candidate recipes, run per-recipe pruning,
+        # meaning verification, duration trimming, and LLM bookend snapping asynchronously in a
+        # 12-worker pool so clip workers start immediately as each recipe resolves (no barrier).
+        prep_pool: ThreadPoolExecutor | None = None
+        pre_futures: dict[
+            int, Future[tuple[int, MultiCutStoryRecipe | None, Any, Exception | None]]
+        ] = {}
         if story_backend == "gemini" and len(recipes) > 1 and clip_compiler is None:
 
             def _prune_and_verify_one(
                 cand_pair: tuple[int, MultiCutStoryRecipe],
             ) -> tuple[int, MultiCutStoryRecipe | None, Any, Exception | None]:
                 idx_c, rec_c = cand_pair
+                if abort_event.is_set() or prep_stop_event.is_set():
+                    return idx_c, None, None, None
                 try:
                     ref_c = refine_story_pruning(
                         words,
@@ -1897,43 +2354,121 @@ def compile_v8_episode(
                         backend=story_backend,
                         model_id=cfg.director_model,
                         base_url=cfg.omni_url,
-                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                        min_kept_ms=(
+                            min(cfg.max_duration_ms, cfg.min_duration_ms + 1_500)
+                            if cfg.min_duration_ms >= 24_000
+                            else int(cfg.min_duration_ms * 0.84)
+                        ),
+                        language=resolved_lang,
                     )
-                    ver_c, vres_c = verify_story_meaning_preservation(
+                    if abort_event.is_set() or prep_stop_event.is_set():
+                        return idx_c, None, None, None
+                    ver_c, vres_c = _call_with_optional_language(
+                        verify_story_meaning_preservation,
                         words,
                         ref_c,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["verify_story_meaning_preservation"],
                         backend=story_backend,
                         model_id=cfg.fast_model,
                         base_url=cfg.omni_url,
                     )
+                    pre_co_res = (
+                        max(
+                            0,
+                            words[ver_c.cold_open_span.end_word_idx].end_ms
+                            - words[ver_c.cold_open_span.start_word_idx].start_ms,
+                        )
+                        if ver_c.cold_open_span is not None
+                        else (3_500 if cfg.cold_open else 0)
+                    )
+                    ver_c = _call_with_optional_language(
+                        trim_recipe_to_max_duration,
+                        words,
+                        ver_c,
+                        cfg.max_duration_ms,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["trim_recipe_to_max_duration"],
+                        min_duration_ms=cfg.min_duration_ms,
+                        reserve_ms=pre_co_res,
+                    )
+                    if (
+                        not cfg.confidential
+                        and not abort_event.is_set()
+                        and not prep_stop_event.is_set()
+                    ):
+                        ver_c = _call_with_optional_language(
+                            snap_story_bookends_with_llm,
+                            words,
+                            ver_c,
+                            language=resolved_lang,
+                            real_fn=_REAL_STORY_EDITOR_FNS["snap_story_bookends_with_llm"],
+                            backend=story_backend,
+                            max_duration_ms=cfg.max_duration_ms,
+                            min_duration_ms=cfg.min_duration_ms,
+                            model_id=cfg.fast_model,
+                            base_url=cfg.omni_url,
+                        )
                     return idx_c, ver_c, vres_c, None
                 except StoryEditorError as exc:
                     return idx_c, None, None, exc
 
-            n_pre = min(len(recipes), max(cfg.max_clips, 3))
-            with ThreadPoolExecutor(max_workers=min(3, n_pre)) as prep_pool:
-                for idx_c, ver_c, vres_c, err_c in prep_pool.map(
-                    _prune_and_verify_one, list(enumerate(recipes[:n_pre], start=1))
-                ):
-                    if err_c is not None:
-                        pre_errors[idx_c] = err_c
-                    elif ver_c is not None:
-                        pre_verified[idx_c] = (ver_c, vres_c)
+            n_pre = len(recipes)
+            prep_pool = ThreadPoolExecutor(max_workers=min(12, n_pre))
+            for idx_c, rec_c in enumerate(recipes, start=1):
+                pre_futures[idx_c] = prep_pool.submit(_prune_and_verify_one, (idx_c, rec_c))
 
-        for cand_idx, raw_recipe in enumerate(recipes, start=1):
-            if len(sem_items) >= cfg.max_clips:
-                break
-            rank = len(sem_items) + 1
+        def _iter_clip_sidecars(directory: Path, cid: str) -> list[Path]:
+            if not directory.is_dir():
+                return []
+            prefix = f"{cid}."
+            return sorted(
+                p for p in directory.iterdir() if p.is_file() and p.name.startswith(prefix)
+            )
+
+        def _cleanup_clip_sidecars(target_dir: Path, cid: str) -> None:
+            for partial in _iter_clip_sidecars(target_dir, cid):
+                partial.unlink(missing_ok=True)
+
+        def _cleanup_temp_overlay(compile_res_obj: V8CompileResult | None) -> None:
+            if compile_res_obj is None:
+                return
+            ov_p = compile_res_obj.subtitles.overlay_path
+            if ov_p is not None and ov_p.is_file():
+                ov_p.unlink(missing_ok=True)
+                overlay_band_metadata_path(ov_p).unlink(missing_ok=True)
+
+        def _compile_one_semantic_candidate(
+            cand_idx: int,
+            raw_recipe: MultiCutStoryRecipe,
+            slot_rank: int,
+            cancel_event: threading.Event | None = None,
+        ) -> tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]:
+            def _is_cancelled() -> bool:
+                return abort_event.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+            if _is_cancelled():
+                return None, None, set()
             clip_t0 = time.monotonic()
             if on_progress is not None:
                 start_pct = 35 + int(((cand_idx - 1) / max(1, total_arcs)) * 55)
-                on_progress(f"v8_clip_{rank}_of_{cfg.max_clips}", "started", start_pct)
-            clip_id = f"{media_id}-r{rank:02d}-mc"
+                with progress_lock:
+                    on_progress(f"v8_clip_{slot_rank}_of_{cfg.max_clips}", "started", start_pct)
+            clip_id = f"{media_id}-r{slot_rank:02d}-mc"
+            compile_res_opt: V8CompileResult | None = None
+            new_broll_ids: set[str] = set()
             try:
-                if cand_idx in pre_errors:
-                    raise pre_errors[cand_idx]
-                if cand_idx in pre_verified:
-                    verified_recipe, verify_res = pre_verified[cand_idx]
+                pre_prepared = False
+                if cand_idx in pre_futures:
+                    _, pre_ver, pre_vres, pre_err = pre_futures[cand_idx].result()
+                    if _is_cancelled():
+                        return None, None, set()
+                    if pre_err is not None:
+                        raise pre_err
+                    if pre_ver is None:
+                        return None, None, set()
+                    verified_recipe, verify_res = pre_ver, pre_vres
+                    pre_prepared = True
                 else:
                     refined_recipe = refine_story_pruning(
                         words,
@@ -1941,47 +2476,68 @@ def compile_v8_episode(
                         backend=story_backend,
                         model_id=cfg.director_model,
                         base_url=cfg.omni_url,
-                        min_kept_ms=int(cfg.min_duration_ms * 0.84),
+                        min_kept_ms=(
+                            min(cfg.max_duration_ms, cfg.min_duration_ms + 1_500)
+                            if cfg.min_duration_ms >= 24_000
+                            else int(cfg.min_duration_ms * 0.84)
+                        ),
+                        language=resolved_lang,
                     )
-                    verified_recipe, verify_res = verify_story_meaning_preservation(
+                    verified_recipe, verify_res = _call_with_optional_language(
+                        verify_story_meaning_preservation,
                         words,
                         refined_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["verify_story_meaning_preservation"],
                         backend=story_backend,
                         model_id=(
                             cfg.fast_model if story_backend == "gemini" else cfg.director_model
                         ),
                         base_url=cfg.omni_url,
                     )
-                # Trim oversized stories BEFORE synthesizing cold-open so the teaser never points
-                # at cut-off tail words; if an existing cold-open was cleared by trimming, re-pick.
-                pre_co_reserve_ms = (
-                    max(
-                        0,
-                        words[verified_recipe.cold_open_span.end_word_idx].end_ms
-                        - words[verified_recipe.cold_open_span.start_word_idx].start_ms,
+                if not pre_prepared:
+                    # Trim oversized stories BEFORE synthesizing cold-open so the teaser never
+                    # points at cut-off tail words; if a cold-open was cleared, re-pick below.
+                    pre_co_reserve_ms = (
+                        max(
+                            0,
+                            words[verified_recipe.cold_open_span.end_word_idx].end_ms
+                            - words[verified_recipe.cold_open_span.start_word_idx].start_ms,
+                        )
+                        if verified_recipe.cold_open_span is not None
+                        else (3_500 if cfg.cold_open else 0)
                     )
-                    if verified_recipe.cold_open_span is not None
-                    else (3_500 if cfg.cold_open else 0)
-                )
-                verified_recipe = trim_recipe_to_max_duration(
-                    words,
-                    verified_recipe,
-                    cfg.max_duration_ms,
-                    min_duration_ms=cfg.min_duration_ms,
-                    reserve_ms=pre_co_reserve_ms,
-                )
-                if story_backend == "gemini" and not cfg.confidential and clip_compiler is None:
-                    verified_recipe = snap_story_bookends_with_llm(
+                    verified_recipe = _call_with_optional_language(
+                        trim_recipe_to_max_duration,
                         words,
                         verified_recipe,
-                        backend=story_backend,
-                        max_duration_ms=cfg.max_duration_ms,
+                        cfg.max_duration_ms,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["trim_recipe_to_max_duration"],
                         min_duration_ms=cfg.min_duration_ms,
-                        model_id=cfg.fast_model,
-                        base_url=cfg.omni_url,
+                        reserve_ms=pre_co_reserve_ms,
                     )
+                    if story_backend == "gemini" and not cfg.confidential and clip_compiler is None:
+                        verified_recipe = _call_with_optional_language(
+                            snap_story_bookends_with_llm,
+                            words,
+                            verified_recipe,
+                            language=resolved_lang,
+                            real_fn=_REAL_STORY_EDITOR_FNS["snap_story_bookends_with_llm"],
+                            backend=story_backend,
+                            max_duration_ms=cfg.max_duration_ms,
+                            min_duration_ms=cfg.min_duration_ms,
+                            model_id=cfg.fast_model,
+                            base_url=cfg.omni_url,
+                        )
                 if cfg.cold_open and verified_recipe.cold_open_span is None:
-                    synth_co = synthesize_cold_open_span(words, verified_recipe)
+                    synth_co = _call_with_optional_language(
+                        synthesize_cold_open_span,
+                        words,
+                        verified_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["synthesize_cold_open_span"],
+                    )
                     if synth_co is not None:
                         verified_recipe = dataclasses.replace(
                             verified_recipe, cold_open_span=synth_co
@@ -1995,9 +2551,12 @@ def compile_v8_episode(
                     if verified_recipe.cold_open_span is not None
                     else 0
                 )
-                compiled = compile_story_to_assembly_spans(
+                compiled = _call_with_optional_language(
+                    compile_story_to_assembly_spans,
                     words,
                     verified_recipe,
+                    language=resolved_lang,
+                    real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
                     audio_wav=resolved_wav_path,
                     source_duration_ms=src_dur_ms,
                     max_internal_pause_ms=(
@@ -2008,18 +2567,24 @@ def compile_v8_episode(
                 )
                 if compiled.total_duration_ms > cfg.max_duration_ms + 2_500:
                     overshoot_ms = compiled.total_duration_ms - cfg.max_duration_ms
-                    tighter_recipe = trim_recipe_to_max_duration(
+                    tighter_recipe = _call_with_optional_language(
+                        trim_recipe_to_max_duration,
                         words,
                         verified_recipe,
                         cfg.max_duration_ms,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["trim_recipe_to_max_duration"],
                         min_duration_ms=cfg.min_duration_ms,
                         reserve_ms=co_reserve_ms + overshoot_ms,
                     )
                     if tighter_recipe != verified_recipe:
                         verified_recipe = tighter_recipe
-                        compiled = compile_story_to_assembly_spans(
+                        compiled = _call_with_optional_language(
+                            compile_story_to_assembly_spans,
                             words,
                             verified_recipe,
+                            language=resolved_lang,
+                            real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
                             audio_wav=resolved_wav_path,
                             source_duration_ms=src_dur_ms,
                             max_internal_pause_ms=(
@@ -2030,7 +2595,41 @@ def compile_v8_episode(
                             target_pause_ms=max(cfg.silence_target_gap_ms, 140),
                             cut_picker_mode=cfg.cut_picker_mode,
                         )
-                min_compacted_ms = int(cfg.min_duration_ms * 0.78)
+                if (
+                    cfg.min_duration_ms >= 24_000
+                    and compiled.total_duration_ms < cfg.min_duration_ms
+                    and verified_recipe.drop_ranges
+                ):
+                    restored_recipe = dataclasses.replace(verified_recipe, drop_ranges=())
+                    restored_compiled = _call_with_optional_language(
+                        compile_story_to_assembly_spans,
+                        words,
+                        restored_recipe,
+                        language=resolved_lang,
+                        real_fn=_REAL_STORY_EDITOR_FNS["compile_story_to_assembly_spans"],
+                        audio_wav=resolved_wav_path,
+                        source_duration_ms=src_dur_ms,
+                        max_internal_pause_ms=(
+                            max(cfg.silence_threshold_ms, 650)
+                            if cfg.silence_threshold_ms > 0
+                            else 0
+                        ),
+                        target_pause_ms=max(cfg.silence_target_gap_ms, 140),
+                        cut_picker_mode=cfg.cut_picker_mode,
+                    )
+                    if (
+                        restored_compiled.total_duration_ms >= compiled.total_duration_ms
+                        and restored_compiled.total_duration_ms <= cfg.max_duration_ms + 2_500
+                    ):
+                        verified_recipe = restored_recipe
+                        compiled = restored_compiled
+                if _is_cancelled():
+                    return None, None, set()
+                min_compacted_ms = (
+                    cfg.min_duration_ms
+                    if cfg.min_duration_ms >= 24_000
+                    else int(cfg.min_duration_ms * 0.78)
+                )
                 has_fuller_reserve = any(
                     sum(
                         words[sp.end_word_idx].end_ms - words[sp.start_word_idx].start_ms
@@ -2068,6 +2667,19 @@ def compile_v8_episode(
                     f"restored={len(verify_res.restored_drop_indices)} "
                     f"cues={len(verified_recipe.visual_cues)}{co_tag}"
                 )
+                with used_broll_lock:
+                    excluded_snapshot = frozenset(used_broll_asset_ids)
+                cand_gpu_idx = cuda_gpus[cand_idx % len(cuda_gpus)] if len(cuda_gpus) >= 2 else None
+                clip_compile_cfg = _build_compile_config(
+                    cfg,
+                    resolved_language=resolved_lang,
+                    episode_proxy=episode_proxy,
+                    exclude_broll_asset_ids=excluded_snapshot,
+                    render_semaphore=(nvenc_semaphore if effective_pipeline_workers > 1 else None),
+                    shared_used_broll_ids=used_broll_asset_ids,
+                    shared_used_broll_lock=used_broll_lock,
+                    gpu_index=cand_gpu_idx,
+                )
                 compile_res = compiler_fn(
                     source_mp4=source,
                     clip_id=clip_id,
@@ -2075,7 +2687,7 @@ def compile_v8_episode(
                     clip_out_ms=clip_out_ms,
                     words=compiled.remapped_words,
                     out_dir=out_dir,
-                    config=compile_cfg,
+                    config=clip_compile_cfg,
                     semantic_assembly_spans=compiled.assembly_spans,
                     semantic_words=compiled.remapped_words,
                     semantic_cut_times_ms=compiled.semantic_cut_times_ms,
@@ -2083,6 +2695,16 @@ def compile_v8_episode(
                     semantic_word_idx_to_ms=compiled.word_idx_to_output_ms,
                     semantic_hook_title_ckb=verified_recipe.hook_title_ckb,
                 )
+                compile_res_opt = compile_res
+                new_broll_ids = _collect_clip_broll_ids(compile_res, out_dir)
+                if _is_cancelled():
+                    _cleanup_clip_sidecars(out_dir, clip_id)
+                    _cleanup_temp_overlay(compile_res)
+                    if new_broll_ids:
+                        with used_broll_lock:
+                            for aid in new_broll_ids:
+                                used_broll_asset_ids.discard(aid)
+                    return None, None, set()
                 pack = write_client_delivery_pack(
                     compile_res,
                     source_mp4=source,
@@ -2126,7 +2748,16 @@ def compile_v8_episode(
                 EditorialVerificationError,
                 OtioAdapterError,
             ) as exc:
+                _cleanup_temp_overlay(compile_res_opt)
+                if new_broll_ids:
+                    with used_broll_lock:
+                        for aid in new_broll_ids:
+                            used_broll_asset_ids.discard(aid)
+                if cancel_event is not None and cancel_event.is_set():
+                    _cleanup_clip_sidecars(out_dir, clip_id)
+                    return None, None, set()
                 if not cfg.overgenerate_candidates:
+                    _cleanup_clip_sidecars(out_dir, clip_id)
                     raise V8EpisodeError(
                         f"V10.2 semantic compile failed for {raw_recipe.story_id}: {exc}"
                     ) from exc
@@ -2134,6 +2765,7 @@ def compile_v8_episode(
                 q_dir.mkdir(parents=True, exist_ok=True)
                 candidate_key = f"cand-{cand_idx:02d}-{_safe_media_id(raw_recipe.story_id[:64])}"
                 evidence = []
+                moved_paths: set[Path] = set()
                 for suffix in (
                     ".v8.mp4",
                     ".v8.clean.mp4",
@@ -2156,7 +2788,16 @@ def compile_v8_episode(
                     if partial.is_file():
                         target = q_dir / f"{candidate_key}{suffix}"
                         partial.replace(target)
+                        moved_paths.add(partial)
                         evidence.append(target.name)
+                # Also quarantine localized sidecars (e.g. {clip_id}.ar.srt, {clip_id}.en.mp4).
+                for extra_partial in _iter_clip_sidecars(out_dir, clip_id):
+                    if extra_partial in moved_paths:
+                        continue
+                    rel_suffix = extra_partial.name[len(clip_id) :]
+                    target = q_dir / f"{candidate_key}{rel_suffix}"
+                    extra_partial.replace(target)
+                    evidence.append(target.name)
                 q_record = {
                     "candidate_index": cand_idx,
                     "evidence_files": evidence,
@@ -2169,36 +2810,186 @@ def compile_v8_episode(
                     q_dir / f"{candidate_key}.quarantine.json",
                     json.dumps(q_record, ensure_ascii=False, indent=2) + "\n",
                 )
-                quarantined_items.append(q_record)
-                continue
+                return None, q_record, set()
 
-            if on_progress is not None:
-                done_pct = 35 + int((len(sem_items) + 1) / max(1, cfg.max_clips) * 55)
-                on_progress(f"v8_clip_{rank}_of_{cfg.max_clips}", "completed", done_pct)
-
-            sem_items.append(
-                V8EpisodeClipItem(
-                    rank=rank,
-                    clip_id=clip_id,
-                    sentence_indices=tuple(range(len(compiled.assembly_spans))),
-                    clip_in_ms=clip_in_ms,
-                    clip_out_ms=clip_out_ms,
-                    discovery_score=round(float(verified_recipe.viral_score), 4),
-                    discovery_reason=reason,
-                    editorial_reason=verified_recipe.rationale_ckb,
-                    source_quotes=_quote_source_spans(
-                        words,
-                        [(sp.source_in_ms, sp.source_out_ms) for sp in compiled.assembly_spans],
-                        original_words,
-                    ),
-                    compile_result=compile_res,
-                    delivery_pack=pack,
-                    wall_time_s=round(time.monotonic() - clip_t0, 3),
-                    research_metrics=_extract_research_metrics(
-                        compile_res, verified_recipe=verified_recipe
-                    ),
-                )
+            item = V8EpisodeClipItem(
+                rank=slot_rank,
+                clip_id=clip_id,
+                sentence_indices=tuple(range(len(compiled.assembly_spans))),
+                clip_in_ms=clip_in_ms,
+                clip_out_ms=clip_out_ms,
+                discovery_score=round(float(verified_recipe.viral_score), 4),
+                discovery_reason=reason,
+                editorial_reason=verified_recipe.rationale_ckb,
+                source_quotes=_quote_source_spans(
+                    words,
+                    [(sp.source_in_ms, sp.source_out_ms) for sp in compiled.assembly_spans],
+                    original_words,
+                ),
+                compile_result=compile_res,
+                delivery_pack=pack,
+                wall_time_s=round(time.monotonic() - clip_t0, 3),
+                research_metrics=_extract_research_metrics(
+                    compile_res, verified_recipe=verified_recipe
+                ),
             )
+            return item, None, new_broll_ids
+
+        # Bounded sliding-window producer/consumer pool (no lockstep batch barrier) with
+        # deterministic candidate-rank output ordering; sequential fallback for workers=1/tests.
+        use_parallel_pipeline = (
+            effective_pipeline_workers > 1
+            and clip_compiler is None
+            and compile_v8_clip is _REAL_COMPILE_V8_CLIP
+            and cfg.max_clips > 1
+        )
+        aborted = False
+        try:
+            if use_parallel_pipeline:
+                accepted_by_cand: dict[int, V8EpisodeClipItem] = {}
+                accepted_broll_by_cand: dict[int, set[str]] = {}
+                quarantined_by_cand: dict[int, dict[str, Any]] = {}
+                cand_cancel_events: dict[int, threading.Event] = {}
+                in_flight: dict[
+                    Future[tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]],
+                    int,
+                ] = {}
+                next_cand_idx = 0
+                next_slot_id = 1
+                max_workers = min(effective_pipeline_workers, len(recipes))
+                reserve_headroom = min(max_workers - 1, 2) if cfg.overgenerate_candidates else 0
+                pipe_pool = ThreadPoolExecutor(max_workers=max_workers)
+                try:
+
+                    def _cancel_surplus_in_flight() -> None:
+                        if len(accepted_by_cand) < cfg.max_clips:
+                            return
+                        cutoff_cand = sorted(accepted_by_cand)[cfg.max_clips - 1]
+                        for infl_fut, infl_c in list(in_flight.items()):
+                            if infl_c > cutoff_cand:
+                                ev = cand_cancel_events.get(infl_c)
+                                if ev is not None:
+                                    ev.set()
+                                if infl_fut.cancel():
+                                    in_flight.pop(infl_fut, None)
+
+                    def _refill_window() -> None:
+                        nonlocal next_cand_idx, next_slot_id
+                        if len(accepted_by_cand) >= cfg.max_clips:
+                            return
+                        target_in_play = cfg.max_clips + reserve_headroom
+                        while (
+                            not abort_event.is_set()
+                            and len(in_flight) < max_workers
+                            and (len(accepted_by_cand) + len(in_flight)) < target_in_play
+                            and next_cand_idx < len(recipes)
+                        ):
+                            c_i = next_cand_idx + 1
+                            rec_i = recipes[next_cand_idx]
+                            s_rank = next_slot_id
+                            next_cand_idx += 1
+                            next_slot_id += 1
+                            c_ev = threading.Event()
+                            cand_cancel_events[c_i] = c_ev
+                            fut = pipe_pool.submit(
+                                _compile_one_semantic_candidate, c_i, rec_i, s_rank, c_ev
+                            )
+                            in_flight[fut] = c_i
+
+                    _refill_window()
+                    while in_flight:
+                        done_futs, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done_futs:
+                            c_i = in_flight.pop(fut)
+                            item_res, q_rec, new_ids = fut.result()
+                            if q_rec is not None:
+                                quarantined_by_cand[c_i] = q_rec
+                            elif item_res is not None:
+                                with used_broll_lock:
+                                    used_broll_asset_ids.update(new_ids)
+                                accepted_by_cand[c_i] = item_res
+                                accepted_broll_by_cand[c_i] = set(new_ids)
+                                if on_progress is not None:
+                                    done_n = min(len(accepted_by_cand), cfg.max_clips)
+                                    done_pct = 35 + int(done_n / max(1, cfg.max_clips) * 55)
+                                    with progress_lock:
+                                        on_progress(
+                                            f"v8_clip_{done_n}_of_{cfg.max_clips}",
+                                            "completed",
+                                            done_pct,
+                                        )
+                        _cancel_surplus_in_flight()
+                        _refill_window()
+                except BaseException:
+                    aborted = True
+                    abort_event.set()
+                    prep_stop_event.set()
+                    for ev in cand_cancel_events.values():
+                        ev.set()
+                    for pending_fut in list(in_flight):
+                        pending_fut.cancel()
+                    raise
+                finally:
+                    pipe_pool.shutdown(wait=not aborted, cancel_futures=True)
+
+                sorted_accepted = sorted(accepted_by_cand)
+                kept_cands = sorted_accepted[: cfg.max_clips]
+                surplus_cands = sorted_accepted[cfg.max_clips :]
+                if surplus_cands:
+                    kept_broll_ids: set[str] = set()
+                    for kc in kept_cands:
+                        kept_broll_ids.update(accepted_broll_by_cand.get(kc, ()))
+                    for sc in surplus_cands:
+                        surplus_item = accepted_by_cand[sc]
+                        _cleanup_clip_sidecars(out_dir, surplus_item.clip_id)
+                        _cleanup_temp_overlay(surplus_item.compile_result)
+                        surplus_ids = accepted_broll_by_cand.get(sc, set()) - kept_broll_ids
+                        if surplus_ids:
+                            with used_broll_lock:
+                                for aid in surplus_ids:
+                                    used_broll_asset_ids.discard(aid)
+
+                for c_i in sorted(quarantined_by_cand):
+                    quarantined_items.append(quarantined_by_cand[c_i])
+                for final_rank, c_i in enumerate(kept_cands, start=1):
+                    item_res = accepted_by_cand[c_i]
+                    if item_res.rank != final_rank:
+                        item_res = dataclasses.replace(item_res, rank=final_rank)
+                    sem_items.append(item_res)
+            else:
+                cand_cursor = 0
+                while len(sem_items) < cfg.max_clips and cand_cursor < len(recipes):
+                    c_i = cand_cursor + 1
+                    rec_i = recipes[cand_cursor]
+                    s_rank = len(sem_items) + 1
+                    item_res, q_rec, new_ids = _compile_one_semantic_candidate(c_i, rec_i, s_rank)
+                    cand_cursor += 1
+                    if q_rec is not None:
+                        quarantined_items.append(q_rec)
+                        continue
+                    if item_res is not None:
+                        with used_broll_lock:
+                            used_broll_asset_ids.update(new_ids)
+                        final_rank = len(sem_items) + 1
+                        if item_res.rank != final_rank:
+                            item_res = dataclasses.replace(item_res, rank=final_rank)
+                        sem_items.append(item_res)
+                        if on_progress is not None:
+                            done_pct = 35 + int(len(sem_items) / max(1, cfg.max_clips) * 55)
+                            with progress_lock:
+                                on_progress(
+                                    f"v8_clip_{final_rank}_of_{cfg.max_clips}",
+                                    "completed",
+                                    done_pct,
+                                )
+        except BaseException:
+            aborted = True
+            prep_stop_event.set()
+            raise
+        finally:
+            prep_stop_event.set()
+            if prep_pool is not None:
+                prep_pool.shutdown(wait=not aborted, cancel_futures=True)
 
         if not sem_items:
             summary = "; ".join(f"{q['story_id']}: {q['error']}" for q in quarantined_items)
@@ -2268,6 +3059,7 @@ def compile_v8_episode(
             audio_wav_path=resolved_wav_path,
             cfg=cfg,
             gemini_discoverer=gemini_discoverer,
+            language=resolved_lang,
         )
     else:
         if resolved_wav_path is None:
@@ -2277,8 +3069,13 @@ def compile_v8_episode(
                     "No ffmpeg binary available to extract Stage 0 WAV for offline arc discovery"
                 )
             work_dir.mkdir(parents=True, exist_ok=True)
+            audio_extract_src = (
+                episode_proxy.episode_wav_48k
+                if (episode_proxy is not None and episode_proxy.episode_wav_48k.is_file())
+                else source
+            )
             resolved_wav_path = extract_audio(
-                source,
+                audio_extract_src,
                 work_dir / "audio.wav",
                 ffmpeg=ffmpeg_bin,
                 normalize=transcript_path is None,
@@ -2293,65 +3090,146 @@ def compile_v8_episode(
             min_duration_ms=cfg.min_duration_ms,
             max_duration_ms=effective_max_dur_ms,
             min_separation_ms=cfg.min_separation_ms,
+            language=resolved_lang,
+            condense_target_max_ms=cfg.max_duration_ms if cfg.condense else None,
         )
 
     # 3. Compile every selected arc & publish its verified ClientDeliveryPack.
-    compile_cfg = _build_compile_config(cfg)
     compiler_fn = clip_compiler if clip_compiler is not None else compile_v8_clip
     legacy_source_ms: int | None = None
-    if clip_compiler is None:
-        ffmpeg_bin = cfg.ffmpeg or find_ffmpeg()
+    if episode_proxy is not None:
+        legacy_source_ms = episode_proxy.duration_ms
+    elif clip_compiler is None:
+        ffmpeg_bin = ffmpeg_bin_top
         if ffmpeg_bin is not None:
             legacy_source_ms = probe_duration_ms(source, ffmpeg_bin)
     items: list[V8EpisodeClipItem] = []
+    used_broll_legacy: set[str] = set()
+    used_broll_legacy_lock = threading.Lock()
+    progress_lock_legacy = threading.Lock()
+    cuda_gpus_legacy = detect_cuda_gpu_indices()
+    legacy_nvenc_sem = threading.Semaphore(max(3, len(cuda_gpus_legacy) * 3))
+    eff_legacy_workers = (
+        4
+        if (
+            len(cuda_gpus_legacy) >= 2
+            and cfg.pipeline_workers == 3
+            and not cfg._pipeline_workers_explicit
+        )
+        else cfg.pipeline_workers
+    )
+    abort_legacy_event = threading.Event()
 
     rejected: list[dict[str, Any]] = []
     total_arcs = min(cfg.max_clips, len(selected_arcs)) if use_reserves else len(selected_arcs)
-    for candidate_index, (sent_indices, score, reason) in enumerate(selected_arcs, start=1):
-        if use_reserves and len(items) >= cfg.max_clips:
-            break
-        rank = len(items) + 1
+
+    def _cleanup_legacy_sidecars(cid: str) -> None:
+        if not out_dir.is_dir():
+            return
+        prefix = f"{cid}."
+        for partial in sorted(
+            p for p in out_dir.iterdir() if p.is_file() and p.name.startswith(prefix)
+        ):
+            partial.unlink(missing_ok=True)
+
+    def _cleanup_legacy_overlay(compile_res_obj: V8CompileResult | None) -> None:
+        if compile_res_obj is None:
+            return
+        ov_p = compile_res_obj.subtitles.overlay_path
+        if ov_p is not None and ov_p.is_file():
+            ov_p.unlink(missing_ok=True)
+            overlay_band_metadata_path(ov_p).unlink(missing_ok=True)
+
+    def _compile_one_legacy_candidate(
+        candidate_index: int,
+        arc: tuple[tuple[int, ...], float, str],
+        slot_rank: int,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]:
+        def _is_cancelled() -> bool:
+            return abort_legacy_event.is_set() or (
+                cancel_event is not None and cancel_event.is_set()
+            )
+
+        if _is_cancelled():
+            return None, None, set()
+        sent_indices, score, reason = arc
         clip_t0 = time.monotonic()
         if on_progress is not None:
-            start_pct = 35 + int(((rank - 1) / max(1, total_arcs)) * 55)
-            on_progress(f"v8_clip_{rank}_of_{total_arcs}", "started", start_pct)
+            start_pct = min(90, 35 + int(((candidate_index - 1) / max(1, len(selected_arcs))) * 55))
+            with progress_lock_legacy:
+                on_progress(f"v8_clip_{slot_rank}_of_{total_arcs}", "started", start_pct)
         selected_sentences = tuple(discovery_sentences[idx] for idx in sent_indices)
         span_words = tuple(w for s in selected_sentences for w in s.words)
         clip_in_ms = max(0, span_words[0].start_ms - 120)
         raw_clip_out_ms = span_words[-1].end_ms + 180
-        if legacy_source_ms is not None:
-            clip_out_ms = min(legacy_source_ms, raw_clip_out_ms)
-            if clip_out_ms <= clip_in_ms:
-                raise V8EpisodeError(
-                    f"Selected span [{clip_in_ms}, {raw_clip_out_ms}] exceeds source duration "
-                    f"{legacy_source_ms} ms"
-                )
-        else:
-            clip_out_ms = raw_clip_out_ms
-        try:
-            clip_words = rebase_words_to_clip(
-                span_words, clip_in_ms=clip_in_ms, clip_out_ms=clip_out_ms
-            )
-        except V8CompileError as exc:
-            raise V8EpisodeError(
-                f"Selected span [{clip_in_ms}, {clip_out_ms}] has no usable words: {exc}"
-            ) from exc
-        clamped_selected_sentences = tuple(
-            Sentence(words=cw, complete=sent.complete)
-            for sent in selected_sentences
-            if (
-                cw := tuple(
-                    Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
-                    for w in sent.words
-                    if w.end_ms > clip_in_ms
-                    and w.start_ms < clip_out_ms
-                    and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
-                )
-            )
+        clip_id = f"{media_id}-r{slot_rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
+        legacy_gpu_idx = (
+            cuda_gpus_legacy[candidate_index % len(cuda_gpus_legacy)]
+            if len(cuda_gpus_legacy) >= 2
+            else None
         )
-        clip_id = f"{media_id}-r{rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
+        compile_res_opt: V8CompileResult | None = None
+        new_broll_ids: set[str] = set()
+        is_speculative_reserve = bool(use_reserves and candidate_index > cfg.max_clips)
 
+        def _rollback_legacy_broll() -> None:
+            if new_broll_ids:
+                with used_broll_legacy_lock:
+                    for aid in new_broll_ids:
+                        used_broll_legacy.discard(aid)
+
+        def _legacy_rej_record(err_msg: str, out_ms_val: int) -> dict[str, Any]:
+            return {
+                "candidate_index": candidate_index,
+                "clip_id": clip_id,
+                "clip_in_ms": clip_in_ms,
+                "clip_out_ms": out_ms_val,
+                "error": err_msg,
+            }
+
+        clip_out_ms = raw_clip_out_ms
         try:
+            if legacy_source_ms is not None:
+                clip_out_ms = min(legacy_source_ms, raw_clip_out_ms)
+                if clip_out_ms <= clip_in_ms:
+                    raise V8EpisodeError(
+                        f"Selected span [{clip_in_ms}, {raw_clip_out_ms}] exceeds source duration "
+                        f"{legacy_source_ms} ms"
+                    )
+            try:
+                clip_words = rebase_words_to_clip(
+                    span_words, clip_in_ms=clip_in_ms, clip_out_ms=clip_out_ms
+                )
+            except V8CompileError as exc:
+                raise V8EpisodeError(
+                    f"Selected span [{clip_in_ms}, {clip_out_ms}] has no usable words: {exc}"
+                ) from exc
+            clamped_selected_sentences = tuple(
+                Sentence(words=cw, complete=sent.complete)
+                for sent in selected_sentences
+                if (
+                    cw := tuple(
+                        Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
+                        for w in sent.words
+                        if w.end_ms > clip_in_ms
+                        and w.start_ms < clip_out_ms
+                        and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
+                    )
+                )
+            )
+            with used_broll_legacy_lock:
+                excluded_snapshot = frozenset(used_broll_legacy)
+            compile_cfg_legacy = _build_compile_config(
+                cfg,
+                resolved_language=resolved_lang,
+                episode_proxy=episode_proxy,
+                exclude_broll_asset_ids=excluded_snapshot,
+                render_semaphore=(legacy_nvenc_sem if eff_legacy_workers > 1 else None),
+                shared_used_broll_ids=used_broll_legacy,
+                shared_used_broll_lock=used_broll_legacy_lock,
+                gpu_index=legacy_gpu_idx,
+            )
             compile_res = compiler_fn(
                 source_mp4=source,
                 clip_id=clip_id,
@@ -2359,38 +3237,16 @@ def compile_v8_episode(
                 clip_out_ms=clip_out_ms,
                 words=clip_words,
                 out_dir=out_dir,
-                config=compile_cfg,
+                config=compile_cfg_legacy,
                 source_sentences=clamped_selected_sentences,
             )
-        except ReelQualityError as exc:
-            if not use_reserves:
-                raise
-            for suffix in (
-                ".v8.mp4",
-                ".v8.overlay.mov",
-                ".v8.clean.mp4",
-                ".v8.otio",
-                ".director.json",
-                ".grill.json",
-                ".v8.ass",
-                ".words.json",
-                ".saliency.json",
-                ".visual.json",
-                ".editorial_plan.json",
-                ".camera_plan.json",
-            ):
-                (out_dir / f"{clip_id}{suffix}").unlink(missing_ok=True)
-            rejected.append(
-                {
-                    "candidate_index": candidate_index,
-                    "clip_id": clip_id,
-                    "clip_in_ms": clip_in_ms,
-                    "clip_out_ms": clip_out_ms,
-                    "error": str(exc),
-                }
-            )
-            continue
-        try:
+            compile_res_opt = compile_res
+            new_broll_ids = _collect_clip_broll_ids(compile_res, out_dir)
+            if _is_cancelled():
+                _cleanup_legacy_sidecars(clip_id)
+                _cleanup_legacy_overlay(compile_res)
+                _rollback_legacy_broll()
+                return None, None, set()
             pack = write_client_delivery_pack(
                 compile_res,
                 source_mp4=source,
@@ -2416,34 +3272,183 @@ def compile_v8_episode(
                 platform_profile=cfg.platform_profile,
             )
             verify_client_pack_complete(pack)
-        except DeliveryPackError as exc:
-            raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc
+        except ReelQualityError as exc:
+            _cleanup_legacy_sidecars(clip_id)
+            _cleanup_legacy_overlay(compile_res_opt)
+            _rollback_legacy_broll()
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None, set()
+            if not use_reserves:
+                raise
+            return None, _legacy_rej_record(str(exc), clip_out_ms), set()
+        except (DeliveryPackError, V8CompileError) as exc:
+            _cleanup_legacy_sidecars(clip_id)
+            _cleanup_legacy_overlay(compile_res_opt)
+            _rollback_legacy_broll()
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None, set()
+            if is_speculative_reserve:
+                return None, _legacy_rej_record(str(exc), clip_out_ms), set()
+            if isinstance(exc, DeliveryPackError):
+                raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc
+            raise
 
-        if on_progress is not None:
-            done_pct = 35 + int((rank / max(1, total_arcs)) * 55)
-            on_progress(f"v8_clip_{rank}_of_{total_arcs}", "completed", done_pct)
-
-        items.append(
-            V8EpisodeClipItem(
-                rank=rank,
-                clip_id=clip_id,
-                sentence_indices=sent_indices,
-                clip_in_ms=clip_in_ms,
-                clip_out_ms=clip_out_ms,
-                discovery_score=score,
-                discovery_reason=reason,
-                editorial_reason=reason,
-                source_quotes=_quote_source_spans(
-                    words,
-                    compile_res.retained_intervals_ms or ((clip_in_ms, clip_out_ms),),
-                    original_words,
-                ),
-                compile_result=compile_res,
-                delivery_pack=pack,
-                wall_time_s=round(time.monotonic() - clip_t0, 3),
-                research_metrics=_extract_research_metrics(compile_res),
-            )
+        item = V8EpisodeClipItem(
+            rank=slot_rank,
+            clip_id=clip_id,
+            sentence_indices=sent_indices,
+            clip_in_ms=clip_in_ms,
+            clip_out_ms=clip_out_ms,
+            discovery_score=score,
+            discovery_reason=reason,
+            editorial_reason=reason,
+            source_quotes=_quote_source_spans(
+                words,
+                compile_res.retained_intervals_ms or ((clip_in_ms, clip_out_ms),),
+                original_words,
+            ),
+            compile_result=compile_res,
+            delivery_pack=pack,
+            wall_time_s=round(time.monotonic() - clip_t0, 3),
+            research_metrics=_extract_research_metrics(compile_res),
         )
+        return item, None, new_broll_ids
+
+    use_parallel_legacy = (
+        eff_legacy_workers > 1
+        and clip_compiler is None
+        and compile_v8_clip is _REAL_COMPILE_V8_CLIP
+        and len(selected_arcs) > 1
+        and cfg.max_clips > 1
+    )
+    if use_parallel_legacy:
+        accepted_legacy_by_cand: dict[int, V8EpisodeClipItem] = {}
+        accepted_legacy_broll: dict[int, set[str]] = {}
+        rejected_legacy_by_cand: dict[int, dict[str, Any]] = {}
+        legacy_cancel_events: dict[int, threading.Event] = {}
+        legacy_in_flight: dict[
+            Future[tuple[V8EpisodeClipItem | None, dict[str, Any] | None, set[str]]],
+            int,
+        ] = {}
+        next_arc_idx = 0
+        next_legacy_slot = 1
+        max_legacy_workers = min(eff_legacy_workers, len(selected_arcs))
+        legacy_reserve_headroom = min(max_legacy_workers - 1, 2) if use_reserves else 0
+        legacy_aborted = False
+        legacy_pool = ThreadPoolExecutor(max_workers=max_legacy_workers)
+        try:
+
+            def _cancel_surplus_legacy() -> None:
+                if len(accepted_legacy_by_cand) < cfg.max_clips:
+                    return
+                cutoff_c = sorted(accepted_legacy_by_cand)[cfg.max_clips - 1]
+                for infl_fut, infl_c in list(legacy_in_flight.items()):
+                    if infl_c > cutoff_c:
+                        ev = legacy_cancel_events.get(infl_c)
+                        if ev is not None:
+                            ev.set()
+                        if infl_fut.cancel():
+                            legacy_in_flight.pop(infl_fut, None)
+
+            def _refill_legacy_window() -> None:
+                nonlocal next_arc_idx, next_legacy_slot
+                if use_reserves and len(accepted_legacy_by_cand) >= cfg.max_clips:
+                    return
+                target_in_play = (
+                    cfg.max_clips + legacy_reserve_headroom if use_reserves else len(selected_arcs)
+                )
+                while (
+                    not abort_legacy_event.is_set()
+                    and len(legacy_in_flight) < max_legacy_workers
+                    and (len(accepted_legacy_by_cand) + len(legacy_in_flight)) < target_in_play
+                    and next_arc_idx < len(selected_arcs)
+                ):
+                    c_i = next_arc_idx + 1
+                    arc_i = selected_arcs[next_arc_idx]
+                    s_rank = next_legacy_slot
+                    next_arc_idx += 1
+                    next_legacy_slot += 1
+                    c_ev = threading.Event()
+                    legacy_cancel_events[c_i] = c_ev
+                    fut = legacy_pool.submit(
+                        _compile_one_legacy_candidate, c_i, arc_i, s_rank, c_ev
+                    )
+                    legacy_in_flight[fut] = c_i
+
+            _refill_legacy_window()
+            while legacy_in_flight:
+                done_futs, _ = wait(legacy_in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    c_i = legacy_in_flight.pop(fut)
+                    item_res, rej_rec, new_ids = fut.result()
+                    if rej_rec is not None:
+                        rejected_legacy_by_cand[c_i] = rej_rec
+                    elif item_res is not None:
+                        with used_broll_legacy_lock:
+                            used_broll_legacy.update(new_ids)
+                        accepted_legacy_by_cand[c_i] = item_res
+                        accepted_legacy_broll[c_i] = set(new_ids)
+                        if on_progress is not None:
+                            done_n = min(len(accepted_legacy_by_cand), total_arcs)
+                            done_pct = 35 + int((done_n / max(1, total_arcs)) * 55)
+                            with progress_lock_legacy:
+                                on_progress(
+                                    f"v8_clip_{done_n}_of_{total_arcs}", "completed", done_pct
+                                )
+                if use_reserves:
+                    _cancel_surplus_legacy()
+                _refill_legacy_window()
+        except BaseException:
+            legacy_aborted = True
+            abort_legacy_event.set()
+            for ev in legacy_cancel_events.values():
+                ev.set()
+            for pending_fut in list(legacy_in_flight):
+                pending_fut.cancel()
+            raise
+        finally:
+            legacy_pool.shutdown(wait=not legacy_aborted, cancel_futures=True)
+
+        sorted_acc = sorted(accepted_legacy_by_cand)
+        kept_legacy = sorted_acc[: cfg.max_clips] if use_reserves else sorted_acc
+        surplus_legacy = sorted_acc[cfg.max_clips :] if use_reserves else []
+        if surplus_legacy:
+            kept_broll: set[str] = set()
+            for kc in kept_legacy:
+                kept_broll.update(accepted_legacy_broll.get(kc, ()))
+            for sc in surplus_legacy:
+                surplus_item = accepted_legacy_by_cand[sc]
+                _cleanup_legacy_sidecars(surplus_item.clip_id)
+                _cleanup_legacy_overlay(surplus_item.compile_result)
+                surplus_ids = accepted_legacy_broll.get(sc, set()) - kept_broll
+                if surplus_ids:
+                    with used_broll_legacy_lock:
+                        for aid in surplus_ids:
+                            used_broll_legacy.discard(aid)
+
+        for c_i in sorted(rejected_legacy_by_cand):
+            rejected.append(rejected_legacy_by_cand[c_i])
+        for final_rank, c_i in enumerate(kept_legacy, start=1):
+            item_res = accepted_legacy_by_cand[c_i]
+            if item_res.rank != final_rank:
+                item_res = dataclasses.replace(item_res, rank=final_rank)
+            items.append(item_res)
+    else:
+        for candidate_index, arc in enumerate(selected_arcs, start=1):
+            if use_reserves and len(items) >= cfg.max_clips:
+                break
+            rank = len(items) + 1
+            item_res, rej_rec, new_ids = _compile_one_legacy_candidate(candidate_index, arc, rank)
+            if rej_rec is not None:
+                rejected.append(rej_rec)
+                continue
+            if item_res is not None:
+                with used_broll_legacy_lock:
+                    used_broll_legacy.update(new_ids)
+                if on_progress is not None:
+                    done_pct = 35 + int((rank / max(1, total_arcs)) * 55)
+                    on_progress(f"v8_clip_{rank}_of_{total_arcs}", "completed", done_pct)
+                items.append(item_res)
 
     if not items:
         raise V8EpisodeError(f"No accepted clips. Quality results: {rejected!r}")

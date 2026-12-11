@@ -88,6 +88,41 @@ def collapse_ctc_path(best_path: Sequence[int], blank_id: int) -> tuple[int, ...
     return tuple(decoded)
 
 
+def _validate_emissions(emissions: Sequence[Sequence[float]], blank_id: int) -> int:
+    if not emissions:
+        raise ValueError("no emissions: cannot decode an empty posterior matrix")
+    vocabulary = len(emissions[0])
+    if vocabulary == 0:
+        raise ValueError("emissions frames have empty vocabulary")
+    for index, row in enumerate(emissions):
+        if len(row) != vocabulary:
+            raise ValueError(
+                f"emissions frame {index} has width {len(row)}, expected {vocabulary}. A ragged "
+                f"matrix means frames and vocabulary were transposed upstream."
+            )
+        for col, value in enumerate(row):
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise ValueError(
+                    f"emissions[{index}][{col}] must be a real log-probability, got {value!r}"
+                )
+            if math.isnan(value):
+                raise ValueError(
+                    f"emissions[{index}][{col}] is NaN; corrupted CTC posteriors cannot be aligned"
+                )
+            if value > 0.0:
+                raise ValueError(
+                    f"emissions[{index}][{col}]={value!r} exceeds 0.0; expected log-probabilities "
+                    "in (-inf, 0.0]"
+                )
+    if (
+        not isinstance(blank_id, int)
+        or isinstance(blank_id, bool)
+        or not 0 <= blank_id < vocabulary
+    ):
+        raise ValueError(f"blank_id {blank_id} is outside the vocabulary of {vocabulary}")
+    return vocabulary
+
+
 def greedy_ctc_tokens(emissions: Sequence[Sequence[float]], blank_id: int) -> tuple[int, ...]:
     """CTC's own hypothesis from the same posteriors Viterbi aligns against.
 
@@ -105,19 +140,10 @@ def greedy_ctc_tokens(emissions: Sequence[Sequence[float]], blank_id: int) -> tu
     No threshold and no model: an argmax and two filters over data Stage 1 already holds.
 
     Raises:
-        ValueError: the matrix is empty or ragged, or `blank_id` is outside the vocabulary.
+        ValueError: the matrix is empty, ragged, contains NaN/positive logprobs, or `blank_id`
+            is outside the vocabulary.
     """
-    if not emissions:
-        raise ValueError("no emissions: cannot decode an empty posterior matrix")
-    vocabulary = len(emissions[0])
-    for index, row in enumerate(emissions):
-        if len(row) != vocabulary:
-            raise ValueError(
-                f"emissions frame {index} has width {len(row)}, expected {vocabulary}. A ragged "
-                f"matrix means frames and vocabulary were transposed upstream."
-            )
-    if not 0 <= blank_id < vocabulary:
-        raise ValueError(f"blank_id {blank_id} is outside the vocabulary of {vocabulary}")
+    vocabulary = _validate_emissions(emissions, blank_id)
 
     return collapse_ctc_path(
         [max(range(vocabulary), key=row.__getitem__) for row in emissions], blank_id
@@ -145,20 +171,17 @@ def _validate(emissions: Sequence[Sequence[float]], tokens: Sequence[int], blank
     if not tokens:
         raise ValueError("no tokens: there is nothing to align")
 
-    vocabulary = len(emissions[0])
-    for index, row in enumerate(emissions):
-        if len(row) != vocabulary:
-            raise ValueError(
-                f"emissions frame {index} has width {len(row)}, expected {vocabulary}. A "
-                f"ragged matrix means frames and vocabulary were transposed upstream."
-            )
-    if not 0 <= blank_id < vocabulary:
-        raise ValueError(f"blank_id {blank_id} is outside the vocabulary of {vocabulary}")
+    vocabulary = _validate_emissions(emissions, blank_id)
     for token in tokens:
-        if not 0 <= token < vocabulary:
+        if not isinstance(token, int) or isinstance(token, bool) or not 0 <= token < vocabulary:
             raise ValueError(
                 f"token id {token} is outside the vocabulary of {vocabulary} — the "
                 f"transcript was tokenized with a different model than these emissions."
+            )
+        if token == blank_id:
+            raise ValueError(
+                f"token id {token} equals blank_id ({blank_id}) — CTC blank tokens cannot be "
+                f"aligned as target tokens."
             )
 
     needed = minimum_frames(tokens)
@@ -304,8 +327,13 @@ def align_words(
         ValueError: a word carries no tokens, or the emissions are malformed.
         AlignmentInfeasible: too few frames for the token sequence.
     """
-    if frame_duration_ms <= 0:
-        raise ValueError("frame_duration_ms must be positive")
+    if (
+        isinstance(frame_duration_ms, bool)
+        or not isinstance(frame_duration_ms, int | float)
+        or not math.isfinite(frame_duration_ms)
+        or frame_duration_ms <= 0
+    ):
+        raise ValueError("frame_duration_ms must be positive and finite")
 
     flat_tokens: list[int] = []
     boundaries: list[tuple[int, int]] = []
@@ -328,11 +356,15 @@ def align_words(
         mean_logprob = sum(s.mean_logprob * s.frames for s in covered) / sum(
             s.frames for s in covered
         )
+        start_ms = round(start_frame * frame_duration_ms)
+        if aligned and start_ms < aligned[-1].end_ms:
+            start_ms = aligned[-1].end_ms
+        end_ms = max(start_ms + 1, round((end_frame + 1) * frame_duration_ms))
         aligned.append(
             Word(
                 w=surface,
-                start_ms=round(start_frame * frame_duration_ms),
-                end_ms=round((end_frame + 1) * frame_duration_ms),
+                start_ms=start_ms,
+                end_ms=end_ms,
                 conf=math.exp(mean_logprob),
             )
         )

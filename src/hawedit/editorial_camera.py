@@ -38,6 +38,7 @@ __all__ = [
     "PrunedCameraOption",
     "SpeakerTurnSpan",
     "plan_camera_semi_markov",
+    "snap_cuts_to_perceptual_anchors",
     "verify_contemporaneous_reactions",
 ]
 
@@ -1743,3 +1744,137 @@ def plan_camera_semi_markov(
         allow_anticipatory_cuts=allow_anticipatory_cuts,
         use_reaction_evidence=use_reaction_evidence,
     )
+
+
+def snap_cuts_to_perceptual_anchors(
+    cuts_ms: Sequence[int],
+    *,
+    blink_windows_ms: Sequence[tuple[int, int]] = (),
+    saccade_peaks_ms: Sequence[int] = (),
+    max_shift_ms: int = 120,
+    min_shot_ms: int = 800,
+    duration_ms: int | None = None,
+) -> tuple[int, ...]:
+    """Micro-Edit Tier 4 perceptual cut snapping (UIST 2026 arXiv:2610.40653 + Walter Murch).
+
+    1. Shifts any cut landing *mid-blink* (``b_start <= cut < b_end``) forward to blink completion
+       (``+40..80 ms`` when blink ends within that window, or exact ``b_end`` up to
+       ``max_shift_ms``).
+    2. Snaps non-blink cuts within ``+-max_shift_ms`` onto the nearest head-turn saccade peak
+       that is not mid-blink.
+    3. Strictly preserves ``min_shot_ms`` spacing between neighboring cuts and timeline edges.
+    """
+    if type(max_shift_ms) is not int or max_shift_ms < 0:
+        raise EditorialCameraError(
+            f"max_shift_ms must be a non-negative exact int, got {max_shift_ms!r}"
+        )
+    if type(min_shot_ms) is not int or min_shot_ms <= 0:
+        raise EditorialCameraError(f"min_shot_ms must be a positive exact int, got {min_shot_ms!r}")
+    if duration_ms is not None and (type(duration_ms) is not int or duration_ms <= 0):
+        raise EditorialCameraError(
+            f"duration_ms must be a positive exact int or None, got {duration_ms!r}"
+        )
+
+    cuts: list[int] = []
+    for idx, raw_c in enumerate(cuts_ms):
+        if type(raw_c) is not int or raw_c < 0:
+            raise EditorialCameraError(
+                f"cuts_ms[{idx}] must be a non-negative exact int, got {raw_c!r}"
+            )
+        if cuts and raw_c <= cuts[-1]:
+            raise EditorialCameraError(
+                f"cuts_ms must be strictly increasing, got {raw_c} after {cuts[-1]}"
+            )
+        if duration_ms is not None and raw_c >= duration_ms:
+            raise EditorialCameraError(
+                f"cuts_ms[{idx}] ({raw_c}) must be < duration_ms ({duration_ms})"
+            )
+        cuts.append(raw_c)
+
+    blinks: list[tuple[int, int]] = []
+    for idx, win in enumerate(blink_windows_ms):
+        if len(win) != 2 or type(win[0]) is not int or type(win[1]) is not int:
+            raise EditorialCameraError(f"blink_windows_ms[{idx}] must be (int, int), got {win!r}")
+        if win[0] < 0 or win[1] <= win[0]:
+            raise EditorialCameraError(f"blink_windows_ms[{idx}] invalid interval: {win!r}")
+        blinks.append((win[0], win[1]))
+
+    saccades: list[int] = []
+    for idx, pk in enumerate(saccade_peaks_ms):
+        if type(pk) is not int or pk < 0:
+            raise EditorialCameraError(
+                f"saccade_peaks_ms[{idx}] must be a non-negative exact int, got {pk!r}"
+            )
+        saccades.append(pk)
+
+    if not cuts or max_shift_ms == 0:
+        return tuple(cuts)
+
+    def _enclosing_blink(t_ms: int) -> tuple[int, int] | None:
+        for b_s, b_e in blinks:
+            if b_s <= t_ms < b_e:
+                return (b_s, b_e)
+        return None
+
+    snapped: list[int] = []
+    n_cuts = len(cuts)
+    for idx, cut in enumerate(cuts):
+        lo_bound = (snapped[-1] + min_shot_ms) if snapped else min_shot_ms
+        if idx + 1 < n_cuts:
+            hi_bound: int | None = cuts[idx + 1] - min_shot_ms
+        elif duration_ms is not None:
+            hi_bound = duration_ms - min_shot_ms
+        else:
+            hi_bound = None
+
+        def _within_bounds(
+            cand: int,
+            *,
+            _cut: int = cut,
+            _lo: int = lo_bound,
+            _hi: int | None = hi_bound,
+        ) -> bool:
+            if abs(cand - _cut) > max_shift_ms:
+                return False
+            if cand < _lo:
+                return False
+            return _hi is None or cand <= _hi
+
+        chosen = cut
+        blink = _enclosing_blink(cut)
+        if blink is not None:
+            _b_s, b_e = blink
+            remain = b_e - cut
+            if remain <= max_shift_ms:
+                target = max(b_e, cut + min(40, max_shift_ms))
+                candidates = [target, b_e]
+            else:
+                candidates = [cut + min(80, max_shift_ms), cut + min(40, max_shift_ms)]
+            for cand in candidates:
+                if _within_bounds(cand) and (
+                    _enclosing_blink(cand) is None or remain > max_shift_ms
+                ):
+                    chosen = cand
+                    break
+        elif saccades:
+            best_peak: int | None = None
+            best_dist = max_shift_ms + 1
+            for pk in saccades:
+                dist = abs(pk - cut)
+                if dist > max_shift_ms:
+                    continue
+                if _enclosing_blink(pk) is not None:
+                    continue
+                if not _within_bounds(pk):
+                    continue
+                if dist < best_dist or (
+                    dist == best_dist and (best_peak is None or pk < best_peak)
+                ):
+                    best_dist = dist
+                    best_peak = pk
+            if best_peak is not None:
+                chosen = best_peak
+
+        snapped.append(chosen)
+
+    return tuple(snapped)

@@ -414,8 +414,8 @@ def test_finding5_hook_caption_collision_escapes_without_protected_boxes() -> No
     )
     dialogues = [ln for ln in ass.splitlines() if ln.startswith("Dialogue: 0,")]
     assert len(dialogues) == 2
-    assert r"\an5\pos(540," in dialogues[0]
-    assert r"\an5\pos(540," not in dialogues[1]
+    assert r"\an5\pos(474," in dialogues[0]
+    assert r"\an5\pos(474," not in dialogues[1]
 
     # HyperFrames handles s == 0 split-screen and emits platform-safe split_y_top_px on Reels.
     payload = _build_overlay_payload(
@@ -881,8 +881,7 @@ def test_round7_web_clip_lock_isolation_eviction_guard_and_ui_reset(
     # 2. _remove_job_locked defers popping active _save_locks/_persisted_seq until persist finishes.
     mgr = web.JobManager(jobs_dir=tmp_path / "jobs", create_dir=True)
     jid = "job-evict-r7"
-    lock_a = mgr._job_save_lock(jid)
-    with mgr._save_locks_guard:
+    with mgr._job_save_lock(jid) as lock_a, mgr._save_locks_guard:
         mgr._persisting_counts[jid] = 1
         mgr._persisted_seq[jid] = 7
     with mgr._lock:

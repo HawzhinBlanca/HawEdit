@@ -12,9 +12,11 @@ from typing import Final
 __all__ = [
     "CKB_BARE_VERB_PREFIXES",
     "CKB_CLIMAX_MARKERS",
+    "CKB_ECHO_CONVERSATIONAL_PREFIXES",
     "CKB_INSIGHT_ANCHORS",
     "CKB_LAUGHTER_TOKENS",
     "CKB_META_PODCAST_MARKERS",
+    "CKB_PRECEDING_DEMONSTRATIVE_PREPS",
     "CKB_PREPOSITION_INTROS",
     "CKB_STAT_MARKERS",
     "CKB_SUBJECT_SKIP_FILLERS",
@@ -152,7 +154,39 @@ CKB_WEAK_EDGE_WORDS: Final[frozenset[str]] = frozenset(
 )
 
 CKB_PREPOSITION_INTROS: Final[frozenset[str]] = frozenset(
-    {"ناو", "لەناو", "لەسەر", "بەسەر", "بۆ", "بە", "لە"}
+    {"ناو", "لەناو", "لەسەر", "بەسەر", "بۆ", "بە", "لە", "بەهۆی"}
+)
+
+# Preceding demonstratives/prepositions that bind to the following token, so a cold open
+# starting right after them slices a prepositional or demonstrative phrase mid-constituent.
+CKB_PRECEDING_DEMONSTRATIVE_PREPS: Final[frozenset[str]] = frozenset(
+    {
+        "ئەم",
+        "ئەو",
+        "ئەوە",
+        "بەهۆی",
+        "بۆ",
+        "لە",
+        "بە",
+        "لەم",
+        "لەو",
+        "بەم",
+        "بەو",
+        *CKB_PREPOSITION_INTROS,
+    }
+)
+
+# Conversational clarification prefixes that make flat/echo hook banners.
+CKB_ECHO_CONVERSATIONAL_PREFIXES: Final[tuple[str, ...]] = (
+    "من مەبەستم",
+    "مەبەستم",
+    "واتە",
+    "یانی",
+    "یەعنی",
+    "ئێ",
+    "وەڵا",
+    "وەڵڵا",
+    "پێش ئەوەی",
 )
 
 CKB_LAUGHTER_TOKENS: Final[frozenset[str]] = frozenset(
@@ -188,6 +222,9 @@ CKB_WEAK_START_WORDS: Final[frozenset[str]] = frozenset(
         "بەس",
         "یاخود",
         "ئەگەر",
+        "تا",
+        "تاکو",
+        "تاکوو",
         "هەتا",
         "هێشتا",
         "بەڕێ",

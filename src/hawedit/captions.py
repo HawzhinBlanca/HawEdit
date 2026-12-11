@@ -141,7 +141,7 @@ DEFAULT_MAX_LINE_WIDTH_PX: Final = 850
 _ASS_OVERRIDE = re.compile(r"[{}\0]")
 _ASS_LINEBREAK = re.compile(r"[\r\n\v\f\x85\u2028\u2029]+")
 _ASS_ESCAPE_SEQ = re.compile(r"\\[Nnh]")
-_FORBIDDEN_FONT_NAME_CHARS: Final = "\r\n,\0{}"
+_FORBIDDEN_FONT_NAME_CHARS: Final = "\r\n\v\f\x85\u2028\u2029,\0{}"
 
 
 def _is_valid_font_name(font_name: object) -> bool:
@@ -518,19 +518,22 @@ DEFAULT_PLATE_PADDING: Final = 16.0
 MIN_LEGIBILITY_CONTRAST_RATIO: Final = 4.5
 
 
+_ASS_HEX_COLOR_RE: Final = re.compile(r"^[0-9A-Fa-f]{6}$|^[0-9A-Fa-f]{8}$")
+
+
 def parse_ass_colour(colour: str) -> tuple[int, int, int]:
     """Parse an ASS colour string (&HAABBGGRR or &HBBGGRR) into (R, G, B) integers [0, 255]."""
     cleaned = colour.strip().lstrip("&H").lstrip("&h").rstrip("&")
+    if not _ASS_HEX_COLOR_RE.fullmatch(cleaned):
+        return (255, 255, 255)
     if len(cleaned) == 8:
         b = int(cleaned[2:4], 16)
         g = int(cleaned[4:6], 16)
         r = int(cleaned[6:8], 16)
-    elif len(cleaned) == 6:
+    else:
         b = int(cleaned[0:2], 16)
         g = int(cleaned[2:4], 16)
         r = int(cleaned[4:6], 16)
-    else:
-        return (255, 255, 255)
     return (r, g, b)
 
 

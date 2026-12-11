@@ -15,12 +15,17 @@ loudnorm so speech loudness and true-peak ceilings remain strictly within broadc
 from __future__ import annotations
 
 import array
+import cmath
 import json
 import math
 import wave
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
+
+if TYPE_CHECKING:
+    import numpy as np
+    from numpy.typing import NDArray
 
 __all__ = [
     "DEFAULT_SFX_SAMPLE_RATE",
@@ -109,41 +114,33 @@ def _load_pcm_wav_mono_float(stem_path: Path, target_rate: int) -> array.array[f
             "(expected non-empty 16-bit mono/stereo PCM WAV)"
         )
 
-    samples = array.array("h")
-    samples.frombytes(raw)
+    import numpy as np
+
+    samples = np.frombuffer(raw, dtype="<i2").astype(np.float64)
     if n_ch == 1:
-        mono = array.array("f", (s / 32768.0 for s in samples))
+        mono_arr = samples * (1.0 / 32768.0)
     else:
-        mono = array.array(
-            "f",
-            (
-                (samples[i] + samples[i + 1]) * (0.5 / 32768.0)
-                for i in range(0, len(samples) - 1, 2)
-            ),
-        )
-    if not mono:
+        pairs = (samples.size // 2) * 2
+        mono_arr = (samples[:pairs:2] + samples[1:pairs:2]) * (0.5 / 32768.0)
+    if mono_arr.size == 0:
         raise ValueError(f"Custom music stem WAV contains zero samples: {stem_path}")
 
     if src_rate != target_rate:
-        out_len = max(1, round(len(mono) * target_rate / float(src_rate)))
-        ratio = (len(mono) - 1) / float(max(1, out_len - 1))
-        resampled = array.array("f", [0.0]) * out_len
-        max_idx = len(mono) - 1
-        for i in range(out_len):
-            pos = i * ratio
-            lo = int(pos)
-            hi = min(max_idx, lo + 1)
-            frac = pos - lo
-            resampled[i] = mono[lo] * (1.0 - frac) + mono[hi] * frac
-        mono = resampled
+        out_len = max(1, round(mono_arr.size * target_rate / float(src_rate)))
+        if out_len == 1 or mono_arr.size == 1:
+            mono_arr = np.full(out_len, float(mono_arr[0]), dtype=np.float64)
+        else:
+            src_x = np.arange(mono_arr.size, dtype=np.float64)
+            dst_x = np.linspace(0.0, float(mono_arr.size - 1), num=out_len, dtype=np.float64)
+            mono_arr = np.interp(dst_x, src_x, mono_arr)
 
-    sum_sq = math.fsum(s * s for s in mono)
-    rms = math.sqrt(sum_sq / len(mono))
-    peak = max(abs(s) for s in mono)
+    rms = float(np.sqrt(np.mean(mono_arr * mono_arr)))
+    peak = float(np.max(np.abs(mono_arr)))
     if rms > 1e-6:
         gain = min(_STEM_TARGET_RMS / rms, _STEM_PEAK_CEILING / max(peak, 1e-6))
-        for i in range(len(mono)):
-            mono[i] *= gain
+        mono_arr = mono_arr * gain
+    mono = array.array("f")
+    mono.frombytes(mono_arr.astype(np.float32).tobytes())
     return mono
 
 
@@ -288,14 +285,58 @@ def write_cinema_sfx_wav(
     if music_mood not in ("none", "curious", "cinematic", "energetic"):
         raise ValueError(f"Unsupported music_mood: {music_mood!r}")
 
+    import numpy as np
+
     total_samples = max(1, round(duration_ms * sample_rate / 1000.0))
-    buf = array.array("f", [0.0]) * total_samples
+    buf = np.zeros(total_samples, dtype=np.float32)
+
+    def _apply_edge_fades(arr: NDArray[np.float32]) -> None:
+        n_arr = int(arr.size)
+        fade_in_n = min(n_arr, round(0.8 * sample_rate))
+        fade_out_n = min(n_arr, round(1.2 * sample_rate))
+        if fade_in_n > 0:
+            arr[:fade_in_n] *= np.arange(fade_in_n, dtype=np.float32) * np.float32(
+                1.0 / max(1, fade_in_n)
+            )
+        if fade_out_n > 0:
+            arr[n_arr - fade_out_n :] *= np.arange(
+                fade_out_n - 1, -1, -1, dtype=np.float32
+            ) * np.float32(1.0 / max(1, fade_out_n))
+
+    def _swept_two_pole_noise(
+        count: int,
+        n_sig: int,
+        seed: int,
+        f_lo: float,
+        f_hi: float,
+        blend: NDArray[np.float32],
+    ) -> NDArray[np.float32]:
+        rng = np.random.default_rng(seed)
+        noises = rng.uniform(-1.0, 1.0, size=(count, n_sig)).astype(np.float32)
+        # 512-sample impulse tail suffices for >=140 Hz 2-pole LPF (< -60 dB wraparound).
+        nfft = 1 << (n_sig + 512 - 1).bit_length()
+        freqs = np.fft.rfftfreq(nfft, d=1.0 / sample_rate)
+        w = _TWO_PI * freqs / float(sample_rate)
+        exp_jw = np.exp(-1j * w)
+
+        def _h2(cutoff_hz: float) -> NDArray[np.complex64]:
+            alpha = min(0.95, (_TWO_PI * cutoff_hz) / (_TWO_PI * cutoff_hz + sample_rate))
+            h1 = alpha / (1.0 - (1.0 - alpha) * exp_jw)
+            return np.asarray(h1 * h1, dtype=np.complex64)
+
+        spec = np.fft.rfft(noises, n=nfft, axis=1)
+        lp_lo = np.fft.irfft(spec * _h2(f_lo)[np.newaxis, :], n=nfft, axis=1)[:, :n_sig]
+        lp_hi = np.fft.irfft(spec * _h2(f_hi)[np.newaxis, :], n=nfft, axis=1)[:, :n_sig]
+        one_minus = (np.float32(1.0) - blend)[np.newaxis, :]
+        return np.asarray(one_minus * lp_lo + blend[np.newaxis, :] * lp_hi, dtype=np.float32)
 
     # 0a. Optional custom 16-bit PCM WAV music stem with equal-power crossfade loop &
     # phrase-cadence voice ducking (80 ms attack, 260 ms release, -10 dB under speech, D-401).
     if music_stem_path is not None:
-        stem = _load_pcm_wav_mono_float(music_stem_path, sample_rate)
-        stem_n = len(stem)
+        stem_np = np.asarray(
+            _load_pcm_wav_mono_float(music_stem_path, sample_rate), dtype=np.float32
+        )
+        stem_n = int(stem_np.size)
         xfade_n = min(round(0.400 * sample_rate), stem_n // 4) if stem_n >= 8 else 0
         stride = max(1, stem_n - xfade_n)
         smooth_duck, duck_step = _build_duck_envelope(
@@ -306,28 +347,21 @@ def write_cinema_sfx_wav(
             attack_ms=80.0,
             release_ms=260.0,
         )
-        n_blocks = len(smooth_duck)
-        fade_in_n = min(total_samples, round(0.8 * sample_rate))
-        fade_out_n = min(total_samples, round(1.2 * sample_rate))
-        for i in range(total_samples):
-            loop_idx = i // stride
-            pos = i % stride
-            sample = stem[pos]
-            if xfade_n > 0 and loop_idx > 0 and pos < xfade_n:
-                p = pos / float(xfade_n)
-                tail_pos = stride + pos
-                if tail_pos < stem_n:
-                    sample = math.sin(0.5 * math.pi * p) * stem[pos] + (
-                        math.cos(0.5 * math.pi * p) * stem[tail_pos]
-                    )
-            edge_gain = 1.0
-            if i < fade_in_n:
-                edge_gain *= i / max(1, fade_in_n)
-            rem = total_samples - 1 - i
-            if rem < fade_out_n:
-                edge_gain *= rem / max(1, fade_out_n)
-            duck = smooth_duck[min(n_blocks - 1, i // duck_step)]
-            buf[i] += edge_gain * duck * sample
+        idx = np.arange(total_samples, dtype=np.int64)
+        loop_idx = idx // stride
+        pos = idx % stride
+        stem_out = stem_np[pos].copy()
+        if xfade_n > 0:
+            xf_mask = (loop_idx > 0) & (pos < xfade_n) & ((stride + pos) < stem_n)
+            if bool(np.any(xf_mask)):
+                xf_pos = pos[xf_mask]
+                p_xf = xf_pos.astype(np.float32) * np.float32(0.5 * math.pi / float(xfade_n))
+                stem_out[xf_mask] = (
+                    np.sin(p_xf) * stem_np[xf_pos] + np.cos(p_xf) * stem_np[stride + xf_pos]
+                )
+        _apply_edge_fades(stem_out)
+        duck_full = np.repeat(np.asarray(smooth_duck, dtype=np.float32), duck_step)[:total_samples]
+        buf += stem_out * duck_full
 
     # 0b. Optional subtle CC0 warm Rhodes-like ambient music pad, auto-ducked under speech.
     elif music_mood != "none":
@@ -350,79 +384,132 @@ def write_cinema_sfx_wav(
         for b in range(n_blocks - 2, -1, -1):
             smooth_duck[b] = 0.72 * smooth_duck[b + 1] + 0.28 * smooth_duck[b]
 
-        fade_in_n = min(total_samples, round(0.8 * sample_rate))
-        fade_out_n = min(total_samples, round(1.2 * sample_rate))
         pulse_hz = 2.0 if music_mood == "energetic" else 0.35
+        inv_sr = 1.0 / float(sample_rate)
+        # Exact steady-state transfer function of the 2-pole ~900 Hz documentary Rhodes LPF.
+        pad_alpha = min(0.95, (_TWO_PI * 900.0) / (_TWO_PI * 900.0 + sample_rate))
+        pole_r = 1.0 - pad_alpha
+
+        def _h2_response(freq_hz: float) -> tuple[float, float]:
+            w_rad = _TWO_PI * freq_hz * inv_sr
+            h1 = pad_alpha / (1.0 - pole_r * cmath.exp(-1j * w_rad))
+            h2 = h1 * h1
+            return abs(h2), cmath.phase(h2)
+
+        # Max harmonic is <= 700 Hz (Nyquist at sr/4 >= 8 kHz), so 4x coarse synthesis + linear
+        # upsampling matches full-rate output within ~1e-4 while cutting trig work 4x.
+        ds = 4 if (sample_rate >= 32_000 and bar_n % 4 == 0 and total_samples >= 16) else 1
+        bar_n_c = bar_n // ds
+        n_c = (total_samples - 1) // ds + 2 if ds > 1 else total_samples
+        one_bar_env = np.power(
+            np.sin(np.float32(math.pi / bar_n_c) * np.arange(bar_n_c, dtype=np.float32)),
+            np.float32(0.35),
+        )
+        steps_c = np.arange(bar_n_c, dtype=np.float32) * np.float32(ds) + np.float32(1.0)
+        pad_c = np.empty(n_c, dtype=np.float32)
         phases = [0.0, 0.0, 0.0, 0.0]
         shimmer_phase = 0.0
-        inv_sr = 1.0 / sample_rate
-        # Gentle 2-pole ~900 Hz low-pass filter for warm documentary Rhodes texture.
-        pad_alpha = min(0.95, (_TWO_PI * 900.0) / (_TWO_PI * 900.0 + sample_rate))
-        pad_lp1 = 0.0
-        pad_lp2 = 0.0
-        for i in range(total_samples):
-            chord = chords[(i // bar_n) % len(chords)]
-            bar_pos = (i % bar_n) / float(bar_n)
-            chord_env = math.sin(math.pi * bar_pos) ** 0.35
-            sample = 0.0
+        for start_c in range(0, n_c, bar_n_c):
+            end_c = min(n_c, start_c + bar_n_c)
+            m_c = end_c - start_c
+            st = steps_c[:m_c]
+            chord = chords[(start_c // bar_n_c) % len(chords)]
+            acc = np.zeros(m_c, dtype=np.float32)
             for k, freq in enumerate(chord):
-                phases[k] += _TWO_PI * freq * inv_sr
-                w = 0.40 if k == 0 else (0.24 if k == 1 else 0.16)
-                # Fundamental + soft 2nd-harmonic Rhodes warmth.
-                sample += w * (math.sin(phases[k]) + 0.16 * math.sin(2.0 * phases[k]))
-            # Subtle detuned top shimmer (+0.6 Hz chorus warmth).
-            shimmer_phase += _TWO_PI * (chord[-1] + 0.6) * inv_sr
-            sample += 0.06 * math.sin(shimmer_phase)
-            pad_lp1 += pad_alpha * (sample - pad_lp1)
-            pad_lp2 += pad_alpha * (pad_lp1 - pad_lp2)
-            t_s = i * inv_sr
-            lfo = 0.86 + 0.14 * math.sin(_TWO_PI * pulse_hz * t_s)
-            edge_gain = 1.0
-            if i < fade_in_n:
-                edge_gain *= i / max(1, fade_in_n)
-            rem = total_samples - 1 - i
-            if rem < fade_out_n:
-                edge_gain *= rem / max(1, fade_out_n)
-            duck = smooth_duck[min(n_blocks - 1, i // duck_step)]
-            buf[i] += _AMBIENT_BASE_GAIN * edge_gain * chord_env * lfo * duck * pad_lp2
+                df = _TWO_PI * freq * inv_sr
+                w_k = 0.40 if k == 0 else (0.24 if k == 1 else 0.16)
+                g1, p1 = _h2_response(freq)
+                g2, p2 = _h2_response(2.0 * freq)
+                ph = np.float32(phases[k]) + np.float32(df) * st
+                acc += np.float32(w_k * g1) * np.sin(ph + np.float32(p1))
+                acc += np.float32(w_k * 0.16 * g2) * np.sin(np.float32(2.0) * ph + np.float32(p2))
+                phases[k] = (phases[k] + df * (m_c * ds)) % _TWO_PI
+            shimmer_f = chord[-1] + 0.6
+            df_s = _TWO_PI * shimmer_f * inv_sr
+            gs, ps = _h2_response(shimmer_f)
+            acc += np.float32(0.06 * gs) * np.sin(
+                np.float32(shimmer_phase + ps) + np.float32(df_s) * st
+            )
+            shimmer_phase = (shimmer_phase + df_s * (m_c * ds)) % _TWO_PI
+            acc *= one_bar_env[:m_c]
+            pad_c[start_c:end_c] = acc
+
+        t_lfo = np.arange(n_c, dtype=np.float32) * np.float32(_TWO_PI * pulse_hz * ds * inv_sr)
+        pad_c *= np.float32(_AMBIENT_BASE_GAIN) * (
+            np.float32(0.86) + np.float32(0.14) * np.sin(t_lfo)
+        )
+        # Apply smooth ducking and edge fades at coarse rate before 4x upsample (4x less RAM bw).
+        duck_arr = np.asarray(smooth_duck, dtype=np.float32)
+        if ds == 4:
+            c_idx = np.arange(n_c, dtype=np.int64) * 4
+            pad_c *= duck_arr[np.minimum(n_blocks - 1, c_idx // duck_step)]
+            fade_in_n = min(total_samples, round(0.8 * sample_rate))
+            fade_out_n = min(total_samples, round(1.2 * sample_rate))
+            if fade_in_n > 0:
+                fi_c = min(n_c, (fade_in_n + 3) // 4)
+                pad_c[:fi_c] *= np.minimum(
+                    np.float32(1.0),
+                    (c_idx[:fi_c].astype(np.float32) * np.float32(1.0 / max(1, fade_in_n))),
+                )
+            if fade_out_n > 0:
+                fo_start = max(0, (total_samples - fade_out_n) // 4)
+                rem_c = np.maximum(0, total_samples - 1 - c_idx[fo_start:])
+                pad_c[fo_start:] *= np.minimum(
+                    np.float32(1.0),
+                    rem_c.astype(np.float32) * np.float32(1.0 / max(1, fade_out_n)),
+                )
+            base = pad_c[:-1]
+            diff = pad_c[1:] - base
+            up = np.empty((base.size, 4), dtype=np.float32)
+            up[:, 0] = base
+            up[:, 1] = base + np.float32(0.25) * diff
+            up[:, 2] = base + np.float32(0.50) * diff
+            up[:, 3] = base + np.float32(0.75) * diff
+            buf += up.ravel()[:total_samples]
+        else:
+            _apply_edge_fades(pad_c)
+            duck_full = np.repeat(duck_arr, duck_step)[:total_samples]
+            buf += pad_c * duck_full
 
     # 1. Opening hook velvet sub-thump (0..300 ms): smooth 92 Hz -> 44 Hz pitch glide
     if include_hook_thump:
         thump_n = min(total_samples, round(0.300 * sample_rate))
-        attack_n = max(1, round(0.010 * sample_rate))
-        phase = 0.0
-        for i in range(thump_n):
-            p = i / max(1, thump_n - 1)
-            freq = 44.0 + 48.0 * math.exp(-5.0 * p)
-            phase += _TWO_PI * freq / sample_rate
-            env = (i / attack_n) if i < attack_n else math.exp(-4.2 * (i - attack_n) / thump_n)
-            buf[i] += _HOOK_THUMP_GAIN * env * math.sin(phase)
+        if thump_n > 0:
+            attack_n = max(1, round(0.010 * sample_rate))
+            j_th = np.arange(thump_n, dtype=np.float64)
+            p_th = j_th / float(max(1, thump_n - 1))
+            freq_th = 44.0 + 48.0 * np.exp(-5.0 * p_th)
+            phase_th = np.cumsum((_TWO_PI / float(sample_rate)) * freq_th)
+            env_th = np.where(
+                j_th < attack_n,
+                j_th / float(attack_n),
+                np.exp(-4.2 * (j_th - attack_n) / float(thump_n)),
+            )
+            buf[:thump_n] += (_HOOK_THUMP_GAIN * env_th * np.sin(phase_th)).astype(np.float32)
+
+    def _add_slice(start_idx: int, wave_arr: NDArray[np.float32]) -> None:
+        w_len = int(wave_arr.size)
+        if w_len == 0:
+            return
+        src_s = max(0, -start_idx)
+        dst_s = max(0, start_idx)
+        dst_e = min(total_samples, start_idx + w_len)
+        if dst_e > dst_s:
+            buf[dst_s:dst_e] += wave_arr[src_s : src_s + (dst_e - dst_s)]
 
     # 2. Tasteful airy whooshes centered on spaced A/B jump-cuts (180 ms Hann low-pass breeze)
     chosen = select_sfx_transitions_ms(transition_ms, duration_ms)
     whoosh_n = round(0.180 * sample_rate)
-    half_w = whoosh_n // 2
-    state = 0x5EED_C1A5
-    for cut_ms in chosen:
-        center = round(cut_ms * sample_rate / 1000.0)
-        start = center - half_w
-        lp1 = 0.0
-        lp2 = 0.0
-        for j in range(whoosh_n):
-            idx = start + j
-            if idx < 0 or idx >= total_samples:
-                continue
-            # Deterministic LCG white noise -> 2-pole sweeping low-pass filter (180->720->220 Hz)
-            state = (1664525 * state + 1013904223) & 0xFFFFFFFF
-            noise = (state / 2147483648.0) - 1.0
-            p = j / max(1, whoosh_n - 1)
-            hann = math.sin(math.pi * p)
-            env = hann * hann
-            cutoff = 180.0 + 540.0 * env
-            alpha = min(0.95, (_TWO_PI * cutoff) / (_TWO_PI * cutoff + sample_rate))
-            lp1 += alpha * (noise - lp1)
-            lp2 += alpha * (lp1 - lp2)
-            buf[idx] += (_WHOOSH_GAIN * 2.2) * env * lp2
+    if chosen and whoosh_n > 0:
+        half_w = whoosh_n // 2
+        j_w = np.arange(whoosh_n, dtype=np.float32)
+        hann_w = np.sin(np.float32(math.pi / max(1, whoosh_n - 1)) * j_w)
+        env_w = hann_w * hann_w
+        swept_all = _swept_two_pole_noise(len(chosen), whoosh_n, 0x5EED_C1A5, 180.0, 720.0, env_w)
+        gain_env_w = np.float32(_WHOOSH_GAIN * 2.2) * env_w
+        for idx_c, cut_ms in enumerate(chosen):
+            center = round(cut_ms * sample_rate / 1000.0)
+            _add_slice(center - half_w, gain_env_w * swept_all[idx_c])
 
     # 2b. Subtle organic air-whoosh swells timed cleanly to visual B-roll reveals (D-425).
     if broll_events_ms:
@@ -430,102 +517,97 @@ def write_cinema_sfx_wav(
             broll_events_ms, duration_ms, min_spacing_ms=3_500, max_count=6
         )
         br_n = round(0.220 * sample_rate)
-        br_half = br_n // 2
-        br_state = 0xB401_15E3
-        for b_ms in broll_chosen:
-            center = round(b_ms * sample_rate / 1000.0)
-            start = center - br_half
-            lp1 = 0.0
-            lp2 = 0.0
-            for j in range(br_n):
-                idx = start + j
-                if idx < 0 or idx >= total_samples:
-                    continue
-                br_state = (1664525 * br_state + 1013904223) & 0xFFFFFFFF
-                noise = (br_state / 2147483648.0) - 1.0
-                p = j / max(1, br_n - 1)
-                hann = math.sin(math.pi * p)
-                env = hann * hann
-                cutoff = 140.0 + 500.0 * env
-                alpha = min(0.95, (_TWO_PI * cutoff) / (_TWO_PI * cutoff + sample_rate))
-                lp1 += alpha * (noise - lp1)
-                lp2 += alpha * (lp1 - lp2)
-                buf[idx] += (_WHOOSH_GAIN * 1.9) * env * lp2
+        if broll_chosen and br_n > 0:
+            br_half = br_n // 2
+            j_br = np.arange(br_n, dtype=np.float32)
+            hann_br = np.sin(np.float32(math.pi / max(1, br_n - 1)) * j_br)
+            env_br = hann_br * hann_br
+            swept_br = _swept_two_pole_noise(
+                len(broll_chosen), br_n, 0xB401_15E3, 140.0, 640.0, env_br
+            )
+            gain_env_br = np.float32(_WHOOSH_GAIN * 1.9) * env_br
+            for idx_b, b_ms in enumerate(broll_chosen):
+                center = round(b_ms * sample_rate / 1000.0)
+                _add_slice(center - br_half, gain_env_br * swept_br[idx_b])
 
     # 3. Crystalline broadcast chime-pop for Stat Cards & Insight Callouts (115 ms dual-layer)
+    pop_chosen = select_sfx_transitions_ms(pop_ms, duration_ms, min_spacing_ms=2_500, max_count=8)
     pop_n = round(0.115 * sample_rate)
-    pop_att = max(1, round(0.004 * sample_rate))
-    for pop_t_ms in select_sfx_transitions_ms(
-        pop_ms, duration_ms, min_spacing_ms=2_500, max_count=8
-    ):
-        start = round(pop_t_ms * sample_rate / 1000.0)
-        phase = 0.0
-        bell1 = 0.0
-        bell2 = 0.0
-        for j in range(pop_n):
-            idx = start + j
-            if idx < 0 or idx >= total_samples:
-                continue
-            p = j / max(1, pop_n - 1)
-            freq = 250.0 + 320.0 * math.exp(-8.0 * p)
-            phase += _TWO_PI * freq / sample_rate
-            bell1 += _TWO_PI * 1046.50 / sample_rate  # C6 glassy chime overtone
-            bell2 += _TWO_PI * 1567.98 / sample_rate  # G6 harmonic air shimmer
-            pop_env = (j / pop_att) if j < pop_att else math.exp(-9.0 * (j - pop_att) / pop_n)
-            bell_env = (j / pop_att) if j < pop_att else math.exp(-5.2 * (j - pop_att) / pop_n)
-            buf[idx] += 0.082 * pop_env * math.sin(phase) + 0.026 * bell_env * (
-                math.sin(bell1) + 0.55 * math.sin(bell2)
-            )
+    if pop_chosen and pop_n > 0:
+        pop_att = max(1, round(0.004 * sample_rate))
+        j_p = np.arange(pop_n, dtype=np.float64)
+        p_p = j_p / float(max(1, pop_n - 1))
+        freq_p = 250.0 + 320.0 * np.exp(-8.0 * p_p)
+        phase_p = np.cumsum((_TWO_PI / float(sample_rate)) * freq_p)
+        bell1 = (_TWO_PI * 1046.50 / float(sample_rate)) * (j_p + 1.0)
+        bell2 = (_TWO_PI * 1567.98 / float(sample_rate)) * (j_p + 1.0)
+        pop_env = np.where(
+            j_p < pop_att,
+            j_p / float(pop_att),
+            np.exp(-9.0 * (j_p - pop_att) / float(pop_n)),
+        )
+        bell_env = np.where(
+            j_p < pop_att,
+            j_p / float(pop_att),
+            np.exp(-5.2 * (j_p - pop_att) / float(pop_n)),
+        )
+        pop_wave = (
+            0.082 * pop_env * np.sin(phase_p)
+            + 0.026 * bell_env * (np.sin(bell1) + 0.55 * np.sin(bell2))
+        ).astype(np.float32)
+        for pop_t_ms in pop_chosen:
+            _add_slice(round(pop_t_ms * sample_rate / 1000.0), pop_wave)
 
     # 4. Silky 360 ms upward filtered cold-open transition risers + tight 130 ms velvety sub-drop
+    riser_chosen = select_sfx_transitions_ms(
+        riser_ms, duration_ms, min_spacing_ms=3_000, max_count=3
+    )
     riser_n = round(0.360 * sample_rate)
     drop_n = round(0.130 * sample_rate)
-    r_state = 0xC01D_09E4
-    for r_t_ms in select_sfx_transitions_ms(
-        riser_ms, duration_ms, min_spacing_ms=3_000, max_count=3
-    ):
-        end_idx = round(r_t_ms * sample_rate / 1000.0)
-        start_idx = end_idx - riser_n
-        r_lp1 = 0.0
-        r_lp2 = 0.0
-        r_phase = 0.0
-        for j in range(riser_n):
-            idx = start_idx + j
-            if idx < 0 or idx >= total_samples:
-                continue
-            p = j / max(1, riser_n - 1)
-            # Exponential upward swell peaking right before the cut, then crisp 15 ms taper.
-            taper = 1.0 if p < 0.94 else max(0.0, (1.0 - p) / 0.06)
-            env = (p * p) * taper
-            r_state = (1664525 * r_state + 1013904223) & 0xFFFFFFFF
-            noise = (r_state / 2147483648.0) - 1.0
-            cutoff = 220.0 + 1980.0 * (p * p)
-            alpha = min(0.95, (_TWO_PI * cutoff) / (_TWO_PI * cutoff + sample_rate))
-            r_lp1 += alpha * (noise - r_lp1)
-            r_lp2 += alpha * (r_lp1 - r_lp2)
-            r_phase += _TWO_PI * (150.0 + 310.0 * p) / sample_rate
-            buf[idx] += env * (0.125 * r_lp2 + 0.032 * math.sin(r_phase))
-        d_phase = 0.0
-        d_att = max(1, round(0.008 * sample_rate))
-        for j in range(drop_n):
-            idx = end_idx + j
-            if idx < 0 or idx >= total_samples:
-                continue
-            p = j / max(1, drop_n - 1)
-            d_freq = 38.0 + 32.0 * math.exp(-6.0 * p)
-            d_phase += _TWO_PI * d_freq / sample_rate
-            d_env = (j / d_att) if j < d_att else math.exp(-5.0 * (j - d_att) / drop_n)
-            buf[idx] += 0.068 * d_env * math.sin(d_phase)
+    if riser_chosen:
+        j_r = np.arange(riser_n, dtype=np.float64)
+        p_r = j_r / float(max(1, riser_n - 1))
+        taper = np.where(p_r < 0.94, 1.0, np.maximum(0.0, (1.0 - p_r) / 0.06))
+        p_sq = (p_r * p_r).astype(np.float32)
+        env_r = ((p_r * p_r) * taper).astype(np.float32)
+        r_phase = np.cumsum((_TWO_PI / float(sample_rate)) * (150.0 + 310.0 * p_r))
+        r_tone = (0.032 * np.sin(r_phase)).astype(np.float32)
 
-    pcm = array.array("h")
-    for s in buf:
-        clamped = -1.0 if s < -1.0 else (1.0 if s > 1.0 else s)
-        pcm.append(int(round(clamped * 32767.0)))
+        drop_wave: NDArray[np.float32] | None = None
+        if drop_n > 0:
+            d_att = max(1, round(0.008 * sample_rate))
+            j_d = np.arange(drop_n, dtype=np.float64)
+            p_d = j_d / float(max(1, drop_n - 1))
+            d_freq = 38.0 + 32.0 * np.exp(-6.0 * p_d)
+            d_phase = np.cumsum((_TWO_PI / float(sample_rate)) * d_freq)
+            d_env = np.where(
+                j_d < d_att,
+                j_d / float(d_att),
+                np.exp(-5.0 * (j_d - d_att) / float(drop_n)),
+            )
+            drop_wave = (0.068 * d_env * np.sin(d_phase)).astype(np.float32)
+
+        swept_risers = (
+            _swept_two_pole_noise(len(riser_chosen), riser_n, 0xC01D_09E4, 220.0, 2200.0, p_sq)
+            if riser_n > 0
+            else None
+        )
+        for idx_r, r_t_ms in enumerate(riser_chosen):
+            end_idx = round(r_t_ms * sample_rate / 1000.0)
+            if swept_risers is not None:
+                _add_slice(
+                    end_idx - riser_n,
+                    env_r * (np.float32(0.125) * swept_risers[idx_r] + r_tone),
+                )
+            if drop_wave is not None:
+                _add_slice(end_idx, drop_wave)
+
+    pcm_bytes = np.rint(np.clip(buf, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        wf.writeframes(pcm.tobytes())
+        wf.writeframes(pcm_bytes)
     return path
