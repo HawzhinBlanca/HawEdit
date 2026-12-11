@@ -57,6 +57,8 @@ from hawedit.v8.lang_profile import (
     get_language_profile,
 )
 from hawedit.v8.schema import (
+    CAPTION_MAX_SHORT_3_CHARS,
+    CAPTION_MAX_WORDS,
     CameraMove,
     CaptionBeat,
     CritiqueVerdict,
@@ -824,6 +826,82 @@ def _sanitize_local_word_repairs(
     return accepted
 
 
+def _sanitize_local_caption_beats(
+    raw_beats: Sequence[Any],
+    words: Sequence[Word],
+    word_repairs: Sequence[Any] = (),
+) -> list[dict[str, Any]]:
+    """Sanitize LLM CaptionBeats to enforce D-383 <=3 words & <=14 chars on 3-word beats."""
+    word_texts = [word.w for word in words]
+    n_words = len(word_texts)
+    for raw_r in word_repairs:
+        if not isinstance(raw_r, Mapping):
+            continue
+        try:
+            r = WordRepair.from_dict(raw_r)
+        except (ValueError, TypeError, DirectorScriptError):
+            continue
+        end_i = r.span_end_index
+        if r.word_index < n_words and end_i < n_words:
+            word_texts[r.word_index] = r.repaired
+            for idx in range(r.word_index + 1, end_i + 1):
+                word_texts[idx] = ""
+
+    accepted: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for beat in raw_beats:
+        if not isinstance(beat, Mapping):
+            continue
+        raw_indices = beat.get("word_indices")
+        if not isinstance(raw_indices, list) or not raw_indices:
+            continue
+        clean_indices: list[int] = []
+        local_seen: set[int] = set()
+        for raw_idx in raw_indices:
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int):
+                continue
+            if raw_idx < 0 or raw_idx >= n_words or raw_idx in seen or raw_idx in local_seen:
+                continue
+            local_seen.add(raw_idx)
+            clean_indices.append(raw_idx)
+        if not clean_indices:
+            continue
+        clean_indices.sort()
+        raw_pw = beat.get("power_word_index")
+        pw: int | None = (
+            raw_pw if (not isinstance(raw_pw, bool) and isinstance(raw_pw, int)) else None
+        )
+        raw_color = beat.get("accent_color")
+        accent = (
+            _normalize_beat_accent_color(raw_color) if isinstance(raw_color, str) else "#FFE500"
+        )
+        for off in range(0, len(clean_indices), CAPTION_MAX_WORDS):
+            chunk = clean_indices[off : off + CAPTION_MAX_WORDS]
+            non_empty = [word_texts[i] for i in chunk if word_texts[i]]
+            if (
+                len(non_empty) == CAPTION_MAX_WORDS
+                and len(" ".join(non_empty)) > CAPTION_MAX_SHORT_3_CHARS
+            ):
+                sub_chunks: tuple[list[int], ...] = (chunk[:2], chunk[2:])
+            else:
+                sub_chunks = (chunk,)
+            for sc in sub_chunks:
+                if not sc:
+                    continue
+                sc_pw = pw if (pw is not None and pw in sc) else None
+                try:
+                    cb = CaptionBeat(
+                        word_indices=tuple(sc),
+                        power_word_index=sc_pw,
+                        accent_color=accent,
+                    )
+                except DirectorScriptError:
+                    continue
+                seen.update(sc)
+                accepted.append(cb.to_dict())
+    return accepted
+
+
 def _parse_director_script_json(
     raw_text: str,
     *,
@@ -881,14 +959,22 @@ def _parse_director_script_json(
             ]
     raw_beats = merged.get("caption_beats")
     if isinstance(raw_beats, list):
-        norm_beats: list[Any] = []
-        for beat in raw_beats:
-            if isinstance(beat, Mapping):
-                color = beat.get("accent_color")
-                if isinstance(color, str):
-                    beat = {**beat, "accent_color": _normalize_beat_accent_color(color)}
-            norm_beats.append(beat)
-        merged["caption_beats"] = norm_beats
+        if sanitize_visual_interrupts:
+            sanitized_repairs = (
+                merged["word_repairs"] if isinstance(merged.get("word_repairs"), list) else ()
+            )
+            merged["caption_beats"] = _sanitize_local_caption_beats(
+                raw_beats, words, sanitized_repairs
+            )
+        else:
+            norm_beats: list[Any] = []
+            for beat in raw_beats:
+                if isinstance(beat, Mapping):
+                    color = beat.get("accent_color")
+                    if isinstance(color, str):
+                        beat = {**beat, "accent_color": _normalize_beat_accent_color(color)}
+                norm_beats.append(beat)
+            merged["caption_beats"] = norm_beats
     try:
         script = DirectorScript.from_dict(merged)
         if not script.hook_title_ckb.strip():

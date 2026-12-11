@@ -1537,14 +1537,15 @@ def _condense_long_hook_headline(
     clause_toks = first_clause.split()
     tokens = clause_toks if 3 <= len(clause_toks) <= 8 else raw.split()[:7]
     dangling = dangling_conjunctions | _EN_DANGLING_HEADLINE_ENDINGS
-    while len(tokens) > 3:
-        tail_key = tokens[-1].rstrip(".,;:!?\"'").lower()
-        if tail_key in dangling or not tail_key:
+    while tokens:
+        tokens[-1] = tokens[-1].rstrip(" -\u2013\u2014:;,")
+        if not tokens[-1]:
             tokens.pop()
-        else:
-            break
-    if tokens:
-        tokens[-1] = tokens[-1].rstrip(",;:")
+            continue
+        if len(tokens) > 3 and tokens[-1].strip(".,;:!?\"'-\u2013\u2014").lower() in dangling:
+            tokens.pop()
+            continue
+        break
     return " ".join(t for t in tokens if t).strip()
 
 
@@ -10679,7 +10680,9 @@ def compile_v8_clip(
                         is_local_omni = active_cfg.director_backend == "local-omni"
                         patch_to_apply: dict[str, Any] = dict(verdict.patch)
                         if is_local_omni:
-                            if isinstance(patch_to_apply.get("cuts"), list):
+                            if use_real_media and "cuts" in patch_to_apply:
+                                patch_to_apply.pop("cuts", None)
+                            elif isinstance(patch_to_apply.get("cuts"), list):
                                 patch_to_apply["cuts"] = _sanitize_local_cuts(
                                     patch_to_apply["cuts"],
                                     words=effective_words,
@@ -10698,52 +10701,56 @@ def compile_v8_clip(
                                         continue
                                 patch_to_apply["word_repairs"] = valid_raw_repairs
                         patched_beats = "caption_beats" in patch_to_apply
-                        try:
-                            candidate_script = _normalize_critique_word_repairs(
-                                apply_critique_patch(script, patch_to_apply),
-                                effective_words=effective_words,
-                                prior_repaired_words=repaired_words,
-                                prior_repair_idx_map=prior_map,
-                            )
-                            if is_local_omni and candidate_script.word_repairs:
-                                clean_repairs = _sanitize_local_word_repairs(
-                                    [r.to_dict() for r in candidate_script.word_repairs],
-                                    effective_words,
+                        if is_local_omni and not patch_to_apply:
+                            candidate_script = prev_script
+                        else:
+                            try:
+                                candidate_script = _normalize_critique_word_repairs(
+                                    apply_critique_patch(script, patch_to_apply),
+                                    effective_words=effective_words,
+                                    prior_repaired_words=repaired_words,
+                                    prior_repair_idx_map=prior_map,
                                 )
-                                candidate_script = replace(
-                                    candidate_script,
-                                    word_repairs=tuple(
-                                        WordRepair.from_dict(d) for d in clean_repairs
-                                    ),
+                                if is_local_omni and candidate_script.word_repairs:
+                                    clean_repairs = _sanitize_local_word_repairs(
+                                        [r.to_dict() for r in candidate_script.word_repairs],
+                                        effective_words,
+                                    )
+                                    candidate_script = replace(
+                                        candidate_script,
+                                        word_repairs=tuple(
+                                            WordRepair.from_dict(d) for d in clean_repairs
+                                        ),
+                                    )
+                                val_script = candidate_script
+                                orig_val_beats = (
+                                    None
+                                    if patched_beats
+                                    else orig_beats_by_remapped.get(val_script.caption_beats)
                                 )
-                            val_script = candidate_script
-                            orig_val_beats = (
-                                None
-                                if patched_beats
-                                else orig_beats_by_remapped.get(val_script.caption_beats)
-                            )
-                            if orig_val_beats is not None:
-                                val_script = replace(val_script, caption_beats=orig_val_beats)
-                            val_pre_remapped = bool(
-                                val_script.caption_beats
-                                and (
-                                    patched_beats or val_script.caption_beats in remapped_beats_set
+                                if orig_val_beats is not None:
+                                    val_script = replace(val_script, caption_beats=orig_val_beats)
+                                val_pre_remapped = bool(
+                                    val_script.caption_beats
+                                    and (
+                                        patched_beats
+                                        or val_script.caption_beats in remapped_beats_set
+                                    )
                                 )
-                            )
-                            validate_director_script(
-                                replace(val_script, caption_beats=())
-                                if val_pre_remapped
-                                else val_script,
-                                duration_ms=effective_duration_ms,
-                                words=effective_words,
-                            )
-                        except DirectorScriptError as exc:
-                            if is_local_omni:
-                                raise ReelQualityError(
-                                    "Watch-Before-Ship local-omni critique patch invalid "
-                                    f"for {clip_id}: {exc}"
-                                ) from exc
-                            raise
+                                validate_director_script(
+                                    replace(val_script, caption_beats=())
+                                    if val_pre_remapped
+                                    else val_script,
+                                    duration_ms=effective_duration_ms,
+                                    words=effective_words,
+                                )
+                            except DirectorScriptError as exc:
+                                if is_local_omni:
+                                    raise ReelQualityError(
+                                        "Watch-Before-Ship local-omni critique patch invalid "
+                                        f"for {clip_id}: {exc}"
+                                    ) from exc
+                                raise
                         if is_local_omni and candidate_script == prev_script:
                             # Local-LLM patch became a no-op after sanitization; keep rendered_mp4
                             # intact and skip redundant re-render before verdict check.

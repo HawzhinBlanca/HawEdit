@@ -2289,3 +2289,239 @@ def test_p10_concise_hook_headline_flags_too_long_and_condenses_english_paragrap
         semantic_hook_title_ckb="Why Art Fuels Scientific Breakthroughs",
     )
     assert res_sem.script.hook_title_ckb == "Why Art Fuels Scientific Breakthroughs"
+
+
+def test_p10_local_omni_d383_caption_beats_hook_dash_strip_and_real_media_critique_cuts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sanitize >14-char 3-word beats, strip trailing dashes, drop cuts in real-media Critique."""
+    from collections.abc import Mapping
+
+    from hawedit.v8.compiler import V8CompileError, _condense_long_hook_headline
+    from hawedit.v8.director import LocalOmniDirector
+    from hawedit.v8.schema import DirectorScriptError
+
+    # 1. LocalOmniDirector splits >14-char 3-word beat ('holidays to Devon' = 17 chars) per D-383,
+    #    keeps short 3-word beat ('we can win' = 10 chars), and slices 4-word beats to <=3.
+    words = (
+        Word("holidays", 0, 300, 0.96),
+        Word("to", 350, 500, 0.98),
+        Word("Devon", 550, 900, 0.97),
+        Word("we", 950, 1_100, 0.99),
+        Word("can", 1_150, 1_300, 0.99),
+        Word("win", 1_350, 1_550, 0.99),
+        Word("a", 1_600, 1_700, 0.99),
+        Word("very", 1_750, 1_950, 0.99),
+        Word("big", 2_000, 2_200, 0.99),
+        Word("race.", 2_250, 2_550, 0.99),
+    )
+    payload = {
+        "hook_title_ckb": "Holidays in Devon Explained",
+        "word_repairs": [],
+        "cuts": [],
+        "camera_moves": [],
+        "caption_beats": [
+            {"word_indices": [0, 1, 2], "power_word_index": 2, "accent_color": "#00F0FF"},
+            {"word_indices": [3, 4, 5], "power_word_index": 5, "accent_color": "#FFE500"},
+            {"word_indices": [6, 7, 8, 9], "power_word_index": 9, "accent_color": "#B8FF2E"},
+        ],
+        "visual_interrupts": [],
+    }
+
+    def _transport(_url: str, _body: bytes | None, _headers: Mapping[str, str]) -> tuple[int, str]:
+        return (
+            200,
+            json.dumps(
+                {"choices": [{"message": {"content": json.dumps(payload)}}]},
+                ensure_ascii=False,
+            ),
+        )
+
+    src = tmp_path / "en_d383.mp4"
+    src.write_bytes(b"mp4")
+    local_dir = LocalOmniDirector(
+        model_id="qwen2.5:7b", modality="text", include_audio=False, transport=_transport
+    )
+    script = local_dir.direct_clip(
+        source_mp4=src,
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        clip_id="r05-d383",
+        words=words,
+        language="en",
+    )
+    assert [b.word_indices for b in script.caption_beats] == [
+        (0, 1),
+        (2,),
+        (3, 4, 5),
+        (6, 7, 8),
+        (9,),
+    ]
+    assert script.caption_beats[0].power_word_index is None
+    assert script.caption_beats[0].accent_color == "#00F0FF"
+    assert script.caption_beats[1].power_word_index == 2
+    assert script.caption_beats[1].accent_color == "#00F0FF"
+    assert script.caption_beats[2].power_word_index == 5
+    assert script.caption_beats[4].power_word_index == 9
+
+    # validate_director_script itself stays 100% strict against 17-char 3-word beats!
+    with pytest.raises(DirectorScriptError, match="exceeds <= 14 char limit"):
+        validate_director_script(
+            DirectorScript(
+                clip_id="strict-d383",
+                hook_title_ckb="Holidays in Devon",
+                caption_beats=(
+                    CaptionBeat(word_indices=(0, 1, 2), power_word_index=2, accent_color="#00F0FF"),
+                ),
+            ),
+            duration_ms=3_000,
+            words=words,
+        )
+
+    # 2. _condense_long_hook_headline strips trailing '-', '–', '—', ':', ';', ','.
+    assert (
+        _condense_long_hook_headline(
+            "Flood Risks: Why Personal Belongings Matter - When storms strike coastal towns hard"
+        )
+        == "Flood Risks: Why Personal Belongings Matter"
+    )
+    assert (
+        _condense_long_hook_headline(
+            "Flood Risks: Why Personal Belongings Matter — and what communities can prepare next"
+        )
+        == "Flood Risks: Why Personal Belongings Matter"
+    )
+    assert (
+        _condense_long_hook_headline(
+            "Flood Risks: Why Personal Belongings Matter: a long explanation of storm defenses"
+        )
+        == "Flood Risks: Why Personal Belongings Matter"
+    )
+
+    # 3. Local-omni real-media Critique patch drops "cuts" (even valid boundary cuts!) so
+    #    real-media assembly never fails, while direct cur.cuts still fail-stops strictly.
+    wav = _make_wav(tmp_path / "en_crit_real.wav")
+    real_words = words[:4]
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=2_000,
+            effective_words=real_words,
+            raw_shot_cuts_ms=(),
+            effective_shot_cuts_ms=(),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=wav,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+
+    def _fake_render_subs(_self: Any, **kw: Any) -> SubtitleArtifact:
+        out_p: Path = kw["out_dir"]
+        out_p.mkdir(parents=True, exist_ok=True)
+        ass_p = out_p / f"{kw['script'].clip_id}.v8.ass"
+        ass_p.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=1)
+
+    def _fake_render_media(_self: Any, **kw: Any) -> Path:
+        mp4_p: Path = kw["output_mp4"]
+        mp4_p.write_bytes(b"mp4")
+        return mp4_p
+
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8SubtitleRenderer, "render_subtitles", _fake_render_subs
+    )
+    monkeypatch.setattr(compiler_mod.DefaultV8ClipRenderer, "render_clip_media", _fake_render_media)
+
+    class _RealCritDir:
+        def __init__(self, initial_cuts: tuple[Any, ...], verdicts: list[CritiqueVerdict]) -> None:
+            self._initial_cuts = initial_cuts
+            self._verdicts = list(verdicts)
+
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="Holidays in Devon",
+                cuts=self._initial_cuts,
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return self._verdicts.pop(0)
+
+    res_real = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r05-real-crit",
+        clip_in_ms=0,
+        clip_out_ms=2_000,
+        words=real_words,
+        out_dir=tmp_path / "out_real_crit",
+        config=V8CompileConfig(
+            language="en",
+            director_backend="local-omni",
+            sub_engine="libass",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=True,
+            enable_local_vlm=False,
+        ),
+        director=_RealCritDir(
+            (),
+            [
+                CritiqueVerdict(
+                    approved=False,
+                    score=74.0,
+                    issues=("tighten headline",),
+                    patch={
+                        "cuts": [
+                            {
+                                "start_ms": 300,
+                                "end_ms": 350,
+                                "kind": "silence",
+                                "reason": "valid boundary cut",
+                            }
+                        ],
+                        "hook_title_ckb": "Devon Holidays Explained",
+                    },
+                ),
+                CritiqueVerdict(approved=True, score=95.0),
+            ],
+        ),
+    )
+    assert res_real.script.cuts == ()
+    assert res_real.script.hook_title_ckb == "Devon Holidays Explained"
+
+    # Strict fail-stop at compiler.py real-media cur.cuts guard stays 100% intact!
+    from hawedit.v8.schema import CutRegion
+
+    with pytest.raises(V8CompileError, match="DirectorScript.cuts .* are not executed"):
+        compile_v8_clip(
+            source_mp4=src,
+            clip_id="r05-real-strict-cuts",
+            clip_in_ms=0,
+            clip_out_ms=2_000,
+            words=real_words,
+            out_dir=tmp_path / "out_real_strict",
+            config=V8CompileConfig(
+                language="en",
+                director_backend="local-omni",
+                sub_engine="libass",
+                enable_asd=False,
+                enable_grill=False,
+                enable_critique=False,
+                enable_local_vlm=False,
+            ),
+            director=_RealCritDir(
+                (CutRegion(start_ms=300, end_ms=350, kind="silence", reason="initial cut"),),
+                [],
+            ),
+        )
