@@ -108,6 +108,7 @@ from hawedit.v8.lang_profile import detect_transcript_language, get_language_pro
 from hawedit.v8.schema import (
     CAMERA_MAX_SCALE,
     CAMERA_MIN_SCALE,
+    CAPTION_MAX_SHORT_3_CHARS,
     CameraMove,
     CaptionBeat,
     CritiqueVerdict,
@@ -4810,6 +4811,8 @@ def remap_caption_beats_after_repairs(
     beats: Sequence[CaptionBeat],
     index_map: Mapping[int, tuple[int, ...]],
     new_word_count: int,
+    *,
+    repaired_words: Sequence[Word] | None = None,
 ) -> tuple[CaptionBeat, ...]:
     """Remap ``CaptionBeat.word_indices`` and ``power_word_index`` after merge/split/delete."""
     if not beats or new_word_count <= 0:
@@ -4830,18 +4833,28 @@ def remap_caption_beats_after_repairs(
             pw_cands = [ni for ni in index_map.get(beat.power_word_index, ()) if ni in mapped_ids]
             if pw_cands:
                 pw_mapped = pw_cands[0]
-        # Keep every chunk within CAPTION_MAX_WORDS (3) if a split expanded a 2-3 word beat.
+        # Keep every chunk within CAPTION_MAX_WORDS (3) and D-383's <= 14-char 3-word limit.
         for start in range(0, len(mapped_ids), 3):
             chunk = tuple(mapped_ids[start : start + 3])
-            used.update(chunk)
-            chunk_pw = pw_mapped if pw_mapped in chunk else None
-            remapped.append(
-                CaptionBeat(
-                    word_indices=chunk,
-                    power_word_index=chunk_pw,
-                    accent_color=beat.accent_color,
+            if (
+                repaired_words is not None
+                and len(chunk) == 3
+                and all(0 <= i < len(repaired_words) for i in chunk)
+                and len(" ".join(repaired_words[i].w for i in chunk)) > CAPTION_MAX_SHORT_3_CHARS
+            ):
+                sub_chunks: tuple[tuple[int, ...], ...] = (chunk[:2], chunk[2:])
+            else:
+                sub_chunks = (chunk,)
+            for sub_chunk in sub_chunks:
+                used.update(sub_chunk)
+                chunk_pw = pw_mapped if pw_mapped in sub_chunk else None
+                remapped.append(
+                    CaptionBeat(
+                        word_indices=sub_chunk,
+                        power_word_index=chunk_pw,
+                        accent_color=beat.accent_color,
+                    )
                 )
-            )
     return tuple(remapped)
 
 
@@ -9473,7 +9486,10 @@ def compile_v8_clip(
                             effective_script = replace(
                                 effective_script,
                                 caption_beats=remap_caption_beats_after_repairs(
-                                    effective_script.caption_beats, prior_to_new, len(repaired)
+                                    effective_script.caption_beats,
+                                    prior_to_new,
+                                    len(repaired),
+                                    repaired_words=repaired,
                                 ),
                             )
                     validate_director_script(
@@ -9497,7 +9513,10 @@ def compile_v8_clip(
                 ) and effective_script.caption_beats:
                     pre_remap_beats = effective_script.caption_beats
                     remapped_beats = remap_caption_beats_after_repairs(
-                        pre_remap_beats, repair_idx_map, len(repaired)
+                        pre_remap_beats,
+                        repair_idx_map,
+                        len(repaired),
+                        repaired_words=repaired,
                     )
                     orig_beats_by_remapped[remapped_beats] = pre_remap_beats
                     effective_script = replace(effective_script, caption_beats=remapped_beats)

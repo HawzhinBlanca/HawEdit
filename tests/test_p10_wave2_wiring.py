@@ -35,9 +35,11 @@ from hawedit.v8.compiler import (
     _filter_hallucinated_fused_echo_repairs,
     _resolve_safe_hook_y_top_px,
     _validate_grounded_cards,
+    apply_word_repairs_with_index_map,
     compile_v8_clip,
     composite_subtitle_overlay_onto_clean_base,
     measure_audio_seam_clicks_db,
+    remap_caption_beats_after_repairs,
     strip_laughter_tokens_with_index_map,
 )
 from hawedit.v8.delivery_pack import ClientDeliveryPack
@@ -51,6 +53,7 @@ from hawedit.v8.schema import (
     DirectorScript,
     VisualInterrupt,
     WordRepair,
+    validate_director_script,
 )
 from hawedit.v8.story_editor import MultiCutStoryRecipe, VisualCue, WordSpan
 from hawedit.v8.styles import get_client_style_preset
@@ -1684,3 +1687,126 @@ def test_item13_cli_asr_flags_fastwhisper_and_http_asr_model_override(
     )
     assert b"kurdish-omniasr-7b" in seen_multipart_bodies[0]
     assert b"custom-asr-v2" in seen_multipart_bodies[1]
+
+
+def test_r8_offline_remap_splits_overlong_3word_beat_and_reuses_proxy_wav(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Exact R8-Offline bug: 2-word beat expands via split repair into 3-word 17-char chunk
+    #    'ئەوە ژیری دەستکرد' (> 14 char D-383 limit). Must split cleanly into (0, 1) + (2,)
+    #    preserving power_word_index and passing validate_director_script!
+    raw_words = (
+        Word(w="ئەوە", start_ms=0, end_ms=300, conf=0.95),
+        Word(w="ژیریدەستکرد", start_ms=300, end_ms=1_100, conf=0.95),
+        Word(w="ئەم", start_ms=1_100, end_ms=1_300, conf=0.95),
+        Word(w="کەس", start_ms=1_300, end_ms=1_500, conf=0.95),
+        Word(w="لێرە", start_ms=1_500, end_ms=1_800, conf=0.95),
+    )
+    split_repair = WordRepair(
+        word_index=1,
+        original="ژیریدەستکرد",
+        repaired="ژیری دەستکرد",
+        op="split",
+        reason="split glued Sorani compound",
+    )
+    repaired_words, idx_map = apply_word_repairs_with_index_map(raw_words, (split_repair,))
+    assert [w.w for w in repaired_words[:3]] == ["ئەوە", "ژیری", "دەستکرد"]
+    assert len(" ".join(w.w for w in repaired_words[:3])) == 17
+
+    orig_beats = (
+        CaptionBeat(word_indices=(0, 1), power_word_index=1, accent_color="#B8FF2E"),
+        CaptionBeat(word_indices=(2, 3, 4), power_word_index=3, accent_color="#B8FF2E"),
+    )
+    remapped = remap_caption_beats_after_repairs(
+        orig_beats, idx_map, len(repaired_words), repaired_words=repaired_words
+    )
+    # Overlong 3-word chunk (17 chars) splits into (0, 1) + (2,); short 3-word chunk (<=14) stays!
+    assert [b.word_indices for b in remapped] == [(0, 1), (2,), (3, 4, 5)]
+    assert remapped[0].power_word_index == 1
+    assert remapped[1].power_word_index is None
+    assert remapped[2].power_word_index == 4
+    validate_director_script(
+        DirectorScript(
+            clip_id="r8-d383",
+            hook_title_ckb="ئەمە ژیری دەستکردە",
+            caption_beats=remapped,
+        ),
+        duration_ms=2_000,
+        words=repaired_words,
+    )
+
+    # Verify power_word_index on the 3rd word moves to the second sub-chunk (chunk[2:]).
+    pw_on_third = (CaptionBeat(word_indices=(0, 1, 2), power_word_index=2, accent_color="#FFD43B"),)
+    ident_map = {i: (i,) for i in range(len(repaired_words))}
+    split_pw = remap_caption_beats_after_repairs(
+        pw_on_third, ident_map, len(repaired_words), repaired_words=repaired_words
+    )
+    assert [b.word_indices for b in split_pw] == [(0, 1), (2,)]
+    assert split_pw[0].power_word_index is None
+    assert split_pw[1].power_word_index == 2
+
+    # Backwards compatibility: repaired_words=None preserves original chunking.
+    legacy = remap_caption_beats_after_repairs(orig_beats, idx_map, len(repaired_words))
+    assert [b.word_indices for b in legacy] == [(0, 1, 2), (3, 4, 5)]
+
+    # 2. Offline WAV extraction reuses episode_proxy.episode_wav_48k instead of re-reading source!
+    src_mp4 = tmp_path / "big_4k_source.mp4"
+    src_mp4.write_bytes(b"fake-4k-mp4")
+    proxy_mp4 = tmp_path / "proxy_640p.mp4"
+    proxy_mp4.write_bytes(b"proxy")
+    proxy_wav = _make_wav(tmp_path / "episode_48k.wav")
+    fake_ff = tmp_path / "ffmpeg.exe"
+    fake_ff.write_bytes(b"ff")
+    tx_json = tmp_path / "tx.json"
+    tx_json.write_text(
+        json.dumps(
+            {
+                "words": [
+                    {"w": "سڵاو", "start_ms": 0, "end_ms": 400, "conf": 0.95},
+                    {"w": "جیهان.", "start_ms": 400, "end_ms": 900, "conf": 0.95},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen_extract_sources: list[Path] = []
+    monkeypatch.setattr(
+        episode_mod,
+        "build_or_load_episode_proxy",
+        lambda *_a, **_kw: EpisodeMediaProxy(
+            source_video=src_mp4,
+            proxy_video_640p=proxy_mp4,
+            episode_wav_48k=proxy_wav,
+            source_width=3840,
+            source_height=2160,
+            proxy_width=640,
+            proxy_height=360,
+            fps=25.0,
+            duration_ms=10_000,
+            hwaccel_used="cuda",
+        ),
+    )
+
+    def _spy_extract(media_in: Path, *_a: Any, **_kw: Any) -> Path:
+        seen_extract_sources.append(media_in)
+        return proxy_wav
+
+    monkeypatch.setattr(episode_mod, "extract_audio", _spy_extract)
+    monkeypatch.setattr(
+        episode_mod,
+        "discover_viral_arcs_offline",
+        lambda *_a, **_kw: (_ for _ in ()).throw(V8EpisodeError("stop-after-offline-wav")),
+    )
+    with pytest.raises(V8EpisodeError, match="stop-after-offline-wav"):
+        compile_v8_episode(
+            source=src_mp4,
+            out_dir=tmp_path / "out_offline_wav",
+            transcript_path=tx_json,
+            config=V8EpisodeConfig(
+                director="offline",
+                ffmpeg=fake_ff,
+                enable_asd=False,
+                enable_local_vlm=False,
+            ),
+        )
+    assert seen_extract_sources == [proxy_wav]

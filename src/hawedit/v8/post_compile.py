@@ -1471,8 +1471,14 @@ def export_v8_clip_master(
                 op=sr.op,
             )
         new_beats = (
-            _c().remap_caption_beats_after_repairs(script.caption_beats, master_idx_map, len(words))
-            if script.caption_beats and any(r.op != "replace" for r in sanitized_master_repairs)
+            _c().remap_caption_beats_after_repairs(
+                script.caption_beats, master_idx_map, len(words), repaired_words=words
+            )
+            if script.caption_beats
+            and (
+                any(r.op != "replace" for r in sanitized_master_repairs)
+                or any(len(b.word_indices) == 3 for b in script.caption_beats)
+            )
             else script.caption_beats
         )
         script = replace(

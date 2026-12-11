@@ -3049,8 +3049,13 @@ def compile_v8_episode(
                     "No ffmpeg binary available to extract Stage 0 WAV for offline arc discovery"
                 )
             work_dir.mkdir(parents=True, exist_ok=True)
+            audio_extract_src = (
+                episode_proxy.episode_wav_48k
+                if (episode_proxy is not None and episode_proxy.episode_wav_48k.is_file())
+                else source
+            )
             resolved_wav_path = extract_audio(
-                source,
+                audio_extract_src,
                 work_dir / "audio.wav",
                 ffmpeg=ffmpeg_bin,
                 normalize=transcript_path is None,
