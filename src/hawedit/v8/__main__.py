@@ -528,6 +528,24 @@ def build_episode_parser() -> argparse.ArgumentParser:
         help="Run Stage 0/1 WSL OmniASR automatically when --transcript is omitted.",
     )
     p.add_argument(
+        "--asr-backend",
+        choices=("auto", "omni-wsl", "omni-http", "faster-whisper"),
+        default="auto",
+        help=(
+            "Stage-1 ASR backend when --transcript is omitted: auto (uses faster-whisper "
+            "for --lang en when installed), omni-wsl, omni-http, or faster-whisper."
+        ),
+    )
+    p.add_argument(
+        "--asr-model",
+        type=str,
+        default=None,
+        help=(
+            "Optional ASR model override for --asr-backend omni-http "
+            "(default: kurdish-omniasr-7b) or faster-whisper (default: large-v3-turbo)."
+        ),
+    )
+    p.add_argument(
         "--asr-url",
         type=str,
         action="append",
@@ -643,8 +661,11 @@ def build_episode_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--pipeline-workers",
         type=int,
-        default=2,
-        help="Bounded concurrent clip pipeline workers with NVENC semaphore gate (default: 2).",
+        default=3,
+        help=(
+            "Bounded concurrent clip pipeline workers with NVENC semaphore gate "
+            "(default: 3; auto-scales to 4 on >=2 GPUs when not explicitly set)."
+        ),
     )
     p.add_argument(
         "--pro",
@@ -1583,6 +1604,8 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 measure_vmaf=bool(args.measure_vmaf),
                 asr_urls=tuple(args.asr_url),
                 align_urls=tuple(args.align_url),
+                asr_backend=args.asr_backend,
+                asr_model=args.asr_model,
                 calibration_profile=args.calibration_profile,
                 confidential=bool(args.confidential),
                 graphic_det_onnx=args.graphic_det_onnx,
@@ -1601,6 +1624,7 @@ def _run_episode_cli(argv: Sequence[str]) -> int:
                 lut_path=args.lut_path,
                 local_broll_dir=args.broll_dir,
                 pipeline_workers=args.pipeline_workers,
+                _pipeline_workers_explicit=_has_explicit_flag(argv, "--pipeline-workers"),
             )
             result = compile_v8_episode(
                 source=source,
@@ -1852,6 +1876,7 @@ def main(
                     local_broll_dir=args.broll_dir,
                     # If --client-pack will build the pack, let it reclaim & log overlay bytes.
                     keep_overlay=True if args.client_pack else args.keep_overlay,
+                    _stage_overlay_in_temp=((not args.keep_overlay) if args.client_pack else None),
                 ),
                 director=effective_director,
                 subtitle_renderer=subtitle_renderer,

@@ -81,6 +81,7 @@ from hawedit.v8.asd import (
 from hawedit.v8.broll import (
     DEFAULT_BROLL_CACHE_DIR,
     broll_asset_id,
+    extract_english_stat_interrupts,
     extract_kurdish_insight_callouts,
     extract_kurdish_stat_interrupts,
     resolve_visual_cues_to_broll,
@@ -120,7 +121,12 @@ from hawedit.v8.schema import (
     snap_camera_moves_to_cuts,
     validate_director_script,
 )
-from hawedit.v8.story_editor import VisualCue, _source_quote_hook, snap_cut_to_rms_valley
+from hawedit.v8.story_editor import (
+    VisualCue,
+    _is_laughter_token,
+    _source_quote_hook,
+    snap_cut_to_rms_valley,
+)
 from hawedit.v8.styles import ClientStylePreset, get_client_style_preset
 from hawedit.v8.tiktok_subs import (
     END_CARD_DURATION_MS,
@@ -135,6 +141,7 @@ from hawedit.v8.tiktok_subs import (
     pace_viral_captions,
     read_overlay_band_metadata,
     render_tiktok_overlay_video,
+    resolve_speaker_bio_window_ms,
 )
 from hawedit.v8.visual_aware import (
     ShotVisualProfile,
@@ -426,11 +433,15 @@ class V8CompileConfig:
     episode_proxy: EpisodeMediaProxy | None = None
     local_broll_dir: Path | None = None
     exclude_broll_asset_ids: frozenset[str] = frozenset()
+    gpu_index: int | None = None
+    _stage_overlay_in_temp: bool | None = field(default=None, repr=False, compare=False)
     _render_semaphore: threading.Semaphore | None = field(default=None, repr=False, compare=False)
     _shared_used_broll_ids: set[str] | None = field(default=None, repr=False, compare=False)
     _shared_used_broll_lock: threading.Lock | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if self.gpu_index is not None and (type(self.gpu_index) is not int or self.gpu_index < 0):
+            raise V8CompileError(f"gpu_index must be a non-negative int, got {self.gpu_index!r}")
         if self.language not in ("ckb", "en", "ar", "auto"):
             raise V8CompileError(f"Unsupported language: {self.language!r}")
         if self.speech_rescue not in ("off", "auto", "wpe", "gtcrn"):
@@ -1348,8 +1359,6 @@ def _resolve_safe_hook_y_top_px(
     """Pick the non-caption-overlapping hook Y slot with minimum face overlap (IoA)."""
     scale_y = canvas_h / 1920.0
     base_y = _platform_clamp_hook_y_top_px(raw_hook_y, platform_profile, canvas_h)
-    if base_y < float(canvas_h) * 0.45:
-        return base_y
     hook_h = _estimate_hook_banner_height_px(hook_text, canvas_h)
     cap_half = int(round(95.0 * scale_y))
     min_clear = max(18, int(round(36.0 * scale_y)))
@@ -1363,9 +1372,15 @@ def _resolve_safe_hook_y_top_px(
         if fb[1] > 0 and fb[0] < 2_400 and fb[3] > fb[2]
     ]
     chest_preferred = min(base_y, max_y_above_cap)
+    chest_candidate = min(
+        _platform_clamp_hook_y_top_px(1030.0 * scale_y, platform_profile, canvas_h),
+        max_y_above_cap,
+    )
     candidates: list[float] = []
     if chest_preferred >= top_safe_y:
         candidates.append(round(chest_preferred, 1))
+    if chest_candidate >= top_safe_y and round(chest_candidate, 1) not in candidates:
+        candidates.append(round(chest_candidate, 1))
     if opening_faces:
         chin_y = max(f1 for _, f1 in opening_faces)
         below_chin = round(float(chin_y) + 24.0 * scale_y, 1)
@@ -1485,6 +1500,7 @@ def _validate_grounded_cards(
     *,
     style: ClientStylePreset,
     source_words: Sequence[Word],
+    rtl_script: bool = True,
 ) -> tuple[VisualInterrupt, ...]:
     """Enforce ``grounded_graphics`` WCAG contrast, RTL BiDi safety, and numeric grounding."""
     from hawedit.grounded_graphics import (
@@ -1529,7 +1545,9 @@ def _validate_grounded_cards(
     )
     validated: list[VisualInterrupt] = []
     for vi in visual_interrupts:
-        is_safe, _needs_iso, reason = validate_rtl_text_safety((vi.text_ckb,), rtl_script=True)
+        is_safe, _needs_iso, reason = validate_rtl_text_safety(
+            (vi.text_ckb,), rtl_script=rtl_script
+        )
         if not is_safe:
             raise V8CompileError(f"Unsafe RTL BiDi sequence in card {vi.text_ckb!r}: {reason}")
         card_nums = extract_source_numbers(
@@ -1622,6 +1640,7 @@ class DefaultV8SubtitleRenderer:
         show_cards: bool = False,
         platform_profile: PlatformProfile = "reels",
         crop_to_active_band: bool = False,
+        keep_overlay: bool = True,
     ) -> None:
         if platform_profile not in _PLATFORM_PROFILES:
             raise V8CompileError(f"Unsupported platform_profile: {platform_profile!r}")
@@ -1642,6 +1661,7 @@ class DefaultV8SubtitleRenderer:
         self._face_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
         self._broll_avoid_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
+        self._fullscreen_broll_windows_ms: tuple[tuple[int, int], ...] = ()
         self._hard_breaks_ms: tuple[int, ...] = ()
         self._soft_breaks_ms: tuple[int, ...] = ()
         self._cold_open_end_ms: int | None = None
@@ -1654,6 +1674,7 @@ class DefaultV8SubtitleRenderer:
         self._show_hook_banner = show_hook_banner
         self._show_cards = show_cards
         self._crop_to_active_band = bool(crop_to_active_band)
+        self._keep_overlay = bool(keep_overlay)
         self._stage_stem: str | None = None
 
     def set_platform_profile(self, platform_profile: PlatformProfile) -> None:
@@ -1785,9 +1806,14 @@ class DefaultV8SubtitleRenderer:
         )
 
     def set_broll_boxes(self, b_roll: Sequence[BRollItem]) -> None:
-        """Register active ``top_pip`` B-roll vertical bands so captions never overlap PiP."""
+        """Register active ``top_pip`` and ``fullscreen`` B-roll windows for safe overlays."""
         self._broll_avoid_boxes_ms = _top_pip_broll_avoid_boxes(
             b_roll, canvas_w=self._width, canvas_h=self._height
+        )
+        self._fullscreen_broll_windows_ms = tuple(
+            (int(bi.start_ms), int(bi.start_ms + bi.duration_ms))
+            for bi in b_roll
+            if bi.position == "fullscreen" and bi.duration_ms > 0
         )
 
     def set_hard_breaks_ms(self, breaks_ms: Sequence[int]) -> None:
@@ -1830,6 +1856,36 @@ class DefaultV8SubtitleRenderer:
         )
         eff_hook_title = (script.hook_title_ckb or None) if self._show_hook_banner else None
         rendered_caption_bboxes: list[tuple[int, int, int, int]] = []
+        blocked_bio_windows = (
+            *self._fullscreen_broll_windows_ms,
+            *self._split_screen_windows_ms,
+        )
+        bio_end_card_start_ms = (
+            max(0, clip_duration_ms - END_CARD_DURATION_MS) if self._end_card is not None else None
+        )
+        bio_win = (
+            resolve_speaker_bio_window_ms(
+                clip_duration_ms,
+                blocked_windows_ms=blocked_bio_windows,
+                end_card_start_ms=bio_end_card_start_ms,
+            )
+            if self._speaker_bio is not None
+            else None
+        )
+        hf_bio_end_card_start_ms = (
+            max(0, clip_duration_ms - END_CARD_DURATION_MS)
+            if self._hyperframes_end_card is not None
+            else None
+        )
+        hf_bio_win = (
+            resolve_speaker_bio_window_ms(
+                clip_duration_ms,
+                blocked_windows_ms=blocked_bio_windows,
+                end_card_start_ms=hf_bio_end_card_start_ms,
+            )
+            if self._speaker_bio is not None
+            else None
+        )
         try:
             chunks = pace_viral_captions(
                 words,
@@ -1853,6 +1909,7 @@ class DefaultV8SubtitleRenderer:
                 visual_interrupts=vis_interrupts,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
+                speaker_bio_window_ms=bio_win,
                 end_card=self._end_card,
                 platform_profile=self._platform_profile,
                 resolved_caption_bboxes_out=rendered_caption_bboxes,
@@ -1878,9 +1935,17 @@ class DefaultV8SubtitleRenderer:
         font_path = fonts_dir / "Vazirmatn.ttf"
         if not font_path.is_file():
             raise V8CompileError(f"Missing required Sorani font for overlay: {font_path}")
-        overlay_path = out_dir / (
-            f"{self._stage_stem}.mov" if self._stage_stem else f"{script.clip_id}.v8.overlay.mov"
-        )
+        if self._stage_stem:
+            overlay_path = out_dir / f"{self._stage_stem}.mov"
+        elif not self._keep_overlay:
+            # Stage temporary bulky alpha MOV on fast local SSD temp dir rather than HDD out_dir.
+            safe_cid = _safe_clip_media_id(script.clip_id)
+            overlay_path = (
+                Path(tempfile.gettempdir())
+                / f"hawedit-{safe_cid}-{uuid.uuid4().hex[:8]}.v8.overlay.mov"
+            )
+        else:
+            overlay_path = out_dir / f"{script.clip_id}.v8.overlay.mov"
         if engine == "hyperframes":
             hf_protected_boxes = (
                 (*self._protected_boxes_ms, *self._broll_avoid_boxes_ms)
@@ -1905,12 +1970,16 @@ class DefaultV8SubtitleRenderer:
                     visual_interrupts=vis_interrupts,
                     style_preset=self._style_preset,
                     speaker_bio=self._speaker_bio,
+                    speaker_bio_window_ms=hf_bio_win,
                     end_card=self._hyperframes_end_card,
                     cold_open_end_ms=getattr(self, "_cold_open_end_ms", None),
                     progress_bar=self._progress_bar,
                     platform_profile=self._platform_profile,
                 )
             except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
+                if not self._keep_overlay and not self._stage_stem:
+                    overlay_path.unlink(missing_ok=True)
+                    overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
                 raise V8CompileError(f"HyperFrames motion-graphics overlay failed: {exc}") from exc
             return SubtitleArtifact(
                 engine="hyperframes",
@@ -1940,12 +2009,16 @@ class DefaultV8SubtitleRenderer:
                 ffmpeg=self._ffmpeg,
                 style_preset=self._style_preset,
                 speaker_bio=self._speaker_bio,
+                speaker_bio_window_ms=bio_win,
                 end_card=self._end_card,
                 platform_profile=self._platform_profile,
                 crop_to_active_band=self._crop_to_active_band,
                 resolved_caption_bboxes_out=rendered_caption_bboxes,
             )
         except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
+            if not self._keep_overlay and not self._stage_stem:
+                overlay_path.unlink(missing_ok=True)
+                overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
             raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
 
         return SubtitleArtifact(
@@ -2593,12 +2666,16 @@ class DefaultV8ClipRenderer:
         silence_plan: SilencePlan | None = None,
         assembly_spans: Sequence[AssemblySpan] | None = None,
         work_dir: Path | None = None,
+        gpu_index: int | None = None,
     ) -> None:
+        if gpu_index is not None and (type(gpu_index) is not int or gpu_index < 0):
+            raise V8CompileError(f"gpu_index must be a non-negative int, got {gpu_index!r}")
         self._source_width = source_width
         self._source_height = source_height
         self._silence_plan = silence_plan
         self._assembly_spans = tuple(assembly_spans) if assembly_spans else None
         self._work_dir = work_dir
+        self._gpu_index = gpu_index
         self._b_roll: tuple[BRollItem, ...] = ()
         self._assembly_crossfade_ms: int = 0
         self._split_screen_windows: tuple[
@@ -2965,6 +3042,7 @@ class DefaultV8ClipRenderer:
         render_gate = (
             config._render_semaphore if config._render_semaphore is not None else nullcontext()
         )
+        eff_gpu_index = self._gpu_index if self._gpu_index is not None else config.gpu_index
         try:
             if (
                 config.keep_clean_base
@@ -3019,6 +3097,7 @@ class DefaultV8ClipRenderer:
                     lut_interp=eff_lut_interp,
                     cached_loudness=cached_loudness,
                     encode_semaphore=config._render_semaphore,
+                    gpu_index=eff_gpu_index,
                 )
                 if clean_res.loudness_pass1 is not None:
                     self._cached_loudness = clean_res.loudness_pass1
@@ -3033,6 +3112,7 @@ class DefaultV8ClipRenderer:
                         fps=config.fps,
                         deliverable=config.deliverable,
                         ffmpeg=binary,
+                        gpu_index=eff_gpu_index,
                     )
 
             res = render_clip(
@@ -3080,6 +3160,7 @@ class DefaultV8ClipRenderer:
                 lut_interp=eff_lut_interp,
                 cached_loudness=cached_loudness,
                 encode_semaphore=config._render_semaphore,
+                gpu_index=eff_gpu_index,
             )
             if res.loudness_pass1 is not None:
                 self._cached_loudness = res.loudness_pass1
@@ -3163,6 +3244,7 @@ class DefaultV8ClipRenderer:
         cached_loudness = (
             self._cached_loudness if self._cached_loudness_key == loudness_key else None
         )
+        eff_gpu_index = self._gpu_index if self._gpu_index is not None else config.gpu_index
         dummy_ass = clean_base_mp4.with_name(f".{script.clip_id}.base.ass")
         if not dummy_ass.is_file():
             dummy_ass.write_text("[Script Info]\n", encoding="utf-8")
@@ -3213,6 +3295,7 @@ class DefaultV8ClipRenderer:
                 lut_interp=eff_lut_interp,
                 cached_loudness=cached_loudness,
                 encode_semaphore=config._render_semaphore,
+                gpu_index=eff_gpu_index,
             )
             if res.loudness_pass1 is not None:
                 self._cached_loudness = res.loudness_pass1
@@ -3820,7 +3903,7 @@ def _detect_in_span_splice_flashes_ms(
 ) -> tuple[AssemblySpan, ...]:
     """Detect in-span studio camera flashes <= ``flash_window_ms`` (or ``long_span_flash_window_ms``
     = 650 ms on spans >= ``long_span_min_ms``) from an editorial splice — plus outer head cuts
-    <= 500 ms on ``spans[0]`` and outer trailing cuts <= 800 ms on ``spans[-1]`` — and attach
+    <= 500 ms on ``spans[0]`` and outer trailing cuts <= 860 ms on ``spans[-1]`` — and attach
     video-only ``tpad`` holds onto the affected ``AssemblySpan``s with zero audio or word drift
     (D-415 R6 / D-416).
     """
@@ -3833,7 +3916,8 @@ def _detect_in_span_splice_flashes_ms(
     if not has_proxy and not has_real_src:
         return tuple(spans)
     outer_head_win_ms = 500
-    outer_tail_win_ms = 800
+    outer_tail_win_ms = 860
+    outer_tail_min_span_ms = min(min_span_ms, 450)
     eff_long_win = (
         long_span_flash_window_ms
         if long_span_flash_window_ms is not None
@@ -3911,7 +3995,7 @@ def _detect_in_span_splice_flashes_ms(
     def _scan_outer_tail() -> None:
         last_idx = len(spans) - 1
         sp_last = spans[last_idx]
-        if sp_last.duration_ms < min_span_ms:
+        if sp_last.duration_ms < outer_tail_min_span_ms:
             return
         t_in = max(sp_last.source_in_ms, sp_last.source_out_ms - (outer_tail_win_ms + 80))
         t_cuts = _source_window_cuts(t_in, sp_last.source_out_ms)
@@ -3962,7 +4046,7 @@ def _detect_in_span_splice_flashes_ms(
             for t_p in proxy_cuts_ms
             if 0 < (total_cfr_ms - t_p) <= outer_tail_win_ms
         ]
-        if outer_tail_hits and spans[-1].duration_ms >= min_span_ms:
+        if outer_tail_hits and spans[-1].duration_ms >= outer_tail_min_span_ms:
             if has_real_src:
                 _scan_outer_tail()
             else:
@@ -4527,6 +4611,96 @@ def _sanitize_word_repair(repair: WordRepair) -> WordRepair:
     return replace(repair, repaired=cleaned) if cleaned != repair.repaired else repair
 
 
+def _filter_hallucinated_fused_echo_repairs(
+    words: Sequence[Word],
+    repairs: Sequence[WordRepair],
+) -> tuple[WordRepair, ...]:
+    """Reject ``replace`` WordRepairs that fuse the preceding 2 tokens with <25% similarity."""
+    if not repairs:
+        return ()
+    from hawedit.v8.editorial_polish import is_hallucinated_fused_echo_repair
+
+    kept: list[WordRepair] = []
+    repaired_by_idx: dict[int, str] = {}
+    for r in sorted(repairs, key=lambda item: item.word_index):
+        if r.op == "replace" and 2 <= r.word_index < len(words):
+            raw_prev = (words[r.word_index - 2].w, words[r.word_index - 1].w)
+            rep_prev = (
+                repaired_by_idx.get(r.word_index - 2, words[r.word_index - 2].w),
+                repaired_by_idx.get(r.word_index - 1, words[r.word_index - 1].w),
+            )
+            if is_hallucinated_fused_echo_repair(r.original, r.repaired, raw_prev) or (
+                rep_prev != raw_prev
+                and is_hallucinated_fused_echo_repair(r.original, r.repaired, rep_prev)
+            ):
+                continue
+        kept.append(r)
+        if r.op == "replace":
+            repaired_by_idx[r.word_index] = r.repaired
+    return tuple(kept)
+
+
+_EN_LAUGHTER_BRACKETED: Final[frozenset[str]] = frozenset(
+    {
+        "[laughter]",
+        "[laughs]",
+        "[laughing]",
+        "(laughter)",
+        "(laughs)",
+        "(laughing)",
+        "*laughs*",
+        "*laughter*",
+    }
+)
+_EN_LAUGHTER_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:(?:ha){2,}h?|(?:he){2,}h?|(?:ho){2,}h?)$"
+)
+_LAUGHTER_EDGE_PUNCT: Final[str] = "،,؛;:؟?!.\"'«»…()[]{}-—–*"
+
+
+def _is_pure_laughter_word(token: str, *, language: str = "ckb") -> bool:
+    """Return True for pure spoken laughter tokens in Sorani (ckb) or English (en)."""
+    raw = token.strip()
+    if not raw:
+        return False
+    low_raw = raw.lower()
+    if low_raw in _EN_LAUGHTER_BRACKETED:
+        return True
+    cleaned = raw.strip(_LAUGHTER_EDGE_PUNCT)
+    if not cleaned:
+        return False
+    if language == "ckb" and _is_laughter_token(cleaned):
+        return True
+    low_clean = cleaned.lower()
+    if _EN_LAUGHTER_RE.match(low_clean) is not None:
+        return True
+    # Also catch raw Kurdish laughter in auto/mixed transcripts regardless of language tag.
+    return _is_laughter_token(cleaned)
+
+
+def strip_laughter_tokens_with_index_map(
+    words: Sequence[Word],
+    *,
+    language: str = "ckb",
+) -> tuple[tuple[Word, ...], dict[int, tuple[int, ...]]]:
+    """Strip pure laughter tokens while preserving exact ``src_idx -> dst_idx`` parity."""
+    n_words = len(words)
+    if n_words == 0:
+        return (), {}
+    kept: list[Word] = []
+    idx_map: dict[int, tuple[int, ...]] = {}
+    for idx, word in enumerate(words):
+        if _is_pure_laughter_word(word.w, language=language):
+            idx_map[idx] = ()
+            continue
+        new_idx = len(kept)
+        kept.append(word)
+        idx_map[idx] = (new_idx,)
+    if not kept:
+        return tuple(words), {i: (i,) for i in range(n_words)}
+    return tuple(kept), idx_map
+
+
 def apply_word_repairs_with_index_map(
     words: Sequence[Word], repairs: Sequence[WordRepair]
 ) -> tuple[tuple[Word, ...], dict[int, tuple[int, ...]]]:
@@ -4715,7 +4889,8 @@ def measure_audio_seam_clicks_db(
         seam_peak = float(local_diffs[peak_pos])
 
         # Dirac impulse isolation: true step clicks spike >=6x over +-3..16 immediate neighbors,
-        # whereas smooth loud speech/plosives oscillate (~1.5-2.5x).
+        # >=2.2x over neighbor p90, and >=2.0x over immediate peak+-1..2 samples (rejecting
+        # broadband /s/ sibilants while catching every real AAC-encoded step click).
         nbr_parts = []
         if peak_pos - 3 > 0:
             nbr_parts.append(local_diffs[max(0, peak_pos - 16) : peak_pos - 2])
@@ -4723,7 +4898,19 @@ def measure_audio_seam_clicks_db(
             nbr_parts.append(local_diffs[peak_pos + 3 : min(int(local_diffs.size), peak_pos + 17)])
         nbr_diffs = np.concatenate(nbr_parts) if nbr_parts else local_diffs
         nbr_median = max(float(np.median(nbr_diffs)), 1.0)
+        p90_nbr = max(float(np.percentile(nbr_diffs, 90)), 1.0)
+        adj2_parts = []
+        if peak_pos > 0:
+            adj2_parts.append(local_diffs[max(0, peak_pos - 2) : peak_pos])
+        if peak_pos + 1 < int(local_diffs.size):
+            adj2_parts.append(local_diffs[peak_pos + 1 : min(int(local_diffs.size), peak_pos + 3)])
+        adj2_max = float(np.max(np.concatenate(adj2_parts))) if adj2_parts else 0.0
         impulse_ratio = seam_peak / nbr_median
+        is_isolated_impulse = (
+            impulse_ratio >= 6.0
+            and (seam_peak / p90_nbr) >= 2.2
+            and (seam_peak / max(adj2_max, 1.0)) >= 2.0
+        )
 
         outer_parts = []
         if s_lo > 0:
@@ -4734,17 +4921,17 @@ def measure_audio_seam_clicks_db(
         # 1 LSB floor prevents division by zero across silent/DC baselines.
         baseline = max(float(np.median(base_diffs)), 1.0)
         click_db = max(0.0, 20.0 * math.log10(seam_peak / baseline)) if seam_peak > 0.0 else 0.0
-        # Report true isolated step-impulse click dB (impulse_ratio >= 6.0 and jump above noise
+        # Report true isolated step-impulse click dB (Dirac isolation and jump above noise
         # floor); quiet 1-LSB digital-silence steps report 0.0 dB instead of inflating to 25 dB.
         true_impulse_db = (
-            click_db if (impulse_ratio >= 6.0 and seam_peak > _SEAM_CLICK_MIN_JUMP) else 0.0
+            click_db if (is_isolated_impulse and seam_peak > _SEAM_CLICK_MIN_JUMP) else 0.0
         )
         if max_click_db is None or true_impulse_db > max_click_db:
             max_click_db = true_impulse_db
         if (
             click_db > _SEAM_CLICK_MIN_DB
             and seam_peak > _SEAM_CLICK_MIN_JUMP
-            and impulse_ratio >= 6.0
+            and is_isolated_impulse
         ):
             defects.append(
                 f"seam_click: cut at {cut_ms / 1000.0:.3f}s spiked +{click_db:.1f} dB "
@@ -6895,6 +7082,11 @@ def compile_v8_clip(
         # so libass scales proportionally to 480p drafts and 4K masters without shrinking/clipping.
         sub_canvas_w = 1080
         sub_canvas_h = 1920
+        stage_overlay_in_temp = (
+            (not active_cfg.keep_overlay)
+            if active_cfg._stage_overlay_in_temp is None
+            else bool(active_cfg._stage_overlay_in_temp)
+        )
         active_sub: V8SubtitleRendererProtocol = (
             subtitle_renderer
             if subtitle_renderer is not None
@@ -6912,6 +7104,7 @@ def compile_v8_clip(
                 show_cards=active_cfg.show_cards,
                 platform_profile=active_cfg.platform_profile,
                 crop_to_active_band=active_cfg.crop_skia_overlay_band,
+                keep_overlay=not stage_overlay_in_temp,
             )
         )
         co_end_ms: int | None = None
@@ -6940,6 +7133,7 @@ def compile_v8_clip(
                         if prepared is not None
                         else None
                     ),
+                    gpu_device_id=(active_cfg.gpu_index if active_cfg.gpu_index is not None else 0),
                 )
                 if active_cfg.enable_asd and use_real_media
                 else None
@@ -6955,6 +7149,7 @@ def compile_v8_clip(
                 silence_plan=prepared.silence_plan if prepared is not None else None,
                 assembly_spans=prepared.assembly_spans if prepared is not None else None,
                 work_dir=work_dir,
+                gpu_index=active_cfg.gpu_index,
             )
         )
 
@@ -7648,225 +7843,310 @@ def compile_v8_clip(
         )
 
         claimed_broll_ids: set[str] = set()
+        claimed_broll_lock = threading.Lock()
         compile_succeeded = False
         shared_broll_ids_outer = active_cfg._shared_used_broll_ids
         shared_broll_lock_outer = active_cfg._shared_used_broll_lock
 
         def _release_dropped_broll_claims(kept_items: Sequence[BRollItem]) -> None:
-            if (
-                not claimed_broll_ids
-                or shared_broll_ids_outer is None
-                or shared_broll_lock_outer is None
-            ):
+            if shared_broll_ids_outer is None or shared_broll_lock_outer is None:
                 return
-            kept_ids = {broll_asset_id(bi.path) for bi in kept_items}
-            dropped = claimed_broll_ids - kept_ids
-            if dropped:
-                with shared_broll_lock_outer:
-                    for aid in dropped:
-                        shared_broll_ids_outer.discard(aid)
-                claimed_broll_ids.difference_update(dropped)
+            with claimed_broll_lock:
+                if not claimed_broll_ids:
+                    return
+                kept_ids = {broll_asset_id(bi.path) for bi in kept_items}
+                dropped = claimed_broll_ids - kept_ids
+                if dropped:
+                    with shared_broll_lock_outer:
+                        for aid in dropped:
+                            shared_broll_ids_outer.discard(aid)
+                    claimed_broll_ids.difference_update(dropped)
 
         def _rollback_unshipped_broll_claims() -> None:
             if (
                 not compile_succeeded
-                and claimed_broll_ids
                 and shared_broll_ids_outer is not None
                 and shared_broll_lock_outer is not None
             ):
-                with shared_broll_lock_outer:
-                    for aid in claimed_broll_ids:
-                        shared_broll_ids_outer.discard(aid)
-                claimed_broll_ids.clear()
+                with claimed_broll_lock:
+                    if not claimed_broll_ids:
+                        return
+                    with shared_broll_lock_outer:
+                        for aid in claimed_broll_ids:
+                            shared_broll_ids_outer.discard(aid)
+                    claimed_broll_ids.clear()
 
         broll_cleanup.callback(_rollback_unshipped_broll_claims)
 
-        def _run_polish_and_broll() -> tuple[
-            Any, tuple[BRollItem, ...], tuple[VisualInterrupt, ...], tuple[CameraMove, ...]
-        ]:
-            local_polish_res: Any = None
-            if (
+        def _run_editorial_polish_only() -> Any:
+            if not (
                 use_real_media
                 and director is None
                 and active_cfg.director_backend in {"local-omni", "gemini"}
                 and effective_words
             ):
-                from hawedit.v8.editorial_polish import (
-                    EditorialPolishError,
-                    polish_clip_editorial_ckb,
-                )
+                return None
+            from hawedit.v8.editorial_polish import (
+                EditorialPolishError,
+                polish_clip_editorial_ckb,
+            )
 
-                polish_backend: Literal["local-omni", "gemini"] = (
-                    "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
-                )
+            polish_backend: Literal["local-omni", "gemini"] = (
+                "gemini" if active_cfg.director_backend == "gemini" else "local-omni"
+            )
+            try:
+                polish_kwargs: dict[str, Any] = {
+                    "duration_ms": effective_duration_ms,
+                    "backend": polish_backend,
+                    "cut_times_ms": tuple(int(t) for t, _ in semantic_cut_times_ms),
+                    "current_hook_ckb": semantic_hook_title_ckb or "",
+                    "model_id": (
+                        active_cfg.fast_model
+                        if polish_backend == "gemini"
+                        else active_cfg.director_model
+                    ),
+                    "base_url": active_cfg.omni_url,
+                    "include_cards": active_cfg.show_cards,
+                    "include_visual_cues": active_cfg.enable_broll,
+                    "audio_wav": proofread_wav_pre,
+                    "local_modality": local_mod_pre,
+                    "visual_context": polish_visual_ctx_pre,
+                }
                 try:
-                    polish_kwargs: dict[str, Any] = {
-                        "duration_ms": effective_duration_ms,
-                        "backend": polish_backend,
-                        "cut_times_ms": tuple(int(t) for t, _ in semantic_cut_times_ms),
-                        "current_hook_ckb": semantic_hook_title_ckb or "",
-                        "model_id": (
-                            active_cfg.fast_model
-                            if polish_backend == "gemini"
-                            else active_cfg.director_model
-                        ),
-                        "base_url": active_cfg.omni_url,
-                        "include_cards": active_cfg.show_cards,
-                        "include_visual_cues": active_cfg.enable_broll,
-                        "audio_wav": proofread_wav_pre,
-                        "local_modality": local_mod_pre,
-                        "visual_context": polish_visual_ctx_pre,
-                    }
-                    try:
-                        p_sig = inspect.signature(polish_clip_editorial_ckb)
-                        if "language" in p_sig.parameters or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD
-                            for p in p_sig.parameters.values()
-                        ):
-                            polish_kwargs["language"] = lang_profile.code
-                    except (TypeError, ValueError):
-                        pass
-                    local_polish_res = polish_clip_editorial_ckb(effective_words, **polish_kwargs)
-                except EditorialPolishError as exc:
-                    raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
+                    p_sig = inspect.signature(polish_clip_editorial_ckb)
+                    if "language" in p_sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in p_sig.parameters.values()
+                    ):
+                        polish_kwargs["language"] = lang_profile.code
+                except (TypeError, ValueError):
+                    pass
+                return polish_clip_editorial_ckb(effective_words, **polish_kwargs)
+            except EditorialPolishError as exc:
+                raise V8CompileError(f"V15 editorial polish failed: {exc}") from exc
 
-            eff_visual_cues = list(semantic_visual_cues)
-            eff_word_idx_to_ms = dict(semantic_word_idx_to_ms) if semantic_word_idx_to_ms else {}
-            if local_polish_res is not None and local_polish_res.visual_cues:
-                idx_offset = (max(eff_word_idx_to_ms) + 1) if eff_word_idx_to_ms else 0
-                for vc in local_polish_res.visual_cues:
+        def _compute_cut_covers(
+            cues_in: Sequence[VisualCue],
+            word_idx_map: Mapping[int, int],
+        ) -> tuple[tuple[Any, ...], tuple[CameraMove, ...]]:
+            want_cues = bool(
+                use_real_media and active_cfg.enable_broll and cues_in and word_idx_map
+            )
+            if not (use_real_media and (semantic_cut_times_ms or want_cues)):
+                return (), ()
+            cover_actions = protect_visual_gestures_in_cuts(
+                choreograph_cut_covers(
+                    semantic_cut_times_ms,
+                    shot_profiles,
+                    cues_in if want_cues else (),
+                    word_idx_map if want_cues else {},
+                    duration_ms=effective_duration_ms,
+                    existing_shot_cuts_ms=true_angle_cuts_ms,
+                    max_punch_cuts=max(3, min(6, effective_duration_ms // 12_000)),
+                ),
+                visual_groundings,
+            )
+            punches: list[CameraMove] = []
+            for act in cover_actions:
+                if act.kind != "punch_cut":
+                    continue
+                p_start = int(act.start_ms)
+                if cfr_seam_cuts_ms:
+                    near_cfr = min(cfr_seam_cuts_ms, key=lambda c: abs(c - p_start))
+                    if abs(near_cfr - p_start) <= 200:
+                        p_start = near_cfr
+                p_end = min(effective_duration_ms, max(p_start + 1_200, int(act.end_ms)))
+                if 0 < p_start < p_end <= effective_duration_ms:
+                    punches.append(
+                        CameraMove(
+                            start_ms=p_start,
+                            end_ms=p_end,
+                            kind="punch_cut",
+                            scale_start=1.14,
+                            scale_end=1.14,
+                            reason=act.reason,
+                        )
+                    )
+            return cover_actions, tuple(punches)
+
+        studio_mood_cache: list[str] = []
+
+        def _get_studio_mood() -> str:
+            if studio_mood_cache:
+                return studio_mood_cache[0]
+            from hawedit.v8.broll import extract_studio_visual_mood
+
+            mood_source = (
+                prepared.proxy_mp4_path
+                if (prepared is not None and prepared.proxy_mp4_path.is_file())
+                else source_mp4
+            )
+            val = extract_studio_visual_mood(mood_source) if mood_source.is_file() else ""
+            studio_mood_cache.append(val)
+            return val
+
+        def _resolve_broll_cues_checked(
+            cues_in: Sequence[VisualCue],
+            word_idx_map: Mapping[int, int],
+            *,
+            cover_actions: Sequence[Any],
+            max_items: int,
+            extra_blocked_windows: Sequence[tuple[int, int]] = (),
+            extra_exclude_ids: frozenset[str] = frozenset(),
+        ) -> tuple[tuple[BRollItem, ...], tuple[VisualInterrupt, ...]]:
+            if not (
+                use_real_media
+                and active_cfg.enable_broll
+                and cues_in
+                and word_idx_map
+                and max_items > 0
+            ):
+                return (), ()
+            aligned_map = dict(word_idx_map)
+            protected_cues = list(cues_in)
+            for act in cover_actions:
+                if act.cue_index is not None and act.cue_index < len(protected_cues):
+                    orig_cue = protected_cues[act.cue_index]
+                    jcut_start = max(2_400, act.start_ms - 180)
+                    aligned_map[orig_cue.anchor_word_idx] = jcut_start
+                    if act.kind == "broll_pip" and orig_cue.layout == "broll_fullscreen":
+                        protected_cues[act.cue_index] = replace(orig_cue, layout="broll_pip")
+            studio_mood = _get_studio_mood()
+            shared_broll_ids = active_cfg._shared_used_broll_ids
+            shared_broll_lock = active_cfg._shared_used_broll_lock
+            if shared_broll_ids is not None and shared_broll_lock is not None:
+                with shared_broll_lock:
+                    eff_broll_excludes = (
+                        active_cfg.exclude_broll_asset_ids
+                        | extra_exclude_ids
+                        | frozenset(shared_broll_ids)
+                    )
+            else:
+                eff_broll_excludes = active_cfg.exclude_broll_asset_ids | extra_exclude_ids
+            blocked_wins = (
+                (*split_timings_blocked, *extra_blocked_windows)
+                if extra_blocked_windows
+                else split_timings_blocked
+            )
+            local_broll, local_cue_stats = resolve_visual_cues_to_broll(
+                protected_cues,
+                aligned_map,
+                duration_ms=effective_duration_ms,
+                cache_dir=active_cfg.broll_cache_dir or DEFAULT_BROLL_CACHE_DIR,
+                broll_dir=active_cfg.broll_dir,
+                local_broll_dir=active_cfg.local_broll_dir or active_cfg.broll_dir,
+                exclude_asset_ids=eff_broll_excludes,
+                blocked_windows_ms=blocked_wins,
+                enable_web_stock=active_cfg.allow_web_stock,
+                enable_ai_images=(active_cfg.director_backend == "gemini"),
+                skip_wikimedia_when_ai_enabled=True,
+                verify_with_gemini=(active_cfg.director_backend == "gemini"),
+                verify_with_local_vision=(
+                    active_cfg.director_backend == "local-omni" and local_mod_pre != "text"
+                ),
+                verify_with_mirage=active_cfg.enable_mirage_qa,
+                mirage_stats=mirage_broll_stats,
+                local_vision_url=active_cfg.omni_url,
+                local_vision_model=active_cfg.director_model,
+                min_local_vision_score=active_cfg.min_broll_vision_score,
+                max_broll_items=max_items,
+                studio_mood=studio_mood,
+                ffmpeg=active_cfg.ffmpeg,
+            )
+            if local_broll and shared_broll_ids is not None and shared_broll_lock is not None:
+                with claimed_broll_lock, shared_broll_lock:
+                    deduped_local: list[BRollItem] = []
+                    for bi in local_broll:
+                        aid = broll_asset_id(bi.path)
+                        if aid in shared_broll_ids:
+                            continue
+                        shared_broll_ids.add(aid)
+                        claimed_broll_ids.add(aid)
+                        deduped_local.append(bi)
+                    local_broll = tuple(deduped_local)
+            return local_broll, local_cue_stats
+
+        def _merge_polish_cues(
+            base_cues: Sequence[VisualCue],
+            base_map: Mapping[int, int] | None,
+            polish_res: Any,
+        ) -> tuple[list[VisualCue], dict[int, int], list[VisualCue], dict[int, int]]:
+            eff_cues = list(base_cues)
+            eff_map = dict(base_map) if base_map else {}
+            extra_cues: list[VisualCue] = []
+            extra_map: dict[int, int] = {}
+            if polish_res is not None and polish_res.visual_cues:
+                idx_offset = (max(eff_map) + 1) if eff_map else 0
+                for vc in polish_res.visual_cues:
                     if 0 <= vc.anchor_word_idx < len(effective_words):
                         target_ms = effective_words[vc.anchor_word_idx].start_ms
                         if any(
-                            abs(target_ms - eff_word_idx_to_ms.get(ex.anchor_word_idx, -99_999))
-                            < 6_500
-                            for ex in eff_visual_cues
+                            abs(target_ms - eff_map.get(ex.anchor_word_idx, -99_999)) < 6_500
+                            for ex in eff_cues
                         ):
                             continue
                         mapped_idx = idx_offset + vc.anchor_word_idx
-                        eff_word_idx_to_ms[mapped_idx] = target_ms
-                        eff_visual_cues.append(replace(vc, anchor_word_idx=mapped_idx))
+                        remapped_vc = replace(vc, anchor_word_idx=mapped_idx)
+                        eff_map[mapped_idx] = target_ms
+                        eff_cues.append(remapped_vc)
+                        extra_map[mapped_idx] = target_ms
+                        extra_cues.append(remapped_vc)
+            return eff_cues, eff_map, extra_cues, extra_map
 
-            local_broll: tuple[BRollItem, ...] = ()
-            local_cue_stats: tuple[VisualInterrupt, ...] = ()
-            local_cover_punches: list[CameraMove] = []
-            want_broll = bool(
-                use_real_media
-                and active_cfg.enable_broll
-                and eff_visual_cues
-                and eff_word_idx_to_ms
+        def _run_polish_and_broll() -> tuple[
+            Any, tuple[BRollItem, ...], tuple[VisualInterrupt, ...], tuple[CameraMove, ...]
+        ]:
+            local_polish_res = _run_editorial_polish_only()
+            eff_visual_cues, eff_word_idx_to_ms, _, _ = _merge_polish_cues(
+                semantic_visual_cues, semantic_word_idx_to_ms, local_polish_res
             )
-            cover_actions: tuple[Any, ...] = ()
-            if use_real_media and (semantic_cut_times_ms or want_broll):
-                cover_actions = protect_visual_gestures_in_cuts(
-                    choreograph_cut_covers(
-                        semantic_cut_times_ms,
-                        shot_profiles,
-                        eff_visual_cues if want_broll else (),
-                        eff_word_idx_to_ms if want_broll else {},
-                        duration_ms=effective_duration_ms,
-                        existing_shot_cuts_ms=true_angle_cuts_ms,
-                        max_punch_cuts=max(3, min(6, effective_duration_ms // 12_000)),
-                    ),
-                    visual_groundings,
-                )
-                for act in cover_actions:
-                    if act.kind != "punch_cut":
-                        continue
-                    p_start = int(act.start_ms)
-                    if cfr_seam_cuts_ms:
-                        near_cfr = min(cfr_seam_cuts_ms, key=lambda c: abs(c - p_start))
-                        if abs(near_cfr - p_start) <= 200:
-                            p_start = near_cfr
-                    p_end = min(effective_duration_ms, max(p_start + 1_200, int(act.end_ms)))
-                    if 0 < p_start < p_end <= effective_duration_ms:
-                        local_cover_punches.append(
-                            CameraMove(
-                                start_ms=p_start,
-                                end_ms=p_end,
-                                kind="punch_cut",
-                                scale_start=1.14,
-                                scale_end=1.14,
-                                reason=act.reason,
-                            )
-                        )
-            if want_broll:
-                aligned_map = dict(eff_word_idx_to_ms)
-                protected_cues = list(eff_visual_cues)
-                for act in cover_actions:
-                    if act.cue_index is not None and act.cue_index < len(protected_cues):
-                        orig_cue = protected_cues[act.cue_index]
-                        jcut_start = max(2_400, act.start_ms - 180)
-                        aligned_map[orig_cue.anchor_word_idx] = jcut_start
-                        if act.kind == "broll_pip" and orig_cue.layout == "broll_fullscreen":
-                            protected_cues[act.cue_index] = replace(orig_cue, layout="broll_pip")
-                from hawedit.v8.broll import extract_studio_visual_mood
+            cover_actions, local_cover_punches = _compute_cut_covers(
+                eff_visual_cues, eff_word_idx_to_ms
+            )
+            local_broll, local_cue_stats = _resolve_broll_cues_checked(
+                eff_visual_cues,
+                eff_word_idx_to_ms,
+                cover_actions=cover_actions,
+                max_items=active_cfg.max_broll_items,
+            )
+            return local_polish_res, local_broll, local_cue_stats, local_cover_punches
 
-                mood_source = (
-                    prepared.proxy_mp4_path
-                    if (prepared is not None and prepared.proxy_mp4_path.is_file())
-                    else source_mp4
-                )
-                studio_mood = (
-                    extract_studio_visual_mood(mood_source) if mood_source.is_file() else ""
-                )
-                shared_broll_ids = active_cfg._shared_used_broll_ids
-                shared_broll_lock = active_cfg._shared_used_broll_lock
-                if shared_broll_ids is not None and shared_broll_lock is not None:
-                    with shared_broll_lock:
-                        eff_broll_excludes = active_cfg.exclude_broll_asset_ids | frozenset(
-                            shared_broll_ids
-                        )
-                else:
-                    eff_broll_excludes = active_cfg.exclude_broll_asset_ids
-                local_broll, local_cue_stats = resolve_visual_cues_to_broll(
-                    protected_cues,
-                    aligned_map,
-                    duration_ms=effective_duration_ms,
-                    cache_dir=active_cfg.broll_cache_dir or DEFAULT_BROLL_CACHE_DIR,
-                    broll_dir=active_cfg.broll_dir,
-                    local_broll_dir=active_cfg.local_broll_dir or active_cfg.broll_dir,
-                    exclude_asset_ids=eff_broll_excludes,
-                    blocked_windows_ms=split_timings_blocked,
-                    enable_web_stock=active_cfg.allow_web_stock,
-                    enable_ai_images=(active_cfg.director_backend == "gemini"),
-                    verify_with_gemini=(active_cfg.director_backend == "gemini"),
-                    verify_with_local_vision=(
-                        active_cfg.director_backend == "local-omni" and local_mod_pre != "text"
-                    ),
-                    verify_with_mirage=active_cfg.enable_mirage_qa,
-                    mirage_stats=mirage_broll_stats,
-                    local_vision_url=active_cfg.omni_url,
-                    local_vision_model=active_cfg.director_model,
-                    min_local_vision_score=active_cfg.min_broll_vision_score,
-                    max_broll_items=active_cfg.max_broll_items,
-                    studio_mood=studio_mood,
-                    ffmpeg=active_cfg.ffmpeg,
-                )
-                if local_broll and shared_broll_ids is not None and shared_broll_lock is not None:
-                    with shared_broll_lock:
-                        deduped_local: list[BRollItem] = []
-                        for bi in local_broll:
-                            aid = broll_asset_id(bi.path)
-                            if aid in shared_broll_ids:
-                                continue
-                            shared_broll_ids.add(aid)
-                            claimed_broll_ids.add(aid)
-                            deduped_local.append(bi)
-                        local_broll = tuple(deduped_local)
-            return local_polish_res, local_broll, local_cue_stats, tuple(local_cover_punches)
+        def _run_early_semantic_broll() -> tuple[
+            tuple[BRollItem, ...], tuple[VisualInterrupt, ...], tuple[CameraMove, ...]
+        ]:
+            sem_cues = list(semantic_visual_cues)
+            sem_map = dict(semantic_word_idx_to_ms) if semantic_word_idx_to_ms else {}
+            cover_actions, sem_punches = _compute_cut_covers(sem_cues, sem_map)
+            sem_broll, sem_stats = _resolve_broll_cues_checked(
+                sem_cues,
+                sem_map,
+                cover_actions=cover_actions,
+                max_items=active_cfg.max_broll_items,
+            )
+            return sem_broll, sem_stats, sem_punches
 
         parallel_gemini_branch = (
             use_real_media and director is None and active_cfg.director_backend == "gemini"
         )
+        parallel_three_way = bool(
+            parallel_gemini_branch
+            and active_cfg.enable_broll
+            and semantic_visual_cues
+            and semantic_word_idx_to_ms
+            and active_cfg.max_broll_items > 0
+        )
         polish_branch_pool: ThreadPoolExecutor | None = None
         polish_branch_future: Any = None
+        early_broll_future: Any = None
         editorial_polish_res: Any = None
         resolved_broll: tuple[BRollItem, ...] = ()
         cue_stat_interrupts: tuple[VisualInterrupt, ...] = ()
         cover_punch_moves: tuple[CameraMove, ...] = ()
         try:
-            if parallel_gemini_branch:
+            if parallel_three_way:
+                polish_branch_pool = ThreadPoolExecutor(max_workers=2)
+                polish_branch_future = polish_branch_pool.submit(_run_editorial_polish_only)
+                early_broll_future = polish_branch_pool.submit(_run_early_semantic_broll)
+            elif parallel_gemini_branch:
                 polish_branch_pool = ThreadPoolExecutor(max_workers=1)
                 polish_branch_future = polish_branch_pool.submit(_run_polish_and_broll)
             else:
@@ -7921,13 +8201,12 @@ def compile_v8_clip(
                         round(SPLIT_SCREEN_SAFE_HOOK_Y_TOP_PX * (sub_canvas_h / 1920.0), 1)
                     )
                 else:
-                    if (
-                        effective_locked_crops
-                        and effective_locked_crops[0].face_height_px > 0
-                        and (
-                            effective_locked_crops[0].face_height_px / float(prepared.source_height)
-                        )
-                        >= 0.22
+                    if prepared.source_height > 0 and any(
+                        c.start_ms < 2_400
+                        and c.end_ms > 0
+                        and c.face_height_px > 0
+                        and (c.face_height_px / float(prepared.source_height)) >= 0.22
+                        for c in effective_locked_crops
                     ):
                         raw_hook_y_initial = 1030.0
                     else:
@@ -7979,6 +8258,13 @@ def compile_v8_clip(
                 has_varkw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
+                if (
+                    prepared is not None
+                    and prepared.director_proxy_mp4 is not None
+                    and prepared.director_proxy_mp4.is_file()
+                    and ("video_proxy" in sig.parameters or has_varkw)
+                ):
+                    dir_kwargs["video_proxy"] = prepared.director_proxy_mp4
                 if director_visual_context and ("visual_context" in sig.parameters or has_varkw):
                     dir_kwargs["visual_context"] = director_visual_context
                 if "show_cards" in sig.parameters or has_varkw:
@@ -7993,10 +8279,52 @@ def compile_v8_clip(
             except DirectorUnavailable as exc:
                 if polish_branch_future is not None:
                     polish_branch_future.cancel()
+                if early_broll_future is not None:
+                    early_broll_future.cancel()
                 raise V8CompileError(
                     f"V8 director failed ({active_cfg.director_backend}): {exc}"
                 ) from exc
-            if polish_branch_future is not None:
+            if parallel_three_way:
+                editorial_polish_res = polish_branch_future.result()
+                sem_broll, sem_cue_stats, cover_punch_moves = early_broll_future.result()
+                eff_all_cues, eff_all_map, extra_polish_cues, extra_polish_map = _merge_polish_cues(
+                    semantic_visual_cues, semantic_word_idx_to_ms, editorial_polish_res
+                )
+                remaining_quota = active_cfg.max_broll_items - len(sem_broll)
+                if extra_polish_cues and remaining_quota > 0:
+                    all_cover_actions, cover_punch_moves = _compute_cut_covers(
+                        eff_all_cues, eff_all_map
+                    )
+                    extra_offset = len(semantic_visual_cues)
+                    extra_cover_actions = tuple(
+                        replace(act, cue_index=act.cue_index - extra_offset)
+                        for act in all_cover_actions
+                        if act.cue_index is not None and act.cue_index >= extra_offset
+                    )
+                    sem_broll_wins = tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms)
+                        for bi in sem_broll
+                        if bi.duration_ms > 0
+                    )
+                    sem_broll_ids = frozenset(broll_asset_id(bi.path) for bi in sem_broll)
+                    extra_broll, extra_cue_stats = _resolve_broll_cues_checked(
+                        extra_polish_cues,
+                        extra_polish_map,
+                        cover_actions=extra_cover_actions,
+                        max_items=remaining_quota,
+                        extra_blocked_windows=sem_broll_wins,
+                        extra_exclude_ids=sem_broll_ids,
+                    )
+                    resolved_broll = tuple(
+                        sorted((*sem_broll, *extra_broll), key=lambda bi: bi.start_ms)
+                    )
+                    cue_stat_interrupts = tuple(
+                        sorted((*sem_cue_stats, *extra_cue_stats), key=lambda vi: vi.start_ms)
+                    )
+                else:
+                    resolved_broll = sem_broll
+                    cue_stat_interrupts = sem_cue_stats
+            elif polish_branch_future is not None:
                 (
                     editorial_polish_res,
                     resolved_broll,
@@ -8006,6 +8334,8 @@ def compile_v8_clip(
         finally:
             if polish_branch_future is not None and not polish_branch_future.done():
                 polish_branch_future.cancel()
+            if early_broll_future is not None and not early_broll_future.done():
+                early_broll_future.cancel()
             if polish_branch_pool is not None:
                 polish_branch_pool.shutdown(wait=True)
 
@@ -8238,6 +8568,7 @@ def compile_v8_clip(
             auto_stat_interrupts = (*polish_interrupts, *routed_stats)
             if (
                 active_cfg.sub_engine in ("hyperframes", "skia")
+                and active_cfg.director_backend != "gemini"
                 and effective_duration_ms >= 22_000
                 and len(script.visual_interrupts)
                 + len(cue_stat_interrupts)
@@ -8258,6 +8589,8 @@ def compile_v8_clip(
                     excluded_windows_ms=card_excluded_ms,
                     max_cards=4,
                     min_spacing_ms=6_000,
+                    context_text=script.hook_title_ckb,
+                    forbid_generic_kicker=(active_cfg.director_backend != "offline"),
                 )
                 solo_insights = tuple(
                     vi
@@ -8266,6 +8599,47 @@ def compile_v8_clip(
                 )[:1]
                 if solo_insights:
                     auto_stat_interrupts = (*auto_stat_interrupts, *solo_insights)
+        elif (
+            use_real_media
+            and director is None
+            and effective_words
+            and active_cfg.show_cards
+            and lang_profile.code == "en"
+            and not script.visual_interrupts
+            and not cue_stat_interrupts
+            and not polish_interrupts
+        ):
+            card_excluded_ms = _card_excluded_windows_ms(script.hook_title_ckb)
+            raw_en_stats = extract_english_stat_interrupts(
+                effective_words,
+                duration_ms=effective_duration_ms,
+                existing_interrupts=(),
+                occupied_broll_ms=tuple(
+                    (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in resolved_broll
+                ),
+                excluded_windows_ms=card_excluded_ms,
+                max_cards=2,
+                min_spacing_ms=5_000,
+            )
+            routed_en_stats: list[VisualInterrupt] = []
+            for svi in raw_en_stats:
+                mid = (svi.start_ms + svi.end_ms) // 2
+                prof = next((p for p in shot_profiles if p.start_ms <= mid < p.end_ms), None)
+                if prof is not None and prof.shot_scale == "closeup":
+                    if prof.safe_overlay_zone == "chest":
+                        routed_en_stats.append(
+                            VisualInterrupt(
+                                start_ms=svi.start_ms,
+                                end_ms=svi.end_ms,
+                                text_ckb=svi.text_ckb,
+                                position="chest",
+                            )
+                        )
+                    elif prepared is not None:
+                        routed_en_stats.append(svi)
+                else:
+                    routed_en_stats.append(svi)
+            auto_stat_interrupts = tuple(routed_en_stats)
 
         all_extra_stats = (
             tuple(sorted((*cue_stat_interrupts, *auto_stat_interrupts), key=lambda v: v.start_ms))
@@ -8325,11 +8699,21 @@ def compile_v8_clip(
         ):
             script = replace(script, word_repairs=())
 
+        if script.word_repairs and effective_words:
+            filtered_dir_repairs = _filter_hallucinated_fused_echo_repairs(
+                effective_words, script.word_repairs
+            )
+            if filtered_dir_repairs != script.word_repairs:
+                script = replace(script, word_repairs=filtered_dir_repairs)
+
         if editorial_polish_res is not None and editorial_polish_res.word_repairs:
             # Audio-grounded multi-token repairs (merge/split/delete) preempt overlapping 1:1
             # Director guesses so split compounds like "باخ + لاوەیە -> پاقلاوەیە" never leave
             # orphan trailing tokens (D-424).
-            multi_polish = [r for r in editorial_polish_res.word_repairs if r.op != "replace"]
+            filtered_polish_repairs = _filter_hallucinated_fused_echo_repairs(
+                effective_words, editorial_polish_res.word_repairs
+            )
+            multi_polish = [r for r in filtered_polish_repairs if r.op != "replace"]
             multi_covered = {
                 idx for r in multi_polish for idx in range(r.word_index, r.span_end_index + 1)
             }
@@ -8347,7 +8731,7 @@ def compile_v8_clip(
             }
             single_polish = [
                 r
-                for r in editorial_polish_res.word_repairs
+                for r in filtered_polish_repairs
                 if r.op == "replace"
                 and all(idx not in occupied_r for idx in range(r.word_index, r.span_end_index + 1))
             ]
@@ -8763,412 +9147,19 @@ def compile_v8_clip(
                         cold_open_span_ms=effective_script.cold_open_span_ms,
                     )
             if effective_script.word_repairs:
-                sanitized_repairs = tuple(
-                    _sanitize_word_repair(r) for r in effective_script.word_repairs
+                sanitized_repairs = _filter_hallucinated_fused_echo_repairs(
+                    effective_words,
+                    tuple(_sanitize_word_repair(r) for r in effective_script.word_repairs),
                 )
                 if sanitized_repairs != effective_script.word_repairs:
                     effective_script = replace(effective_script, word_repairs=sanitized_repairs)
             repaired, repair_idx_map = apply_word_repairs_with_index_map(
                 effective_words, effective_script.word_repairs
             )
-            coherence_applied = False
-            pass1_key = effective_script.word_repairs
-            if (
-                use_real_media
-                and director is None
-                and lang_profile.code == "ckb"
-                and active_cfg.director_backend == "gemini"
-                and not active_cfg.confidential
-                and active_cfg.enable_coherence_pass
-                and len(repaired) >= 8
-                and pass1_key not in coherence_cache_by_pass1
-            ):
-                from hawedit.v8.editorial_polish import (
-                    EditorialPolishError,
-                    audit_sorani_coherence_ckb,
-                )
-
-                try:
-                    coherence_repairs = audit_sorani_coherence_ckb(
-                        repaired,
-                        backend="gemini",
-                        model_id=active_cfg.fast_model,
-                    )
-                except EditorialPolishError as exc:
-                    raise V8CompileError(
-                        f"Sorani post-repair coherence audit failed: {exc}"
-                    ) from exc
-                coherence_cache_by_pass1[pass1_key] = coherence_repairs
-            cached_coh = coherence_cache_by_pass1.get(pass1_key, ())
-            last_coherence_repairs[0] = ()
-            coh_to_final_map: dict[int, tuple[int, ...]] | None = None
-            if cached_coh:
-                valid_coh = tuple(
-                    r for r in cached_coh if 0 <= r.word_index <= r.span_end_index < len(repaired)
-                )
-                if valid_coh:
-                    repaired, coh_idx_map = apply_word_repairs_with_index_map(repaired, valid_coh)
-                    repair_idx_map = {
-                        orig_i: tuple(
-                            dict.fromkeys(dst for mid in mids for dst in coh_idx_map.get(mid, ()))
-                        )
-                        for orig_i, mids in repair_idx_map.items()
-                    }
-                    coh_to_final_map = dict(coh_idx_map)
-                    last_coherence_repairs[0] = valid_coh
-                    coherence_applied = True
-            stutter_deduped = False
-            if lang_profile.code == "ckb" and len(repaired) >= 2:
-                dedup_hb: tuple[int, ...] = (
-                    active_sub._hard_breaks_ms
-                    if isinstance(active_sub, DefaultV8SubtitleRenderer)
-                    else ((co_end_ms,) if co_end_ms is not None and co_end_ms > 0 else ())
-                )
-                deduped_words, dedup_idx_map = dedup_proclitic_stutter_words_with_index_map(
-                    repaired, hard_breaks_ms=dedup_hb
-                )
-                if len(deduped_words) < len(repaired):
-                    # Map pre-dedup indices to canonical post-dedup indices so caption_beats and
-                    # .words.json stay in exact 1:1 token parity with .v8.srt (Bit 3).
-                    repair_idx_map = {
-                        orig_i: tuple(
-                            dict.fromkeys(dst for mid in mids for dst in dedup_idx_map.get(mid, ()))
-                        )
-                        for orig_i, mids in repair_idx_map.items()
-                    }
-                    if coh_to_final_map is not None:
-                        coh_to_final_map = {
-                            c_i: tuple(
-                                dict.fromkeys(
-                                    dst for mid in mids for dst in dedup_idx_map.get(mid, ())
-                                )
-                            )
-                            for c_i, mids in coh_to_final_map.items()
-                        }
-                    repaired = deduped_words
-                    stutter_deduped = True
-            last_repair_idx_map[0] = repair_idx_map
-            last_coh_idx_map[0] = coh_to_final_map
-            if beats_pre_remapped:
-                if (
-                    beats_in_repaired_coords
-                    and prior_repair_idx_map is not None
-                    and dict(prior_repair_idx_map) != repair_idx_map
-                ):
-                    prior_to_orig: dict[int, list[int]] = {}
-                    for o_idx, p_idxs in prior_repair_idx_map.items():
-                        for p_i in p_idxs:
-                            prior_to_orig.setdefault(p_i, []).append(o_idx)
-                    prior_word_count = max(prior_to_orig, default=-1) + 1
-                    all_prior_in_bounds = all(
-                        0 <= idx < prior_word_count
-                        for b in effective_script.caption_beats
-                        for idx in b.word_indices
-                    ) and all(
-                        b.power_word_index is None or 0 <= b.power_word_index < prior_word_count
-                        for b in effective_script.caption_beats
-                    )
-                    if all_prior_in_bounds:
-                        prior_to_new: dict[int, tuple[int, ...]] = {
-                            p_i: tuple(
-                                dict.fromkeys(
-                                    n_i
-                                    for o_i in sorted(o_list)
-                                    for n_i in repair_idx_map.get(o_i, ())
-                                )
-                            )
-                            for p_i, o_list in prior_to_orig.items()
-                        }
-                        effective_script = replace(
-                            effective_script,
-                            caption_beats=remap_caption_beats_after_repairs(
-                                effective_script.caption_beats, prior_to_new, len(repaired)
-                            ),
-                        )
-                validate_director_script(
-                    DirectorScript(
-                        clip_id=effective_script.clip_id,
-                        hook_title_ckb=effective_script.hook_title_ckb,
-                        caption_beats=effective_script.caption_beats,
-                    ),
-                    duration_ms=effective_duration_ms,
-                    words=repaired,
-                )
-                remapped_beats_set.add(effective_script.caption_beats)
-            elif (
-                (
-                    effective_script.word_repairs
-                    and any(r.op != "replace" for r in effective_script.word_repairs)
-                )
-                or coherence_applied
-                or stutter_deduped
-            ) and effective_script.caption_beats:
-                pre_remap_beats = effective_script.caption_beats
-                remapped_beats = remap_caption_beats_after_repairs(
-                    pre_remap_beats, repair_idx_map, len(repaired)
-                )
-                orig_beats_by_remapped[remapped_beats] = pre_remap_beats
-                effective_script = replace(effective_script, caption_beats=remapped_beats)
-            if active_cfg.show_cards and effective_script.visual_interrupts:
-                grounded_vis = _validate_grounded_cards(
-                    effective_script.visual_interrupts,
-                    style=resolved_style,
-                    source_words=(*effective_words, *repaired),
-                )
-                if grounded_vis != effective_script.visual_interrupts:
-                    effective_script = replace(effective_script, visual_interrupts=grounded_vis)
-            if (
-                use_real_media
-                and director is None
-                and prepared is not None
-                and lang_profile.code == "ckb"
-                and active_cfg.show_cards
-                and not effective_script.visual_interrupts
-                and effective_duration_ms >= 22_000
-                and active_cfg.sub_engine in ("hyperframes", "skia")
-                and repaired
-            ):
-                from hawedit.visual_saliency import solve_overlay_card_placements
-
-                fb_raw = extract_kurdish_insight_callouts(
-                    repaired,
-                    duration_ms=effective_duration_ms,
-                    occupied_broll_ms=tuple(
-                        (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in active_broll_items
-                    ),
-                    excluded_windows_ms=_card_excluded_windows_ms(effective_script.hook_title_ckb),
-                    max_cards=4,
-                    min_spacing_ms=5_000,
-                    context_text=effective_script.hook_title_ckb,
-                    forbid_generic_kicker=(active_cfg.director_backend != "offline"),
-                )
-                fb_solo = tuple(
-                    vi
-                    for vi in fb_raw
-                    if not any(
-                        s < vi.end_ms and e > vi.start_ms for s, e, _, _ in active_split_windows
-                    )
-                )
-                if fb_solo:
-                    co_fb = (
-                        active_sub._cold_open_end_ms
-                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
-                        else co_end_ms
-                    )
-                    hook_end_fb = (
-                        min(effective_duration_ms, max(2_800, int(co_fb) + 1_100))
-                        if co_fb and 0 < int(co_fb) < effective_duration_ms
-                        else min(effective_duration_ms, 3_000)
-                    )
-                    hook_win_fb = (
-                        (0, hook_end_fb)
-                        if (active_cfg.show_hook_banner and effective_script.hook_title_ckb)
-                        else None
-                    )
-                    has_ec_fb = isinstance(active_sub, DefaultV8SubtitleRenderer) and (
-                        active_sub._end_card is not None
-                        or active_sub._hyperframes_end_card is not None
-                    )
-                    ec_start_fb = (
-                        max(0, effective_duration_ms - END_CARD_DURATION_MS) if has_ec_fb else None
-                    )
-                    fb_cap_y = (
-                        active_sub._y_center_px
-                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
-                        else _platform_default_y_center_px(
-                            active_cfg.platform_profile, sub_canvas_h
-                        )
-                    )
-                    fb_cap_half = max(32, int(round(115.0 * (sub_canvas_h / 1920.0))))
-                    fb_placed, _ = solve_overlay_card_placements(
-                        fb_solo,
-                        saliency_timeline.protected_regions
-                        if saliency_timeline is not None
-                        else (),
-                        shot_profiles=shot_profiles,
-                        locked_crops=effective_locked_crops,
-                        source_height=prepared.source_height,
-                        source_width=prepared.source_width,
-                        canvas_width=sub_canvas_w,
-                        canvas_height=sub_canvas_h,
-                        split_windows_ms=tuple((s, e) for s, e, _, _ in active_split_windows),
-                        fullscreen_broll_windows_ms=tuple(
-                            (bi.start_ms, bi.start_ms + bi.duration_ms)
-                            for bi in active_broll_items
-                            if bi.position == "fullscreen"
-                        ),
-                        top_pip_broll_windows_ms=tuple(
-                            (bi.start_ms, bi.start_ms + bi.duration_ms)
-                            for bi in active_broll_items
-                            if bi.position == "top_pip"
-                        ),
-                        blocked_broll_windows_ms=tuple(
-                            (bi.start_ms, bi.start_ms + bi.duration_ms)
-                            for bi in active_broll_items
-                            if bi.duration_ms > 0
-                        ),
-                        caption_avoid_boxes_ms=(
-                            (
-                                0,
-                                effective_duration_ms,
-                                max(0, fb_cap_y - fb_cap_half),
-                                min(sub_canvas_h, fb_cap_y + fb_cap_half),
-                            ),
-                        ),
-                        hook_window_ms=hook_win_fb,
-                        end_card_start_ms=ec_start_fb,
-                        platform_profile=active_cfg.platform_profile,
-                    )
-                    fb_grounded = _validate_grounded_cards(
-                        fb_placed[:1],
-                        style=resolved_style,
-                        source_words=(*effective_words, *repaired),
-                    )
-                    if fb_grounded:
-                        effective_script = replace(effective_script, visual_interrupts=fb_grounded)
-            if active_cfg.show_cards and effective_script.visual_interrupts and active_broll_items:
-                top_pip_wins = tuple(
-                    (bi.start_ms, bi.start_ms + bi.duration_ms)
-                    for bi in active_broll_items
-                    if bi.position == "top_pip"
-                )
-                if top_pip_wins:
-                    no_pip_clash = tuple(
-                        vi
-                        for vi in effective_script.visual_interrupts
-                        if not (
-                            vi.position in ("top", "upper_left", "upper_right")
-                            and any(s < vi.end_ms and e > vi.start_ms for s, e in top_pip_wins)
-                        )
-                    )
-                    if no_pip_clash != effective_script.visual_interrupts:
-                        effective_script = replace(effective_script, visual_interrupts=no_pip_clash)
-            polish_owns_hook = bool(
-                editorial_polish_res is not None
-                and editorial_polish_res.hook_synthesized
-                and effective_script.hook_title_ckb.strip()
-            )
-            if polish_owns_hook and semantic_hook_candidate and use_real_media and director is None:
-                from hawedit.v8.editorial_polish import should_keep_semantic_hook
-
-                if should_keep_semantic_hook(
-                    semantic_hook_candidate,
-                    effective_script.hook_title_ckb.strip(),
-                    repaired[:8],
-                    language=lang_profile.code,
-                ):
-                    effective_script = replace(
-                        effective_script, hook_title_ckb=semantic_hook_candidate
-                    )
-                    polish_owns_hook = False
-            if use_real_media and director is None and not polish_owns_hook:
-                from hawedit.v8.editorial_polish import is_echo_or_weak_hook
-
-                cur_hook_text = effective_script.hook_title_ckb.strip()
-                cur_script_ok = bool(cur_hook_text) and (
-                    _ARABIC_KURDISH_RE.search(cur_hook_text) is not None
-                    if lang_profile.requires_arabic_script
-                    else True
-                )
-                is_weak_echo, _weak_reason = (
-                    is_echo_or_weak_hook(cur_hook_text, repaired[:8], language=lang_profile.code)
-                    if cur_script_ok
-                    else (True, "empty_or_invalid_script")
-                )
-                preserve_curiosity_hook = bool(
-                    cur_script_ok
-                    and not is_weak_echo
-                    and (
-                        hook_from_semantic
-                        or (
-                            bool(semantic_hook_candidate)
-                            and cur_hook_text == semantic_hook_candidate
-                        )
-                        or lang_profile.code != "ckb"
-                    )
-                )
-                if not preserve_curiosity_hook:
-                    # Prefer valid non-echo Story Architect hook before _source_quote_hook fallback.
-                    sem_script_ok = bool(semantic_hook_candidate) and (
-                        _ARABIC_KURDISH_RE.search(semantic_hook_candidate) is not None
-                        if lang_profile.requires_arabic_script
-                        else True
-                    )
-                    sem_weak_echo = (
-                        is_echo_or_weak_hook(
-                            semantic_hook_candidate, repaired[:8], language=lang_profile.code
-                        )[0]
-                        if sem_script_ok
-                        else True
-                    )
-                    if sem_script_ok and not sem_weak_echo:
-                        effective_script = replace(
-                            effective_script, hook_title_ckb=semantic_hook_candidate
-                        )
-                    elif lang_profile.code != "ckb":
-                        if not cur_script_ok and active_cfg.show_hook_banner and repaired:
-                            fallback_hook = " ".join(w.w for w in repaired[:6]).strip()
-                            effective_script = replace(
-                                effective_script, hook_title_ckb=fallback_hook
-                            )
-                    else:
-                        hook_words = tuple(
-                            word
-                            for word in repaired
-                            if not any(
-                                cut.start_ms <= word.start_ms < cut.end_ms
-                                for cut in effective_script.cuts
-                            )
-                        )
-                        grounded_hook = _source_quote_hook(
-                            effective_script.hook_title_ckb, clip_words, retained_words=hook_words
-                        )
-                        if not grounded_hook:
-                            grounded_hook = _source_quote_hook(
-                                effective_script.hook_title_ckb, hook_words
-                            )
-                        if grounded_hook:
-                            effective_script = replace(
-                                effective_script, hook_title_ckb=grounded_hook
-                            )
-                        elif active_cfg.show_hook_banner:
-                            raise ReelQualityError(
-                                f"No complete grounded Sorani headline for {clip_id}"
-                            )
-            if isinstance(active_sub, DefaultV8SubtitleRenderer):
-                active_sub.set_broll_boxes(active_broll_items)
-                if (
-                    prepared is not None
-                    and active_cfg.show_hook_banner
-                    and effective_script.hook_title_ckb.strip()
-                    and not any(s < 2_400 and e > 0 for s, e, _, _ in active_split_windows)
-                ):
-                    raw_hy = (
-                        1030.0
-                        if (
-                            effective_locked_crops
-                            and effective_locked_crops[0].face_height_px > 0
-                            and (
-                                effective_locked_crops[0].face_height_px
-                                / float(prepared.source_height)
-                            )
-                            >= 0.22
-                        )
-                        else 140.0
-                    )
-                    active_sub.set_hook_y_top_px(
-                        _resolve_safe_hook_y_top_px(
-                            raw_hy,
-                            hook_text=effective_script.hook_title_ckb,
-                            caption_y_center_px=active_sub._y_center_px,
-                            face_boxes_ms=active_sub._face_boxes_ms,
-                            platform_profile=active_cfg.platform_profile,
-                            canvas_h=sub_canvas_h,
-                        )
-                    )
             # Route cut-to-cut punch_cut moves into native source-resolution crop_filter whenever
             # framing runs on the 0-based post-cut timeline (all semantic assembly & uncut clips),
             # keeping zoompan exclusively for rare supersampled slow_push moves (D-397).
+            # Computing camera filters before coherence lets clean-base encoding overlap coherence!
             can_native_punch = (
                 use_real_media
                 and isinstance(active_rnd, DefaultV8ClipRenderer)
@@ -9244,122 +9235,608 @@ def compile_v8_clip(
                     supersample=use_real_media,
                     emit_release_jumps=not auto_cinema_guards,
                 )
-            if reuse_subs is not None and (
-                effective_script.visual_interrupts != input_cur.visual_interrupts
-                or effective_script.hook_title_ckb != input_cur.hook_title_ckb
-                or effective_script.word_repairs != input_cur.word_repairs
-                or effective_script.caption_beats != input_cur.caption_beats
-            ):
-                reuse_subs = None
-            cur_repaired_timings = tuple((w.start_ms, w.end_ms) for w in repaired)
-            has_music_ducking = (
-                active_cfg.music_mood != "none"
-                or active_cfg.music_stem_path is not None
-                or active_cfg.music_stem_dir is not None
+
+            coherence_applied = False
+            pass1_key = effective_script.word_repairs
+            need_coherence = (
+                use_real_media
+                and director is None
+                and lang_profile.code == "ckb"
+                and active_cfg.director_backend == "gemini"
+                and not active_cfg.confidential
+                and active_cfg.enable_coherence_pass
+                and len(repaired) >= 8
+                and pass1_key not in coherence_cache_by_pass1
             )
-            if reuse_clean_base is not None and (
-                effective_script.visual_interrupts != input_cur.visual_interrupts
-                or (
-                    has_music_ducking
-                    and last_repaired_timings[0]
-                    and cur_repaired_timings != last_repaired_timings[0]
-                )
-            ):
-                reuse_clean_base = None
-            if (
-                reuse_clean_base is not None
-                and reuse_clean_base.is_file()
-                and reuse_clean_base.stat().st_size > 0
-                and active_cfg.sub_engine != "libass"
+            overlap_coherence_with_base = (
+                need_coherence
+                and reuse_clean_base is None
+                and reuse_subs is None
                 and isinstance(active_rnd, DefaultV8ClipRenderer)
+                and active_cfg.keep_clean_base
+                and active_cfg.sub_engine != "libass"
+                and active_cfg.crf_override is None
                 and type(active_rnd).render_clip_media is DefaultV8ClipRenderer.render_clip_media
-            ):
-                sub_art = (
-                    reuse_subs
-                    if reuse_subs is not None
-                    else active_sub.render_subtitles(
+            )
+            early_render_pool: ThreadPoolExecutor | None = None
+            early_base_fut: Any = None
+            early_clean_base_path: Path | None = None
+            try:
+                if overlap_coherence_with_base and isinstance(active_rnd, DefaultV8ClipRenderer):
+                    from hawedit.v8.editorial_polish import (
+                        EditorialPolishError,
+                        audit_sorani_coherence_ckb,
+                    )
+
+                    # Finalize cards (for clean-base pop SFX) before starting clean-base encode.
+                    if active_cfg.show_cards and effective_script.visual_interrupts:
+                        pre_grounded_vis = _validate_grounded_cards(
+                            effective_script.visual_interrupts,
+                            style=resolved_style,
+                            source_words=(*effective_words, *repaired),
+                            rtl_script=lang_profile.is_rtl,
+                        )
+                        if pre_grounded_vis != effective_script.visual_interrupts:
+                            effective_script = replace(
+                                effective_script, visual_interrupts=pre_grounded_vis
+                            )
+                    if (
+                        active_cfg.show_cards
+                        and effective_script.visual_interrupts
+                        and active_broll_items
+                    ):
+                        pre_top_pip_wins = tuple(
+                            (bi.start_ms, bi.start_ms + bi.duration_ms)
+                            for bi in active_broll_items
+                            if bi.position == "top_pip"
+                        )
+                        if pre_top_pip_wins:
+                            pre_no_pip = tuple(
+                                vi
+                                for vi in effective_script.visual_interrupts
+                                if not (
+                                    vi.position in ("top", "upper_left", "upper_right")
+                                    and any(
+                                        s < vi.end_ms and e > vi.start_ms
+                                        for s, e in pre_top_pip_wins
+                                    )
+                                )
+                            )
+                            if pre_no_pip != effective_script.visual_interrupts:
+                                effective_script = replace(
+                                    effective_script, visual_interrupts=pre_no_pip
+                                )
+                    early_clean_base_path = output_mp4.with_name(
+                        f"{effective_script.clip_id}.v8.clean.mp4"
+                    )
+                    early_render_pool = ThreadPoolExecutor(max_workers=2)
+                    coh_fut = early_render_pool.submit(
+                        audit_sorani_coherence_ckb,
+                        repaired,
+                        backend="gemini",
+                        model_id=active_cfg.fast_model,
+                    )
+                    early_base_fut = early_render_pool.submit(
+                        active_rnd.render_clean_base_media,
+                        source_mp4=source_mp4,
+                        clip_in_ms=clip_in_ms,
+                        clip_out_ms=clip_out_ms,
+                        script=effective_script,
+                        words=repaired,
+                        camera_filter=cam_flt,
+                        camera_jump_cuts_ms=cam_jumps,
+                        locked_crops=render_locked_crops,
+                        clean_base_mp4=early_clean_base_path,
+                        config=active_cfg,
+                        sub_engine=active_cfg.sub_engine,
+                    )
+                    try:
+                        coherence_repairs = coh_fut.result()
+                    except EditorialPolishError as exc:
+                        raise V8CompileError(
+                            f"Sorani post-repair coherence audit failed: {exc}"
+                        ) from exc
+                    coherence_cache_by_pass1[pass1_key] = coherence_repairs
+                elif need_coherence:
+                    from hawedit.v8.editorial_polish import (
+                        EditorialPolishError,
+                        audit_sorani_coherence_ckb,
+                    )
+
+                    try:
+                        coherence_repairs = audit_sorani_coherence_ckb(
+                            repaired,
+                            backend="gemini",
+                            model_id=active_cfg.fast_model,
+                        )
+                    except EditorialPolishError as exc:
+                        raise V8CompileError(
+                            f"Sorani post-repair coherence audit failed: {exc}"
+                        ) from exc
+                    coherence_cache_by_pass1[pass1_key] = coherence_repairs
+                cached_coh = coherence_cache_by_pass1.get(pass1_key, ())
+                last_coherence_repairs[0] = ()
+                coh_to_final_map: dict[int, tuple[int, ...]] | None = None
+                if cached_coh:
+                    valid_coh = _filter_hallucinated_fused_echo_repairs(
+                        repaired,
+                        tuple(
+                            r
+                            for r in cached_coh
+                            if 0 <= r.word_index <= r.span_end_index < len(repaired)
+                        ),
+                    )
+                    if valid_coh:
+                        repaired, coh_idx_map = apply_word_repairs_with_index_map(
+                            repaired, valid_coh
+                        )
+                        repair_idx_map = {
+                            orig_i: tuple(
+                                dict.fromkeys(
+                                    dst for mid in mids for dst in coh_idx_map.get(mid, ())
+                                )
+                            )
+                            for orig_i, mids in repair_idx_map.items()
+                        }
+                        coh_to_final_map = dict(coh_idx_map)
+                        last_coherence_repairs[0] = valid_coh
+                        coherence_applied = True
+                stutter_deduped = False
+                if lang_profile.code == "ckb" and len(repaired) >= 2:
+                    dedup_hb: tuple[int, ...] = (
+                        active_sub._hard_breaks_ms
+                        if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                        else ((co_end_ms,) if co_end_ms is not None and co_end_ms > 0 else ())
+                    )
+                    deduped_words, dedup_idx_map = dedup_proclitic_stutter_words_with_index_map(
+                        repaired, hard_breaks_ms=dedup_hb
+                    )
+                    if len(deduped_words) < len(repaired):
+                        # Map pre-dedup indices to canonical post-dedup indices so caption_beats and
+                        # .words.json stay in exact 1:1 token parity with .v8.srt (Bit 3).
+                        repair_idx_map = {
+                            orig_i: tuple(
+                                dict.fromkeys(
+                                    dst for mid in mids for dst in dedup_idx_map.get(mid, ())
+                                )
+                            )
+                            for orig_i, mids in repair_idx_map.items()
+                        }
+                        if coh_to_final_map is not None:
+                            coh_to_final_map = {
+                                c_i: tuple(
+                                    dict.fromkeys(
+                                        dst for mid in mids for dst in dedup_idx_map.get(mid, ())
+                                    )
+                                )
+                                for c_i, mids in coh_to_final_map.items()
+                            }
+                        repaired = deduped_words
+                        stutter_deduped = True
+                laughter_stripped = False
+                if len(repaired) >= 2:
+                    clean_laugh_words, laugh_idx_map = strip_laughter_tokens_with_index_map(
+                        repaired, language=lang_profile.code
+                    )
+                    if len(clean_laugh_words) < len(repaired):
+                        repair_idx_map = {
+                            orig_i: tuple(
+                                dict.fromkeys(
+                                    dst for mid in mids for dst in laugh_idx_map.get(mid, ())
+                                )
+                            )
+                            for orig_i, mids in repair_idx_map.items()
+                        }
+                        if coh_to_final_map is not None:
+                            coh_to_final_map = {
+                                c_i: tuple(
+                                    dict.fromkeys(
+                                        dst for mid in mids for dst in laugh_idx_map.get(mid, ())
+                                    )
+                                )
+                                for c_i, mids in coh_to_final_map.items()
+                            }
+                        repaired = clean_laugh_words
+                        laughter_stripped = True
+                last_repair_idx_map[0] = repair_idx_map
+                last_coh_idx_map[0] = coh_to_final_map
+                if beats_pre_remapped:
+                    if (
+                        beats_in_repaired_coords
+                        and prior_repair_idx_map is not None
+                        and dict(prior_repair_idx_map) != repair_idx_map
+                    ):
+                        prior_to_orig: dict[int, list[int]] = {}
+                        for o_idx, p_idxs in prior_repair_idx_map.items():
+                            for p_i in p_idxs:
+                                prior_to_orig.setdefault(p_i, []).append(o_idx)
+                        prior_word_count = max(prior_to_orig, default=-1) + 1
+                        all_prior_in_bounds = all(
+                            0 <= idx < prior_word_count
+                            for b in effective_script.caption_beats
+                            for idx in b.word_indices
+                        ) and all(
+                            b.power_word_index is None or 0 <= b.power_word_index < prior_word_count
+                            for b in effective_script.caption_beats
+                        )
+                        if all_prior_in_bounds:
+                            prior_to_new: dict[int, tuple[int, ...]] = {
+                                p_i: tuple(
+                                    dict.fromkeys(
+                                        n_i
+                                        for o_i in sorted(o_list)
+                                        for n_i in repair_idx_map.get(o_i, ())
+                                    )
+                                )
+                                for p_i, o_list in prior_to_orig.items()
+                            }
+                            effective_script = replace(
+                                effective_script,
+                                caption_beats=remap_caption_beats_after_repairs(
+                                    effective_script.caption_beats, prior_to_new, len(repaired)
+                                ),
+                            )
+                    validate_director_script(
+                        DirectorScript(
+                            clip_id=effective_script.clip_id,
+                            hook_title_ckb=effective_script.hook_title_ckb,
+                            caption_beats=effective_script.caption_beats,
+                        ),
+                        duration_ms=effective_duration_ms,
+                        words=repaired,
+                    )
+                    remapped_beats_set.add(effective_script.caption_beats)
+                elif (
+                    (
+                        effective_script.word_repairs
+                        and any(r.op != "replace" for r in effective_script.word_repairs)
+                    )
+                    or coherence_applied
+                    or stutter_deduped
+                    or laughter_stripped
+                ) and effective_script.caption_beats:
+                    pre_remap_beats = effective_script.caption_beats
+                    remapped_beats = remap_caption_beats_after_repairs(
+                        pre_remap_beats, repair_idx_map, len(repaired)
+                    )
+                    orig_beats_by_remapped[remapped_beats] = pre_remap_beats
+                    effective_script = replace(effective_script, caption_beats=remapped_beats)
+                if active_cfg.show_cards and effective_script.visual_interrupts:
+                    grounded_vis = _validate_grounded_cards(
+                        effective_script.visual_interrupts,
+                        style=resolved_style,
+                        source_words=(*effective_words, *repaired),
+                        rtl_script=lang_profile.is_rtl,
+                    )
+                    if grounded_vis != effective_script.visual_interrupts:
+                        effective_script = replace(effective_script, visual_interrupts=grounded_vis)
+                if (
+                    use_real_media
+                    and director is None
+                    and prepared is not None
+                    and lang_profile.code == "ckb"
+                    and active_cfg.director_backend != "gemini"
+                    and active_cfg.show_cards
+                    and not effective_script.visual_interrupts
+                    and effective_duration_ms >= 22_000
+                    and active_cfg.sub_engine in ("hyperframes", "skia")
+                    and repaired
+                ):
+                    from hawedit.visual_saliency import solve_overlay_card_placements
+
+                    fb_raw = extract_kurdish_insight_callouts(
+                        repaired,
+                        duration_ms=effective_duration_ms,
+                        occupied_broll_ms=tuple(
+                            (bi.start_ms, bi.start_ms + bi.duration_ms) for bi in active_broll_items
+                        ),
+                        excluded_windows_ms=_card_excluded_windows_ms(
+                            effective_script.hook_title_ckb
+                        ),
+                        max_cards=4,
+                        min_spacing_ms=5_000,
+                        context_text=effective_script.hook_title_ckb,
+                        forbid_generic_kicker=(active_cfg.director_backend != "offline"),
+                    )
+                    fb_solo = tuple(
+                        vi
+                        for vi in fb_raw
+                        if not any(
+                            s < vi.end_ms and e > vi.start_ms for s, e, _, _ in active_split_windows
+                        )
+                    )
+                    if fb_solo:
+                        co_fb = (
+                            active_sub._cold_open_end_ms
+                            if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                            else co_end_ms
+                        )
+                        hook_end_fb = (
+                            min(effective_duration_ms, max(2_800, int(co_fb) + 1_100))
+                            if co_fb and 0 < int(co_fb) < effective_duration_ms
+                            else min(effective_duration_ms, 3_000)
+                        )
+                        hook_win_fb = (
+                            (0, hook_end_fb)
+                            if (active_cfg.show_hook_banner and effective_script.hook_title_ckb)
+                            else None
+                        )
+                        has_ec_fb = isinstance(active_sub, DefaultV8SubtitleRenderer) and (
+                            active_sub._end_card is not None
+                            or active_sub._hyperframes_end_card is not None
+                        )
+                        ec_start_fb = (
+                            max(0, effective_duration_ms - END_CARD_DURATION_MS)
+                            if has_ec_fb
+                            else None
+                        )
+                        fb_cap_y = (
+                            active_sub._y_center_px
+                            if isinstance(active_sub, DefaultV8SubtitleRenderer)
+                            else _platform_default_y_center_px(
+                                active_cfg.platform_profile, sub_canvas_h
+                            )
+                        )
+                        fb_cap_half = max(32, int(round(115.0 * (sub_canvas_h / 1920.0))))
+                        fb_placed, _ = solve_overlay_card_placements(
+                            fb_solo,
+                            saliency_timeline.protected_regions
+                            if saliency_timeline is not None
+                            else (),
+                            shot_profiles=shot_profiles,
+                            locked_crops=effective_locked_crops,
+                            source_height=prepared.source_height,
+                            source_width=prepared.source_width,
+                            canvas_width=sub_canvas_w,
+                            canvas_height=sub_canvas_h,
+                            split_windows_ms=tuple((s, e) for s, e, _, _ in active_split_windows),
+                            fullscreen_broll_windows_ms=tuple(
+                                (bi.start_ms, bi.start_ms + bi.duration_ms)
+                                for bi in active_broll_items
+                                if bi.position == "fullscreen"
+                            ),
+                            top_pip_broll_windows_ms=tuple(
+                                (bi.start_ms, bi.start_ms + bi.duration_ms)
+                                for bi in active_broll_items
+                                if bi.position == "top_pip"
+                            ),
+                            blocked_broll_windows_ms=tuple(
+                                (bi.start_ms, bi.start_ms + bi.duration_ms)
+                                for bi in active_broll_items
+                                if bi.duration_ms > 0
+                            ),
+                            caption_avoid_boxes_ms=(
+                                (
+                                    0,
+                                    effective_duration_ms,
+                                    max(0, fb_cap_y - fb_cap_half),
+                                    min(sub_canvas_h, fb_cap_y + fb_cap_half),
+                                ),
+                            ),
+                            hook_window_ms=hook_win_fb,
+                            end_card_start_ms=ec_start_fb,
+                            platform_profile=active_cfg.platform_profile,
+                        )
+                        fb_grounded = _validate_grounded_cards(
+                            fb_placed[:1],
+                            style=resolved_style,
+                            source_words=(*effective_words, *repaired),
+                            rtl_script=lang_profile.is_rtl,
+                        )
+                        if fb_grounded:
+                            effective_script = replace(
+                                effective_script, visual_interrupts=fb_grounded
+                            )
+                if (
+                    active_cfg.show_cards
+                    and effective_script.visual_interrupts
+                    and active_broll_items
+                ):
+                    top_pip_wins = tuple(
+                        (bi.start_ms, bi.start_ms + bi.duration_ms)
+                        for bi in active_broll_items
+                        if bi.position == "top_pip"
+                    )
+                    if top_pip_wins:
+                        no_pip_clash = tuple(
+                            vi
+                            for vi in effective_script.visual_interrupts
+                            if not (
+                                vi.position in ("top", "upper_left", "upper_right")
+                                and any(s < vi.end_ms and e > vi.start_ms for s, e in top_pip_wins)
+                            )
+                        )
+                        if no_pip_clash != effective_script.visual_interrupts:
+                            effective_script = replace(
+                                effective_script, visual_interrupts=no_pip_clash
+                            )
+                polish_owns_hook = bool(
+                    editorial_polish_res is not None
+                    and editorial_polish_res.hook_synthesized
+                    and effective_script.hook_title_ckb.strip()
+                )
+                if (
+                    polish_owns_hook
+                    and semantic_hook_candidate
+                    and use_real_media
+                    and director is None
+                ):
+                    from hawedit.v8.editorial_polish import should_keep_semantic_hook
+
+                    if should_keep_semantic_hook(
+                        semantic_hook_candidate,
+                        effective_script.hook_title_ckb.strip(),
+                        repaired[:8],
+                        language=lang_profile.code,
+                    ):
+                        effective_script = replace(
+                            effective_script, hook_title_ckb=semantic_hook_candidate
+                        )
+                        polish_owns_hook = False
+                if use_real_media and director is None and not polish_owns_hook:
+                    from hawedit.v8.editorial_polish import is_echo_or_weak_hook
+
+                    cur_hook_text = effective_script.hook_title_ckb.strip()
+                    cur_script_ok = bool(cur_hook_text) and (
+                        _ARABIC_KURDISH_RE.search(cur_hook_text) is not None
+                        if lang_profile.requires_arabic_script
+                        else True
+                    )
+                    is_weak_echo, _weak_reason = (
+                        is_echo_or_weak_hook(
+                            cur_hook_text, repaired[:8], language=lang_profile.code
+                        )
+                        if cur_script_ok
+                        else (True, "empty_or_invalid_script")
+                    )
+                    preserve_curiosity_hook = bool(
+                        cur_script_ok
+                        and not is_weak_echo
+                        and (
+                            hook_from_semantic
+                            or (
+                                bool(semantic_hook_candidate)
+                                and cur_hook_text == semantic_hook_candidate
+                            )
+                            or lang_profile.code != "ckb"
+                        )
+                    )
+                    if not preserve_curiosity_hook:
+                        # Prefer non-echo Story Architect hook before _source_quote_hook fallback.
+                        sem_script_ok = bool(semantic_hook_candidate) and (
+                            _ARABIC_KURDISH_RE.search(semantic_hook_candidate) is not None
+                            if lang_profile.requires_arabic_script
+                            else True
+                        )
+                        sem_weak_echo = (
+                            is_echo_or_weak_hook(
+                                semantic_hook_candidate, repaired[:8], language=lang_profile.code
+                            )[0]
+                            if sem_script_ok
+                            else True
+                        )
+                        if sem_script_ok and not sem_weak_echo:
+                            effective_script = replace(
+                                effective_script, hook_title_ckb=semantic_hook_candidate
+                            )
+                        elif lang_profile.code != "ckb":
+                            if not cur_script_ok and active_cfg.show_hook_banner and repaired:
+                                fallback_hook = " ".join(w.w for w in repaired[:6]).strip()
+                                effective_script = replace(
+                                    effective_script, hook_title_ckb=fallback_hook
+                                )
+                        else:
+                            hook_words = tuple(
+                                word
+                                for word in repaired
+                                if not any(
+                                    cut.start_ms <= word.start_ms < cut.end_ms
+                                    for cut in effective_script.cuts
+                                )
+                            )
+                            grounded_hook = _source_quote_hook(
+                                effective_script.hook_title_ckb,
+                                clip_words,
+                                retained_words=hook_words,
+                            )
+                            if not grounded_hook:
+                                grounded_hook = _source_quote_hook(
+                                    effective_script.hook_title_ckb, hook_words
+                                )
+                            if grounded_hook:
+                                effective_script = replace(
+                                    effective_script, hook_title_ckb=grounded_hook
+                                )
+                            elif active_cfg.show_hook_banner:
+                                raise ReelQualityError(
+                                    f"No complete grounded Sorani headline for {clip_id}"
+                                )
+                if isinstance(active_sub, DefaultV8SubtitleRenderer):
+                    active_sub.set_broll_boxes(active_broll_items)
+                    if (
+                        prepared is not None
+                        and active_cfg.show_hook_banner
+                        and effective_script.hook_title_ckb.strip()
+                        and not any(s < 2_400 and e > 0 for s, e, _, _ in active_split_windows)
+                    ):
+                        raw_hy = (
+                            1030.0
+                            if (
+                                prepared.source_height > 0
+                                and any(
+                                    c.start_ms < 2_400
+                                    and c.end_ms > 0
+                                    and c.face_height_px > 0
+                                    and (c.face_height_px / float(prepared.source_height)) >= 0.22
+                                    for c in effective_locked_crops
+                                )
+                            )
+                            else 140.0
+                        )
+                        active_sub.set_hook_y_top_px(
+                            _resolve_safe_hook_y_top_px(
+                                raw_hy,
+                                hook_text=effective_script.hook_title_ckb,
+                                caption_y_center_px=active_sub._y_center_px,
+                                face_boxes_ms=active_sub._face_boxes_ms,
+                                platform_profile=active_cfg.platform_profile,
+                                canvas_h=sub_canvas_h,
+                            )
+                        )
+                if reuse_subs is not None and (
+                    effective_script.visual_interrupts != input_cur.visual_interrupts
+                    or effective_script.hook_title_ckb != input_cur.hook_title_ckb
+                    or effective_script.word_repairs != input_cur.word_repairs
+                    or effective_script.caption_beats != input_cur.caption_beats
+                ):
+                    reuse_subs = None
+                cur_repaired_timings = tuple((w.start_ms, w.end_ms) for w in repaired)
+                has_music_ducking = (
+                    active_cfg.music_mood != "none"
+                    or active_cfg.music_stem_path is not None
+                    or active_cfg.music_stem_dir is not None
+                )
+                if reuse_clean_base is not None and (
+                    effective_script.visual_interrupts != input_cur.visual_interrupts
+                    or (
+                        has_music_ducking
+                        and last_repaired_timings[0]
+                        and cur_repaired_timings != last_repaired_timings[0]
+                    )
+                ):
+                    reuse_clean_base = None
+                eff_composite_gpu = (
+                    active_rnd._gpu_index
+                    if (
+                        isinstance(active_rnd, DefaultV8ClipRenderer)
+                        and active_rnd._gpu_index is not None
+                    )
+                    else active_cfg.gpu_index
+                )
+                if early_render_pool is not None and early_base_fut is not None:
+                    sub_fut = early_render_pool.submit(
+                        active_sub.render_subtitles,
                         words=repaired,
                         script=effective_script,
                         clip_duration_ms=effective_duration_ms,
                         out_dir=out_dir,
                         engine=active_cfg.sub_engine,
                     )
-                )
-                if use_real_media and sub_art.overlay_path is not None:
-                    tracked_overlays.add(sub_art.overlay_path)
-                if sub_art.overlay_path is None:
-                    raise V8CompileError(
-                        f"Clean-base reuse requires subtitle overlay for {active_cfg.sub_engine!r}"
-                    )
-                render_gate_reuse = (
-                    active_cfg._render_semaphore
-                    if active_cfg._render_semaphore is not None
-                    else nullcontext()
-                )
-                with render_gate_reuse:
-                    rendered = composite_subtitle_overlay_onto_clean_base(
-                        reuse_clean_base,
-                        sub_art.overlay_path,
-                        output_mp4,
-                        encoder=active_cfg.encoder,
-                        crf=20 if active_cfg.deliverable else 23,
-                        fps=active_cfg.fps,
-                        deliverable=active_cfg.deliverable,
-                        ffmpeg=active_cfg.ffmpeg,
-                    )
-            else:
-                can_overlap_clean_base = (
-                    use_real_media
-                    and reuse_subs is None
-                    and isinstance(active_rnd, DefaultV8ClipRenderer)
-                    and active_cfg.keep_clean_base
-                    and active_cfg.sub_engine != "libass"
-                    and active_cfg.crf_override is None
-                    and type(active_rnd).render_clip_media
-                    is DefaultV8ClipRenderer.render_clip_media
-                )
-                if can_overlap_clean_base and isinstance(active_rnd, DefaultV8ClipRenderer):
-                    clean_base_path = output_mp4.with_name(
-                        f"{effective_script.clip_id}.v8.clean.mp4"
-                    )
-                    with ThreadPoolExecutor(max_workers=2) as render_pool:
-                        sub_fut = render_pool.submit(
-                            active_sub.render_subtitles,
-                            words=repaired,
-                            script=effective_script,
-                            clip_duration_ms=effective_duration_ms,
-                            out_dir=out_dir,
-                            engine=active_cfg.sub_engine,
-                        )
-                        base_fut = render_pool.submit(
-                            active_rnd.render_clean_base_media,
-                            source_mp4=source_mp4,
-                            clip_in_ms=clip_in_ms,
-                            clip_out_ms=clip_out_ms,
-                            script=effective_script,
-                            words=repaired,
-                            camera_filter=cam_flt,
-                            camera_jump_cuts_ms=cam_jumps,
-                            locked_crops=render_locked_crops,
-                            clean_base_mp4=clean_base_path,
-                            config=active_cfg,
-                            sub_engine=active_cfg.sub_engine,
-                        )
-                        sub_art = sub_fut.result()
-                        if sub_art.overlay_path is not None:
-                            tracked_overlays.add(sub_art.overlay_path)
-                        base_mp4 = base_fut.result()
+                    sub_art = sub_fut.result()
+                    if sub_art.overlay_path is not None:
+                        tracked_overlays.add(sub_art.overlay_path)
+                    base_mp4 = early_base_fut.result()
                     if sub_art.overlay_path is None:
                         raise V8CompileError(
                             f"Overlapped clean-base render requires subtitle overlay for "
                             f"{active_cfg.sub_engine!r}"
                         )
-                    render_gate_ov = (
+                    render_gate_early = (
                         active_cfg._render_semaphore
                         if active_cfg._render_semaphore is not None
                         else nullcontext()
                     )
-                    with render_gate_ov:
+                    with render_gate_early:
                         rendered = composite_subtitle_overlay_onto_clean_base(
                             base_mp4,
                             sub_art.overlay_path,
@@ -9369,8 +9846,17 @@ def compile_v8_clip(
                             fps=active_cfg.fps,
                             deliverable=active_cfg.deliverable,
                             ffmpeg=active_cfg.ffmpeg,
+                            gpu_index=eff_composite_gpu,
                         )
-                else:
+                elif (
+                    reuse_clean_base is not None
+                    and reuse_clean_base.is_file()
+                    and reuse_clean_base.stat().st_size > 0
+                    and active_cfg.sub_engine != "libass"
+                    and isinstance(active_rnd, DefaultV8ClipRenderer)
+                    and type(active_rnd).render_clip_media
+                    is DefaultV8ClipRenderer.render_clip_media
+                ):
                     sub_art = (
                         reuse_subs
                         if reuse_subs is not None
@@ -9384,19 +9870,129 @@ def compile_v8_clip(
                     )
                     if use_real_media and sub_art.overlay_path is not None:
                         tracked_overlays.add(sub_art.overlay_path)
-                    rendered = active_rnd.render_clip_media(
-                        source_mp4=source_mp4,
-                        clip_in_ms=clip_in_ms,
-                        clip_out_ms=clip_out_ms,
-                        script=effective_script,
-                        words=repaired,
-                        camera_filter=cam_flt,
-                        camera_jump_cuts_ms=cam_jumps,
-                        subtitles=sub_art,
-                        locked_crops=render_locked_crops,
-                        output_mp4=output_mp4,
-                        config=active_cfg,
+                    if sub_art.overlay_path is None:
+                        raise V8CompileError(
+                            f"Clean-base reuse requires subtitle overlay for "
+                            f"{active_cfg.sub_engine!r}"
+                        )
+                    render_gate_reuse = (
+                        active_cfg._render_semaphore
+                        if active_cfg._render_semaphore is not None
+                        else nullcontext()
                     )
+                    with render_gate_reuse:
+                        rendered = composite_subtitle_overlay_onto_clean_base(
+                            reuse_clean_base,
+                            sub_art.overlay_path,
+                            output_mp4,
+                            encoder=active_cfg.encoder,
+                            crf=20 if active_cfg.deliverable else 23,
+                            fps=active_cfg.fps,
+                            deliverable=active_cfg.deliverable,
+                            ffmpeg=active_cfg.ffmpeg,
+                            gpu_index=eff_composite_gpu,
+                        )
+                else:
+                    can_overlap_clean_base = (
+                        use_real_media
+                        and reuse_subs is None
+                        and isinstance(active_rnd, DefaultV8ClipRenderer)
+                        and active_cfg.keep_clean_base
+                        and active_cfg.sub_engine != "libass"
+                        and active_cfg.crf_override is None
+                        and type(active_rnd).render_clip_media
+                        is DefaultV8ClipRenderer.render_clip_media
+                    )
+                    if can_overlap_clean_base and isinstance(active_rnd, DefaultV8ClipRenderer):
+                        clean_base_path = output_mp4.with_name(
+                            f"{effective_script.clip_id}.v8.clean.mp4"
+                        )
+                        with ThreadPoolExecutor(max_workers=2) as render_pool:
+                            sub_fut = render_pool.submit(
+                                active_sub.render_subtitles,
+                                words=repaired,
+                                script=effective_script,
+                                clip_duration_ms=effective_duration_ms,
+                                out_dir=out_dir,
+                                engine=active_cfg.sub_engine,
+                            )
+                            base_fut = render_pool.submit(
+                                active_rnd.render_clean_base_media,
+                                source_mp4=source_mp4,
+                                clip_in_ms=clip_in_ms,
+                                clip_out_ms=clip_out_ms,
+                                script=effective_script,
+                                words=repaired,
+                                camera_filter=cam_flt,
+                                camera_jump_cuts_ms=cam_jumps,
+                                locked_crops=render_locked_crops,
+                                clean_base_mp4=clean_base_path,
+                                config=active_cfg,
+                                sub_engine=active_cfg.sub_engine,
+                            )
+                            sub_art = sub_fut.result()
+                            if sub_art.overlay_path is not None:
+                                tracked_overlays.add(sub_art.overlay_path)
+                            base_mp4 = base_fut.result()
+                        if sub_art.overlay_path is None:
+                            raise V8CompileError(
+                                f"Overlapped clean-base render requires subtitle overlay for "
+                                f"{active_cfg.sub_engine!r}"
+                            )
+                        render_gate_ov = (
+                            active_cfg._render_semaphore
+                            if active_cfg._render_semaphore is not None
+                            else nullcontext()
+                        )
+                        with render_gate_ov:
+                            rendered = composite_subtitle_overlay_onto_clean_base(
+                                base_mp4,
+                                sub_art.overlay_path,
+                                output_mp4,
+                                encoder=active_cfg.encoder,
+                                crf=20 if active_cfg.deliverable else 23,
+                                fps=active_cfg.fps,
+                                deliverable=active_cfg.deliverable,
+                                ffmpeg=active_cfg.ffmpeg,
+                                gpu_index=eff_composite_gpu,
+                            )
+                    else:
+                        sub_art = (
+                            reuse_subs
+                            if reuse_subs is not None
+                            else active_sub.render_subtitles(
+                                words=repaired,
+                                script=effective_script,
+                                clip_duration_ms=effective_duration_ms,
+                                out_dir=out_dir,
+                                engine=active_cfg.sub_engine,
+                            )
+                        )
+                        if use_real_media and sub_art.overlay_path is not None:
+                            tracked_overlays.add(sub_art.overlay_path)
+                        rendered = active_rnd.render_clip_media(
+                            source_mp4=source_mp4,
+                            clip_in_ms=clip_in_ms,
+                            clip_out_ms=clip_out_ms,
+                            script=effective_script,
+                            words=repaired,
+                            camera_filter=cam_flt,
+                            camera_jump_cuts_ms=cam_jumps,
+                            subtitles=sub_art,
+                            locked_crops=render_locked_crops,
+                            output_mp4=output_mp4,
+                            config=active_cfg,
+                        )
+            except BaseException:
+                if early_render_pool is not None:
+                    early_render_pool.shutdown(wait=True)
+                    early_render_pool = None
+                if early_clean_base_path is not None:
+                    early_clean_base_path.unlink(missing_ok=True)
+                raise
+            finally:
+                if early_render_pool is not None:
+                    early_render_pool.shutdown(wait=True)
             last_repaired_timings[0] = cur_repaired_timings
             write_text_atomic(script_path, effective_script.to_json(indent=2) + "\n")
             return effective_script, repaired, cam_flt, cam_jumps, sub_art, rendered
@@ -9618,10 +10214,10 @@ def compile_v8_clip(
                             continue
                         if vi.position == "upper_left":
                             cx0 = int(round(0.045 * sub_canvas_w))
-                            cx1 = int(round(0.305 * sub_canvas_w))
+                            cx1 = int(round(0.415 * sub_canvas_w))
                             cy0 = ul_y0
                         elif vi.position == "upper_right":
-                            cx0 = int(round(0.695 * sub_canvas_w))
+                            cx0 = int(round(0.585 * sub_canvas_w))
                             cx1 = int(round(0.955 * sub_canvas_w))
                             cy0 = ul_y0
                         elif vi.position in ("lower_chest", "chest"):
@@ -10508,6 +11104,7 @@ def composite_subtitle_overlay_onto_clean_base(
     fps: float = 25.0,
     deliverable: bool = True,
     ffmpeg: Path | None = None,
+    gpu_index: int | None = None,
 ) -> Path:
     """Fast-composite a ProRes 4444 subtitle overlay onto a clean base MP4 (``-c:a copy``)."""
     if not clean_base_mp4.is_file() or clean_base_mp4.stat().st_size == 0:
@@ -10517,7 +11114,9 @@ def composite_subtitle_overlay_onto_clean_base(
 
     binary = _resolve_ffmpeg(ffmpeg)
     enc = resolve_encoder(encoder, binary)
-    v_args = deliverable_video_args(enc, crf=crf, fps=fps, deliverable=deliverable)
+    v_args = deliverable_video_args(
+        enc, crf=crf, fps=fps, deliverable=deliverable, gpu_index=gpu_index
+    )
     ov_band = read_overlay_band_metadata(overlay_mov)
     if ov_band is not None and ov_band.cropped:
         base_w, base_h = _probe_video_dims(clean_base_mp4, ffmpeg=binary)

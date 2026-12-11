@@ -578,13 +578,14 @@ def transcribe_episode_via_omni_http(
     *,
     endpoints: Sequence[str] = DEFAULT_OMNI_ASR_ENDPOINTS,
     align_endpoints: Sequence[str] = (),
-    model: str = DEFAULT_OMNI_ASR_MODEL,
+    model: str | None = DEFAULT_OMNI_ASR_MODEL,
     language: str | None = None,
     ffmpeg: Path | None = None,
     transport: MultipartTransport | None = None,
 ) -> tuple[tuple[Word, ...], Path, Path]:
     """Run Stage 0 Silero VAD + concurrent live HTTP ASR + optional same-GPU CTC-1B align."""
-    clean_model = _clean_multipart_field(model, "model")
+    eff_model = DEFAULT_OMNI_ASR_MODEL if model is None else model
+    clean_model = _clean_multipart_field(eff_model, "model")
     clean_lang = _clean_multipart_field(language, "language") if language is not None else None
     pairs = _resolve_endpoint_pairs(endpoints, align_endpoints)
     use_ctc_align = pairs[0].align_url is not None
