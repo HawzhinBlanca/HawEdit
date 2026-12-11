@@ -752,9 +752,20 @@ def remux_v8_clip_subtitles(
         if validated_repairs
         else base_hook_title
     )
+    updated_beats = (
+        _c().remap_caption_beats_after_repairs(
+            script.caption_beats,
+            {i: (i,) for i in range(len(new_words))},
+            len(new_words),
+            repaired_words=new_words,
+        )
+        if validated_repairs and any(len(b.word_indices) == 3 for b in script.caption_beats)
+        else script.caption_beats
+    )
     updated_script = replace(
         script,
         hook_title_ckb=synced_hook_title,
+        caption_beats=updated_beats,
         word_repairs=tuple(merged_repairs_map[k] for k in sorted(merged_repairs_map)),
     )
 

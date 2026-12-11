@@ -3707,7 +3707,7 @@ def test_r3_2_split_screen_hard_breaks_y_snap_and_skia_insight_fallback(
         clip_duration_ms=35_244,
         split_screen_windows_ms=splits,
     )
-    assert r"\an5\pos(540,960)" in ass_txt
+    assert r"\an5\pos(474,960)" in ass_txt
 
     # Brief grazes (85 ms / 20 ms / 0 ms) do NOT hijack solo captions onto the split seam.
     ov_85 = ViralCaptionChunk(
@@ -4122,7 +4122,7 @@ def test_d414_hard_break_micro_orphan_and_zero_deadzone_split_y_snap() -> None:
             clip_duration_ms=20_000,
             split_screen_windows_ms=splits,
         )
-        assert r"\an5\pos(540,960)" in ass_str
+        assert r"\an5\pos(474,960)" in ass_str
 
 
 def test_d415_fast_model_tiered_routing_and_non_asr_wav_speedup(

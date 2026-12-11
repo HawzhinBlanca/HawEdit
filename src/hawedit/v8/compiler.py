@@ -2135,11 +2135,17 @@ class DefaultV8SubtitleRenderer:
                     progress_bar=self._progress_bar,
                     platform_profile=self._platform_profile,
                 )
-            except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
+            except BaseException as exc:
                 if not self._keep_overlay and not self._stage_stem:
                     overlay_path.unlink(missing_ok=True)
                     overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
-                raise V8CompileError(f"HyperFrames motion-graphics overlay failed: {exc}") from exc
+                if isinstance(
+                    exc, TikTokSubtitleError | RuntimeError | ValueError | FileNotFoundError
+                ):
+                    raise V8CompileError(
+                        f"HyperFrames motion-graphics overlay failed: {exc}"
+                    ) from exc
+                raise
             return SubtitleArtifact(
                 engine="hyperframes",
                 ass_path=ass_path,
@@ -2174,11 +2180,13 @@ class DefaultV8SubtitleRenderer:
                 crop_to_active_band=self._crop_to_active_band,
                 resolved_caption_bboxes_out=rendered_caption_bboxes,
             )
-        except (TikTokSubtitleError, RuntimeError, ValueError, FileNotFoundError) as exc:
+        except BaseException as exc:
             if not self._keep_overlay and not self._stage_stem:
                 overlay_path.unlink(missing_ok=True)
                 overlay_band_metadata_path(overlay_path).unlink(missing_ok=True)
-            raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
+            if isinstance(exc, TikTokSubtitleError | RuntimeError | ValueError | FileNotFoundError):
+                raise V8CompileError(f"Skia TikTok subtitle overlay render failed: {exc}") from exc
+            raise
 
         return SubtitleArtifact(
             engine="skia",
@@ -5016,6 +5024,55 @@ def remap_caption_beats_after_repairs(
     return tuple(remapped)
 
 
+def _split_overlong_three_word_beats(
+    beats: Sequence[CaptionBeat],
+    words: Sequence[Word],
+    word_repairs: Sequence[WordRepair] = (),
+) -> tuple[CaptionBeat, ...]:
+    """Split any 3-word beat exceeding D-383's <= 14-char limit into ([:2], [2:])."""
+    if not beats or not words:
+        return tuple(beats)
+    preview_texts = [w.w for w in words]
+    for r in word_repairs:
+        end_i = r.span_end_index
+        if 0 <= r.word_index <= end_i < len(preview_texts):
+            if r.op == "delete":
+                for idx in range(r.word_index, end_i + 1):
+                    preview_texts[idx] = ""
+            else:
+                preview_texts[r.word_index] = r.repaired
+                for idx in range(r.word_index + 1, end_i + 1):
+                    preview_texts[idx] = ""
+    split_beats: list[CaptionBeat] = []
+    beats_split = False
+    for b in beats:
+        non_empty = [
+            preview_texts[i]
+            for i in b.word_indices
+            if 0 <= i < len(preview_texts) and preview_texts[i]
+        ]
+        if len(non_empty) == 3 and len(" ".join(non_empty)) > CAPTION_MAX_SHORT_3_CHARS:
+            beats_split = True
+            for sub in (b.word_indices[:2], b.word_indices[2:]):
+                if not sub:
+                    continue
+                sub_pw = (
+                    b.power_word_index
+                    if (b.power_word_index is not None and b.power_word_index in sub)
+                    else None
+                )
+                split_beats.append(
+                    CaptionBeat(
+                        word_indices=sub,
+                        power_word_index=sub_pw,
+                        accent_color=b.accent_color,
+                    )
+                )
+        else:
+            split_beats.append(b)
+    return tuple(split_beats) if beats_split else tuple(beats)
+
+
 def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> tuple[Word, ...]:
     """Return a new word tuple with audio-grounded repairs applied (preserving CTC timing)."""
     repaired, _ = apply_word_repairs_with_index_map(words, repairs)
@@ -5075,12 +5132,17 @@ def measure_audio_seam_clicks_db(
             adj2_parts.append(local_diffs[max(0, peak_pos - 2) : peak_pos])
         if peak_pos + 1 < int(local_diffs.size):
             adj2_parts.append(local_diffs[peak_pos + 1 : min(int(local_diffs.size), peak_pos + 3)])
-        adj2_max = float(np.max(np.concatenate(adj2_parts))) if adj2_parts else 0.0
+        adj2_vals = (
+            sorted((float(v) for v in np.concatenate(adj2_parts)), reverse=True)
+            if adj2_parts
+            else []
+        )
+        adj2_second = adj2_vals[1] if len(adj2_vals) >= 2 else 0.0
         impulse_ratio = seam_peak / nbr_median
         is_isolated_impulse = (
             impulse_ratio >= 6.0
             and (seam_peak / p90_nbr) >= 2.2
-            and (seam_peak / max(adj2_max, 1.0)) >= 2.0
+            and (seam_peak / max(adj2_second, 1.0)) >= 2.0
         )
 
         outer_parts = []
@@ -8489,7 +8551,7 @@ def compile_v8_clip(
                         if act.cue_index is not None and act.cue_index >= extra_offset
                     )
                     sem_broll_wins = tuple(
-                        (bi.start_ms, bi.start_ms + bi.duration_ms)
+                        (max(0, bi.start_ms - 1_500), bi.start_ms + bi.duration_ms + 1_500)
                         for bi in sem_broll
                         if bi.duration_ms > 0
                     )
@@ -8893,7 +8955,6 @@ def compile_v8_clip(
             if filtered_dir_repairs != script.word_repairs:
                 script = replace(script, word_repairs=filtered_dir_repairs)
 
-        repairs_augmented = False
         if editorial_polish_res is not None and editorial_polish_res.word_repairs:
             # Audio-grounded multi-token repairs (merge/split/delete) preempt overlapping 1:1
             # Director guesses so split compounds like "باخ + لاوەیە -> پاقلاوەیە" never leave
@@ -8928,7 +8989,6 @@ def compile_v8_clip(
             )
             if combined_repairs != script.word_repairs:
                 script = replace(script, word_repairs=combined_repairs)
-                repairs_augmented = True
 
         # Augment multimodal Director repairs with deterministic Sorani spoken-year/number/compound
         # merges ("2000 و 30" -> "2030", "2 سەو پەنجا" -> "250", "سەپتای تڵ" -> "سەبتایتڵ") and
@@ -8998,8 +9058,6 @@ def compile_v8_clip(
                 merged_repairs = tuple(
                     sorted((*script.word_repairs, *extra_repairs), key=lambda r: r.word_index)
                 )
-                if extra_repairs:
-                    repairs_augmented = True
                 script = DirectorScript(
                     clip_id=script.clip_id,
                     hook_title_ckb=repaired_hook,
@@ -9011,45 +9069,14 @@ def compile_v8_clip(
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
 
-        # If compiler-augmented polish/deterministic repairs lengthened a 3-word beat past
-        # D-383's <= 14-char limit, split it into ([:2], [2:]) before _run validation.
-        if repairs_augmented and script.caption_beats and script.word_repairs and effective_words:
-            preview_texts = [w.w for w in effective_words]
-            for r in script.word_repairs:
-                end_i = r.span_end_index
-                if r.word_index < len(preview_texts) and end_i < len(preview_texts):
-                    preview_texts[r.word_index] = r.repaired
-                    for idx in range(r.word_index + 1, end_i + 1):
-                        preview_texts[idx] = ""
-            split_beats: list[CaptionBeat] = []
-            beats_split = False
-            for b in script.caption_beats:
-                non_empty = [
-                    preview_texts[i]
-                    for i in b.word_indices
-                    if 0 <= i < len(preview_texts) and preview_texts[i]
-                ]
-                if len(non_empty) == 3 and len(" ".join(non_empty)) > CAPTION_MAX_SHORT_3_CHARS:
-                    beats_split = True
-                    for sub in (b.word_indices[:2], b.word_indices[2:]):
-                        if not sub:
-                            continue
-                        sub_pw = (
-                            b.power_word_index
-                            if (b.power_word_index is not None and b.power_word_index in sub)
-                            else None
-                        )
-                        split_beats.append(
-                            CaptionBeat(
-                                word_indices=sub,
-                                power_word_index=sub_pw,
-                                accent_color=b.accent_color,
-                            )
-                        )
-                else:
-                    split_beats.append(b)
-            if beats_split:
-                script = replace(script, caption_beats=tuple(split_beats))
+        # Ensure every 3-word beat satisfies D-383's <= 14-char limit (whether from raw Director
+        # beats, polish repairs, or deterministic repairs) before _run validation.
+        if script.caption_beats and effective_words:
+            split_initial_beats = _split_overlong_three_word_beats(
+                script.caption_beats, effective_words, script.word_repairs
+            )
+            if split_initial_beats != script.caption_beats:
+                script = replace(script, caption_beats=split_initial_beats)
 
         # Normalize, space out, and guarantee full-clip coverage for text-only LLM caption_beats
         # so Electric Lime power words never bunch in the first 5 s or wash out to '#FFFFFF'.
@@ -9364,6 +9391,7 @@ def compile_v8_clip(
                     caption_avoid_boxes_ms=card_caption_avoid_boxes,
                     hook_window_ms=hook_win,
                     end_card_start_ms=end_card_start,
+                    clip_duration_ms=effective_duration_ms,
                     platform_profile=active_cfg.platform_profile,
                 )
                 if placed_vis != effective_script.visual_interrupts:
@@ -9710,6 +9738,11 @@ def compile_v8_clip(
                                     repaired_words=repaired,
                                 ),
                             )
+                    split_pre_beats = _split_overlong_three_word_beats(
+                        effective_script.caption_beats, repaired
+                    )
+                    if split_pre_beats != effective_script.caption_beats:
+                        effective_script = replace(effective_script, caption_beats=split_pre_beats)
                     validate_director_script(
                         DirectorScript(
                             clip_id=effective_script.clip_id,
@@ -9849,6 +9882,7 @@ def compile_v8_clip(
                             ),
                             hook_window_ms=hook_win_fb,
                             end_card_start_ms=ec_start_fb,
+                            clip_duration_ms=effective_duration_ms,
                             platform_profile=active_cfg.platform_profile,
                         )
                         fb_grounded = _validate_grounded_cards(
@@ -10783,6 +10817,7 @@ def compile_v8_clip(
                     )
             return cur_script, cur_repaired, cur_cam_flt, cur_cam_jumps, cur_subs, cur_mp4, report
 
+        subtitles: SubtitleArtifact | None = None
         try:
             script, repaired_words, camera_filter, camera_jumps, subtitles, rendered_mp4 = _run(
                 script
@@ -10851,6 +10886,7 @@ def compile_v8_clip(
                                     duration_ms=effective_duration_ms,
                                 )
                             if isinstance(patch_to_apply.get("word_repairs"), list):
+                                had_raw_repairs = bool(patch_to_apply["word_repairs"])
                                 valid_raw_repairs: list[dict[str, Any]] = []
                                 for raw_rep in patch_to_apply["word_repairs"]:
                                     if not isinstance(raw_rep, Mapping):
@@ -10861,7 +10897,10 @@ def compile_v8_clip(
                                         )
                                     except (ValueError, TypeError, DirectorScriptError):
                                         continue
-                                patch_to_apply["word_repairs"] = valid_raw_repairs
+                                if had_raw_repairs and not valid_raw_repairs:
+                                    patch_to_apply.pop("word_repairs", None)
+                                else:
+                                    patch_to_apply["word_repairs"] = valid_raw_repairs
                         patched_beats = "caption_beats" in patch_to_apply
                         if is_local_omni and not patch_to_apply:
                             candidate_script = prev_script
@@ -10880,8 +10919,10 @@ def compile_v8_clip(
                                     )
                                     candidate_script = replace(
                                         candidate_script,
-                                        word_repairs=tuple(
-                                            WordRepair.from_dict(d) for d in clean_repairs
+                                        word_repairs=(
+                                            tuple(WordRepair.from_dict(d) for d in clean_repairs)
+                                            if clean_repairs
+                                            else prev_script.word_repairs
                                         ),
                                     )
                                 val_script = candidate_script
@@ -10899,6 +10940,50 @@ def compile_v8_clip(
                                         or val_script.caption_beats in remapped_beats_set
                                     )
                                 )
+                                if (
+                                    candidate_script.word_repairs != prev_script.word_repairs
+                                    and val_script.caption_beats
+                                    and effective_words
+                                ):
+                                    if not val_pre_remapped:
+                                        split_val_beats = _split_overlong_three_word_beats(
+                                            val_script.caption_beats,
+                                            effective_words,
+                                            val_script.word_repairs,
+                                        )
+                                        if split_val_beats != val_script.caption_beats:
+                                            val_script = replace(
+                                                val_script, caption_beats=split_val_beats
+                                            )
+                                            if orig_val_beats is None:
+                                                candidate_script = replace(
+                                                    candidate_script,
+                                                    caption_beats=split_val_beats,
+                                                )
+                                            else:
+                                                orig_beats_by_remapped[
+                                                    candidate_script.caption_beats
+                                                ] = split_val_beats
+                                    else:
+                                        cand_repaired_words = (
+                                            apply_word_repairs_with_index_map(
+                                                effective_words, candidate_script.word_repairs
+                                            )[0]
+                                            if candidate_script.word_repairs
+                                            else effective_words
+                                        )
+                                        split_cand_beats = _split_overlong_three_word_beats(
+                                            candidate_script.caption_beats, cand_repaired_words
+                                        )
+                                        if split_cand_beats != candidate_script.caption_beats:
+                                            if candidate_script.caption_beats in remapped_beats_set:
+                                                remapped_beats_set.add(split_cand_beats)
+                                            candidate_script = replace(
+                                                candidate_script, caption_beats=split_cand_beats
+                                            )
+                                            val_script = replace(
+                                                val_script, caption_beats=split_cand_beats
+                                            )
                                 validate_director_script(
                                     replace(val_script, caption_beats=())
                                     if val_pre_remapped
@@ -11085,10 +11170,17 @@ def compile_v8_clip(
                 default_overlay = out_dir / f"{clip_id}.v8.overlay.mov"
                 if default_overlay.is_file():
                     tracked_overlays.add(default_overlay)
-                if (not compile_succeeded) or (not active_cfg.keep_overlay):
-                    for ov_path in tracked_overlays:
+                keep_path = (
+                    subtitles.overlay_path
+                    if (compile_succeeded and active_cfg.keep_overlay and subtitles is not None)
+                    else None
+                )
+                for ov_path in tracked_overlays:
+                    if ov_path != keep_path:
                         ov_path.unlink(missing_ok=True)
                         overlay_band_metadata_path(ov_path).unlink(missing_ok=True)
+
+        assert subtitles is not None
 
         if prepared is not None and prepared.assembly_spans is not None:
             retained_intervals_ms: tuple[tuple[int, int], ...] = tuple(

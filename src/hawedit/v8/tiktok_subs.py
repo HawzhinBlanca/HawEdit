@@ -5017,6 +5017,7 @@ def build_viral_tiktok_ass(
         ass_right_px_f - 24.0 * ass_scale_w,
     )
     ass_margin_r = max(ass_margin_l, int(round(float(play_res_x) - ass_right_safe)))
+    ass_center_x = int(round((float(ass_margin_l) + ass_right_safe) * 0.5))
     bio_win = (
         _resolve_bio_window_arg(speaker_bio_window_ms, duration_ms=clip_duration_ms)
         if norm_bio is not None
@@ -5252,10 +5253,10 @@ def build_viral_tiktok_ass(
                     platform_bot_px=ass_bot_px,
                 )
             resolved_cy = split_y
-            pos_tag = rf"\an5\pos({play_res_x // 2},{split_y})"
+            pos_tag = rf"\an5\pos({ass_center_x},{split_y})"
         elif c_idx < len(chunk_safe_ys) and chunk_safe_ys[c_idx] != default_ass_y:
             resolved_cy = chunk_safe_ys[c_idx]
-            pos_tag = rf"\an5\pos({play_res_x // 2},{chunk_safe_ys[c_idx]})"
+            pos_tag = rf"\an5\pos({ass_center_x},{chunk_safe_ys[c_idx]})"
         else:
             resolved_cy = default_ass_y
             pos_tag = ""

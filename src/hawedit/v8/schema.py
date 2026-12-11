@@ -1124,7 +1124,11 @@ def compile_restrained_camera_filter(
     y_expr = f"ih*{eff_y:.3f}-(ih/zoom*{eff_y:.3f})"
 
     has_stationary = any(abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4 for _, _, z0, z1 in segments)
-    if supersample and len(segments) > 1 and has_stationary:
+    all_moving_ge2 = all(
+        (abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4) or (f1 - f0) >= 2
+        for (_, _, z0, z1), (f0, f1) in zip(segments, frame_ranges, strict=True)
+    )
+    if supersample and len(segments) > 1 and has_stationary and all_moving_ge2:
         n_segs = len(segments)
         split_outs = "".join(f"[cm_in_{i}]" for i in range(n_segs))
         clauses: list[str] = [f"split={n_segs}{split_outs}"]
@@ -1138,7 +1142,8 @@ def compile_restrained_camera_filter(
             )
             if abs(z0 - 1.0) < 1e-4 and abs(z1 - 1.0) < 1e-4:
                 clauses.append(
-                    f"[cm_in_{idx}]{trim_expr},setpts=PTS-STARTPTS,setsar=1[cm_out_{idx}]"
+                    f"[cm_in_{idx}]{trim_expr},setpts=PTS-STARTPTS,"
+                    f"scale={width}:{height}:flags=lanczos,setsar=1[cm_out_{idx}]"
                 )
             else:
                 dz = z1 - z0

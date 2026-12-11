@@ -509,7 +509,7 @@ def test_p10_split_screen_seam_lock_midpoint_clamped_avoid_and_reels_base_lower_
     ass_graze = build_viral_tiktok_ass(
         (graze_chunk,), clip_duration_ms=20_000, split_screen_windows_ms=splits
     )
-    assert r"\pos(540,960)" not in ass_graze
+    assert r"\pos(474,960)" not in ass_graze and r"\pos(" not in ass_graze
 
     # 2. During split-screen, solo-crop protected_boxes_ms & pre-split avoid_boxes_ms are excluded!
     split_chunk = ViralCaptionChunk(

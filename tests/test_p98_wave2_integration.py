@@ -1620,8 +1620,8 @@ def test_p1_hook_caption_clearance_pip_card_avoidance_and_upper_right_mirror() -
         extra_avoid_boxes_ms=((10_000, 14_000, 200, 720),),
         platform_profile="reels",
     )
-    assert r"\pos(540," in ass_avoid
-    pos_y = int(ass_avoid.split(r"\pos(540,")[1].split(")")[0])
+    assert r"\pos(474," in ass_avoid
+    pos_y = int(ass_avoid.split(r"\pos(474,")[1].split(")")[0])
     assert pos_y >= 720 + 90 or pos_y <= 200 - 90
 
     # 4C. Left-shifted closeup face (fx0 < 0.35, ample right clearance) mirrors compact card to

@@ -814,28 +814,43 @@ def extract_kurdish_stat_interrupts(
     return tuple(chosen)
 
 
+_EN_ONES_WORDS: Final[dict[str, int]] = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+}
+_EN_TEENS_WORDS: Final[dict[str, int]] = {
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+    "thirteen": 13,
+    "fourteen": 14,
+    "fifteen": 15,
+    "sixteen": 16,
+    "seventeen": 17,
+    "eighteen": 18,
+    "nineteen": 19,
+}
+_EN_TENS_WORDS: Final[dict[str, int]] = {
+    "twenty": 20,
+    "thirty": 30,
+    "forty": 40,
+    "fifty": 50,
+    "sixty": 60,
+    "seventy": 70,
+    "eighty": 80,
+    "ninety": 90,
+}
 _EN_STAT_NUMBER_WORDS: Final[dict[str, str]] = {
-    "one": "1",
-    "two": "2",
-    "three": "3",
-    "four": "4",
-    "five": "5",
-    "six": "6",
-    "seven": "7",
-    "eight": "8",
-    "nine": "9",
-    "ten": "10",
-    "eleven": "11",
-    "twelve": "12",
-    "fifteen": "15",
-    "twenty": "20",
-    "thirty": "30",
-    "forty": "40",
-    "fifty": "50",
-    "sixty": "60",
-    "seventy": "70",
-    "eighty": "80",
-    "ninety": "90",
+    **{k: str(v) for k, v in _EN_ONES_WORDS.items()},
+    **{k: str(v) for k, v in _EN_TEENS_WORDS.items()},
+    **{k: str(v) for k, v in _EN_TENS_WORDS.items()},
     "hundred": "100",
 }
 _EN_SCALE_UNITS: Final[dict[str, tuple[str, str]]] = {
@@ -920,6 +935,84 @@ _EN_COMPACT_SCALE_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:\.\d+)?[KMBT]
 _EN_PLAIN_NUM_RE: Final[re.Pattern[str]] = re.compile(r"^\d+(?:,\d{3})*(?:\.\d+)?$")
 
 
+def _parse_en_sub100_words(words: Sequence[Word], start_idx: int) -> tuple[int, int] | None:
+    """Parse an English spoken number in 1..99 starting at start_idx -> (value, end_idx)."""
+    n = len(words)
+    if start_idx >= n:
+        return None
+    tok = words[start_idx].w.strip().strip(_STAT_STRIP).lower()
+    if not tok:
+        return None
+    if "-" in tok:
+        parts = tok.split("-", 1)
+        if parts[0] in _EN_TENS_WORDS and parts[1] in _EN_ONES_WORDS:
+            return _EN_TENS_WORDS[parts[0]] + _EN_ONES_WORDS[parts[1]], start_idx
+    if tok in _EN_TENS_WORDS:
+        if start_idx + 1 < n:
+            nxt = words[start_idx + 1].w.strip().strip(_STAT_STRIP).lower()
+            if nxt in _EN_ONES_WORDS:
+                return _EN_TENS_WORDS[tok] + _EN_ONES_WORDS[nxt], start_idx + 1
+        return _EN_TENS_WORDS[tok], start_idx
+    if tok in _EN_TEENS_WORDS:
+        return _EN_TEENS_WORDS[tok], start_idx
+    if tok in _EN_ONES_WORDS:
+        return _EN_ONES_WORDS[tok], start_idx
+    return None
+
+
+def _parse_en_compound_number(
+    words: Sequence[Word], start_idx: int
+) -> tuple[str, float, bool, int] | None:
+    """Parse compound spoken English numbers (<1..99> hundred [and] [<1..99>], <20..90> <1..9>)."""
+    n = len(words)
+    if start_idx >= n:
+        return None
+    tok = words[start_idx].w.strip().strip(_STAT_STRIP)
+    if not tok:
+        return None
+
+    # Pattern A: <1..99 | digits> + "hundred" [+ "and"] [+ <1..99>]
+    head_val: int | None = None
+    head_end = start_idx
+    sub_head = _parse_en_sub100_words(words, start_idx)
+    if sub_head is not None:
+        head_val, head_end = sub_head
+    elif tok.isdigit():
+        d_val = int(tok)
+        if 1 <= d_val <= 99:
+            head_val = d_val
+            head_end = start_idx
+
+    if head_val is not None and head_end + 1 < n:
+        after_head = words[head_end + 1].w.strip().strip(_STAT_STRIP).lower()
+        if after_head == "hundred":
+            total = head_val * 100
+            cur_end = head_end + 1
+            rem_idx = cur_end + 1
+            if rem_idx < n:
+                rem_tok = words[rem_idx].w.strip().strip(_STAT_STRIP).lower()
+                if rem_tok == "and":
+                    rem_sub = _parse_en_sub100_words(words, rem_idx + 1)
+                    if rem_sub is not None:
+                        total += rem_sub[0]
+                        cur_end = rem_sub[1]
+                else:
+                    rem_sub = _parse_en_sub100_words(words, rem_idx)
+                    if rem_sub is not None:
+                        total += rem_sub[0]
+                        cur_end = rem_sub[1]
+            return str(total), float(total), False, cur_end
+
+    # Pattern B: <20..90> + <1..9> (or hyphenated "twenty-five")
+    if sub_head is not None and (sub_head[1] > start_idx or "-" in tok):
+        return str(sub_head[0]), float(sub_head[0]), False, sub_head[1]
+
+    single = _parse_en_stat_num(tok)
+    if single is not None:
+        return single[0], single[1], single[2], start_idx
+    return None
+
+
 def _parse_en_stat_num(raw: str) -> tuple[str, float, bool] | None:
     cleaned = raw.strip().strip(_STAT_STRIP)
     if not cleaned:
@@ -982,6 +1075,7 @@ def extract_english_stat_interrupts(
     candidates: list[tuple[int, int, str]] = []  # (priority, anchor_ms, "HERO | LABEL")
     n = len(words)
     i = 0
+    last_consumed_end_idx = -1
     while i < n:
         tok = words[i].w.strip().strip(_STAT_STRIP)
         if not tok:
@@ -993,6 +1087,7 @@ def extract_english_stat_interrupts(
             label = _en_stat_context_label(words, i, i)
             if label:
                 candidates.append((3, words[i].start_ms, f"{tok} | {label}"))
+            last_consumed_end_idx = i
             i += 1
             continue
 
@@ -1004,12 +1099,14 @@ def extract_english_stat_interrupts(
                 label = _en_stat_context_label(words, i, i + 1)
                 if label:
                     candidates.append((3, words[i].start_ms, f"{tok}{scale[1]} | {label}"))
+                last_consumed_end_idx = i + 1
                 i += 2
                 continue
             hero = f"{tok[:-1]}{tok[-1].upper()}" if tok[-1].isalpha() else tok
             label = _en_stat_context_label(words, i, i)
             if label:
                 candidates.append((3, words[i].start_ms, f"{hero} | {label}"))
+            last_consumed_end_idx = i
             i += 1
             continue
 
@@ -1018,64 +1115,91 @@ def extract_english_stat_interrupts(
             label = _en_stat_context_label(words, i, i)
             if label:
                 candidates.append((3, words[i].start_ms, f"{tok[:-1]}x | {label}"))
+            last_consumed_end_idx = i
             i += 1
             continue
         if _EN_COMPACT_SCALE_RE.match(tok):
             label = _en_stat_context_label(words, i, i)
             if label:
                 candidates.append((3, words[i].start_ms, f"{tok} | {label}"))
+            last_consumed_end_idx = i
             i += 1
             continue
 
-        # 4. Plain numeral or spoken English number word followed by %, scale, $, x, or time unit.
-        parsed_num = _parse_en_stat_num(tok)
-        if parsed_num is not None:
-            num_str, num_val, is_digits = parsed_num
-            nxt_raw = words[i + 1].w.strip().strip(_STAT_STRIP) if i + 1 < n else ""
+        # 4. Compound/spoken English number or numeral followed by %, scale, $, x, or time unit.
+        parsed_compound = _parse_en_compound_number(words, i)
+        if parsed_compound is not None:
+            if i > 0 and (i - 1) > last_consumed_end_idx:
+                prev_raw = words[i - 1].w.strip()
+                prev_clean = prev_raw.strip(_STAT_STRIP).lower()
+                if not prev_raw.endswith((".", "!", "?", "؟", ";", ":")) and (
+                    prev_clean in _EN_STAT_NUMBER_WORDS
+                ):
+                    i += 1
+                    continue
+            num_str, num_val, is_digits, num_end = parsed_compound
+            nxt_raw = words[num_end + 1].w.strip().strip(_STAT_STRIP) if num_end + 1 < n else ""
             nxt_low = nxt_raw.lower()
             if nxt_low in ("percent", "%"):
-                label = _en_stat_context_label(words, i, i + 1)
+                label = _en_stat_context_label(words, i, num_end + 1)
                 if label:
                     candidates.append((3, words[i].start_ms, f"{num_str}% | {label}"))
-                i += 2
+                last_consumed_end_idx = num_end + 1
+                i = num_end + 2
                 continue
             scale = _EN_SCALE_UNITS.get(nxt_low)
             if scale is not None:
-                nxt2_low = words[i + 2].w.strip().strip(_STAT_STRIP).lower() if i + 2 < n else ""
+                nxt2_low = (
+                    words[num_end + 2].w.strip().strip(_STAT_STRIP).lower()
+                    if num_end + 2 < n
+                    else ""
+                )
                 if nxt2_low in ("dollars", "dollar", "usd"):
-                    label = _en_stat_context_label(words, i, i + 2)
+                    label = _en_stat_context_label(words, i, num_end + 2)
                     if label:
                         candidates.append((3, words[i].start_ms, f"${num_str}{scale[1]} | {label}"))
-                    i += 3
+                    last_consumed_end_idx = num_end + 2
+                    i = num_end + 3
                     continue
-                label = _en_stat_context_label(words, i, i + 1)
+                label = _en_stat_context_label(words, i, num_end + 1)
                 if label:
                     candidates.append((3, words[i].start_ms, f"{num_str} {scale[0]} | {label}"))
-                i += 2
+                last_consumed_end_idx = num_end + 1
+                i = num_end + 2
                 continue
             if nxt_low in ("dollars", "dollar", "bucks", "usd"):
-                label = _en_stat_context_label(words, i, i + 1)
+                label = _en_stat_context_label(words, i, num_end + 1)
                 if label:
                     candidates.append((3, words[i].start_ms, f"${num_str} | {label}"))
-                i += 2
+                last_consumed_end_idx = num_end + 1
+                i = num_end + 2
                 continue
             if nxt_low in ("x", "times") and num_val >= 2:
-                label = _en_stat_context_label(words, i, i + 1)
+                label = _en_stat_context_label(words, i, num_end + 1)
                 if label:
                     candidates.append((3, words[i].start_ms, f"{num_str}x | {label}"))
-                i += 2
+                last_consumed_end_idx = num_end + 1
+                i = num_end + 2
                 continue
             unit = _EN_TIME_UNITS.get(nxt_low)
             if unit is not None and num_val >= 2:
-                label = _en_stat_context_label(words, i, i + 1)
+                label = _en_stat_context_label(words, i, num_end + 1)
                 if label:
                     candidates.append((2, words[i].start_ms, f"{num_str} {unit} | {label}"))
-                i += 2
+                last_consumed_end_idx = num_end + 1
+                i = num_end + 2
                 continue
-            if is_digits and "." not in num_str and "," not in num_str and 1900 <= num_val <= 2150:
+            if (
+                is_digits
+                and num_end == i
+                and "." not in num_str
+                and "," not in num_str
+                and 1900 <= num_val <= 2150
+            ):
                 label = _en_stat_context_label(words, i, i)
                 if label:
                     candidates.append((2, words[i].start_ms, f"{num_str} | {label}"))
+                last_consumed_end_idx = i
                 i += 1
                 continue
         i += 1

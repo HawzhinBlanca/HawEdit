@@ -414,8 +414,8 @@ def test_finding5_hook_caption_collision_escapes_without_protected_boxes() -> No
     )
     dialogues = [ln for ln in ass.splitlines() if ln.startswith("Dialogue: 0,")]
     assert len(dialogues) == 2
-    assert r"\an5\pos(540," in dialogues[0]
-    assert r"\an5\pos(540," not in dialogues[1]
+    assert r"\an5\pos(474," in dialogues[0]
+    assert r"\an5\pos(474," not in dialogues[1]
 
     # HyperFrames handles s == 0 split-screen and emits platform-safe split_y_top_px on Reels.
     payload = _build_overlay_payload(

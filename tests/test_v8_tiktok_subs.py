@@ -726,8 +726,8 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
     )
     assert "Style: HookTitle," in ass and ",8,70,70,56," in ass
     dialogues = [line for line in ass.splitlines() if line.startswith("Dialogue: 0,")]
-    assert any(r"\an5\pos(540,960)" in line and "کوردی" in line for line in dialogues)
-    assert all(r"\an5\pos(540,960)" not in line for line in dialogues if "دوای" in line)
+    assert any(r"\an5\pos(474,960)" in line and "کوردی" in line for line in dialogues)
+    assert all(r"\an5\pos(474,960)" not in line for line in dialogues if "دوای" in line)
 
     # End-card guard still suppresses split-screen centering when clip_duration_ms is None.
     ec_words = (
@@ -741,8 +741,8 @@ def test_build_viral_ass_centers_captions_on_divider_during_split_screen() -> No
         end_card=("بەشداری بکە", None, "@hawedit"),
     )
     ec_dialogues = [line for line in ec_ass.splitlines() if line.startswith("Dialogue: 0,")]
-    assert any(r"\an5\pos(540,960)" in line and "سەرەتا" in line for line in ec_dialogues)
-    assert all(r"\an5\pos(540,960)" not in line for line in ec_dialogues if "کۆتایی" in line)
+    assert any(r"\an5\pos(474,960)" in line and "سەرەتا" in line for line in ec_dialogues)
+    assert all(r"\an5\pos(474,960)" not in line for line in ec_dialogues if "کۆتایی" in line)
 
 
 def test_d415_atomic_numeral_unit_binding_and_display_split_fusions() -> None:
@@ -1316,7 +1316,7 @@ def test_split_screen_ass_and_chunk_y_escape_encroaching_faces() -> None:
         face_boxes_ms=encroaching_faces,
         platform_profile="generic",
     )
-    assert r"\an5\pos(540,1590)" in ass
+    assert r"\an5\pos(517,1590)" in ass
     assert (
         _resolve_chunk_y_center(
             ch,

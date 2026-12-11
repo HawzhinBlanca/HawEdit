@@ -1852,11 +1852,21 @@ class LocalOmniDirector:
             if not MODEL_PARAM_CACHE.is_unsupported(self.base_url, model_id, "reasoning_effort"):
                 payload["reasoning_effort"] = "none"
             status, text, url = self._send_json("/chat/completions", payload)
-            for opt_param in ("reasoning_effort", "frequency_penalty"):
-                if opt_param in payload and is_unsupported_param_response(status, text, opt_param):
-                    MODEL_PARAM_CACHE.mark_unsupported(self.base_url, model_id, opt_param)
-                    payload.pop(opt_param, None)
-                    status, text, url = self._send_json("/chat/completions", payload)
+            remaining_opt_params = [
+                p for p in ("reasoning_effort", "frequency_penalty") if p in payload
+            ]
+            while status != 200 and remaining_opt_params:
+                matched_param: str | None = None
+                for opt_param in remaining_opt_params:
+                    if is_unsupported_param_response(status, text, opt_param):
+                        matched_param = opt_param
+                        break
+                if matched_param is None:
+                    break
+                MODEL_PARAM_CACHE.mark_unsupported(self.base_url, model_id, matched_param)
+                payload.pop(matched_param, None)
+                remaining_opt_params.remove(matched_param)
+                status, text, url = self._send_json("/chat/completions", payload)
             if status == 200:
                 response = self._decode_json_object(text, url=url)
                 break

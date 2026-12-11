@@ -406,22 +406,26 @@ def _build_overlay_payload(
     platform_y_shift_px = int(round(platform_shift_norm * height))
     scale_y = height / 1920.0
 
-    rtl_samples: list[str] = [w.text for ch in chunks for w in ch.words if w.text.strip()]
-    if hook_title_ckb and hook_title_ckb.strip():
-        rtl_samples.append(hook_title_ckb)
-    for _s_ms, _e_ms, iv_txt, _pos in visual_interrupts:
-        if iv_txt and iv_txt.strip():
-            rtl_samples.append(iv_txt)
-    if speaker_bio:
-        if speaker_bio[0] and speaker_bio[0].strip():
-            rtl_samples.append(speaker_bio[0])
-        if speaker_bio[1] and speaker_bio[1].strip():
-            rtl_samples.append(speaker_bio[1])
-    if end_card:
-        if end_card[0] and end_card[0].strip():
-            rtl_samples.append(end_card[0])
-        if end_card[1] and end_card[1].strip():
-            rtl_samples.append(end_card[1])
+    caption_rtl_samples: list[str] = [w.text for ch in chunks for w in ch.words if w.text.strip()]
+    if caption_rtl_samples:
+        rtl_samples = caption_rtl_samples
+    else:
+        rtl_samples = []
+        if hook_title_ckb and hook_title_ckb.strip():
+            rtl_samples.append(hook_title_ckb)
+        for _s_ms, _e_ms, iv_txt, _pos in visual_interrupts:
+            if iv_txt and iv_txt.strip():
+                rtl_samples.append(iv_txt)
+        if speaker_bio:
+            if speaker_bio[0] and speaker_bio[0].strip():
+                rtl_samples.append(speaker_bio[0])
+            if speaker_bio[1] and speaker_bio[1].strip():
+                rtl_samples.append(speaker_bio[1])
+        if end_card:
+            if end_card[0] and end_card[0].strip():
+                rtl_samples.append(end_card[0])
+            if end_card[1] and end_card[1].strip():
+                rtl_samples.append(end_card[1])
     doc_rtl = (
         any(_RTL_SCRIPT_RE.search(s) is not None for s in rtl_samples) if rtl_samples else True
     )
@@ -534,6 +538,7 @@ def _build_overlay_payload(
         item: dict[str, Any] = {
             "start_ms": int(ch.start_ms),
             "end_ms": int(ch.end_ms),
+            "is_rtl": any(_RTL_SCRIPT_RE.search(w.text) is not None for w in ch.words),
             "words": [
                 {
                     "text": w.text,
@@ -630,12 +635,19 @@ def _build_overlay_payload(
                 speaker_bio_window_ms, duration_ms=duration_ms
             )
             if resolved_bio_win is not None:
-                bio_data = {
-                    "name": speaker_bio[0].strip(),
-                    "role": (speaker_bio[1] or "").strip(),
-                    "start_ms": resolved_bio_win[0],
-                    "end_ms": resolved_bio_win[1],
-                }
+                bio_s = (
+                    max(resolved_bio_win[0], hook_end_ms + 350)
+                    if hook_end_ms > 0
+                    else resolved_bio_win[0]
+                )
+                bio_e = resolved_bio_win[1]
+                if bio_e > bio_s + 800:
+                    bio_data = {
+                        "name": speaker_bio[0].strip(),
+                        "role": (speaker_bio[1] or "").strip(),
+                        "start_ms": bio_s,
+                        "end_ms": bio_e,
+                    }
 
     end_card_data: dict[str, Any] | None = None
     if end_card and end_card[0] and end_card[0].strip() and duration_ms >= END_CARD_DURATION_MS:
@@ -1135,13 +1147,13 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         left: 4.5%;
         right: auto;
         width: 37%;
-        justify-content: flex-start;
+        justify-content: left;
       }}
       #stat-wrap.pos-upper_right {{
         left: auto;
         right: 4.5%;
         width: 37%;
-        justify-content: flex-end;
+        justify-content: right;
       }}
       #stat-wrap.pos-upper_left #stat-card,
       #stat-wrap.pos-upper_right #stat-card {{
@@ -1391,6 +1403,38 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
         justify-content: center;
         box-shadow: 0 0 22px rgba(var(--accent-rgb), 0.55);
         direction: ltr;
+      }}
+      #stat-wrap.pos-upper_left #stat-vs-grid,
+      #stat-wrap.pos-upper_right #stat-vs-grid {{
+        grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+        gap: 8px;
+      }}
+      #stat-wrap.pos-upper_left .vs-pill,
+      #stat-wrap.pos-upper_right .vs-pill {{
+        width: 40px;
+        height: 40px;
+        font-size: 18px;
+      }}
+      #stat-wrap.pos-upper_left .vs-side,
+      #stat-wrap.pos-upper_right .vs-side {{
+        padding: 8px 10px;
+        font-size: 22px;
+        overflow-wrap: anywhere;
+      }}
+      #stat-wrap.pos-upper_left .chk-row,
+      #stat-wrap.pos-upper_right .chk-row {{
+        padding: 8px 10px;
+        gap: 10px;
+      }}
+      #stat-wrap.pos-upper_left .chk-badge,
+      #stat-wrap.pos-upper_right .chk-badge {{
+        width: 26px;
+        height: 26px;
+        font-size: 16px;
+      }}
+      #stat-wrap.pos-upper_left .chk-text,
+      #stat-wrap.pos-upper_right .chk-text {{
+        font-size: 24px;
       }}
       #stat-timeline {{
         display: none;
@@ -2329,6 +2373,7 @@ _HYPERFRAMES_OVERLAY_TEMPLATE: Final[str] = """<!doctype html>
           if (cIdx !== lastChunkIdx) {{
             lastChunkIdx = cIdx;
             capLine.innerHTML = "";
+            capLine.dir = ch.is_rtl ? "rtl" : "ltr";
             capLine.className =
               ch.words.length === 1 && ch.words[0].is_power ? "solo-power" : "";
             wordEls = [];

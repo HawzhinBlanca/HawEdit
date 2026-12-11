@@ -288,7 +288,7 @@ def test_dual_pane_split_screen_caption_and_hook_geometry_parity() -> None:
         face_boxes_ms=low_top_faces,
         platform_profile="generic",
     )
-    assert r"\an5\pos(540,1590)" in ass_shifted
+    assert r"\an5\pos(517,1590)" in ass_shifted
     assert resolve_chunk_safe_y_centers(
         (chunk,),
         y_center_px=1380,

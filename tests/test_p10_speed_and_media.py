@@ -717,10 +717,13 @@ def test_scoped_slow_push_zoompan_bypasses_stationary_frames_and_matches_real_ff
     assert scoped_flt.count(f"scale={width * 2}:{height * 2}:flags=lanczos") == 1
     # Stationary branches [cm_in_0], [cm_in_2], [cm_in_4] have zero zoompan.
     assert (
-        "[cm_in_0]trim=start_frame=0:end_frame=30,setpts=PTS-STARTPTS,setsar=1[cm_out_0]"
-        in scoped_flt
+        f"[cm_in_0]trim=start_frame=0:end_frame=30,setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:flags=lanczos,setsar=1[cm_out_0]" in scoped_flt
     )
-    assert "[cm_in_4]trim=start_frame=80,setpts=PTS-STARTPTS,setsar=1[cm_out_4]" in scoped_flt
+    assert (
+        f"[cm_in_4]trim=start_frame=80,setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:flags=lanczos,setsar=1[cm_out_4]" in scoped_flt
+    )
     assert jumps == (2_000, 2_800, 3_200)
 
     # 2. Real FFmpeg execution verifying exact frame count (100), exact 0.04s PTS, 0.00 px

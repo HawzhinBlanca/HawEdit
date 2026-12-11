@@ -2534,17 +2534,24 @@ def solve_overlay_card_placements(
         )
         return None, None, "suppressed", "all_card_zones_occluded", all_col
 
-    for vi in interrupts:
+    for idx, vi in enumerate(interrupts):
         placed_vi, final_pos, action, reason, colliding = _try_place_card(vi)
         if placed_vi is None and reason in ("broll_active", "split_screen_active"):
             orig_reason = reason
             orig_colliding = colliding
+            pending_windows = tuple((p.start_ms, p.end_ms) for p in interrupts[idx + 1 :])
             for delta_ms in (-1_200, 1_200, -1_500, 1_500):
                 cand_s = vi.start_ms + delta_ms
                 cand_e = vi.end_ms + delta_ms
                 if cand_s < nudge_min_start_ms:
                     continue
+                if delta_ms > 0 and (nudge_max_end_ms is None or cand_e > nudge_max_end_ms):
+                    continue
                 if nudge_max_end_ms is not None and cand_e > nudge_max_end_ms:
+                    continue
+                if any(p.start_ms < cand_e and p.end_ms > cand_s for p in placed):
+                    continue
+                if any(ps < cand_e and pe > cand_s for ps, pe in pending_windows):
                     continue
                 nudged_input = VisualInterrupt(
                     start_ms=cand_s,
@@ -2588,4 +2595,4 @@ def solve_overlay_card_placements(
                 )
             )
 
-    return tuple(placed), tuple(decisions)
+    return tuple(sorted(placed, key=lambda v: (v.start_ms, v.end_ms))), tuple(decisions)

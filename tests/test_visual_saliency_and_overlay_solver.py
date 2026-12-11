@@ -706,13 +706,13 @@ def test_v8_skia_hyperframes_and_ass_avoid_protected_boxes_with_hysteresis() -> 
         < 600
     )
 
-    # V8 libass ASS builder emits explicit \an5\pos(540, <safe_y>) for escaped chunks.
+    # V8 libass ASS builder emits explicit \an5\pos(<ass_center_x>, <safe_y>) for escaped chunks.
     ass = build_viral_tiktok_ass(
         chunks,
         clip_duration_ms=5_000,
         protected_boxes_ms=protected_boxes,
     )
-    assert rf"\an5\pos(540,{ys[0]})" in ass
+    assert rf"\an5\pos(474,{ys[0]})" in ass
 
     # V8 HyperFrames HTML builder embeds safe_y_px on escaped chunks while leaving face_boxes pure.
     html = build_hyperframes_overlay_html(
@@ -1125,7 +1125,7 @@ def test_adversarial_ass_clock_hyperframes_cards_faces_gaps_and_split_leak() -> 
         clip_duration_ms=5_000,
         protected_boxes_ms=((0, 1_000, 1280, 1620),),
     )
-    assert r"\an5\pos(540," in ass
+    assert r"\an5\pos(474," in ass
 
     # P1 #8: HyperFrames honors position="top" on relocated insight/checklist/vs cards.
     chunks = (

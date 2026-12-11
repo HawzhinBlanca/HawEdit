@@ -726,9 +726,13 @@ def is_hallucinated_fused_echo_repair(
         return False
     fused_dist = _edit_distance(rep_norm, fused)
     fused_sim = 1.0 - (fused_dist / float(max(len(rep_norm), len(fused))))
+    spans_into_second = len(rep_norm) >= len(clean_prev[-2]) + min(2, len(clean_prev[-1]))
     fuses_prev_two = (
         rep_norm == fused
-        or (len(fused) >= 5 and (rep_norm.startswith(fused) or fused.startswith(rep_norm)))
+        or (
+            len(fused) >= 5
+            and (rep_norm.startswith(fused) or (spans_into_second and fused.startswith(rep_norm)))
+        )
         or fused_sim >= 0.85
     )
     if not fuses_prev_two:
