@@ -6082,7 +6082,7 @@ def _snap_virtual_camera_crops_to_perceptual_anchors(
     hard_visual_cuts_ms: Sequence[int],
     blink_windows_ms: Sequence[tuple[int, int]],
     saccade_peaks_ms: Sequence[int],
-    guard_ms: int = 200,
+    guard_ms: int = 420,
 ) -> tuple[LockedCropWindow, ...]:
     """Snap ONLY virtual camera crop cuts onto blink/saccade anchors (never native cuts/seams)."""
     if len(planned_crops) <= 1 or (not blink_windows_ms and not saccade_peaks_ms):
@@ -6117,6 +6117,34 @@ def _snap_virtual_camera_crops_to_perceptual_anchors(
         if new_t is not None and mut_crops[ci - 1].start_ms < new_t < mut_crops[ci].end_ms:
             mut_crops[ci - 1] = replace(mut_crops[ci - 1], end_ms=new_t)
             mut_crops[ci] = replace(mut_crops[ci], start_ms=new_t)
+    return tuple(mut_crops)
+
+
+def _align_virtual_cuts_off_double_cut_zone(
+    planned_crops: Sequence[LockedCropWindow],
+    *,
+    duration_ms: int,
+    hard_visual_cuts_ms: Sequence[int],
+    min_gap_ms: int = 420,
+    exact_tol_ms: int = 40,
+) -> tuple[LockedCropWindow, ...]:
+    """Snap any virtual crop cut inside Grill's <=min_gap_ms double-cut zone onto the hard cut."""
+    if len(planned_crops) <= 1 or not hard_visual_cuts_ms:
+        return tuple(planned_crops)
+    hard_cuts = tuple(sorted({int(c) for c in hard_visual_cuts_ms if 0 < int(c) < duration_ms}))
+    if not hard_cuts:
+        return tuple(planned_crops)
+    mut_crops = list(planned_crops)
+    for ci in range(1, len(mut_crops)):
+        t = mut_crops[ci].start_ms
+        nearest_hc = min(hard_cuts, key=lambda hc: abs(t - hc))
+        dist = abs(t - nearest_hc)
+        if (
+            exact_tol_ms < dist <= min_gap_ms
+            and mut_crops[ci - 1].start_ms < nearest_hc < mut_crops[ci].end_ms
+        ):
+            mut_crops[ci - 1] = replace(mut_crops[ci - 1], end_ms=nearest_hc)
+            mut_crops[ci] = replace(mut_crops[ci], start_ms=nearest_hc)
     return tuple(mut_crops)
 
 
@@ -7741,12 +7769,9 @@ def compile_v8_clip(
                 sm_kwargs["source_shot_cuts_ms"] = src_cuts_for_merge
             camera_plan_res, planned_crops = _plan_semi_markov_camera_for_clip(**sm_kwargs)
             # Micro-Edit Tier 4: snap ONLY virtual camera cuts (never native studio camera cuts or
-            # span splices within +-200 ms) onto blink-end / saccade anchors, then clamp drift.
-            if (
-                perceptual_anchors is not None
-                and (perceptual_anchors.blink_windows_ms or perceptual_anchors.saccade_peaks_ms)
-                and len(planned_crops) > 1
-            ):
+            # span splices within +-420 ms) onto blink-end / saccade anchors, then align any
+            # remaining virtual cut inside Grill's <=420 ms double-cut zone directly onto the cut.
+            if len(planned_crops) > 1:
                 hard_visual_cuts_snap = tuple(
                     sorted(
                         {
@@ -7759,13 +7784,22 @@ def compile_v8_clip(
                         }
                     )
                 )
-                planned_crops = _snap_virtual_camera_crops_to_perceptual_anchors(
-                    planned_crops,
-                    duration_ms=effective_duration_ms,
-                    hard_visual_cuts_ms=hard_visual_cuts_snap,
-                    blink_windows_ms=perceptual_anchors.blink_windows_ms,
-                    saccade_peaks_ms=perceptual_anchors.saccade_peaks_ms,
-                )
+                if perceptual_anchors is not None and (
+                    perceptual_anchors.blink_windows_ms or perceptual_anchors.saccade_peaks_ms
+                ):
+                    planned_crops = _snap_virtual_camera_crops_to_perceptual_anchors(
+                        planned_crops,
+                        duration_ms=effective_duration_ms,
+                        hard_visual_cuts_ms=hard_visual_cuts_snap,
+                        blink_windows_ms=perceptual_anchors.blink_windows_ms,
+                        saccade_peaks_ms=perceptual_anchors.saccade_peaks_ms,
+                    )
+                if hard_visual_cuts_snap:
+                    planned_crops = _align_virtual_cuts_off_double_cut_zone(
+                        planned_crops,
+                        duration_ms=effective_duration_ms,
+                        hard_visual_cuts_ms=hard_visual_cuts_snap,
+                    )
             if planned_crops and prepared is not None:
                 from hawedit.reframe import clamp_locked_crops_hysteresis
 

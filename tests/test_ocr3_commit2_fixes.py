@@ -25,9 +25,12 @@ from hawedit.v8._llm_http import MODEL_PARAM_CACHE
 from hawedit.v8.broll import extract_english_stat_interrupts
 from hawedit.v8.compiler import (
     DefaultV8SubtitleRenderer,
+    LockedCropWindow,
     SubtitleArtifact,
     V8CompileConfig,
     V8CompileError,
+    _align_virtual_cuts_off_double_cut_zone,
+    _snap_virtual_camera_crops_to_perceptual_anchors,
     _split_caption_beats_at_breaks,
     _split_overlong_three_word_beats,
     compile_v8_clip,
@@ -1146,3 +1149,47 @@ def test_r8v2_offline_ends_with_dangling_rejects_bare_be_allows_predicates() -> 
     assert _ends_with_dangling(_mk_sent(["بێ"])) is True
     for ok_prev in ("چی", "چۆن", "باش", "خۆش", "ساڵ"):
         assert _ends_with_dangling(_mk_sent(["ئەم", "کارە", ok_prev, "بێ"])) is False
+
+
+def test_r8v3_virtual_camera_double_cut_guard_and_alignment() -> None:
+    """Covers #590: perceptual snap guard_ms=420 and double-cut virtual cut alignment."""
+    # 1. Perceptual anchor snapping refuses to snap a virtual cut to 280 ms from a hard cut
+    #    (3000 ms vs 3280 ms), while still snapping an isolated virtual cut (>420 ms away).
+    crops_snap = (
+        LockedCropWindow(0, 2_820, 960, 420, 240, active_track_id=1),
+        LockedCropWindow(2_820, 8_000, 500, 420, 240, active_track_id=2),
+        LockedCropWindow(8_000, 12_000, 1400, 420, 240, active_track_id=1),
+    )
+    snapped = _snap_virtual_camera_crops_to_perceptual_anchors(
+        crops_snap,
+        duration_ms=12_000,
+        hard_visual_cuts_ms=(3_280,),
+        blink_windows_ms=((2_960, 3_000), (7_960, 8_080)),
+        saccade_peaks_ms=(),
+    )
+    # 2820 ms must NOT snap onto 3000 ms (280 ms before hard cut 3280 ms)!
+    assert snapped[1].start_ms == 2_820
+    # 8000 ms (far from 3280 ms) DOES snap onto blink end 8080 ms!
+    assert snapped[2].start_ms == 8_080
+
+    # 2. _align_virtual_cuts_off_double_cut_zone snaps 3000 ms (280 ms before hard cut 3280 ms)
+    #    directly onto 3280 ms, while preserving a genuine >420 ms virtual cut (2500 ms vs 3280 ms).
+    crops_close = (
+        LockedCropWindow(0, 3_000, 960, 420, 240, active_track_id=1),
+        LockedCropWindow(3_000, 8_000, 500, 420, 240, active_track_id=2),
+    )
+    aligned_close = _align_virtual_cuts_off_double_cut_zone(
+        crops_close, duration_ms=8_000, hard_visual_cuts_ms=(3_280,)
+    )
+    assert aligned_close[0].end_ms == 3_280
+    assert aligned_close[1].start_ms == 3_280
+
+    crops_far = (
+        LockedCropWindow(0, 2_500, 960, 420, 240, active_track_id=1),
+        LockedCropWindow(2_500, 8_000, 500, 420, 240, active_track_id=2),
+    )
+    aligned_far = _align_virtual_cuts_off_double_cut_zone(
+        crops_far, duration_ms=8_000, hard_visual_cuts_ms=(3_280,)
+    )
+    assert aligned_far[0].end_ms == 2_500
+    assert aligned_far[1].start_ms == 2_500
