@@ -752,6 +752,37 @@ def _normalize_beat_accent_color(color: str) -> str:
     return _SYMBOLIC_ACCENT_COLORS.get(stripped.lower(), "#FFE500")
 
 
+def _sanitize_local_word_repairs(
+    raw_repairs: Sequence[Any],
+    words: Sequence[Word],
+) -> list[dict[str, Any]]:
+    """Drop ungrounded, OOB, overlapping, no-op, or malformed WordRepair entries."""
+    accepted: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    n_words = len(words)
+    for item in raw_repairs:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            wr = WordRepair.from_dict(item)
+        except (ValueError, TypeError, DirectorScriptError):
+            continue
+        if wr.op == "replace" and wr.original.strip() == wr.repaired.strip():
+            continue
+        end_idx = wr.span_end_index
+        if wr.word_index >= n_words or end_idx >= n_words:
+            continue
+        span = range(wr.word_index, end_idx + 1)
+        if any(i in seen for i in span):
+            continue
+        expected_orig = " ".join(words[i].w for i in span)
+        if expected_orig != wr.original:
+            continue
+        seen.update(span)
+        accepted.append(wr.to_dict())
+    return accepted
+
+
 def _parse_director_script_json(
     raw_text: str,
     *,
@@ -789,18 +820,21 @@ def _parse_director_script_json(
         ]
     raw_repairs = merged.get("word_repairs")
     if isinstance(raw_repairs, list):
-        # Drop no-op LLM replace entries (original == repaired) so director.json stays clean.
-        merged["word_repairs"] = [
-            rep
-            for rep in raw_repairs
-            if not (
-                isinstance(rep, Mapping)
-                and str(rep.get("op") or "replace").strip().lower() == "replace"
-                and isinstance(rep.get("original"), str)
-                and isinstance(rep.get("repaired"), str)
-                and rep["original"].strip() == rep["repaired"].strip()
-            )
-        ]
+        if sanitize_visual_interrupts:
+            merged["word_repairs"] = _sanitize_local_word_repairs(raw_repairs, words)
+        else:
+            # Drop no-op LLM replace entries (original == repaired) so director.json stays clean.
+            merged["word_repairs"] = [
+                rep
+                for rep in raw_repairs
+                if not (
+                    isinstance(rep, Mapping)
+                    and str(rep.get("op") or "replace").strip().lower() == "replace"
+                    and isinstance(rep.get("original"), str)
+                    and isinstance(rep.get("repaired"), str)
+                    and rep["original"].strip() == rep["repaired"].strip()
+                )
+            ]
     raw_beats = merged.get("caption_beats")
     if isinstance(raw_beats, list):
         norm_beats: list[Any] = []

@@ -1810,3 +1810,186 @@ def test_r8_offline_remap_splits_overlong_3word_beat_and_reuses_proxy_wav(
             ),
         )
     assert seen_extract_sources == [proxy_wav]
+
+
+def test_p10_local_omni_director_drops_ungrounded_word_repairs_and_keeps_grounded(
+    tmp_path: Path,
+) -> None:
+    """LocalOmniDirector drops OOB/ungrounded/malformed WordRepairs while keeping grounded ones."""
+    from collections.abc import Mapping
+
+    from hawedit.v8.director import LocalOmniDirector
+    from hawedit.v8.schema import DirectorScriptError
+
+    words = (
+        Word("Flood", 0, 400, 0.96),
+        Word("risks", 450, 900, 0.97),
+        Word("threaten", 950, 1_450, 0.95),
+        Word("your", 1_500, 1_800, 0.98),
+        Word("belongings.", 1_850, 2_450, 0.96),
+    )
+    payload = {
+        "hook_title_ckb": "Flood Risks: Your Belongings vs Nature",
+        "word_repairs": [
+            # Hallucinated off-by-N original mismatch (local 7B failure mode) -> dropped.
+            {
+                "word_index": 1,
+                "original": "belongings",
+                "repaired": "property",
+                "reason": "off-by-n hallucination",
+            },
+            # Out-of-bounds index -> dropped.
+            {
+                "word_index": 99,
+                "original": "ghost",
+                "repaired": "real",
+                "reason": "oob",
+            },
+            # Malformed merge missing end_word_index -> dropped.
+            {
+                "word_index": 2,
+                "op": "merge",
+                "original": "threaten",
+                "repaired": "threatens",
+                "reason": "missing end_word_index",
+            },
+            # Empty repaired string on replace -> dropped.
+            {
+                "word_index": 3,
+                "op": "replace",
+                "original": "your",
+                "repaired": "",
+                "reason": "empty replacement",
+            },
+            # Grounded valid repair -> kept!
+            {
+                "word_index": 0,
+                "original": "Flood",
+                "repaired": "Flooding",
+                "reason": "asr cleanup",
+            },
+            # Overlapping duplicate on index 0 -> dropped.
+            {
+                "word_index": 0,
+                "original": "Flood",
+                "repaired": "Floods",
+                "reason": "duplicate",
+            },
+        ],
+        "cuts": [],
+        "camera_moves": [],
+        "caption_beats": [],
+        "visual_interrupts": [],
+    }
+
+    def _fake_transport(
+        _url: str, _body: bytes | None, _headers: Mapping[str, str]
+    ) -> tuple[int, str]:
+        return (
+            200,
+            json.dumps(
+                {"choices": [{"message": {"content": json.dumps(payload)}}]},
+                ensure_ascii=False,
+            ),
+        )
+
+    src = tmp_path / "en_clip.mp4"
+    src.write_bytes(b"mp4")
+    director = LocalOmniDirector(
+        model_id="qwen2.5:7b",
+        modality="text",
+        include_audio=False,
+        transport=_fake_transport,
+    )
+    script = director.direct_clip(
+        source_mp4=src,
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        clip_id="r02-mc",
+        words=words,
+        language="en",
+    )
+    assert len(script.word_repairs) == 1
+    assert script.word_repairs[0] == WordRepair(
+        word_index=0,
+        original="Flood",
+        repaired="Flooding",
+        reason="asr cleanup",
+    )
+
+    # validate_director_script itself stays 100% strict against ungrounded WordRepairs.
+    bad_script = DirectorScript(
+        clip_id="strict-check",
+        hook_title_ckb="Flood Risks",
+        word_repairs=(
+            WordRepair(word_index=1, original="belongings", repaired="property", reason="bad"),
+        ),
+    )
+    with pytest.raises(DirectorScriptError, match="does not match transcript"):
+        validate_director_script(bad_script, duration_ms=3_000, words=words)
+
+
+def test_p10_pace_viral_captions_smooths_rapid_cue_into_open_silence_without_crossing_breaks() -> (
+    None
+):
+    """pace_viral_captions relieves >42 CPS bursts using open silence & bounded borrow safely."""
+    from hawedit.v8.tiktok_subs import ViralCaptionChunk, pace_viral_captions
+
+    def _cps(ch: ViralCaptionChunk) -> float:
+        vis = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
+        return vis * 1000.0 / (ch.end_ms - ch.start_ms)
+
+    # 1. Exact r02-mc failure: "You know, what" (14 chars) in 220 ms after 620 ms open silence.
+    #    80 ms initial lead-in leaves 300 ms (46.67 CPS > Grill 45); relief absorbs open silence.
+    words_open = (
+        Word("Wait.", 0, 380, 0.99),
+        Word("You", 1_000, 1_070, 0.99),
+        Word("know,", 1_070, 1_140, 0.99),
+        Word("what", 1_140, 1_220, 0.99),
+        Word("rapid", 1_220, 1_360, 0.99),
+        Word("burst.", 1_360, 1_500, 0.99),
+    )
+    paced = pace_viral_captions(words_open, duration_ms=1_600)
+    mid = next(ch for ch in paced if ch.text == "You know, what")
+    mid_i = paced.index(mid)
+    assert mid_i > 0 and mid_i + 1 < len(paced)
+    assert mid.start_ms >= paced[mid_i - 1].end_ms
+    assert mid.end_ms <= paced[mid_i + 1].start_ms
+    assert _cps(mid) <= 42.0
+
+    # 2. Hard breaks strictly bound backward & forward open-silence extension (never crossed).
+    words_br = (
+        Word("Wait.", 0, 380, 0.99),
+        Word("You", 1_000, 1_070, 0.99),
+        Word("know,", 1_070, 1_140, 0.99),
+        Word("what", 1_140, 1_220, 0.99),
+        Word("later.", 1_550, 1_850, 0.99),
+    )
+    paced_br = pace_viral_captions(words_br, duration_ms=1_900, hard_breaks_ms=(910,))
+    mid_br = next(ch for ch in paced_br if ch.text == "You know, what")
+    assert mid_br.start_ms >= 910
+    assert _cps(mid_br) <= 42.0
+
+    # Double-sided hard breaks trap extension strictly within [930, 1250] without crossing either.
+    paced_boxed = pace_viral_captions(words_br, duration_ms=1_900, hard_breaks_ms=(930, 1_250))
+    mid_boxed = next(ch for ch in paced_boxed if ch.text == "You know, what")
+    assert mid_boxed.start_ms >= 930
+    assert mid_boxed.end_ms <= 1_250
+
+    # 3. Boxed-in >42 CPS cue (break at 1000 ms, no open silence) borrows bounded <=100 ms from
+    #    adjacent cue with slack above 36 CPS / 260 ms without crossing breaks.
+    words_borrow = (
+        Word("Wait.", 0, 380, 0.99),
+        Word("You", 1_000, 1_080, 0.99),
+        Word("know,", 1_080, 1_160, 0.99),
+        Word("what", 1_160, 1_240, 0.99),
+        Word("flooding.", 1_240, 1_640, 0.99),
+    )
+    paced_borrow = pace_viral_captions(words_borrow, duration_ms=1_640, hard_breaks_ms=(1_000,))
+    mid_b = next(ch for ch in paced_borrow if ch.text == "You know, what")
+    nxt_b = paced_borrow[paced_borrow.index(mid_b) + 1]
+    assert mid_b.start_ms == 1_000
+    assert mid_b.end_ms == nxt_b.start_ms
+    assert _cps(mid_b) <= 42.0
+    assert (nxt_b.end_ms - nxt_b.start_ms) >= 260
+    assert all(nxt_b.start_ms <= w.start_ms < w.end_ms <= nxt_b.end_ms for w in nxt_b.words)

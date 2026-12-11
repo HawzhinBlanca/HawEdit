@@ -1388,6 +1388,82 @@ def pace_viral_captions(
                     prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
                     paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
                     paced[idx] = replace(ch, start_ms=new_b)
+
+    # Secondary emergency CPS relief for cues still > 42.0 CPS (protecting Grill's 45.0 CPS
+    # ceiling): absorb free open silence (<= 140 ms back, <= 140 ms forward) before bounded
+    # <= 100 ms borrowing from adjacent cues above 36.0 CPS / 260 ms, never crossing breaks.
+    for idx in range(len(paced)):
+        ch = paced[idx]
+        vis_len = len(" ".join(ch.text.replace("\u200e", "").replace("\u200f", "").split()))
+        dur = ch.end_ms - ch.start_ms
+        if vis_len == 0 or dur <= 0 or (vis_len * 1000.0 / dur) <= 42.0:
+            continue
+        need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        prev_end = paced[idx - 1].end_ms if idx > 0 else 0
+        prev_br = max((br for br in all_breaks if br <= ch.start_ms), default=prev_end)
+        open_floor = max(prev_end, prev_br)
+        if need_42 > 0 and ch.start_ms > open_floor:
+            shift = min(140, need_42, ch.start_ms - open_floor)
+            if shift > 0:
+                ch = replace(ch, start_ms=ch.start_ms - shift)
+                paced[idx] = ch
+                dur = ch.end_ms - ch.start_ms
+                need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        next_start = paced[idx + 1].start_ms if idx + 1 < len(paced) else duration_ms
+        next_br = min((br for br in all_breaks if br >= ch.end_ms), default=next_start)
+        open_ceil = min(next_start, next_br)
+        if need_42 > 0 and open_ceil > ch.end_ms:
+            shift = min(140, need_42, open_ceil - ch.end_ms)
+            if shift > 0:
+                ch = replace(ch, end_ms=ch.end_ms + shift)
+                paced[idx] = ch
+                dur = ch.end_ms - ch.start_ms
+                need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        if (
+            need_42 > 0
+            and idx + 1 < len(paced)
+            and ch.end_ms == paced[idx + 1].start_ms
+            and not _crosses_any(ch, paced[idx + 1])
+        ):
+            nxt = paced[idx + 1]
+            nxt_vis = len(" ".join(nxt.text.replace("\u200e", "").replace("\u200f", "").split()))
+            nxt_min = max(260, math.ceil(nxt_vis * 1000.0 / 36.0))
+            slack = (nxt.end_ms - nxt.start_ms) - nxt_min
+            if slack > 0:
+                shift = min(100, need_42, slack)
+                new_b = ch.end_ms + shift
+                if (
+                    new_b < nxt.end_ms
+                    and (nxt.end_ms - new_b) >= max(1, len(nxt.words))
+                    and not any(ch.end_ms <= br <= new_b for br in all_breaks)
+                ):
+                    ch = replace(ch, end_ms=new_b)
+                    paced[idx] = ch
+                    nxt_words = _clamp_chunk_words_to_bounds(nxt.words, new_b, nxt.end_ms)
+                    paced[idx + 1] = replace(nxt, words=nxt_words, start_ms=new_b)
+                    dur = ch.end_ms - ch.start_ms
+                    need_42 = max(0, math.ceil(vis_len * 1000.0 / 42.0) - dur)
+        if (
+            need_42 > 0
+            and idx > 0
+            and ch.start_ms == paced[idx - 1].end_ms
+            and not _crosses_any(paced[idx - 1], ch)
+        ):
+            prv = paced[idx - 1]
+            prv_vis = len(" ".join(prv.text.replace("\u200e", "").replace("\u200f", "").split()))
+            prv_min = max(260, math.ceil(prv_vis * 1000.0 / 36.0))
+            slack = (prv.end_ms - prv.start_ms) - prv_min
+            if slack > 0:
+                shift = min(100, need_42, slack)
+                new_b = ch.start_ms - shift
+                if (
+                    new_b > prv.start_ms
+                    and (new_b - prv.start_ms) >= max(1, len(prv.words))
+                    and not any(new_b <= br <= ch.start_ms for br in all_breaks)
+                ):
+                    prv_words = _clamp_chunk_words_to_bounds(prv.words, prv.start_ms, new_b)
+                    paced[idx - 1] = replace(prv, words=prv_words, end_ms=new_b)
+                    paced[idx] = replace(ch, start_ms=new_b)
     return tuple(paced)
 
 
