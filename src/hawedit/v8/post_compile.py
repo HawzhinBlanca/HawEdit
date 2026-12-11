@@ -805,6 +805,15 @@ def remux_v8_clip_subtitles(
             if isinstance(t, int) and not isinstance(t, bool) and t > 0
         )
 
+    raw_shot_cuts = meta.get("camera_shot_cuts_ms")
+    camera_shot_cuts_ms: tuple[int, ...] = ()
+    if isinstance(raw_shot_cuts, list):
+        camera_shot_cuts_ms = tuple(
+            int(t)
+            for t in raw_shot_cuts
+            if isinstance(t, int) and not isinstance(t, bool) and t > 0
+        )
+
     sub_engine_raw = meta.get("sub_engine")
     if sub_engine_raw is None:
         sub_engine: SubtitleEngine = "skia"
@@ -1094,6 +1103,7 @@ def remux_v8_clip_subtitles(
                     max_silence_s=remux_max_sil,
                     ffmpeg=ffmpeg,
                     cut_times_ms=seam_cuts_ms,
+                    shot_cuts_ms=camera_shot_cuts_ms,
                     locked_crops=locked_crops,
                     source_height=source_height,
                     subtitle_srt_path=staged_srt,
@@ -1971,6 +1981,7 @@ def export_v8_clip_master(
                 max_silence_s=_parse_finite_float_meta(meta, "max_silence_s", 1.5, words_json_path),
                 ffmpeg=ffmpeg,
                 cut_times_ms=seams,
+                shot_cuts_ms=cam_shot_cuts_m,
                 locked_crops=locked_crops,
                 source_height=source_height,
                 subtitle_chunks=sub_art.chunks,
