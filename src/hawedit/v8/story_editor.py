@@ -938,7 +938,8 @@ def _block_multicut_system_prompt(profile: LanguageProfile) -> str:
         "3. Start on a clear, self-contained opening block and end on a resolved punchline.\n"
         "4. Set `cold_open_block_id` to a punchy 1.8-4.0s complete-sentence climax block inside "
         "`keep_block_ids` (not the first block), or -1 if none.\n"
-        f"5. Hook title (`hook_title_ckb`): {profile.hook_instruction_block}\n"
+        f"5. Hook title (`hook_title_ckb`): {profile.hook_instruction_block} "
+        "MUST be a punchy 4-7 word headline, NEVER a full sentence > 8 words.\n"
         "6. Respond with ONLY valid JSON matching:\n"
         '{"stories":[{"edit_plan_en":"...","story_id":"s1","hook_title_ckb":"...",'
         '"keep_block_ids":[10,12,15,16],"cold_open_block_id":16,'
@@ -2168,8 +2169,8 @@ def _word_boundary_surgeon_prompt_for_language(profile: LanguageProfile) -> str:
         "4. `cold_open_start_idx` / `cold_open_end_idx`: pick ONE razor-sharp 5-10 word "
         f"COMPLETE {lang_name} sentence from the second half of the story that creates instant "
         "curiosity, or -1 if none qualifies.\n"
-        f"5. `hook_title_ckb`: write a crisp, natural, COMPLETE 4-7 word {lang_name} headline "
-        "matching the exact story topic.\n"
+        f"5. `hook_title_ckb`: MUST be a punchy 4-7 word {lang_name} headline matching the "
+        "exact story topic, NEVER a full sentence > 8 words.\n"
         "6. `stat_cues`: 0-2 contrasting numeric Stat Cards grounded in spoken numbers in the "
         f"clip (use concise {lang_name} labels in `label_ckb`).\n"
         "7. Respond ONLY with valid JSON:\n"

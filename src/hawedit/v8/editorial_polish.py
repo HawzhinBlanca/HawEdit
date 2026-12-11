@@ -1383,6 +1383,8 @@ def is_echo_or_weak_hook(
         return True, "empty_hook"
     if len(hook_tokens) < 2:
         return True, "too_short_fragment"
+    if len(hook_tokens) > 9:
+        return True, "too_long_hook"
 
     prefixes_to_check: tuple[str, ...] = profile.echo_conversational_prefixes
     if profile.code != "en" and _LATIN_SCRIPT_RE.search(raw) is not None:

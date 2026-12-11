@@ -752,6 +752,47 @@ def _normalize_beat_accent_color(color: str) -> str:
     return _SYMBOLIC_ACCENT_COLORS.get(stripped.lower(), "#FFE500")
 
 
+def _sanitize_local_cuts(
+    raw_cuts: Sequence[Any],
+    *,
+    words: Sequence[Word],
+    duration_ms: int,
+) -> list[dict[str, Any]]:
+    """Drop OOB, overlapping, mid-word (E3), over-removing, or malformed CutRegion entries."""
+    parsed: list[CutRegion] = []
+    for item in raw_cuts:
+        if not isinstance(item, Mapping):
+            continue
+        try:
+            cut = CutRegion.from_dict(item)
+        except (ValueError, TypeError, DirectorScriptError):
+            continue
+        if cut.end_ms > duration_ms:
+            continue
+        if any(
+            w.start_ms < cut.start_ms < w.end_ms or w.start_ms < cut.end_ms < w.end_ms
+            for w in words
+        ):
+            continue
+        parsed.append(cut)
+    parsed.sort(key=lambda c: (c.start_ms, c.end_ms))
+    accepted: list[dict[str, Any]] = []
+    removal_cuts: list[CutRegion] = []
+    removed_ms = 0
+    min_keep = min(1_000, duration_ms)
+    for cut in parsed:
+        if cut.kind != "cold_open":
+            if removal_cuts and cut.start_ms < removal_cuts[-1].end_ms:
+                continue
+            cut_dur = cut.end_ms - cut.start_ms
+            if duration_ms - (removed_ms + cut_dur) < min_keep:
+                continue
+            removal_cuts.append(cut)
+            removed_ms += cut_dur
+        accepted.append(cut.to_dict())
+    return accepted
+
+
 def _sanitize_local_word_repairs(
     raw_repairs: Sequence[Any],
     words: Sequence[Word],
@@ -818,6 +859,9 @@ def _parse_director_script_json(
             )
             for vi in raw_vis
         ]
+    raw_cuts = merged.get("cuts")
+    if sanitize_visual_interrupts and isinstance(raw_cuts, list):
+        merged["cuts"] = _sanitize_local_cuts(raw_cuts, words=words, duration_ms=duration_ms)
     raw_repairs = merged.get("word_repairs")
     if isinstance(raw_repairs, list):
         if sanitize_visual_interrupts:

@@ -1993,3 +1993,299 @@ def test_p10_pace_viral_captions_smooths_rapid_cue_into_open_silence_without_cro
     assert _cps(mid_b) <= 42.0
     assert (nxt_b.end_ms - nxt_b.start_ms) >= 260
     assert all(nxt_b.start_ms <= w.start_ms < w.end_ms <= nxt_b.end_ms for w in nxt_b.words)
+
+
+def test_p10_local_omni_sanitizes_midword_cuts_in_director_and_critique_without_crashing(
+    tmp_path: Path,
+) -> None:
+    """Local-omni drops mid-word CutRegions in Director & Critique and quarantines bad patches."""
+    from collections.abc import Mapping
+
+    from hawedit.v8.compiler import ReelQualityError
+    from hawedit.v8.director import LocalOmniDirector
+    from hawedit.v8.schema import CutRegion, DirectorScriptError
+
+    words = (
+        Word("Flood", 0, 400, 0.96),
+        Word("risks", 450, 900, 0.97),
+        Word("threaten", 950, 1_450, 0.95),
+        Word("your", 1_500, 1_800, 0.98),
+        Word("belongings.", 1_850, 2_450, 0.96),
+    )
+
+    # 1. LocalOmniDirector drops mid-word & OOB CutRegions while keeping valid boundary cuts.
+    payload = {
+        "hook_title_ckb": "Flood Risks vs Nature",
+        "word_repairs": [],
+        "cuts": [
+            # Slices both Word("Flood", 0..400) and Word("risks", 450..900) -> dropped.
+            {"start_ms": 200, "end_ms": 600, "kind": "silence", "reason": "mid-word cut"},
+            # Exceeds duration_ms -> dropped.
+            {"start_ms": 2_500, "end_ms": 4_500, "kind": "silence", "reason": "oob cut"},
+            # Unknown cut kind -> dropped.
+            {"start_ms": 900, "end_ms": 950, "kind": "dead_air", "reason": "bad kind"},
+            # Clean word-boundary gap [400, 450] -> kept.
+            {"start_ms": 400, "end_ms": 450, "kind": "silence", "reason": "clean gap"},
+        ],
+        "camera_moves": [],
+        "caption_beats": [],
+        "visual_interrupts": [],
+    }
+
+    def _transport(_url: str, _body: bytes | None, _headers: Mapping[str, str]) -> tuple[int, str]:
+        return (
+            200,
+            json.dumps(
+                {"choices": [{"message": {"content": json.dumps(payload)}}]},
+                ensure_ascii=False,
+            ),
+        )
+
+    src = tmp_path / "en_midword.mp4"
+    src.write_bytes(b"mp4")
+    local_dir = LocalOmniDirector(
+        model_id="qwen2.5:7b", modality="text", include_audio=False, transport=_transport
+    )
+    script = local_dir.direct_clip(
+        source_mp4=src,
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        clip_id="r01-mc",
+        words=words,
+        language="en",
+    )
+    assert len(script.cuts) == 1
+    assert script.cuts[0] == CutRegion(start_ms=400, end_ms=450, kind="silence", reason="clean gap")
+
+    # validate_director_script itself remains 100% strict against mid-word CutRegions.
+    with pytest.raises(DirectorScriptError, match="slices word"):
+        validate_director_script(
+            DirectorScript(
+                clip_id="strict-cut",
+                hook_title_ckb="Flood Risks",
+                cuts=(CutRegion(start_ms=200, end_ms=600, kind="silence", reason="mid-word"),),
+            ),
+            duration_ms=3_000,
+            words=words,
+        )
+
+    # 2. Local-omni Critique patch with mid-word cut + ungrounded repair + valid hook sanitizes
+    #    cleanly and ships the revised clip without raising DirectorScriptError.
+    class _SubStub:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            ass_p = kw["out_dir"] / f"{kw['script'].clip_id}.v8.ass"
+            ass_p.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=1)
+
+    class _RndStub:
+        def render_clip_media(self, **kw: Any) -> Path:
+            out_p: Path = kw["output_mp4"]
+            out_p.write_bytes(b"mp4")
+            return out_p
+
+    class _CritiqueSanitizeDir:
+        def __init__(self, verdicts: list[CritiqueVerdict]) -> None:
+            self._verdicts = list(verdicts)
+
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(clip_id=kw["clip_id"], hook_title_ckb="Initial Flood Headline")
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return self._verdicts.pop(0)
+
+    good_crit = _CritiqueSanitizeDir(
+        [
+            CritiqueVerdict(
+                approved=False,
+                score=72.0,
+                issues=("tighten headline",),
+                patch={
+                    "cuts": [
+                        {"start_ms": 200, "end_ms": 600, "kind": "silence", "reason": "mid-word"}
+                    ],
+                    "word_repairs": [
+                        {
+                            "word_index": 1,
+                            "original": "wrong_word",
+                            "repaired": "fixed",
+                            "reason": "hallucinated",
+                        }
+                    ],
+                    "hook_title_ckb": "Climate Risks Explained",
+                },
+            ),
+            CritiqueVerdict(approved=True, score=94.0),
+        ]
+    )
+    res_ok = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r01-crit-ok",
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        words=words,
+        out_dir=tmp_path / "out_crit_ok",
+        config=V8CompileConfig(
+            language="en",
+            director_backend="local-omni",
+            sub_engine="libass",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=True,
+        ),
+        director=good_crit,
+        subtitle_renderer=_SubStub(),
+        clip_renderer=_RndStub(),
+    )
+    assert res_ok.script.cuts == ()
+    assert res_ok.script.word_repairs == ()
+    assert res_ok.script.hook_title_ckb == "Climate Risks Explained"
+
+    # 3. Malformed local-omni Critique patch (illegal zoom) raises ReelQualityError (a
+    #    V8CompileError) instead of uncaught DirectorScriptError so sibling reels stay safe.
+    bad_crit = _CritiqueSanitizeDir(
+        [
+            CritiqueVerdict(
+                approved=False,
+                score=60.0,
+                issues=("bad zoom",),
+                patch={
+                    "camera_moves": [
+                        {
+                            "start_ms": 0,
+                            "end_ms": 1_000,
+                            "kind": "slow_push",
+                            "scale_start": 1.0,
+                            "scale_end": 1.45,
+                            "reason": "illegal zoom",
+                        }
+                    ]
+                },
+            )
+        ]
+    )
+    with pytest.raises(ReelQualityError, match="local-omni critique patch invalid"):
+        compile_v8_clip(
+            source_mp4=src,
+            clip_id="r01-crit-quarantine",
+            clip_in_ms=0,
+            clip_out_ms=3_000,
+            words=words,
+            out_dir=tmp_path / "out_crit_q",
+            config=V8CompileConfig(
+                language="en",
+                director_backend="local-omni",
+                sub_engine="libass",
+                enable_asd=False,
+                enable_grill=False,
+                enable_critique=True,
+            ),
+            director=bad_crit,
+            subtitle_renderer=_SubStub(),
+            clip_renderer=_RndStub(),
+        )
+
+
+def test_p10_concise_hook_headline_flags_too_long_and_condenses_english_paragraphs(
+    tmp_path: Path,
+) -> None:
+    """Hooks >9 words flag too_long_hook and English paragraph hooks condense cleanly to <=8."""
+    from hawedit.v8.compiler import _condense_long_hook_headline
+    from hawedit.v8.editorial_polish import is_echo_or_weak_hook
+
+    long_paragraph = (
+        "When scientists collaborate with artists and musicians, it can lead to innovative "
+        "thinking and surprising breakthroughs across climate science and art."
+    )
+    assert is_echo_or_weak_hook(long_paragraph, (), language="en") == (True, "too_long_hook")
+    assert is_echo_or_weak_hook("Flood Risks: Your Belongings vs Nature", (), language="en") == (
+        False,
+        "",
+    )
+    assert is_echo_or_weak_hook("چۆن بە کۆدی یاری و سیدی پارەم پەیداکرد!", (), language="ckb") == (
+        False,
+        "",
+    )
+
+    # Direct condensation strips dangling English endings when no early clause delimiter exists.
+    assert (
+        _condense_long_hook_headline(
+            "Flood risks threaten your home and the entire neighborhood when extreme rainfall hits"
+        )
+        == "Flood risks threaten your home"
+    )
+
+    words = (
+        Word("Today", 0, 400, 0.96),
+        Word("we", 450, 700, 0.97),
+        Word("explore", 750, 1_200, 0.96),
+        Word("art", 1_250, 1_600, 0.98),
+        Word("and", 1_650, 1_900, 0.97),
+        Word("science.", 1_950, 2_500, 0.96),
+    )
+    src = tmp_path / "en_hook.mp4"
+    src.write_bytes(b"mp4")
+
+    class _LongHookDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(clip_id=kw["clip_id"], hook_title_ckb=long_paragraph)
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    class _SubHook:
+        def render_subtitles(self, **kw: Any) -> SubtitleArtifact:
+            ass_p = kw["out_dir"] / f"{kw['script'].clip_id}.v8.ass"
+            ass_p.write_text("[Script Info]\n", encoding="utf-8")
+            return SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=1)
+
+    class _RndHook:
+        def render_clip_media(self, **kw: Any) -> Path:
+            out_p: Path = kw["output_mp4"]
+            out_p.write_bytes(b"mp4")
+            return out_p
+
+    # 1. Without a short semantic hook, compiler condenses the 22-word paragraph to <=8 words.
+    res_condensed = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r03-condense",
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        words=words,
+        out_dir=tmp_path / "out_condense",
+        config=V8CompileConfig(
+            language="en",
+            sub_engine="libass",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=False,
+        ),
+        director=_LongHookDir(),
+        subtitle_renderer=_SubHook(),
+        clip_renderer=_RndHook(),
+    )
+    assert res_condensed.script.hook_title_ckb == (
+        "When scientists collaborate with artists and musicians"
+    )
+    assert len(res_condensed.script.hook_title_ckb.split()) <= 8
+
+    # 2. When a valid <=9-word semantic hook exists, prefer it over the 22-word paragraph.
+    res_sem = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r03-sem-hook",
+        clip_in_ms=0,
+        clip_out_ms=3_000,
+        words=words,
+        out_dir=tmp_path / "out_sem_hook",
+        config=V8CompileConfig(
+            language="en",
+            sub_engine="libass",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=False,
+        ),
+        director=_LongHookDir(),
+        subtitle_renderer=_SubHook(),
+        clip_renderer=_RndHook(),
+        semantic_hook_title_ckb="Why Art Fuels Scientific Breakthroughs",
+    )
+    assert res_sem.script.hook_title_ckb == "Why Art Fuels Scientific Breakthroughs"

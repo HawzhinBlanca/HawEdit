@@ -92,6 +92,8 @@ from hawedit.v8.director import (
     LocalDirectorModality,
     OfflineRestrainedDirector,
     _compute_word_energy_zscores,
+    _sanitize_local_cuts,
+    _sanitize_local_word_repairs,
     create_director_brain,
     critique_rendered_clip,
 )
@@ -1494,6 +1496,56 @@ def _sync_hook_title_for_repairs(hook_title: str, repairs: Sequence[WordRepair])
                 tokens[idx] = f"{lead}{rep_clean}{trail}"
                 changed = True
     return " ".join(tokens) if changed else hook_title
+
+
+_EN_DANGLING_HEADLINE_ENDINGS: Final[frozenset[str]] = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "on",
+        "for",
+        "with",
+        "and",
+        "or",
+        "but",
+        "as",
+        "by",
+        "at",
+        "from",
+        "into",
+        "that",
+        "which",
+        "who",
+    }
+)
+
+
+def _condense_long_hook_headline(
+    text: str,
+    *,
+    dangling_conjunctions: frozenset[str] = frozenset(),
+) -> str:
+    """Condense a >9-word non-Kurdish paragraph hook into a punchy <=8-word headline."""
+    raw = " ".join(str(text or "").split()).strip()
+    if not raw:
+        return ""
+    first_clause = re.split(r"[,;:]", raw, maxsplit=1)[0].strip()
+    clause_toks = first_clause.split()
+    tokens = clause_toks if 3 <= len(clause_toks) <= 8 else raw.split()[:7]
+    dangling = dangling_conjunctions | _EN_DANGLING_HEADLINE_ENDINGS
+    while len(tokens) > 3:
+        tail_key = tokens[-1].rstrip(".,;:!?\"'").lower()
+        if tail_key in dangling or not tail_key:
+            tokens.pop()
+        else:
+            break
+    if tokens:
+        tokens[-1] = tokens[-1].rstrip(",;:")
+    return " ".join(t for t in tokens if t).strip()
 
 
 def _validate_grounded_cards(
@@ -9711,6 +9763,7 @@ def compile_v8_clip(
                     preserve_curiosity_hook = bool(
                         cur_script_ok
                         and not is_weak_echo
+                        and len(cur_hook_text.split()) <= 9
                         and (
                             hook_from_semantic
                             or (
@@ -9734,7 +9787,11 @@ def compile_v8_clip(
                             if sem_script_ok
                             else True
                         )
-                        if sem_script_ok and not sem_weak_echo:
+                        if (
+                            sem_script_ok
+                            and not sem_weak_echo
+                            and len(semantic_hook_candidate.split()) <= 9
+                        ):
                             effective_script = replace(
                                 effective_script, hook_title_ckb=semantic_hook_candidate
                             )
@@ -9770,6 +9827,30 @@ def compile_v8_clip(
                                 raise ReelQualityError(
                                     f"No complete grounded Sorani headline for {clip_id}"
                                 )
+                if lang_profile.code != "ckb" and len(effective_script.hook_title_ckb.split()) > 9:
+                    from hawedit.v8.editorial_polish import is_echo_or_weak_hook
+
+                    cur_long_hook = effective_script.hook_title_ckb.strip()
+                    sem_short_ok = (
+                        bool(semantic_hook_candidate)
+                        and len(semantic_hook_candidate.split()) <= 9
+                        and not is_echo_or_weak_hook(
+                            semantic_hook_candidate, repaired[:8], language=lang_profile.code
+                        )[0]
+                    )
+                    if sem_short_ok:
+                        effective_script = replace(
+                            effective_script, hook_title_ckb=semantic_hook_candidate
+                        )
+                    else:
+                        condensed_hook = _condense_long_hook_headline(
+                            cur_long_hook,
+                            dangling_conjunctions=lang_profile.dangling_conjunctions,
+                        )
+                        if condensed_hook:
+                            effective_script = replace(
+                                effective_script, hook_title_ckb=condensed_hook
+                            )
                 if isinstance(active_sub, DefaultV8SubtitleRenderer):
                     active_sub.set_broll_boxes(active_broll_items)
                     if (
@@ -10595,85 +10676,160 @@ def compile_v8_clip(
                     if revisions < active_cfg.max_critique_revisions and verdict.patch is not None:
                         prev_script = script
                         prior_map = dict(last_repair_idx_map[0])
-                        patched_beats = "caption_beats" in verdict.patch
-                        script = _normalize_critique_word_repairs(
-                            apply_critique_patch(script, verdict.patch),
-                            effective_words=effective_words,
-                            prior_repaired_words=repaired_words,
-                            prior_repair_idx_map=prior_map,
-                        )
-                        subs_unchanged = (
-                            script.hook_title_ckb == prev_script.hook_title_ckb
-                            and script.word_repairs == prev_script.word_repairs
-                            and script.caption_beats == prev_script.caption_beats
-                            and script.visual_interrupts == prev_script.visual_interrupts
-                            and script.cuts == prev_script.cuts
-                            and script.cold_open_span_ms == prev_script.cold_open_span_ms
-                        )
-                        prev_card_starts = (
-                            tuple(vi.start_ms for vi in prev_script.visual_interrupts)
-                            if active_cfg.show_cards
-                            else ()
-                        )
-                        cur_card_starts = (
-                            tuple(vi.start_ms for vi in script.visual_interrupts)
-                            if active_cfg.show_cards
-                            else ()
-                        )
-                        media_unchanged = (
-                            script.camera_moves == prev_script.camera_moves
-                            and script.cuts == prev_script.cuts
-                            and script.cold_open_span_ms == prev_script.cold_open_span_ms
-                            and cur_card_starts == prev_card_starts
-                        )
-                        existing_clean_base = out_dir / f"{script.clip_id}.v8.clean.mp4"
-                        reuse_base_path: Path | None = (
-                            existing_clean_base
-                            if (
-                                media_unchanged
-                                and use_real_media
-                                and active_cfg.keep_clean_base
-                                and active_cfg.sub_engine != "libass"
-                                and active_cfg.crf_override is None
-                                and existing_clean_base.is_file()
-                                and existing_clean_base.stat().st_size > 0
+                        is_local_omni = active_cfg.director_backend == "local-omni"
+                        patch_to_apply: dict[str, Any] = dict(verdict.patch)
+                        if is_local_omni:
+                            if isinstance(patch_to_apply.get("cuts"), list):
+                                patch_to_apply["cuts"] = _sanitize_local_cuts(
+                                    patch_to_apply["cuts"],
+                                    words=effective_words,
+                                    duration_ms=effective_duration_ms,
+                                )
+                            if isinstance(patch_to_apply.get("word_repairs"), list):
+                                valid_raw_repairs: list[dict[str, Any]] = []
+                                for raw_rep in patch_to_apply["word_repairs"]:
+                                    if not isinstance(raw_rep, Mapping):
+                                        continue
+                                    try:
+                                        valid_raw_repairs.append(
+                                            WordRepair.from_dict(raw_rep).to_dict()
+                                        )
+                                    except (ValueError, TypeError, DirectorScriptError):
+                                        continue
+                                patch_to_apply["word_repairs"] = valid_raw_repairs
+                        patched_beats = "caption_beats" in patch_to_apply
+                        try:
+                            candidate_script = _normalize_critique_word_repairs(
+                                apply_critique_patch(script, patch_to_apply),
+                                effective_words=effective_words,
+                                prior_repaired_words=repaired_words,
+                                prior_repair_idx_map=prior_map,
                             )
-                            else None
-                        )
-                        if use_real_media and rendered_mp4.is_file():
-                            rendered_mp4.unlink()
-                        (
-                            script,
-                            repaired_words,
-                            camera_filter,
-                            camera_jumps,
-                            subtitles,
-                            rendered_mp4,
-                        ) = _run(
-                            script,
-                            reuse_subs=subtitles if subs_unchanged else None,
-                            reuse_clean_base=reuse_base_path,
-                            beats_in_repaired_coords=patched_beats,
-                            prior_repair_idx_map=prior_map,
-                        )
-                        (
-                            script,
-                            repaired_words,
-                            camera_filter,
-                            camera_jumps,
-                            subtitles,
-                            rendered_mp4,
-                            grill_report,
-                        ) = _enforce_grill(
-                            script,
-                            repaired_words,
-                            camera_filter,
-                            camera_jumps,
-                            subtitles,
-                            rendered_mp4,
-                        )
-                        revisions += 1
-                        verdict = _critique(rendered_mp4, script, repaired_words)
+                            if is_local_omni and candidate_script.word_repairs:
+                                clean_repairs = _sanitize_local_word_repairs(
+                                    [r.to_dict() for r in candidate_script.word_repairs],
+                                    effective_words,
+                                )
+                                candidate_script = replace(
+                                    candidate_script,
+                                    word_repairs=tuple(
+                                        WordRepair.from_dict(d) for d in clean_repairs
+                                    ),
+                                )
+                            val_script = candidate_script
+                            orig_val_beats = (
+                                None
+                                if patched_beats
+                                else orig_beats_by_remapped.get(val_script.caption_beats)
+                            )
+                            if orig_val_beats is not None:
+                                val_script = replace(val_script, caption_beats=orig_val_beats)
+                            val_pre_remapped = bool(
+                                val_script.caption_beats
+                                and (
+                                    patched_beats or val_script.caption_beats in remapped_beats_set
+                                )
+                            )
+                            validate_director_script(
+                                replace(val_script, caption_beats=())
+                                if val_pre_remapped
+                                else val_script,
+                                duration_ms=effective_duration_ms,
+                                words=effective_words,
+                            )
+                        except DirectorScriptError as exc:
+                            if is_local_omni:
+                                raise ReelQualityError(
+                                    "Watch-Before-Ship local-omni critique patch invalid "
+                                    f"for {clip_id}: {exc}"
+                                ) from exc
+                            raise
+                        if is_local_omni and candidate_script == prev_script:
+                            # Local-LLM patch became a no-op after sanitization; keep rendered_mp4
+                            # intact and skip redundant re-render before verdict check.
+                            script = prev_script
+                        else:
+                            script = candidate_script
+                            subs_unchanged = (
+                                script.hook_title_ckb == prev_script.hook_title_ckb
+                                and script.word_repairs == prev_script.word_repairs
+                                and script.caption_beats == prev_script.caption_beats
+                                and script.visual_interrupts == prev_script.visual_interrupts
+                                and script.cuts == prev_script.cuts
+                                and script.cold_open_span_ms == prev_script.cold_open_span_ms
+                            )
+                            prev_card_starts = (
+                                tuple(vi.start_ms for vi in prev_script.visual_interrupts)
+                                if active_cfg.show_cards
+                                else ()
+                            )
+                            cur_card_starts = (
+                                tuple(vi.start_ms for vi in script.visual_interrupts)
+                                if active_cfg.show_cards
+                                else ()
+                            )
+                            media_unchanged = (
+                                script.camera_moves == prev_script.camera_moves
+                                and script.cuts == prev_script.cuts
+                                and script.cold_open_span_ms == prev_script.cold_open_span_ms
+                                and cur_card_starts == prev_card_starts
+                            )
+                            existing_clean_base = out_dir / f"{script.clip_id}.v8.clean.mp4"
+                            reuse_base_path: Path | None = (
+                                existing_clean_base
+                                if (
+                                    media_unchanged
+                                    and use_real_media
+                                    and active_cfg.keep_clean_base
+                                    and active_cfg.sub_engine != "libass"
+                                    and active_cfg.crf_override is None
+                                    and existing_clean_base.is_file()
+                                    and existing_clean_base.stat().st_size > 0
+                                )
+                                else None
+                            )
+                            if use_real_media and rendered_mp4.is_file():
+                                rendered_mp4.unlink()
+                            try:
+                                (
+                                    script,
+                                    repaired_words,
+                                    camera_filter,
+                                    camera_jumps,
+                                    subtitles,
+                                    rendered_mp4,
+                                ) = _run(
+                                    script,
+                                    reuse_subs=subtitles if subs_unchanged else None,
+                                    reuse_clean_base=reuse_base_path,
+                                    beats_in_repaired_coords=patched_beats,
+                                    prior_repair_idx_map=prior_map,
+                                )
+                            except DirectorScriptError as exc:
+                                if is_local_omni:
+                                    raise ReelQualityError(
+                                        "Watch-Before-Ship local-omni critique revision invalid "
+                                        f"for {clip_id}: {exc}"
+                                    ) from exc
+                                raise
+                            (
+                                script,
+                                repaired_words,
+                                camera_filter,
+                                camera_jumps,
+                                subtitles,
+                                rendered_mp4,
+                                grill_report,
+                            ) = _enforce_grill(
+                                script,
+                                repaired_words,
+                                camera_filter,
+                                camera_jumps,
+                                subtitles,
+                                rendered_mp4,
+                            )
+                            revisions += 1
+                            verdict = _critique(rendered_mp4, script, repaired_words)
                     if not verdict.approved:
                         issues = "; ".join(verdict.issues) if verdict.issues else "unspecified"
                         raise V8CompileError(
