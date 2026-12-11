@@ -814,12 +814,21 @@ _OFFLINE_DANGLING_PAIRS_CKB: Final[frozenset[str]] = frozenset(
 )
 
 
+_BE_COMPLETE_PREVS_CKB: Final[frozenset[str]] = frozenset(
+    {"چی", "چۆن", "باش", "خۆش", "ساڵ", "کێ", "کوێ", "چەند", "بۆچی", "تەواو", "ڕاست"}
+)
+
+
 def _ends_with_dangling(sentence: Sentence) -> bool:
     if not sentence.words:
         return True
     last = _clean_token(sentence.words[-1].w)
     if last in _OFFLINE_DANGLING_TAILS_CKB:
         return True
+    if last == "بێ":
+        prev_be = _clean_token(sentence.words[-2].w) if len(sentence.words) >= 2 else ""
+        if prev_be not in _BE_COMPLETE_PREVS_CKB:
+            return True
     if len(sentence.words) >= 2:
         prev = _clean_token(sentence.words[-2].w)
         if prev in {"ئەڵێ", "دەڵێ", "ئەڵێت", "دەڵێت", "وتی", "وتم", "گوتی"}:

@@ -13,7 +13,11 @@ from typing import Any
 import numpy as np
 import pytest
 
+from hawedit.assembly import AssemblySpan, _select_cold_open_span
+from hawedit.editorial.compile import plan_from_v8_artifacts
+from hawedit.editorial.verify import verify_editorial_plan
 from hawedit.render import BRollItem
+from hawedit.sentences import Sentence
 from hawedit.transcripts import Word
 from hawedit.v8 import compiler as compiler_mod
 from hawedit.v8 import post_compile as post_compile_mod
@@ -24,12 +28,14 @@ from hawedit.v8.compiler import (
     SubtitleArtifact,
     V8CompileConfig,
     V8CompileError,
+    _split_caption_beats_at_breaks,
     _split_overlong_three_word_beats,
     compile_v8_clip,
     measure_audio_seam_clicks_db,
 )
 from hawedit.v8.director import LocalOmniDirector
 from hawedit.v8.editorial_polish import EditorialPolishResult, is_hallucinated_fused_echo_repair
+from hawedit.v8.episode import _ends_with_dangling
 from hawedit.v8.hyperframes_subs import build_hyperframes_overlay_html
 from hawedit.v8.post_compile import remux_v8_clip_subtitles
 from hawedit.v8.schema import (
@@ -915,3 +921,228 @@ def test_batch3a_editorial_polish_fused_echo_does_not_drop_short_preposition() -
         )
         is True
     )
+
+
+# ---------------------------------------------------------------------------
+# R8-v2 surgical edge cases (#588): cold-open beat split, pronoun guard, "بێ" tail
+# ---------------------------------------------------------------------------
+
+
+def test_r8v2_split_caption_beats_at_breaks_and_editorial_ir_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CaptionBeats never straddle cold_open_end_ms/non-monotonic seams; Editorial IR verifies."""
+    # 1. Direct unit check on _split_caption_beats_at_breaks preserving power_word & accent_color.
+    words_co = (
+        Word("سەرکەوتن", 100, 900, 0.99),  # mid 500 < 2200 (cold_open)
+        Word("نزیکە", 1_000, 2_100, 0.99),  # mid 1550 < 2200 (cold_open)
+        Word("چیرۆکی", 2_300, 3_100, 0.99),  # mid 2700 >= 2200 (body)
+        Word("ئێمە", 3_200, 4_000, 0.99),  # mid 3600 >= 2200 (body)
+        Word("سەرکەوتن", 5_100, 5_900, 0.99),  # body repeat of cold_open
+        Word("نزیکە", 6_000, 7_100, 0.99),  # body repeat of cold_open
+    )
+    straddling = (
+        CaptionBeat(word_indices=(0, 1, 2), power_word_index=1, accent_color="#D9FF00"),
+        CaptionBeat(word_indices=(3, 4), power_word_index=4, accent_color="#FFD700"),
+    )
+    split_b = _split_caption_beats_at_breaks(straddling, words_co, (2_200,))
+    assert [b.word_indices for b in split_b] == [(0, 1), (2,), (3, 4)]
+    assert split_b[0].power_word_index == 1 and split_b[0].accent_color == "#D9FF00"
+    assert split_b[1].power_word_index is None and split_b[1].accent_color == "#D9FF00"
+
+    # 2. Full compile_v8_clip + real plan_from_v8_artifacts + verify_editorial_plan with cold_open!
+    src = tmp_path / "r8v2_src.mp4"
+    src.write_bytes(b"mp4")
+    wav = _make_wav(tmp_path / "r8v2.wav")
+    co_span = AssemblySpan(
+        span_index=0,
+        source_in_ms=12_900,
+        source_out_ms=15_100,
+        duration_ms=2_200,
+        sentences=(
+            Sentence(
+                words=(
+                    Word("سەرکەوتن", 13_000, 13_800, 0.99),
+                    Word("نزیکە", 13_900, 15_000, 0.99),
+                ),
+                complete=True,
+            ),
+        ),
+        role="cold_open",
+    )
+    body_span = AssemblySpan(
+        span_index=1,
+        source_in_ms=10_000,
+        source_out_ms=15_200,
+        duration_ms=5_200,
+        sentences=(
+            Sentence(
+                words=(
+                    Word("چیرۆکی", 10_100, 10_900, 0.99),
+                    Word("ئێمە", 11_000, 11_800, 0.99),
+                    Word("سەرکەوتن", 12_900, 13_700, 0.99),
+                    Word("نزیکە", 13_800, 14_900, 0.99),
+                ),
+                complete=True,
+            ),
+        ),
+        role="body",
+    )
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=7_400,
+            effective_words=words_co,
+            raw_shot_cuts_ms=(),
+            effective_shot_cuts_ms=(),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=(co_span, body_span),
+            clip_wav_path=wav,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+
+    def _fake_subs(_self: Any, **skw: Any) -> SubtitleArtifact:
+        out_d = Path(skw["out_dir"])
+        out_d.mkdir(parents=True, exist_ok=True)
+        ass_p = out_d / f"{skw['script'].clip_id}.v8.ass"
+        ass_p.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=3)
+
+    monkeypatch.setattr(compiler_mod.DefaultV8SubtitleRenderer, "render_subtitles", _fake_subs)
+    monkeypatch.setattr(
+        compiler_mod.DefaultV8ClipRenderer,
+        "render_clip_media",
+        lambda _self, **rkw: (
+            Path(rkw["output_mp4"]).write_bytes(b"mp4"),
+            Path(rkw["output_mp4"]),
+        )[1],
+    )
+
+    class _StraddleDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="سەرکەوتن نزیکە",
+                caption_beats=(
+                    CaptionBeat(word_indices=(0,)),
+                    CaptionBeat(word_indices=(1, 2), power_word_index=1),  # straddles co_end=2200!
+                    CaptionBeat(word_indices=(3, 4)),
+                    CaptionBeat(word_indices=(5,)),
+                ),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    out_dir = tmp_path / "out_r8v2_ir"
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r8v2-co-ir",
+        clip_in_ms=10_000,
+        clip_out_ms=15_200,
+        words=words_co,
+        out_dir=out_dir,
+        config=V8CompileConfig(
+            director_backend="offline",
+            language="ckb",
+            sub_engine="libass",
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=False,
+            enable_local_vlm=False,
+            enable_coherence_pass=False,
+        ),
+        director=_StraddleDir(),
+        semantic_assembly_spans=(co_span, body_span),
+    )
+    assert all(not (1 in b.word_indices and 2 in b.word_indices) for b in res.script.caption_beats)
+    plan = plan_from_v8_artifacts(
+        director_json_path=res.script_path,
+        words_json_path=out_dir / "r8v2-co-ir.words.json",
+        source_mp4=src,
+    )
+    report = verify_editorial_plan(plan)
+    assert report.passed is True, f"Unexpected Editorial IR issues: {report.issues}"
+    assert not any(v.code == "unordered_token_coverage" for v in report.issues)
+
+
+def test_r8v2_select_cold_open_skips_unresolved_demonstrative_pronoun() -> None:
+    """_select_cold_open_span skips 'ئەوە ...' teaser in favor of a self-contained clause."""
+    s0 = Sentence(
+        words=(
+            Word("سەرەتا", 0, 3_500, 0.99),
+            Word("باسێکی", 3_700, 7_500, 0.99),
+            Word("گرنگمان", 7_700, 11_500, 0.99),
+            Word("هەیە.", 11_700, 15_000, 0.99),
+        ),
+        complete=True,
+    )
+    s_pronoun = Sentence(
+        words=(
+            Word("ئەوە", 18_000, 18_500, 0.99),
+            Word("زۆر", 18_550, 19_000, 0.99),
+            Word("گرنگە", 19_050, 19_600, 0.99),
+            Word("بۆ", 19_650, 20_000, 0.99),
+            Word("هەموومان.", 20_050, 20_700, 0.99),
+        ),
+        complete=True,
+    )
+    s_clean = Sentence(
+        words=(
+            Word("سەرکەوتنی", 22_500, 23_100, 0.99),
+            Word("ئەم", 23_150, 23_600, 0.99),
+            Word("کارە", 23_650, 24_200, 0.99),
+            Word("بە", 24_250, 24_600, 0.99),
+            Word("هەوڵدانە.", 24_650, 25_300, 0.99),
+        ),
+        complete=True,
+    )
+    all_words = (*s0.words, *s_pronoun.words, *s_clean.words)
+    body_span = AssemblySpan(
+        span_index=0,
+        source_in_ms=0,
+        source_out_ms=28_000,
+        duration_ms=28_000,
+        sentences=(s0, s_pronoun, s_clean),
+        role="body",
+    )
+    chosen = _select_cold_open_span(
+        (body_span,),
+        all_words,
+        clip_in_ms=0,
+        clip_out_ms=28_000,
+        payoff_at_ms=19_000,  # points right at s_pronoun, forcing skip to clean clause!
+        excited_intervals_ms=((18_000, 20_700),),
+        cold_open_min_ms=1_800,
+        cold_open_max_ms=3_400,
+        boundary_pad_ms=80,
+    )
+    assert chosen is not None
+    first_w = chosen.sentences[0].words[0].w.strip().rstrip(".,،!؟?؛;:")
+    assert first_w not in {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەم", "ئەو"}
+
+
+def test_r8v2_offline_ends_with_dangling_rejects_bare_be_allows_predicates() -> None:
+    """Offline _ends_with_dangling rejects 'ئاوە بێ' while allowing complete predicates."""
+
+    def _mk_sent(toks: list[str]) -> Sentence:
+        return Sentence(
+            words=tuple(Word(t, i * 300, (i + 1) * 300 - 20, 0.99) for i, t in enumerate(toks)),
+            complete=True,
+        )
+
+    assert _ends_with_dangling(_mk_sent(["کەسێک", "لە", "ئاوە", "بێ"])) is True
+    assert _ends_with_dangling(_mk_sent(["بێ"])) is True
+    for ok_prev in ("چی", "چۆن", "باش", "خۆش", "ساڵ"):
+        assert _ends_with_dangling(_mk_sent(["ئەم", "کارە", ok_prev, "بێ"])) is False

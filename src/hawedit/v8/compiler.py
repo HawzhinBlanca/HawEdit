@@ -5073,6 +5073,67 @@ def _split_overlong_three_word_beats(
     return tuple(split_beats) if beats_split else tuple(beats)
 
 
+def _split_caption_beats_at_breaks(
+    beats: Sequence[CaptionBeat],
+    words: Sequence[Word],
+    break_times_ms: Sequence[int],
+) -> tuple[CaptionBeat, ...]:
+    """Split any CaptionBeat straddling a cold-open or non-monotonic assembly seam break."""
+    breaks = sorted({int(b) for b in break_times_ms if int(b) > 0})
+    if not beats or not words or not breaks:
+        return tuple(beats)
+
+    def _segment_id(word_idx: int) -> int:
+        if not (0 <= word_idx < len(words)):
+            return -1
+        w = words[word_idx]
+        mid = (w.start_ms + w.end_ms) * 0.5
+        seg = 0
+        for brk in breaks:
+            if mid < brk:
+                break
+            seg += 1
+        return seg
+
+    out: list[CaptionBeat] = []
+    changed = False
+    for b in beats:
+        if len(b.word_indices) <= 1:
+            out.append(b)
+            continue
+        runs: list[list[int]] = []
+        cur_run: list[int] = [b.word_indices[0]]
+        cur_seg = _segment_id(b.word_indices[0])
+        for idx in b.word_indices[1:]:
+            seg = _segment_id(idx)
+            if seg != cur_seg:
+                runs.append(cur_run)
+                cur_run = [idx]
+                cur_seg = seg
+            else:
+                cur_run.append(idx)
+        runs.append(cur_run)
+        if len(runs) == 1:
+            out.append(b)
+            continue
+        changed = True
+        for run in runs:
+            sub = tuple(run)
+            sub_pw = (
+                b.power_word_index
+                if (b.power_word_index is not None and b.power_word_index in sub)
+                else None
+            )
+            out.append(
+                CaptionBeat(
+                    word_indices=sub,
+                    power_word_index=sub_pw,
+                    accent_color=b.accent_color,
+                )
+            )
+    return tuple(out) if changed else tuple(beats)
+
+
 def apply_word_repairs(words: Sequence[Word], repairs: Sequence[WordRepair]) -> tuple[Word, ...]:
     """Return a new word tuple with audio-grounded repairs applied (preserving CTC timing)."""
     repaired, _ = apply_word_repairs_with_index_map(words, repairs)
@@ -9093,6 +9154,33 @@ def compile_v8_clip(
             if normalized_beats != script.caption_beats:
                 script = replace(script, caption_beats=normalized_beats)
 
+        # Never allow a CaptionBeat to straddle cold_open_end_ms or any non-monotonic AssemblySpan
+        # seam (where the next span jumps earlier in source time, causing Editorial IR
+        # unordered_token_coverage failures under --export-otio).
+        nonmono_breaks_list: list[int] = []
+        if co_end_ms is not None and co_end_ms > 0:
+            nonmono_breaks_list.append(int(co_end_ms))
+        active_spans_for_breaks = (
+            prepared.assembly_spans
+            if (prepared is not None and prepared.assembly_spans is not None)
+            else semantic_assembly_spans
+        )
+        if active_spans_for_breaks and len(active_spans_for_breaks) >= 2:
+            span_cursor_ms = 0
+            for sp_idx in range(len(active_spans_for_breaks) - 1):
+                sp_cur = active_spans_for_breaks[sp_idx]
+                sp_nxt = active_spans_for_breaks[sp_idx + 1]
+                span_cursor_ms += sp_cur.duration_ms
+                if sp_nxt.source_in_ms < sp_cur.source_out_ms and span_cursor_ms > 0:
+                    nonmono_breaks_list.append(span_cursor_ms)
+        nonmono_breaks_ms = tuple(sorted(set(nonmono_breaks_list)))
+        if nonmono_breaks_ms and script.caption_beats and effective_words:
+            split_break_beats = _split_caption_beats_at_breaks(
+                script.caption_beats, effective_words, nonmono_breaks_ms
+            )
+            if split_break_beats != script.caption_beats:
+                script = replace(script, caption_beats=split_break_beats)
+
         # Build forbidden zoom windows (50/50 split-screen + B-roll cutaways +-500 ms +
         # extreme >= 0.34 closeups / no-face) and medium-closeup [0.22, 0.34) <= 1.09x clamp
         # windows so subtle pushes never chop faces or collide with B-roll cuts (D-424).
@@ -9741,6 +9829,10 @@ def compile_v8_clip(
                     split_pre_beats = _split_overlong_three_word_beats(
                         effective_script.caption_beats, repaired
                     )
+                    if nonmono_breaks_ms:
+                        split_pre_beats = _split_caption_beats_at_breaks(
+                            split_pre_beats, repaired, nonmono_breaks_ms
+                        )
                     if split_pre_beats != effective_script.caption_beats:
                         effective_script = replace(effective_script, caption_beats=split_pre_beats)
                     validate_director_script(
@@ -9766,8 +9858,18 @@ def compile_v8_clip(
                         len(repaired),
                         repaired_words=repaired,
                     )
+                    if nonmono_breaks_ms:
+                        remapped_beats = _split_caption_beats_at_breaks(
+                            remapped_beats, repaired, nonmono_breaks_ms
+                        )
                     orig_beats_by_remapped[remapped_beats] = pre_remap_beats
                     effective_script = replace(effective_script, caption_beats=remapped_beats)
+                elif nonmono_breaks_ms and effective_script.caption_beats and repaired:
+                    split_run_beats = _split_caption_beats_at_breaks(
+                        effective_script.caption_beats, repaired, nonmono_breaks_ms
+                    )
+                    if split_run_beats != effective_script.caption_beats:
+                        effective_script = replace(effective_script, caption_beats=split_run_beats)
                 if active_cfg.show_cards and effective_script.visual_interrupts:
                     grounded_vis = _validate_grounded_cards(
                         effective_script.visual_interrupts,
@@ -10983,6 +11085,52 @@ def compile_v8_clip(
                                             )
                                             val_script = replace(
                                                 val_script, caption_beats=split_cand_beats
+                                            )
+                                if (
+                                    nonmono_breaks_ms
+                                    and val_script.caption_beats
+                                    and effective_words
+                                ):
+                                    if not val_pre_remapped:
+                                        split_nm_val = _split_caption_beats_at_breaks(
+                                            val_script.caption_beats,
+                                            effective_words,
+                                            nonmono_breaks_ms,
+                                        )
+                                        if split_nm_val != val_script.caption_beats:
+                                            val_script = replace(
+                                                val_script, caption_beats=split_nm_val
+                                            )
+                                            if orig_val_beats is None:
+                                                candidate_script = replace(
+                                                    candidate_script, caption_beats=split_nm_val
+                                                )
+                                            else:
+                                                orig_beats_by_remapped[
+                                                    candidate_script.caption_beats
+                                                ] = split_nm_val
+                                    else:
+                                        nm_words = (
+                                            apply_word_repairs_with_index_map(
+                                                effective_words, candidate_script.word_repairs
+                                            )[0]
+                                            if candidate_script.word_repairs
+                                            != prev_script.word_repairs
+                                            else repaired_words
+                                        )
+                                        split_nm_cand = _split_caption_beats_at_breaks(
+                                            candidate_script.caption_beats,
+                                            nm_words,
+                                            nonmono_breaks_ms,
+                                        )
+                                        if split_nm_cand != candidate_script.caption_beats:
+                                            if candidate_script.caption_beats in remapped_beats_set:
+                                                remapped_beats_set.add(split_nm_cand)
+                                            candidate_script = replace(
+                                                candidate_script, caption_beats=split_nm_cand
+                                            )
+                                            val_script = replace(
+                                                val_script, caption_beats=split_nm_cand
                                             )
                                 validate_director_script(
                                     replace(val_script, caption_beats=())

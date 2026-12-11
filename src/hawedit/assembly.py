@@ -102,6 +102,9 @@ _MID_CLAUSE_STARTERS: Final[frozenset[str]] = frozenset(
 _BAD_CLAUSE_OPENERS: Final[frozenset[str]] = _MID_CLAUSE_STARTERS | frozenset(
     {"و", "بە", "لە", "بۆ", "تا", "ئێ", "ئا", "نییە", "بوو", "بوون", "بێ", "بێت"}
 )
+_COLD_OPEN_UNRESOLVED_PRONOUNS: Final[frozenset[str]] = frozenset(
+    {"ئەوە", "ئەمە", "ئەوان", "ئەمان", "ئەم", "ئەو"}
+)
 _BAD_CLAUSE_CLOSERS: Final[frozenset[str]] = KURDISH_NON_TERMINAL_WORDS | frozenset(
     {"ئێ", "ئا", "یەعنی", "یانی"}
 )
@@ -1124,7 +1127,12 @@ def _select_cold_open_span(
             if _to_body_offset(w_first.start_ms, sp, sp_off) < min_late_body_ms:
                 continue
             first_tok = w_first.w.strip().rstrip(_PUNCT_STRIP)
-            if not first_tok or first_tok in _BAD_CLAUSE_OPENERS:
+            first_clean = first_tok.lstrip(_PUNCT_STRIP + "\"'\u201c\u201d\u2018\u2019«»")
+            if (
+                not first_tok
+                or first_tok in _BAD_CLAUSE_OPENERS
+                or first_clean in _COLD_OPEN_UNRESOLVED_PRONOUNS
+            ):
                 continue
 
             # Find immediately preceding word across the entire clip for safe lead padding.
