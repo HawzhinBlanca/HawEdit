@@ -255,7 +255,8 @@ def test_dual_pane_split_screen_caption_and_hook_geometry_parity() -> None:
         == 960
     )
 
-    # 2. Low top-pane face (200..895) encroaches on 960 -> shifts cleanly to 1590 (0.828 * 1920).
+    # 2. Low top-pane face (200..895) encroaches on 960 -> generic shifts cleanly to 1590
+    #    (1590+90 <= 1690), while Reels excludes 1590 (1590+90 > 1536) and stays clear of chrome.
     low_top_faces = ((0, 4_000, 200, 895), (0, 4_000, 1160, 1500))
     assert resolve_chunk_safe_y_centers(
         (chunk,),
@@ -265,6 +266,7 @@ def test_dual_pane_split_screen_caption_and_hook_geometry_parity() -> None:
         has_end_card=False,
         split_screen_windows_ms=splits,
         avoid_boxes_ms=low_top_faces,
+        platform_profile="generic",
     ) == (1590,)
     assert (
         _resolve_chunk_y_center(
@@ -275,6 +277,7 @@ def test_dual_pane_split_screen_caption_and_hook_geometry_parity() -> None:
             has_end_card=False,
             split_screen_windows_ms=splits,
             face_boxes_ms=low_top_faces,
+            platform_profile="generic",
         )
         == 1590
     )
@@ -283,8 +286,19 @@ def test_dual_pane_split_screen_caption_and_hook_geometry_parity() -> None:
         clip_duration_ms=6_000,
         split_screen_windows_ms=splits,
         face_boxes_ms=low_top_faces,
+        platform_profile="generic",
     )
     assert r"\an5\pos(540,1590)" in ass_shifted
+    assert resolve_chunk_safe_y_centers(
+        (chunk,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=6_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        avoid_boxes_ms=low_top_faces,
+        platform_profile="reels",
+    ) == (960,)
 
     # 3. High bottom-pane face (1010..1460) + normal top face: Reels picks 820 (0 chrome overlap),
     #    Generic picks 1590 (0 chrome overlap, preferred candidate order).

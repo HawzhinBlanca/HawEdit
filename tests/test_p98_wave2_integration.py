@@ -2906,11 +2906,11 @@ def test_r5_short_shot_merge_broll_card_exclusion_kickers_seam_and_nle_jl(
     assert placed_cap[0].position != "chest"
     assert dec_cap[0].action == "relocated"
 
-    # Compact upper_left corner zone widened to 26% (min 24%) while clearing [0.32, 0.68] faces.
+    # Compact upper_left corner zone widened to 37% (400px on 1080p) for broadcast legibility.
     _, ul_box = _platform_compact_card_zone_boxes("reels")
     assert ul_box[0] == pytest.approx(0.045)
-    assert ul_box[2] == pytest.approx(0.305)
-    assert ul_box[2] < 0.32
+    assert ul_box[2] == pytest.approx(0.415)
+    assert (ul_box[2] - ul_box[0]) == pytest.approx(0.370)
 
     # 3. Topical Sorani kickers replace generic 'خاڵی سەرەکی' on real podcast phrases.
     assert _derive_kurdish_insight_kicker(["جاران", "پێویست", "بوو"]) == "مێژوو"

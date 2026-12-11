@@ -273,7 +273,11 @@ def resolve_split_screen_caption_y(
         safe_lower = min(base_lower, int(platform_bot_px) - half_band)
         if safe_lower >= safe_top:
             raw_candidates_list.append(safe_lower)
-    raw_candidates_list.extend((base_lower, int(round(h * 0.427))))
+        if base_lower + half_band <= int(platform_bot_px):
+            raw_candidates_list.append(base_lower)
+    else:
+        raw_candidates_list.append(base_lower)
+    raw_candidates_list.append(int(round(h * 0.427)))
     candidates: list[int] = []
     for cand in raw_candidates_list:
         clamped = max(1, min(h - 1, cand))

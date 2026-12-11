@@ -2267,8 +2267,9 @@ def test_d415_closeup_compact_card_fallbacks_and_broll_excluded_windows() -> Non
     assert len(placed_ul) == 1 and placed_ul[0].position == "upper_left"
     assert dec_ul[0].action == "relocated"
 
-    # R4's exact 2560x1440 tight closeup (fy0=0.15, face_share=0.28, hand_motion_energy=0.18)
-    # clears centered horizontal face bounds [0.32, 0.68] and places cleanly at 'upper_left'!
+    # R4's exact 2560x1440 tight closeup (fy0=0.15, fx0=0.321): widened 0.370 corner slots
+    # (x=0.045..0.415) protect high foreheads from overlap (suppressed cleanly), while a slightly
+    # lower closeup (fy0=0.221 > 0.205) still places cleanly at 'upper_left'.
     r4_lsc = (
         LockedShotCrop(
             start_ms=0,
@@ -2303,8 +2304,32 @@ def test_d415_closeup_compact_card_fallbacks_and_broll_excluded_windows() -> Non
         platform_profile="reels",
         hook_window_ms=(0, 3_000),
     )
-    assert len(placed_r4) == 1 and placed_r4[0].position == "upper_left"
-    assert dec_r4[0].action == "relocated"
+    assert placed_r4 == ()
+    assert dec_r4[0].action == "suppressed"
+    assert "tracked_face_00" in dec_r4[0].colliding_regions
+
+    r4_low_lsc = (
+        LockedShotCrop(
+            start_ms=0,
+            end_ms=20_000,
+            focus_x_px=1280,
+            face_center_y_px=520,
+            face_height_px=403,
+            active_track_id=1,
+        ),
+    )
+    placed_r4_low, dec_r4_low = solve_overlay_card_placements(
+        (r4_vi,),
+        (),
+        shot_profiles=r4_prof,
+        locked_crops=r4_low_lsc,
+        source_height=1440,
+        source_width=2560,
+        platform_profile="reels",
+        hook_window_ms=(0, 3_000),
+    )
+    assert len(placed_r4_low) == 1 and placed_r4_low[0].position == "upper_left"
+    assert dec_r4_low[0].action == "relocated"
 
     # During hook_window_ms, 'upper_left' is also blocked -> all 4 occluded -> suppressed!
     vi_hook = VisualInterrupt(
@@ -2441,7 +2466,8 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         split_screen_windows_ms=splits,
         avoid_boxes_ms=((0, 3_000, 200, 540), (0, 3_000, 1160, 1500)),
     ) == (960,)
-    # Low top-pane face encroaching on 960 -> shifts cleanly to 1590 chest band.
+    # Low top-pane face encroaching on 960: generic shifts to 1590 (1590+90 <= 1690),
+    # whereas Reels excludes 1590 (1590+90 > 1536) and never drops into Reels bottom chrome!
     assert resolve_chunk_safe_y_centers(
         (ch,),
         y_center_px=1380,
@@ -2450,9 +2476,19 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         has_end_card=False,
         split_screen_windows_ms=splits,
         avoid_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
+        platform_profile="generic",
     ) == (1590,)
-    # Protected graphic covering 960 + 820 -> stays above Reels bottom chrome (1446),
-    # and uses 1590 on generic canvas where bottom chrome sits at 1690.
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        avoid_boxes_ms=((0, 3_000, 200, 895), (0, 3_000, 1160, 1500)),
+        platform_profile="reels",
+    ) == (960,)
+    # Solo-crop protected_boxes_ms are invalid on stacked 50/50 panes -> stay locked on seam 960.
     assert resolve_chunk_safe_y_centers(
         (ch,),
         y_center_px=1380,
@@ -2462,6 +2498,18 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         split_screen_windows_ms=splits,
         protected_boxes_ms=((0, 3_000, 800, 1080),),
         platform_profile="reels",
+    ) == (960,)
+    # Active split-screen avoid_boxes covering 960 + 820 -> stays above Reels bottom chrome (1446),
+    # and uses 1590 on generic canvas where bottom chrome sits at 1690.
+    assert resolve_chunk_safe_y_centers(
+        (ch,),
+        y_center_px=1380,
+        height=1920,
+        duration_ms=4_000,
+        has_end_card=False,
+        split_screen_windows_ms=splits,
+        avoid_boxes_ms=((0, 3_000, 800, 1080),),
+        platform_profile="reels",
     ) == (1446,)
     assert resolve_chunk_safe_y_centers(
         (ch,),
@@ -2470,6 +2518,6 @@ def test_split_screen_caption_solver_escapes_encroaching_dual_pane_faces() -> No
         duration_ms=4_000,
         has_end_card=False,
         split_screen_windows_ms=splits,
-        protected_boxes_ms=((0, 3_000, 800, 1080),),
+        avoid_boxes_ms=((0, 3_000, 800, 1080),),
         platform_profile="generic",
     ) == (1590,)

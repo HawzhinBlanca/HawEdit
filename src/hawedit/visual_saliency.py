@@ -1978,7 +1978,7 @@ def _platform_compact_card_zone_boxes(
     upper_left_y1 = min(bot_y0, top_y1 + 0.095)
     return (
         (0.06, lower_chest_y0, lower_chest_x1, lower_chest_y1),
-        (0.045, upper_left_y0, 0.305, upper_left_y1),
+        (0.045, upper_left_y0, 0.415, upper_left_y1),
     )
 
 
@@ -2067,26 +2067,37 @@ def resolve_chunk_safe_y_centers(
             and duration_ms is not None
             and mid >= max(0, duration_ms - _END_CARD_DURATION_MS)
         )
-        if (
-            height >= 2
-            and split_screen_windows_ms
-            and not in_end_card
-            and any(
-                e_ms > s_ms
-                and (s_ms <= mid < e_ms or min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms) > 0)
+        dur = max(1, chunk.end_ms - chunk.start_ms)
+        matching_splits = (
+            [
+                (s_ms, e_ms)
                 for s_ms, e_ms in split_screen_windows_ms
-            )
-        ):
-            split_obs = [
-                (int(ptop), int(pbot))
-                for ps, pe, ptop, pbot in protected_boxes_ms
-                if pe > chunk.start_ms and ps < chunk.end_ms and pbot > ptop
+                if e_ms > s_ms
+                and (
+                    s_ms <= mid < e_ms
+                    or (
+                        (ov := min(chunk.end_ms, e_ms) - max(chunk.start_ms, s_ms)) > 0
+                        and ov * 2 >= dur
+                    )
+                )
             ]
-            split_obs.extend(
+            if (height >= 2 and split_screen_windows_ms and not in_end_card)
+            else []
+        )
+        if matching_splits:
+            # Exclude solo-crop protected_boxes_ms (invalid on stacked 50/50 panes) and clamp
+            # avoid_boxes_ms strictly to the overlapping split sub-interval.
+            split_sub_spans = [
+                (max(chunk.start_ms, sw_s), min(chunk.end_ms, sw_e))
+                for sw_s, sw_e in matching_splits
+                if min(chunk.end_ms, sw_e) > max(chunk.start_ms, sw_s)
+            ]
+            split_obs = [
                 (int(atop), int(abot))
                 for a_s, a_e, atop, abot in avoid_boxes_ms
-                if a_e > chunk.start_ms and a_s < chunk.end_ms and abot > atop
-            )
+                if abot > atop
+                and any(a_e > sub_s and a_s < sub_e for sub_s, sub_e in split_sub_spans)
+            ]
             resolved.append(
                 resolve_split_screen_caption_y(
                     height=height,
@@ -2175,6 +2186,7 @@ def solve_overlay_card_placements(
     caption_avoid_boxes_ms: Sequence[tuple[int, int, int, int]] = (),
     hook_window_ms: tuple[int, int] | None = None,
     end_card_start_ms: int | None = None,
+    clip_duration_ms: int | None = None,
     platform_profile: PlatformProfile = "reels",
 ) -> tuple[tuple[VisualInterrupt, ...], tuple[OverlayCardDecision, ...]]:
     """Jointly place or suppress ``VisualInterrupt`` cards against all visual hazards.
@@ -2193,11 +2205,26 @@ def solve_overlay_card_placements(
         raise ValueError(f"canvas_width must be > 0, got {canvas_width}")
     if canvas_height <= 0:
         raise ValueError(f"canvas_height must be > 0, got {canvas_height}")
+    if clip_duration_ms is not None and clip_duration_ms <= 0:
+        raise ValueError(f"clip_duration_ms must be > 0, got {clip_duration_ms}")
 
     top_card_box, chest_card_box = _platform_card_zone_boxes(platform_profile)
     lower_chest_box, upper_left_box = _platform_compact_card_zone_boxes(platform_profile)
-    upper_right_box = (0.695, upper_left_box[1], 0.955, upper_left_box[3])
+    upper_right_box = (0.585, upper_left_box[1], 0.955, upper_left_box[3])
     ui_zones = PLATFORM_UI_EXCLUSIONS[platform_profile]
+    corner_max_w = max(80.0, (upper_left_box[2] - upper_left_box[0]) * float(canvas_width))
+    corner_pad_x = min(20.0, corner_max_w * 0.12)
+    corner_inner_max_w = max(36.0, corner_max_w - 2.0 * corner_pad_x)
+    nudge_min_start_ms = 2_600
+    nudge_max_end_ms: int | None = None
+    if clip_duration_ms is not None:
+        nudge_max_end_ms = clip_duration_ms - 1_800
+    if end_card_start_ms is not None:
+        nudge_max_end_ms = (
+            min(nudge_max_end_ms, end_card_start_ms)
+            if nudge_max_end_ms is not None
+            else end_card_start_ms
+        )
 
     placed: list[VisualInterrupt] = []
     decisions: list[OverlayCardDecision] = []
@@ -2217,48 +2244,34 @@ def solve_overlay_card_placements(
 
     from hawedit.v8._card_wire import parse_card_wire
 
-    for vi in interrupts:
-        if any(e > s and s < vi.end_ms and e > vi.start_ms for s, e in split_windows_ms):
-            decisions.append(
-                OverlayCardDecision(
-                    original_start_ms=vi.start_ms,
-                    original_end_ms=vi.end_ms,
-                    original_position=vi.position,
-                    final_position=None,
-                    action="suppressed",
-                    reason="split_screen_active",
-                    colliding_regions=("split_screen",),
-                )
-            )
-            continue
+    zone_boxes: dict[VisualInterruptPosition, tuple[float, float, float, float]] = {
+        "top": top_card_box,
+        "chest": chest_card_box,
+        "lower_chest": lower_chest_box,
+        "upper_left": upper_left_box,
+        "upper_right": upper_right_box,
+    }
 
-        if any(e > s and s < vi.end_ms and e > vi.start_ms for s, e in blocked_broll_windows_ms):
-            decisions.append(
-                OverlayCardDecision(
-                    original_start_ms=vi.start_ms,
-                    original_end_ms=vi.end_ms,
-                    original_position=vi.position,
-                    final_position=None,
-                    action="suppressed",
-                    reason="broll_active",
-                    colliding_regions=("broll",),
-                )
-            )
-            continue
+    def _try_place_card(
+        cand_vi: VisualInterrupt,
+    ) -> tuple[
+        VisualInterrupt | None,
+        VisualInterruptPosition | None,
+        CardAction,
+        str,
+        tuple[str, ...],
+    ]:
+        if any(e > s and s < cand_vi.end_ms and e > cand_vi.start_ms for s, e in split_windows_ms):
+            return None, None, "suppressed", "split_screen_active", ("split_screen",)
 
-        if end_card_start_ms is not None and vi.end_ms > end_card_start_ms:
-            decisions.append(
-                OverlayCardDecision(
-                    original_start_ms=vi.start_ms,
-                    original_end_ms=vi.end_ms,
-                    original_position=vi.position,
-                    final_position=None,
-                    action="suppressed",
-                    reason="end_card_active",
-                    colliding_regions=("end_card",),
-                )
-            )
-            continue
+        if any(
+            e > s and s < cand_vi.end_ms and e > cand_vi.start_ms
+            for s, e in blocked_broll_windows_ms
+        ):
+            return None, None, "suppressed", "broll_active", ("broll",)
+
+        if end_card_start_ms is not None and cand_vi.end_ms > end_card_start_ms:
+            return None, None, "suppressed", "end_card_active", ("end_card",)
 
         top_hazards: list[str] = []
         chest_hazards: list[str] = []
@@ -2281,14 +2294,17 @@ def solve_overlay_card_placements(
         if (
             hook_window_ms is not None
             and hook_window_ms[1] > hook_window_ms[0]
-            and hook_window_ms[0] < vi.end_ms
-            and hook_window_ms[1] > vi.start_ms
+            and hook_window_ms[0] < cand_vi.end_ms
+            and hook_window_ms[1] > cand_vi.start_ms
         ):
             top_hazards.append("hook_title_banner")
             upper_left_hazards.append("hook_title_banner")
             upper_right_hazards.append("hook_title_banner")
 
-        if any(e > s and s < vi.end_ms and e > vi.start_ms for s, e in top_pip_broll_windows_ms):
+        if any(
+            e > s and s < cand_vi.end_ms and e > cand_vi.start_ms
+            for s, e in top_pip_broll_windows_ms
+        ):
             top_hazards.append("top_pip_broll")
             upper_left_hazards.append("top_pip_broll")
             upper_right_hazards.append("top_pip_broll")
@@ -2315,26 +2331,28 @@ def solve_overlay_card_placements(
                 ),
             )
             for cs, ce, cy0, cy1 in caption_avoid_boxes_ms:
-                if ce <= cs or ce <= vi.start_ms or cs >= vi.end_ms or cy1 <= cy0:
+                if ce <= cs or ce <= cand_vi.start_ms or cs >= cand_vi.end_ms or cy1 <= cy0:
                     continue
                 for z_hazards, zy0, zy1 in zone_y_px:
                     if min(zy1, float(cy1)) > max(zy0, float(cy0)):
                         z_hazards.append("active_caption_band")
 
-        parsed_card = parse_card_wire(vi.text_ckb)
+        parsed_card = parse_card_wire(cand_vi.text_ckb)
         is_compact_vs = (
             parsed_card.kind == "vs"
-            and vi.position == "chest"
+            and cand_vi.position == "chest"
             and len(parsed_card.items) == 2
             and all(len(it) <= 22 for it in parsed_card.items)
+            and corner_inner_max_w >= 340.0
         )
         if parsed_card.kind == "timeline" or (parsed_card.kind == "vs" and not is_compact_vs):
-            # Compact 25.5% corner badges are too narrow for Timeline rails / wide 2-col VS.
+            # Corner slots reject Timeline rails and 2-col VS whenever inner_max_w < 340px.
             upper_left_hazards.append("wide_structured_card_exceeds_corner_badge")
             upper_right_hazards.append("wide_structured_card_exceeds_corner_badge")
 
         fully_covered_by_broll = any(
-            e > s and s <= vi.start_ms and e >= vi.end_ms for s, e in fullscreen_broll_windows_ms
+            e > s and s <= cand_vi.start_ms and e >= cand_vi.end_ms
+            for s, e in fullscreen_broll_windows_ms
         )
         prefer_upper_right = False
         is_closeup = False
@@ -2346,9 +2364,9 @@ def solve_overlay_card_placements(
                     and reg.end_ms <= reg.start_ms
                 ):
                     continue
-                if reg.start_ms is not None and reg.start_ms >= vi.end_ms:
+                if reg.start_ms is not None and reg.start_ms >= cand_vi.end_ms:
                     continue
-                if reg.end_ms is not None and reg.end_ms <= vi.start_ms:
+                if reg.end_ms is not None and reg.end_ms <= cand_vi.start_ms:
                     continue
                 if _boxes_intersect(top_card_box, reg.box):
                     top_hazards.append(reg.region_id)
@@ -2362,10 +2380,14 @@ def solve_overlay_card_placements(
                     upper_right_hazards.append(reg.region_id)
 
             overlapping_profs = [
-                p for p in shot_profiles if p.start_ms < vi.end_ms and p.end_ms > vi.start_ms
+                p
+                for p in shot_profiles
+                if p.start_ms < cand_vi.end_ms and p.end_ms > cand_vi.start_ms
             ]
             overlapping_crops = [
-                c for c in locked_crops if c.start_ms < vi.end_ms and c.end_ms > vi.start_ms
+                c
+                for c in locked_crops
+                if c.start_ms < cand_vi.end_ms and c.end_ms > cand_vi.start_ms
             ]
             for c_idx, crop in enumerate(overlapping_crops):
                 if crop.face_height_px <= 0:
@@ -2437,13 +2459,6 @@ def solve_overlay_card_placements(
                 chest_hazards.append("active_hand_gesture_chest")
                 lower_chest_hazards.append("active_hand_gesture_chest")
 
-        zone_boxes: dict[VisualInterruptPosition, tuple[float, float, float, float]] = {
-            "top": top_card_box,
-            "chest": chest_card_box,
-            "lower_chest": lower_chest_box,
-            "upper_left": upper_left_box,
-            "upper_right": upper_right_box,
-        }
         hazards_by_zone: dict[VisualInterruptPosition, list[str]] = {
             "top": top_hazards,
             "chest": chest_hazards,
@@ -2456,13 +2471,16 @@ def solve_overlay_card_placements(
             for occ_zone, occ_windows in occupied_by_zone.items():
                 if not _boxes_intersect(z_box, zone_boxes[occ_zone]):
                     continue
-                if any(os_ms < vi.end_ms and oe_ms > vi.start_ms for os_ms, oe_ms in occ_windows):
+                if any(
+                    os_ms < cand_vi.end_ms and oe_ms > cand_vi.start_ms
+                    for os_ms, oe_ms in occ_windows
+                ):
                     z_hazards.append(f"occupied_card_zone:{occ_zone}")
                     break
 
         if prefer_upper_right and not upper_right_hazards:
             upper_left_hazards.append("left_shifted_face_mirror")
-        req_pos: VisualInterruptPosition = vi.position
+        req_pos: VisualInterruptPosition = cand_vi.position
         corner_order: tuple[VisualInterruptPosition, VisualInterruptPosition] = (
             ("upper_right", "upper_left") if prefer_upper_right else ("upper_left", "upper_right")
         )
@@ -2482,66 +2500,92 @@ def solve_overlay_card_placements(
         }
 
         if not hazards_by_zone[req_pos]:
-            placed.append(vi)
-            occupied_by_zone[req_pos].append((vi.start_ms, vi.end_ms))
+            return cand_vi, req_pos, "kept", "preferred_zone_clear", ()
+
+        chosen_alt: VisualInterruptPosition | None = next(
+            (cand for cand in fallback_order_map[req_pos] if not hazards_by_zone[cand]),
+            None,
+        )
+        if chosen_alt is not None:
+            moved_vi = VisualInterrupt(
+                start_ms=cand_vi.start_ms,
+                end_ms=cand_vi.end_ms,
+                text_ckb=cand_vi.text_ckb,
+                position=chosen_alt,
+            )
+            return (
+                moved_vi,
+                chosen_alt,
+                "relocated",
+                f"avoided_{req_pos}_collision",
+                tuple(sorted(set(hazards_by_zone[req_pos]))),
+            )
+
+        all_col = tuple(
+            sorted(
+                set(
+                    top_hazards
+                    + chest_hazards
+                    + lower_chest_hazards
+                    + upper_left_hazards
+                    + upper_right_hazards
+                )
+            )
+        )
+        return None, None, "suppressed", "all_card_zones_occluded", all_col
+
+    for vi in interrupts:
+        placed_vi, final_pos, action, reason, colliding = _try_place_card(vi)
+        if placed_vi is None and reason in ("broll_active", "split_screen_active"):
+            orig_reason = reason
+            orig_colliding = colliding
+            for delta_ms in (-1_200, 1_200, -1_500, 1_500):
+                cand_s = vi.start_ms + delta_ms
+                cand_e = vi.end_ms + delta_ms
+                if cand_s < nudge_min_start_ms:
+                    continue
+                if nudge_max_end_ms is not None and cand_e > nudge_max_end_ms:
+                    continue
+                nudged_input = VisualInterrupt(
+                    start_ms=cand_s,
+                    end_ms=cand_e,
+                    text_ckb=vi.text_ckb,
+                    position=vi.position,
+                )
+                n_vi, n_pos, _n_act, _n_reason, _n_col = _try_place_card(nudged_input)
+                if n_vi is not None and n_pos is not None:
+                    placed_vi = n_vi
+                    final_pos = n_pos
+                    action = "relocated"
+                    reason = f"nudged_{delta_ms:+d}ms_avoided_{orig_reason}"
+                    colliding = orig_colliding
+                    break
+
+        if placed_vi is not None and final_pos is not None:
+            placed.append(placed_vi)
+            occupied_by_zone[final_pos].append((placed_vi.start_ms, placed_vi.end_ms))
             decisions.append(
                 OverlayCardDecision(
                     original_start_ms=vi.start_ms,
                     original_end_ms=vi.end_ms,
-                    original_position=req_pos,
-                    final_position=req_pos,
-                    action="kept",
-                    reason="preferred_zone_clear",
+                    original_position=vi.position,
+                    final_position=final_pos,
+                    action=action,
+                    reason=reason,
+                    colliding_regions=colliding,
                 )
             )
         else:
-            chosen_alt: VisualInterruptPosition | None = next(
-                (cand for cand in fallback_order_map[req_pos] if not hazards_by_zone[cand]),
-                None,
+            decisions.append(
+                OverlayCardDecision(
+                    original_start_ms=vi.start_ms,
+                    original_end_ms=vi.end_ms,
+                    original_position=vi.position,
+                    final_position=None,
+                    action="suppressed",
+                    reason=reason,
+                    colliding_regions=colliding,
+                )
             )
-            if chosen_alt is not None:
-                placed.append(
-                    VisualInterrupt(
-                        start_ms=vi.start_ms,
-                        end_ms=vi.end_ms,
-                        text_ckb=vi.text_ckb,
-                        position=chosen_alt,
-                    )
-                )
-                occupied_by_zone[chosen_alt].append((vi.start_ms, vi.end_ms))
-                decisions.append(
-                    OverlayCardDecision(
-                        original_start_ms=vi.start_ms,
-                        original_end_ms=vi.end_ms,
-                        original_position=req_pos,
-                        final_position=chosen_alt,
-                        action="relocated",
-                        reason=f"avoided_{req_pos}_collision",
-                        colliding_regions=tuple(sorted(set(hazards_by_zone[req_pos]))),
-                    )
-                )
-            else:
-                all_col = tuple(
-                    sorted(
-                        set(
-                            top_hazards
-                            + chest_hazards
-                            + lower_chest_hazards
-                            + upper_left_hazards
-                            + upper_right_hazards
-                        )
-                    )
-                )
-                decisions.append(
-                    OverlayCardDecision(
-                        original_start_ms=vi.start_ms,
-                        original_end_ms=vi.end_ms,
-                        original_position=req_pos,
-                        final_position=None,
-                        action="suppressed",
-                        reason="all_card_zones_occluded",
-                        colliding_regions=all_col,
-                    )
-                )
 
     return tuple(placed), tuple(decisions)
