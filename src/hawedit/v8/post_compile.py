@@ -31,6 +31,7 @@ from hawedit.sentences import Sentence
 from hawedit.silence import SilencePlan
 from hawedit.transcripts import Word
 from hawedit.v8.broll import DEFAULT_BROLL_CACHE_DIR
+from hawedit.v8.lang_profile import SupportedLanguage, default_social_hashtags
 from hawedit.v8.schema import CAMERA_MIN_SCALE, DirectorScript, DirectorScriptError, WordRepair
 from hawedit.v8.styles import get_client_style_preset
 from hawedit.v8.tiktok_subs import (
@@ -805,6 +806,15 @@ def remux_v8_clip_subtitles(
             if isinstance(t, int) and not isinstance(t, bool) and t > 0
         )
 
+    raw_shot_cuts = meta.get("camera_shot_cuts_ms")
+    camera_shot_cuts_ms: tuple[int, ...] = ()
+    if isinstance(raw_shot_cuts, list):
+        camera_shot_cuts_ms = tuple(
+            int(t)
+            for t in raw_shot_cuts
+            if isinstance(t, int) and not isinstance(t, bool) and t > 0
+        )
+
     sub_engine_raw = meta.get("sub_engine")
     if sub_engine_raw is None:
         sub_engine: SubtitleEngine = "skia"
@@ -945,6 +955,23 @@ def remux_v8_clip_subtitles(
     if split_timings:
         hard_breaks_ms = _c()._merge_split_hard_breaks(hard_breaks_ms, split_timings, duration_ms)
 
+    raw_soft_breaks = meta.get("soft_breaks_ms")
+    soft_breaks_ms: tuple[int, ...] = (
+        tuple(
+            int(b)
+            for b in raw_soft_breaks
+            if isinstance(b, int) and not isinstance(b, bool) and b > 0
+        )
+        if isinstance(raw_soft_breaks, list)
+        else ()
+    )
+    raw_lang = meta.get("language")
+    clip_lang: SupportedLanguage = (
+        raw_lang  # type: ignore[assignment]
+        if isinstance(raw_lang, str) and raw_lang in ("ckb", "en", "ar", "auto")
+        else "ckb"
+    )
+
     raw_protected_boxes = meta.get("protected_boxes_ms")
     protected_boxes_ms: tuple[tuple[int, int, int, int], ...] = ()
     if raw_protected_boxes is not None:
@@ -1023,6 +1050,8 @@ def remux_v8_clip_subtitles(
         default_sub.set_split_screen_windows(split_timings)
         default_sub.set_hook_y_top_px(hook_y_top_px)
         default_sub.set_hard_breaks_ms(hard_breaks_ms)
+        if soft_breaks_ms:
+            default_sub.set_soft_breaks_ms(soft_breaks_ms)
         default_sub.set_cold_open_end_ms(cold_open_end_ms)
         default_sub._stage_stem = "s"
         active_sub = default_sub
@@ -1076,6 +1105,7 @@ def remux_v8_clip_subtitles(
                     duration_ms=duration_ms,
                     power_word_indices=power_idx,
                     hard_breaks_ms=hard_breaks_ms,
+                    soft_breaks_ms=soft_breaks_ms,
                 )
             )
             srt_sentences = chunks_to_srt_sentences(srt_chunks, new_words)
@@ -1094,6 +1124,7 @@ def remux_v8_clip_subtitles(
                     max_silence_s=remux_max_sil,
                     ffmpeg=ffmpeg,
                     cut_times_ms=seam_cuts_ms,
+                    shot_cuts_ms=camera_shot_cuts_ms,
                     locked_crops=locked_crops,
                     source_height=source_height,
                     subtitle_srt_path=staged_srt,
@@ -1152,7 +1183,10 @@ def remux_v8_clip_subtitles(
                 ffmpeg=ffmpeg,
             )
 
-            default_post = f"{updated_script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز"
+            default_post = (
+                f"{updated_script.hook_title_ckb or clip_id}\n\n"
+                f"{default_social_hashtags(clip_lang)}"
+            )
             post_text, preserved_variants = _preserve_social_zip_variants(
                 social_zip,
                 default_post_text=default_post,
@@ -1714,6 +1748,17 @@ def export_v8_clip_master(
         ffmpeg=ffmpeg,
         fonts_dir=fonts_dir,
         render_tier=eff_tier,
+        language=(
+            raw_m_lang
+            if isinstance((raw_m_lang := meta.get("language")), str)
+            and raw_m_lang in ("ckb", "en", "ar", "auto")
+            else "ckb"
+        ),
+        lut_path=(
+            Path(raw_m_lut)
+            if isinstance((raw_m_lut := meta.get("lut_path")), str) and Path(raw_m_lut).is_file()
+            else None
+        ),
     )
 
     # Restore silence tightening plan (for non-assembly clips) and banter split-screen windows.
@@ -1837,6 +1882,18 @@ def export_v8_clip_master(
             )
         if hard_breaks_master:
             default_sub.set_hard_breaks_ms(hard_breaks_master)
+        raw_sb_master = meta.get("soft_breaks_ms")
+        soft_breaks_master: tuple[int, ...] = (
+            tuple(
+                int(x)
+                for x in raw_sb_master
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0
+            )
+            if isinstance(raw_sb_master, list)
+            else ()
+        )
+        if soft_breaks_master:
+            default_sub.set_soft_breaks_ms(soft_breaks_master)
         raw_co = meta.get("cold_open_end_ms")
         if isinstance(raw_co, int) and not isinstance(raw_co, bool) and raw_co > 0:
             default_sub.set_cold_open_end_ms(raw_co)
@@ -1971,6 +2028,7 @@ def export_v8_clip_master(
                 max_silence_s=_parse_finite_float_meta(meta, "max_silence_s", 1.5, words_json_path),
                 ffmpeg=ffmpeg,
                 cut_times_ms=seams,
+                shot_cuts_ms=cam_shot_cuts_m,
                 locked_crops=locked_crops,
                 source_height=source_height,
                 subtitle_chunks=sub_art.chunks,
@@ -2014,9 +2072,12 @@ def export_v8_clip_master(
             and effective_cover_for_zip is not None
             and effective_srt_for_zip is not None
         ):
+            master_lang = str(meta.get("language") or "ckb")
             post_txt, preserved_variants = _preserve_social_zip_variants(
                 social_zip_path,
-                default_post_text=f"{script.hook_title_ckb or clip_id}\n\n#کوردی #پۆدکاست #ڕیلز",
+                default_post_text=(
+                    f"{script.hook_title_ckb or clip_id}\n\n{default_social_hashtags(master_lang)}"
+                ),
                 variant_root=stage_dir / "v",
             )
             staged_social_zip = write_social_handoff(

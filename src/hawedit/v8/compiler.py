@@ -5331,6 +5331,7 @@ def grill_rendered_v8_video(
     double_cut_window_s: float = 0.35,
     ffmpeg: Path | None = None,
     cut_times_ms: Sequence[int] = (),
+    shot_cuts_ms: Sequence[int] = (),
     locked_crops: Sequence[LockedCropWindow] = (),
     source_height: int = 1080,
     subtitle_srt_path: Path | None = None,
@@ -5520,8 +5521,9 @@ def grill_rendered_v8_video(
     crop_jitter_px_rms: float | None = None
     eye_line_y_ratio: float | None = None
     if locked_crops:
+        crop_cuts_ms = tuple(sorted({*cut_times_ms, *shot_cuts_ms}))
         crop_jitter_px_rms, eye_line_y_ratio = measure_crop_stability(
-            locked_crops, source_height=source_height, shot_cuts_ms=cut_times_ms
+            locked_crops, source_height=source_height, shot_cuts_ms=crop_cuts_ms
         )
 
     eff_srt = subtitle_srt_path
@@ -10738,6 +10740,7 @@ def compile_v8_clip(
                     max_silence_s=max_sil,
                     ffmpeg=active_cfg.ffmpeg,
                     cut_times_ms=seam_cuts_ms,
+                    shot_cuts_ms=cfr_visual_cuts_ms,
                     locked_crops=effective_locked_crops,
                     source_height=prepared.source_height if prepared is not None else 1080,
                     subtitle_chunks=sub_chunks,
