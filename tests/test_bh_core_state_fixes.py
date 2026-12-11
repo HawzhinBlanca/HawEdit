@@ -1615,8 +1615,9 @@ def test_p2_2_validation_and_state_reset_edge_cases(
 
     # 5. OperationJournal raises RuntimeError on NaN binding.json; _segment rejects corrupt types.
     j_root = tmp_path / "journal_nan"
-    PrivateDirectory(j_root)
-    (j_root / "binding.json").write_text('{"schema": 1, "inputs": {"x": NaN}}\n', encoding="utf-8")
+    j_dir = PrivateDirectory(j_root)
+    with j_dir.open_new_file("binding.json") as fh:
+        fh.write(b'{"schema": 1, "inputs": {"x": NaN}}\n')
     with (
         pytest.raises(RuntimeError, match="malformed"),
         asr_resume.OperationJournal(j_root, {"x": 1}),
