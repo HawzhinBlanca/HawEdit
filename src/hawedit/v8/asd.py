@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 
+from hawedit.assembly import AssemblySpan
 from hawedit.captions import find_ffmpeg
 from hawedit.reframe import FocusPoint
 
@@ -1133,7 +1134,7 @@ def detect_exact_shot_cuts_ms(
 
 def detect_exact_assembled_cuts_ms(
     video_path: Path | str,
-    assembly_spans_ms: Sequence[tuple[int, int]],
+    assembly_spans_ms: Sequence[tuple[int, int] | AssemblySpan],
     *,
     fps: float = 25.0,
     threshold: float = 0.25,
@@ -1145,9 +1146,18 @@ def detect_exact_assembled_cuts_ms(
     """Detect exact ``[v_cfr]`` shot/splice cuts on an assembled multi-span clip (D-387).
 
     Replicates ``render.py``'s single-input ``assembly_seek_args`` + ``trim=start:end`` +
-    ``setpts=PTS-STARTPTS`` + ``concat`` + ``fps`` framing semantics so every splice and internal
-    shot cut lands on the exact ``[v_cfr]`` frame without opening N simultaneous 4K demuxers.
+    ``setpts=PTS-STARTPTS`` + ``concat`` + ``fps`` framing semantics (including ``tpad``
+    head/tail freezes when ``AssemblySpan`` entries carry freeze margins) so every splice and
+    internal shot cut lands on the exact ``[v_cfr]`` frame.
     """
+    from hawedit.assembly import (
+        AssemblySpan as _AssemblySpan,
+    )
+    from hawedit.assembly import (
+        assembled_splice_filter,
+        clustered_span_input_args,
+    )
+
     src = Path(video_path)
     if not src.is_file():
         raise FileNotFoundError(f"Video file not found: {src}")
@@ -1159,10 +1169,19 @@ def detect_exact_assembled_cuts_ms(
     binary = _resolve_ffmpeg_binary(ffmpeg)
 
     validated: list[tuple[int, int]] = []
-    for raw_in, raw_out in assembly_spans_ms:
-        s_in = _req_int(raw_in, "assembly_spans_ms start")
-        s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
-        validated.append((s_in, s_out))
+    has_tpad = False
+    for item in assembly_spans_ms:
+        if isinstance(item, _AssemblySpan):
+            s_in = _req_int(item.source_in_ms, "assembly_spans_ms start")
+            s_out = _req_int(item.source_out_ms, "assembly_spans_ms end", min_val=s_in + 1)
+            validated.append((s_in, s_out))
+            if item.video_head_freeze_ms > 0 or item.video_tail_freeze_ms > 0:
+                has_tpad = True
+        else:
+            raw_in, raw_out = item
+            s_in = _req_int(raw_in, "assembly_spans_ms start")
+            s_out = _req_int(raw_out, "assembly_spans_ms end", min_val=s_in + 1)
+            validated.append((s_in, s_out))
 
     if assembled_proxy_mp4 is not None:
         proxy_src = Path(assembled_proxy_mp4)
@@ -1196,6 +1215,71 @@ def detect_exact_assembled_cuts_ms(
                 f"{proxy_proc.stderr.strip()[-400:]}"
             )
         return _parse_showinfo_cuts_ms(proxy_proc.stderr, min_shot_gap_ms=gap_ms)
+
+    if has_tpad:
+        from hawedit.sentences import Sentence as _Sentence
+        from hawedit.transcripts import Word as _Word
+
+        span_objs: list[_AssemblySpan] = []
+        for idx, (item, (s_in, s_out)) in enumerate(zip(assembly_spans_ms, validated, strict=True)):
+            if isinstance(item, _AssemblySpan):
+                span_objs.append(item)
+            else:
+                sentinel_sent = _Sentence(
+                    words=(_Word(".", s_in, s_out, 1.0),),
+                    complete=True,
+                )
+                span_objs.append(
+                    _AssemblySpan(
+                        span_index=idx,
+                        source_in_ms=s_in,
+                        source_out_ms=s_out,
+                        duration_ms=s_out - s_in,
+                        sentences=(sentinel_sent,),
+                    )
+                )
+        input_args, span_input_indices, span_offsets_ms = clustered_span_input_args(span_objs, src)
+        splice_fc = assembled_splice_filter(
+            span_objs,
+            input_offsets_ms=span_offsets_ms,
+            input_indices=span_input_indices,
+            fps=fps_val,
+            video_only=not include_audio,
+        )
+        audio_sink = ";[a_concat]anullsink" if include_audio else ""
+        tpad_fc = (
+            f"{splice_fc}{audio_sink};"
+            f"[v_concat]scale=320:-2,fps={fps_val:g},select='gt(scene,{thr:.2f})',showinfo[vo]"
+        )
+        tpad_cmd = [
+            str(binary),
+            "-hide_banner",
+            *input_args,
+            "-filter_complex",
+            tpad_fc,
+            "-map",
+            "[vo]",
+            "-f",
+            "null",
+            "-",
+        ]
+        total_dur_s = sum((s_out - s_in) / 1000.0 for s_in, s_out in validated)
+        span_window_s = total_dur_s + 2.0 * len(validated)
+        tpad_proc = subprocess.run(
+            tpad_cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=max(60.0, total_dur_s * 4.0, span_window_s * 1.5),
+        )
+        if tpad_proc.returncode != 0:
+            raise ActiveSpeakerError(
+                f"Assembled CFR shot-cut detection failed on {src}: "
+                f"{tpad_proc.stderr.strip()[-400:]}"
+            )
+        return _parse_showinfo_cuts_ms(tpad_proc.stderr, min_shot_gap_ms=gap_ms)
 
     n = len(validated)
     from itertools import pairwise

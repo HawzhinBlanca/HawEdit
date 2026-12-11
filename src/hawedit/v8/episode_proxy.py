@@ -17,10 +17,12 @@ import os
 import stat
 import subprocess
 import threading
+import time
 import uuid
 import weakref
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -58,7 +60,12 @@ _DUAL_GPU_MIN_DURATION_S: Final[float] = 600.0
 _CUDA_PROBE_LOCK: Final = threading.Lock()
 _CUDA_RUNTIME_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
 _CUDA_SCALE_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
-_CUDA_GPU_INDICES_CACHE: tuple[tuple[int, ...], weakref.ReferenceType[Any] | None] | None = None
+_CUDA_GPU_CACHE_TTL_S: Final[float] = 10.0
+_CUDA_GPU_INDICES_CACHE: (
+    tuple[tuple[int, ...], weakref.ReferenceType[Any] | None, str | None, float] | None
+) = None
+_REAL_SUBPROCESS_RUN: Final = subprocess.run
+_REAL_SUBPROCESS_POPEN: Final = subprocess.Popen
 
 
 class EpisodeProxyError(RuntimeError):
@@ -122,79 +129,137 @@ def clear_cuda_hwdecode_probe_cache() -> None:
 
 
 _MIN_CUDA_FREE_VRAM_MIB: Final[int] = 1536
+_NA_VRAM_TOKENS: Final[frozenset[str]] = frozenset(
+    {"[n/a]", "n/a", "[not supported]", "not supported"}
+)
+
+
+def _parse_cuda_visible_devices(raw: str | None) -> tuple[bool, list[int] | None]:
+    """Parse ``CUDA_VISIBLE_DEVICES`` -> ``(hide_all, physical_order_or_none)``."""
+    if raw is None:
+        return False, None
+    stripped = raw.strip()
+    if not stripped or stripped == "-1" or stripped.lower() in {"none", "nodevfiles"}:
+        return True, []
+    phys_order: list[int] = []
+    seen: set[int] = set()
+    for raw_tok in stripped.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if tok == "-1" or tok.lower() == "none":
+            break
+        try:
+            phys_idx = int(tok)
+        except ValueError:
+            # Non-integer token (e.g. GPU UUID); leave nvidia-smi indices unmapped.
+            return False, None
+        if phys_idx < 0:
+            break
+        if phys_idx not in seen:
+            seen.add(phys_idx)
+            phys_order.append(phys_idx)
+    if not phys_order:
+        return True, []
+    return False, phys_order
 
 
 def detect_cuda_gpu_indices() -> tuple[int, ...]:
     """Return available CUDA GPU indices with VRAM headroom from ``nvidia-smi``, or ``()``.
 
-    Filters out GPUs below ``1536 MiB`` free VRAM when ``memory.free`` is reported (falling back
-    to the single GPU with the most free VRAM if all are below the floor). Single-column
-    ``index``-only output remains accepted for backwards compatibility. Cached per process
-    against ``subprocess.run`` identity so monkeypatched runners in tests never observe stale
-    results.
+    Respects ``CUDA_VISIBLE_DEVICES`` (remapping visible physical indices to logical ``0..k-1``),
+    filters out GPUs below ``1536 MiB`` free VRAM when ``memory.free`` is reported (falling back
+    to the single GPU with the most free VRAM if all are below the floor), accepts ``[N/A]`` and
+    single-column ``index``-only output, and caches with a ``10.0 s`` monotonic TTL keyed on
+    ``subprocess.run`` identity and ``CUDA_VISIBLE_DEVICES``.
     """
     global _CUDA_GPU_INDICES_CACHE
     runner = subprocess.run
+    cuda_visible_raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    now = time.monotonic()
     with _CUDA_PROBE_LOCK:
         cached = _CUDA_GPU_INDICES_CACHE
         if cached is not None:
-            cached_indices, cached_ref = cached
-            if cached_ref is not None and cached_ref() is runner:
+            cached_indices, cached_ref, cached_env, cached_ts = cached
+            if (
+                cached_ref is not None
+                and cached_ref() is runner
+                and cached_env == cuda_visible_raw
+                and (now - cached_ts) < _CUDA_GPU_CACHE_TTL_S
+            ):
                 return cached_indices
 
+    hide_all, phys_order = _parse_cuda_visible_devices(cuda_visible_raw)
     entries: list[tuple[int, int | None]] = []
-    try:
-        proc = runner(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=_PROBE_TIMEOUT_S,
-        )
-        if proc.returncode == 0:
-            seen: set[int] = set()
-            valid = True
-            for raw_line in proc.stdout.splitlines():
-                tok = raw_line.strip()
-                if not tok:
-                    continue
-                parts = [p.strip() for p in tok.split(",")]
-                if len(parts) == 1:
-                    try:
-                        idx = int(parts[0])
-                    except ValueError:
+    if not hide_all:
+        try:
+            proc = runner(
+                [
+                    "nvidia-smi",
+                    "--query-gpu=index,memory.free",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                timeout=_PROBE_TIMEOUT_S,
+            )
+            if proc.returncode == 0:
+                seen: set[int] = set()
+                valid = True
+                for raw_line in proc.stdout.splitlines():
+                    tok = raw_line.strip()
+                    if not tok:
+                        continue
+                    parts = [p.strip() for p in tok.split(",")]
+                    if len(parts) == 1:
+                        try:
+                            idx = int(parts[0])
+                        except ValueError:
+                            valid = False
+                            break
+                        free_mib: int | None = None
+                    elif len(parts) == 2:
+                        try:
+                            idx = int(parts[0])
+                        except ValueError:
+                            valid = False
+                            break
+                        if parts[1].lower() in _NA_VRAM_TOKENS:
+                            free_mib = None
+                        else:
+                            try:
+                                free_val = float(parts[1])
+                            except ValueError:
+                                valid = False
+                                break
+                            if not math.isfinite(free_val) or free_val < 0.0:
+                                valid = False
+                                break
+                            free_mib = int(free_val)
+                    else:
                         valid = False
                         break
-                    free_mib: int | None = None
-                elif len(parts) == 2:
-                    try:
-                        idx = int(parts[0])
-                        free_mib = int(float(parts[1]))
-                    except ValueError:
+                    if idx < 0:
                         valid = False
                         break
-                    if free_mib < 0:
-                        valid = False
-                        break
-                else:
-                    valid = False
-                    break
-                if idx < 0:
-                    valid = False
-                    break
-                if idx not in seen:
-                    seen.add(idx)
-                    entries.append((idx, free_mib))
-            if not valid:
-                entries.clear()
-    except (OSError, subprocess.SubprocessError):
-        entries.clear()
+                    if idx not in seen:
+                        seen.add(idx)
+                        entries.append((idx, free_mib))
+                if not valid:
+                    entries.clear()
+        except (OSError, subprocess.SubprocessError):
+            entries.clear()
+
+    if phys_order is not None and entries:
+        by_phys = dict(entries)
+        entries = [
+            (logical_idx, by_phys[phys_idx])
+            for logical_idx, phys_idx in enumerate(phys_order)
+            if phys_idx in by_phys
+        ]
 
     if not entries:
         result: tuple[int, ...] = ()
@@ -214,7 +279,7 @@ def detect_cuda_gpu_indices() -> tuple[int, ...]:
     except TypeError:
         runner_ref = None
     with _CUDA_PROBE_LOCK:
-        _CUDA_GPU_INDICES_CACHE = (result, runner_ref)
+        _CUDA_GPU_INDICES_CACHE = (result, runner_ref, cuda_visible_raw, time.monotonic())
     return result
 
 
@@ -667,13 +732,11 @@ def build_or_load_episode_proxy(
     tmp_concat = work_dir / f".{token}.concat.txt"
 
     duration_s = duration_ms / 1000.0
-    gpu_indices = (
-        detect_cuda_gpu_indices()
-        if (hwaccel_used == "cuda" and use_nvenc and duration_s >= _DUAL_GPU_MIN_DURATION_S)
-        else ()
-    )
+    gpu_indices = detect_cuda_gpu_indices() if (hwaccel_used == "cuda" and use_nvenc) else ()
     mid_frame = int(round((duration_s / 2.0) * float(fps)))
-    use_dual_gpu = len(gpu_indices) >= 2 and mid_frame >= 1
+    use_dual_gpu = (
+        len(gpu_indices) >= 2 and duration_s >= _DUAL_GPU_MIN_DURATION_S and mid_frame >= 1
+    )
 
     def _run_ffmpeg_step(step_cmd: list[str], label: str) -> None:
         try:
@@ -778,13 +841,93 @@ def build_or_load_episode_proxy(
                 "wav",
                 str(tmp_wav),
             ]
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                f0 = pool.submit(_run_ffmpeg_step, cmd_part0, f"Episode proxy GPU {g0} half 0")
-                f1 = pool.submit(_run_ffmpeg_step, cmd_part1, f"Episode proxy GPU {g1} half 1")
-                fa = pool.submit(_run_ffmpeg_step, cmd_audio, "Episode proxy audio extraction")
-                f0.result()
-                f1.result()
-                fa.result()
+            use_tracked_popen = (
+                subprocess.Popen is not _REAL_SUBPROCESS_POPEN
+                or subprocess.run is _REAL_SUBPROCESS_RUN
+            )
+            live_procs: set[subprocess.Popen[str]] = set()
+            procs_lock = threading.Lock()
+            cancel_dual = threading.Event()
+
+            def _terminate_live_procs() -> None:
+                with procs_lock:
+                    snapshot = list(live_procs)
+                for p in snapshot:
+                    if p.poll() is None:
+                        with suppress(OSError):
+                            p.terminate()
+                for p in snapshot:
+                    if p.poll() is None:
+                        try:
+                            p.wait(timeout=2.0)
+                        except (OSError, subprocess.SubprocessError):
+                            with suppress(OSError, subprocess.SubprocessError):
+                                p.kill()
+                                p.wait(timeout=2.0)
+
+            def _run_dual_step(step_cmd: list[str], label: str) -> None:
+                if cancel_dual.is_set():
+                    return
+                if not use_tracked_popen:
+                    _run_ffmpeg_step(step_cmd, label)
+                    return
+                try:
+                    proc = subprocess.Popen(
+                        step_cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise EpisodeProxyError(f"{label} failed: {exc}") from exc
+                with procs_lock:
+                    live_procs.add(proc)
+                    aborted_early = cancel_dual.is_set()
+                if aborted_early:
+                    with suppress(OSError):
+                        proc.terminate()
+                try:
+                    _out, err = proc.communicate(timeout=_ENCODE_TIMEOUT_S)
+                except subprocess.TimeoutExpired as exc:
+                    with suppress(OSError, subprocess.SubprocessError):
+                        proc.kill()
+                        proc.communicate(timeout=2.0)
+                    raise EpisodeProxyError(f"{label} failed: {exc}") from exc
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise EpisodeProxyError(f"{label} failed: {exc}") from exc
+                finally:
+                    with procs_lock:
+                        live_procs.discard(proc)
+                if cancel_dual.is_set():
+                    return
+                if proc.returncode != 0:
+                    raise EpisodeProxyError(
+                        f"{label} exited {proc.returncode} (hwaccel={hwaccel_used}): "
+                        f"{(err or '')[-400:]}"
+                    )
+
+            dual_aborted = False
+            pool = ThreadPoolExecutor(max_workers=3)
+            futs: list[Future[None]] = []
+            try:
+                futs = [
+                    pool.submit(_run_dual_step, cmd_part0, f"Episode proxy GPU {g0} half 0"),
+                    pool.submit(_run_dual_step, cmd_part1, f"Episode proxy GPU {g1} half 1"),
+                    pool.submit(_run_dual_step, cmd_audio, "Episode proxy audio extraction"),
+                ]
+                for fut in as_completed(futs):
+                    fut.result()
+            except BaseException:
+                dual_aborted = True
+                cancel_dual.set()
+                for pending in futs:
+                    pending.cancel()
+                _terminate_live_procs()
+                raise
+            finally:
+                pool.shutdown(wait=not dual_aborted, cancel_futures=True)
             if not tmp_part0.is_file() or tmp_part0.stat().st_size <= 0:
                 raise EpisodeProxyError(f"Episode proxy half 0 produced no bytes: {tmp_part0}")
             if not tmp_part1.is_file() or tmp_part1.stat().st_size <= 0:
@@ -818,20 +961,40 @@ def build_or_load_episode_proxy(
             ]
             _run_ffmpeg_step(cmd_concat, "Episode proxy lossless concat")
         else:
+            single_gpu_idx: int | None = (
+                gpu_indices[0] if (hwaccel_used == "cuda" and use_nvenc and gpu_indices) else None
+            )
+            if single_gpu_idx is not None:
+                single_hw_args: tuple[str, ...] = (
+                    (
+                        "-hwaccel",
+                        "cuda",
+                        "-hwaccel_device",
+                        str(single_gpu_idx),
+                        "-hwaccel_output_format",
+                        "cuda",
+                    )
+                    if use_cuda_scale
+                    else ("-hwaccel", "cuda", "-hwaccel_device", str(single_gpu_idx))
+                )
+            else:
+                single_hw_args = hwaccel_in_args
             cmd: list[str] = [
                 str(ffmpeg),
                 "-y",
                 "-hide_banner",
                 "-loglevel",
                 "error",
-                *hwaccel_in_args,
+                *single_hw_args,
                 "-i",
                 str(source_video),
                 "-map",
                 "0:v:0",
                 "-vf",
                 vf_expr,
-                *_proxy_encode_args(use_nvenc, gop, cuda_frames=use_cuda_scale),
+                *_proxy_encode_args(
+                    use_nvenc, gop, cuda_frames=use_cuda_scale, gpu_index=single_gpu_idx
+                ),
                 "-an",
                 "-movflags",
                 "+faststart",

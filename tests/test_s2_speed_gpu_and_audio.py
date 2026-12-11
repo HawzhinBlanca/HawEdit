@@ -267,9 +267,9 @@ def test_resolve_mirage_pool_size_bounds_env_and_validation(
             monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
             assert resolve_mirage_pool_size() == expected
 
-    # High-RAM hosts (>= 24 GiB) scale up to min(8, max(1, cpus // 8)).
+    # High-RAM hosts (>= 24 GiB) scale monotonically from base up to min(8, cpus // 8).
     monkeypatch.setattr(mirage_mod, "_detect_total_ram_bytes", lambda: 64 * 1024**3)
-    for cpus, expected in ((1, 1), (8, 1), (16, 2), (32, 4), (64, 8), (128, 8)):
+    for cpus, expected in ((1, 1), (8, 2), (16, 3), (32, 4), (64, 8), (128, 8)):
         monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
         assert resolve_mirage_pool_size() == expected
 

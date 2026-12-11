@@ -1887,42 +1887,55 @@ def main(
             pack_dict: dict[str, Any] | None = None
             review_html: Path | None = None
             if args.client_pack:
-                vnext_otio_text = (
-                    result.otio_path.read_text(encoding="utf-8")
-                    if result.otio_path is not None and result.otio_path.is_file()
-                    else None
-                )
-                pack = write_client_delivery_pack(
-                    result,
-                    source_mp4=args.source,
-                    clip_in_ms=clip_in_ms,
-                    clip_out_ms=clip_out_ms,
-                    fps=result.effective_fps,
-                    media_id=args.source.stem,
-                    hook_title_ckb=result.script.hook_title_ckb,
-                    cold_open_end_ms=result.cold_open_end_ms,
-                    post_cta=(args.end_card_title, args.end_card_subtitle, args.end_card_handle),
-                    retained_intervals_ms=result.retained_intervals_ms,
-                    keep_overlay=args.keep_overlay,
-                    platform_profile=args.platform_profile,
-                )
-                if vnext_otio_text is not None:
-                    written_otio = (
-                        pack.otio_path.read_text(encoding="utf-8")
-                        if pack.otio_path.is_file()
-                        else ""
+                try:
+                    vnext_otio_text = (
+                        result.otio_path.read_text(encoding="utf-8")
+                        if result.otio_path is not None and result.otio_path.is_file()
+                        else None
                     )
-                    if '"otio_target_version"' not in written_otio:
-                        write_text_atomic(pack.otio_path, vnext_otio_text)
-                review_html = write_client_review_html(
-                    [pack],
-                    args.out_dir / "client-review.html",
-                    episode_title=f"HawEdit V9 — {clip_id}",
-                    source_name=args.source.name,
-                    director_backend=result.director_backend,
-                    style_preset=resolved_style_preset,
-                )
-                pack_dict = pack.to_dict()
+                    pack = write_client_delivery_pack(
+                        result,
+                        source_mp4=args.source,
+                        clip_in_ms=clip_in_ms,
+                        clip_out_ms=clip_out_ms,
+                        fps=result.effective_fps,
+                        media_id=args.source.stem,
+                        hook_title_ckb=result.script.hook_title_ckb,
+                        cold_open_end_ms=result.cold_open_end_ms,
+                        post_cta=(
+                            args.end_card_title,
+                            args.end_card_subtitle,
+                            args.end_card_handle,
+                        ),
+                        retained_intervals_ms=result.retained_intervals_ms,
+                        keep_overlay=args.keep_overlay,
+                        platform_profile=args.platform_profile,
+                    )
+                    if vnext_otio_text is not None:
+                        written_otio = (
+                            pack.otio_path.read_text(encoding="utf-8")
+                            if pack.otio_path.is_file()
+                            else ""
+                        )
+                        if '"otio_target_version"' not in written_otio:
+                            write_text_atomic(pack.otio_path, vnext_otio_text)
+                    review_html = write_client_review_html(
+                        [pack],
+                        args.out_dir / "client-review.html",
+                        episode_title=f"HawEdit V9 — {clip_id}",
+                        source_name=args.source.name,
+                        director_backend=result.director_backend,
+                        style_preset=resolved_style_preset,
+                    )
+                    pack_dict = pack.to_dict()
+                finally:
+                    if not args.keep_overlay and result.subtitles.overlay_path is not None:
+                        from hawedit.v8.tiktok_subs import overlay_band_metadata_path
+
+                        ov_p = result.subtitles.overlay_path
+                        if ov_p.exists():
+                            ov_p.unlink(missing_ok=True)
+                        overlay_band_metadata_path(ov_p).unlink(missing_ok=True)
         except _V8_CLI_ERRORS as exc:
             print(f"hawedit.v8 error: {exc}", file=sys.stderr)
             return 2

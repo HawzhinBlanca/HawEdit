@@ -4918,6 +4918,13 @@ _EN_PRECEDING_BOUND_MODIFIERS: Final[frozenset[str]] = frozenset(
         "the",
         "a",
         "an",
+        "my",
+        "your",
+        "his",
+        "her",
+        "its",
+        "our",
+        "their",
         "this",
         "that",
         "these",
@@ -5056,6 +5063,11 @@ def _cold_open_subject_closure_ok(
             return False, -10
         tail_key = slice_toks_other[-1].lower() if not profile.is_rtl else slice_toks_other[-1]
         if tail_key in profile.dangling_conjunctions:
+            return False, -10
+        from hawedit.story_context_graph import detect_discourse_cues
+
+        cues = detect_discourse_cues(" ".join(slice_toks_other), dialect=language)
+        if cues.leading_referent is not None or cues.starts_with_contrastive:
             return False, -10
         return True, 0
     if _cold_open_has_broken_subject(words, first_k):
@@ -5210,7 +5222,15 @@ def _ends_on_unclosed_conditional(
     if tail_tok in _SUBJUNCTIVE_COND_VERBS:
         for j in range(pos - 1, max(-1, pos - 19), -1):
             if words[kept[j]].w.strip(_HOOK_EDGE) == "ئەگەر":
-                return kept[j]
+                has_inner_closer = any(
+                    _is_kurdish_clause_closer(words[kept[m]].w)
+                    or _is_sorani_finite_verb(words[kept[m]].w)
+                    or words[kept[m]].w.strip(_HOOK_EDGE) in _SUBJUNCTIVE_COND_VERBS
+                    for m in range(j + 1, pos)
+                )
+                if not has_inner_closer:
+                    return kept[j]
+                break
         return None
     # Short single-clause 'ئەگەر ... <pred>' (<= 6 tokens) with no second clause closer inside.
     for j in range(pos - 1, max(-1, pos - 7), -1):
@@ -5586,12 +5606,18 @@ def synthesize_cold_open_span(
                 if lang_profile.code == "en":
                     s_raw = words[s_idx].w.lstrip("\"'“‘([")
                     s_low_clean = s_tok.lower()
+                    has_en_boundary = (
+                        s_idx == sp.start_word_idx
+                        or (s_idx - 1) in dropped
+                        or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
+                    )
                     en_cap_start = (
                         bool(s_raw)
                         and s_raw[0].isupper()
                         and not prev_stripped.endswith((",", ";"))
                         and s_low_clean != "i"
                         and not s_low_clean.startswith("i'")
+                        and has_en_boundary
                     )
                     at_clause_start = (
                         s_idx == 0 or prev_stripped.endswith((".", "!", "?")) or en_cap_start
@@ -8094,35 +8120,38 @@ def compile_story_to_assembly_spans(
     while len(assembly_spans) >= 2 and assembly_spans[-1].duration_ms < 900:
         last_span = assembly_spans[-1]
         prev_span = assembly_spans[-2]
-        if (
-            len(assembly_spans) == 2
-            and prev_span.role == "cold_open"
-            and last_span.role != "cold_open"
-        ):
+        if prev_span.role == "cold_open" and last_span.role != "cold_open":
             break
         last_src, prev_src = span_src_indices[-1], span_src_indices[-2]
         exposed = prev_src[-1]
         tail_gap_ms = eff_src_words[last_src[0]].start_ms - eff_src_words[exposed].end_ms
+        last_closes_clean = _is_clean_clause_end(
+            eff_src_words,
+            last_src[-1],
+            min(prev_src[0], last_src[0]),
+            language=lang_profile.code,
+        ) and (
+            not is_ckb
+            or _ends_on_unclosed_conditional(
+                eff_src_words,
+                min(prev_src[0], last_src[0]),
+                last_src[-1],
+            )
+            is None
+        )
+        prev_closes_clean = _is_clean_clause_end(
+            eff_src_words,
+            exposed,
+            prev_src[0],
+            language=lang_profile.code,
+        )
+        max_merge_gap_ms = 900 if prev_closes_clean else 1_500
         can_coalesce = (
             prev_span.role == last_span.role
-            and 0 <= tail_gap_ms <= 900
+            and 0 <= tail_gap_ms <= max_merge_gap_ms
             and last_span.source_in_ms >= prev_span.source_in_ms
             and last_span.source_out_ms > prev_span.source_out_ms
-            and _is_clean_clause_end(
-                eff_src_words,
-                last_src[-1],
-                min(prev_src[0], last_src[0]),
-                language=lang_profile.code,
-            )
-            and (
-                not is_ckb
-                or _ends_on_unclosed_conditional(
-                    eff_src_words,
-                    min(prev_src[0], last_src[0]),
-                    last_src[-1],
-                )
-                is None
-            )
+            and last_closes_clean
         )
         if can_coalesce:
             assembly_spans.pop()
@@ -8177,6 +8206,8 @@ def compile_story_to_assembly_spans(
                 remapped_words.append(Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf))
             out_cursor_ms = prev_out_cursor + merged_dur
             continue
+        if not prev_closes_clean:
+            break
         dropped_tail = assembly_spans.pop()
         span_src_indices.pop()
         out_cursor_ms -= dropped_tail.duration_ms

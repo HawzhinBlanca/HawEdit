@@ -1013,6 +1013,7 @@ def discover_viral_arcs_offline(
     max_duration_ms: int = 68_000,
     min_separation_ms: int = 30_000,
     language: str = "ckb",
+    condense_target_max_ms: int | None = None,
 ) -> tuple[tuple[tuple[int, ...], float, str], ...]:
     """Deterministically discover top non-overlapping complete-sentence viral arcs locally.
 
@@ -1172,6 +1173,12 @@ def discover_viral_arcs_offline(
                 peak_excite = metrics[j].excitement_score
             span_ms = s_end.end_ms - start_ms
             if span_ms > max_duration_ms:
+                break
+            if (
+                condense_target_max_ms is not None
+                and (j - i + 1) < 3
+                and span_ms > condense_target_max_ms
+            ):
                 break
             if span_ms < min_duration_ms:
                 continue
@@ -2082,11 +2089,12 @@ def compile_v8_episode(
 
     proxy_overlap_pool: ThreadPoolExecutor | None = None
     proxy_overlap_fut: Future[EpisodeMediaProxy | None] | None = None
-    if stage1_asr_mode != "none" and want_episode_proxy:
-        proxy_overlap_pool = ThreadPoolExecutor(max_workers=1)
-        proxy_overlap_fut = proxy_overlap_pool.submit(_build_episode_proxy_checked)
-
+    stage1_aborted = False
     try:
+        if stage1_asr_mode != "none" and want_episode_proxy:
+            proxy_overlap_pool = ThreadPoolExecutor(max_workers=1)
+            proxy_overlap_fut = proxy_overlap_pool.submit(_build_episode_proxy_checked)
+
         if stage1_asr_mode == "none":
             assert transcript_path is not None
             words = load_transcript_words(transcript_path)
@@ -2128,40 +2136,36 @@ def compile_v8_episode(
             )
             if resolved_wav_path is None:
                 resolved_wav_path = stage0_wav
-    except BaseException:
-        if proxy_overlap_pool is not None:
-            proxy_overlap_pool.shutdown(wait=True)
-            proxy_overlap_pool = None
-        raise
 
-    resolved_lang = (
-        detect_transcript_language(words)
-        if cfg.language == "auto"
-        else get_language_profile(cfg.language).code
-    )
-    original_words = words
-    if cfg.transcript_corrections:
-        words = _correct_source_words(words, cfg.transcript_corrections)
-    all_sentences = segment_sentences(words)
-    if not all_sentences:
-        if proxy_overlap_pool is not None:
-            proxy_overlap_pool.shutdown(wait=True)
-            proxy_overlap_pool = None
-        raise V8EpisodeError("Transcript segmented into zero sentences")
-    discovery_sentences = (
-        all_sentences if sentence_ranges is not None else _subsegment_long_utterances(all_sentences)
-    )
+        resolved_lang = (
+            detect_transcript_language(words)
+            if cfg.language == "auto"
+            else get_language_profile(cfg.language).code
+        )
+        original_words = words
+        if cfg.transcript_corrections:
+            words = _correct_source_words(words, cfg.transcript_corrections)
+        all_sentences = segment_sentences(words)
+        if not all_sentences:
+            raise V8EpisodeError("Transcript segmented into zero sentences")
+        discovery_sentences = (
+            all_sentences
+            if sentence_ranges is not None
+            else _subsegment_long_utterances(all_sentences)
+        )
 
-    # Join overlapped episode proxy (or build synchronously when --transcript was supplied).
-    if proxy_overlap_fut is not None:
-        try:
+        # Join overlapped episode proxy (or build synchronously when --transcript was supplied).
+        if proxy_overlap_fut is not None:
             episode_proxy = proxy_overlap_fut.result()
-        finally:
-            if proxy_overlap_pool is not None:
-                proxy_overlap_pool.shutdown(wait=True)
-                proxy_overlap_pool = None
-    elif want_episode_proxy:
-        episode_proxy = _build_episode_proxy_checked()
+        elif want_episode_proxy:
+            episode_proxy = _build_episode_proxy_checked()
+    except BaseException:
+        stage1_aborted = True
+        raise
+    finally:
+        if proxy_overlap_pool is not None:
+            proxy_overlap_pool.shutdown(wait=not stage1_aborted, cancel_futures=True)
+            proxy_overlap_pool = None
 
     # 2. Select top viral arcs (override | V10.2 semantic-multicut | legacy Path A / offline).
     if use_semantic_multicut:
@@ -2443,6 +2447,7 @@ def compile_v8_episode(
                     on_progress(f"v8_clip_{slot_rank}_of_{cfg.max_clips}", "started", start_pct)
             clip_id = f"{media_id}-r{slot_rank:02d}-mc"
             compile_res_opt: V8CompileResult | None = None
+            new_broll_ids: set[str] = set()
             try:
                 pre_prepared = False
                 if cand_idx in pre_futures:
@@ -2735,6 +2740,10 @@ def compile_v8_episode(
                 OtioAdapterError,
             ) as exc:
                 _cleanup_temp_overlay(compile_res_opt)
+                if new_broll_ids:
+                    with used_broll_lock:
+                        for aid in new_broll_ids:
+                            used_broll_asset_ids.discard(aid)
                 if cancel_event is not None and cancel_event.is_set():
                     _cleanup_clip_sidecars(out_dir, clip_id)
                     return None, None, set()
@@ -3073,6 +3082,7 @@ def compile_v8_episode(
             max_duration_ms=effective_max_dur_ms,
             min_separation_ms=cfg.min_separation_ms,
             language=resolved_lang,
+            condense_target_max_ms=cfg.max_duration_ms if cfg.condense else None,
         )
 
     # 3. Compile every selected arc & publish its verified ClientDeliveryPack.
@@ -3137,43 +3147,13 @@ def compile_v8_episode(
         sent_indices, score, reason = arc
         clip_t0 = time.monotonic()
         if on_progress is not None:
-            start_pct = 35 + int(((slot_rank - 1) / max(1, total_arcs)) * 55)
+            start_pct = min(90, 35 + int(((candidate_index - 1) / max(1, len(selected_arcs))) * 55))
             with progress_lock_legacy:
                 on_progress(f"v8_clip_{slot_rank}_of_{total_arcs}", "started", start_pct)
         selected_sentences = tuple(discovery_sentences[idx] for idx in sent_indices)
         span_words = tuple(w for s in selected_sentences for w in s.words)
         clip_in_ms = max(0, span_words[0].start_ms - 120)
         raw_clip_out_ms = span_words[-1].end_ms + 180
-        if legacy_source_ms is not None:
-            clip_out_ms = min(legacy_source_ms, raw_clip_out_ms)
-            if clip_out_ms <= clip_in_ms:
-                raise V8EpisodeError(
-                    f"Selected span [{clip_in_ms}, {raw_clip_out_ms}] exceeds source duration "
-                    f"{legacy_source_ms} ms"
-                )
-        else:
-            clip_out_ms = raw_clip_out_ms
-        try:
-            clip_words = rebase_words_to_clip(
-                span_words, clip_in_ms=clip_in_ms, clip_out_ms=clip_out_ms
-            )
-        except V8CompileError as exc:
-            raise V8EpisodeError(
-                f"Selected span [{clip_in_ms}, {clip_out_ms}] has no usable words: {exc}"
-            ) from exc
-        clamped_selected_sentences = tuple(
-            Sentence(words=cw, complete=sent.complete)
-            for sent in selected_sentences
-            if (
-                cw := tuple(
-                    Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
-                    for w in sent.words
-                    if w.end_ms > clip_in_ms
-                    and w.start_ms < clip_out_ms
-                    and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
-                )
-            )
-        )
         clip_id = f"{media_id}-r{slot_rank:02d}-s{sent_indices[0]}-{sent_indices[-1]}"
         legacy_gpu_idx = (
             cuda_gpus_legacy[candidate_index % len(cuda_gpus_legacy)]
@@ -3181,7 +3161,54 @@ def compile_v8_episode(
             else None
         )
         compile_res_opt: V8CompileResult | None = None
+        new_broll_ids: set[str] = set()
+        is_speculative_reserve = bool(use_reserves and candidate_index > cfg.max_clips)
+
+        def _rollback_legacy_broll() -> None:
+            if new_broll_ids:
+                with used_broll_legacy_lock:
+                    for aid in new_broll_ids:
+                        used_broll_legacy.discard(aid)
+
+        def _legacy_rej_record(err_msg: str, out_ms_val: int) -> dict[str, Any]:
+            return {
+                "candidate_index": candidate_index,
+                "clip_id": clip_id,
+                "clip_in_ms": clip_in_ms,
+                "clip_out_ms": out_ms_val,
+                "error": err_msg,
+            }
+
+        clip_out_ms = raw_clip_out_ms
         try:
+            if legacy_source_ms is not None:
+                clip_out_ms = min(legacy_source_ms, raw_clip_out_ms)
+                if clip_out_ms <= clip_in_ms:
+                    raise V8EpisodeError(
+                        f"Selected span [{clip_in_ms}, {raw_clip_out_ms}] exceeds source duration "
+                        f"{legacy_source_ms} ms"
+                    )
+            try:
+                clip_words = rebase_words_to_clip(
+                    span_words, clip_in_ms=clip_in_ms, clip_out_ms=clip_out_ms
+                )
+            except V8CompileError as exc:
+                raise V8EpisodeError(
+                    f"Selected span [{clip_in_ms}, {clip_out_ms}] has no usable words: {exc}"
+                ) from exc
+            clamped_selected_sentences = tuple(
+                Sentence(words=cw, complete=sent.complete)
+                for sent in selected_sentences
+                if (
+                    cw := tuple(
+                        Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf)
+                        for w in sent.words
+                        if w.end_ms > clip_in_ms
+                        and w.start_ms < clip_out_ms
+                        and (we := min(clip_out_ms, w.end_ms)) > (ws := max(clip_in_ms, w.start_ms))
+                    )
+                )
+            )
             with used_broll_legacy_lock:
                 excluded_snapshot = frozenset(used_broll_legacy)
             compile_cfg_legacy = _build_compile_config(
@@ -3209,30 +3236,8 @@ def compile_v8_episode(
             if _is_cancelled():
                 _cleanup_legacy_sidecars(clip_id)
                 _cleanup_legacy_overlay(compile_res)
-                if new_broll_ids:
-                    with used_broll_legacy_lock:
-                        for aid in new_broll_ids:
-                            used_broll_legacy.discard(aid)
+                _rollback_legacy_broll()
                 return None, None, set()
-        except ReelQualityError as exc:
-            _cleanup_legacy_sidecars(clip_id)
-            _cleanup_legacy_overlay(compile_res_opt)
-            if cancel_event is not None and cancel_event.is_set():
-                return None, None, set()
-            if not use_reserves:
-                raise
-            return (
-                None,
-                {
-                    "candidate_index": candidate_index,
-                    "clip_id": clip_id,
-                    "clip_in_ms": clip_in_ms,
-                    "clip_out_ms": clip_out_ms,
-                    "error": str(exc),
-                },
-                set(),
-            )
-        try:
             pack = write_client_delivery_pack(
                 compile_res,
                 source_mp4=source,
@@ -3258,8 +3263,26 @@ def compile_v8_episode(
                 platform_profile=cfg.platform_profile,
             )
             verify_client_pack_complete(pack)
-        except DeliveryPackError as exc:
-            raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc
+        except ReelQualityError as exc:
+            _cleanup_legacy_sidecars(clip_id)
+            _cleanup_legacy_overlay(compile_res_opt)
+            _rollback_legacy_broll()
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None, set()
+            if not use_reserves:
+                raise
+            return None, _legacy_rej_record(str(exc), clip_out_ms), set()
+        except (DeliveryPackError, V8CompileError) as exc:
+            _cleanup_legacy_sidecars(clip_id)
+            _cleanup_legacy_overlay(compile_res_opt)
+            _rollback_legacy_broll()
+            if cancel_event is not None and cancel_event.is_set():
+                return None, None, set()
+            if is_speculative_reserve:
+                return None, _legacy_rej_record(str(exc), clip_out_ms), set()
+            if isinstance(exc, DeliveryPackError):
+                raise V8EpisodeError(f"Delivery pack failed for {clip_id}: {exc}") from exc
+            raise
 
         item = V8EpisodeClipItem(
             rank=slot_rank,

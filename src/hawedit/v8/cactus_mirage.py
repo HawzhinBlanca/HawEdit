@@ -478,10 +478,11 @@ def resolve_mirage_pool_size(pool_size: int | None = None) -> int:
                 raise CactusMirageError(f"{env_name} must be >= 1, got {parsed}")
             return parsed
     cpus = os.cpu_count() or 2
+    base = min(3, max(1, cpus // 4))
     total_ram = _detect_total_ram_bytes()
     if total_ram is not None and total_ram >= _HIGH_RAM_THRESHOLD_BYTES:
-        return min(8, max(1, cpus // 8))
-    return min(3, max(1, cpus // 4))
+        return max(base, min(8, cpus // 8))
+    return base
 
 
 class _SubprocessMirageRunner:

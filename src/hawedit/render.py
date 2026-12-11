@@ -354,6 +354,10 @@ def _probe_ffmpeg_version_and_buildconf(binary: Path) -> tuple[str, str]:
         raise RenderError(
             f"failed to read ffmpeg version from {binary} (exit {version_proc.returncode})"
         )
+    if buildconf_proc.returncode != 0:
+        raise RenderError(
+            f"failed to read ffmpeg buildconf from {binary} (exit {buildconf_proc.returncode})"
+        )
     info = (version_lines[0], buildconf_proc.stdout)
     _cache_put(_FFMPEG_INFO_CACHE, cache_key, info, runner)
     return info
@@ -366,6 +370,34 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
         + data
         + struct.pack(">I", zlib.crc32(chunk_type + data) & 0xFFFFFFFF)
     )
+
+
+def _lstat_vignette_path(path: Path, *, current_uid: int | None) -> os.stat_result | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    file_attrs = int(getattr(st, "st_file_attributes", 0))
+    reparse_flag = int(getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+    if stat.S_ISLNK(st.st_mode) or (reparse_flag and (file_attrs & reparse_flag)):
+        raise RenderError(f"refusing symlink/reparse vignette cache path: {path}")
+    if current_uid is not None and st.st_uid != current_uid:
+        raise RenderError(
+            f"refusing vignette cache path owned by uid {st.st_uid} "
+            f"(expected {current_uid}): {path}"
+        )
+    return st
+
+
+def _is_valid_vignette_png(path: Path, *, current_uid: int | None) -> bool:
+    st = _lstat_vignette_path(path, current_uid=current_uid)
+    if st is None or not stat.S_ISREG(st.st_mode) or st.st_size <= 33:
+        return False
+    try:
+        with path.open("rb") as fh:
+            return fh.read(len(_PNG_SIG)) == _PNG_SIG
+    except OSError:
+        return False
 
 
 def get_or_create_vignette_png(
@@ -390,21 +422,34 @@ def get_or_create_vignette_png(
     ):
         raise ValueError(f"angle_rad must be finite in (0, pi/2), got {angle_rad!r}")
 
-    root = (
-        cache_dir
-        if cache_dir is not None
-        else Path(tempfile.gettempdir()) / "hawedit_vignette_cache"
-    )
+    getuid_fn = getattr(os, "getuid", None)
+    current_uid: int | None = int(getuid_fn()) if callable(getuid_fn) else None
+    if cache_dir is not None:
+        root = cache_dir
+    else:
+        dirname = (
+            f"hawedit_vignette_cache_{current_uid}"
+            if current_uid is not None
+            else "hawedit_vignette_cache"
+        )
+        root = Path(tempfile.gettempdir()) / dirname
     angle_tag = f"{float(angle_rad):.6f}".replace(".", "p")
     cache_key = (width, height, angle_tag, str(root))
     with _VIGNETTE_PNG_LOCK:
         cached = _VIGNETTE_PNG_CACHE.get(cache_key)
-        if cached is not None and cached.is_file() and cached.stat().st_size > 33:
+        if cached is not None and _is_valid_vignette_png(cached, current_uid=current_uid):
             return cached
 
-        root.mkdir(parents=True, exist_ok=True)
+        root_st = _lstat_vignette_path(root, current_uid=current_uid)
+        if root_st is None:
+            root.mkdir(
+                parents=True, exist_ok=True, mode=0o700 if current_uid is not None else 0o777
+            )
+            _lstat_vignette_path(root, current_uid=current_uid)
+        elif not stat.S_ISDIR(root_st.st_mode):
+            raise RenderError(f"vignette cache root is not a directory: {root}")
         dest = root / f"vignette_{width}x{height}_{angle_tag}.png"
-        if not (dest.is_file() and dest.stat().st_size > 33):
+        if not _is_valid_vignette_png(dest, current_uid=current_uid):
             import numpy as np
 
             xs = np.arange(width, dtype=np.float64)[np.newaxis, :] - (width * 0.5)
@@ -901,7 +946,7 @@ class Encoder(Enum):
     NVENC = "h264_nvenc"
 
 
-def encoder_available(encoder: Encoder, ffmpeg: Path) -> bool:
+def encoder_available(encoder: Encoder, ffmpeg: Path, *, gpu_index: int | None = None) -> bool:
     """Can this ffmpeg actually encode with `encoder`? Attempted, not looked up.
 
     `-encoders` is a list of what was *compiled in*, which is not the same question. The
@@ -925,14 +970,18 @@ def encoder_available(encoder: Encoder, ffmpeg: Path) -> bool:
     NVENC exactly where §6 requires it. The question is "can this encoder encode what Stage 6
     will hand it", so the probe asks that question at that size.
     """
+    _validate_gpu_index(gpu_index)
     runner = subprocess.run
     bin_key = _file_stat_key(ffmpeg) or (str(ffmpeg), -1, -1)
-    cache_key = (bin_key, encoder.value, id(runner))
+    cache_key = (bin_key, encoder.value, gpu_index, id(runner))
     hit, cached_ok = _cache_get(_ENCODER_AVAILABLE_CACHE, cache_key, runner)
     if hit:
         return bool(cached_ok)
     with tempfile.TemporaryDirectory() as work:
         probe = Path(work) / "probe.mp4"
+        gpu_args = (
+            ["-gpu", str(gpu_index)] if (encoder is Encoder.NVENC and gpu_index is not None) else []
+        )
         try:
             result = runner(
                 [
@@ -948,6 +997,7 @@ def encoder_available(encoder: Encoder, ffmpeg: Path) -> bool:
                     "1",
                     "-c:v",
                     encoder.value,
+                    *gpu_args,
                     "-pix_fmt",
                     "yuv420p",
                     "-y",
@@ -962,7 +1012,8 @@ def encoder_available(encoder: Encoder, ffmpeg: Path) -> bool:
         # ffmpeg can exit 0 having written nothing when the encoder fails to initialise, so
         # the exit code alone is not the answer either.
         ok = result.returncode == 0 and probe.exists() and probe.stat().st_size > 0
-        _cache_put(_ENCODER_AVAILABLE_CACHE, cache_key, ok, runner)
+        if ok or encoder is not Encoder.NVENC:
+            _cache_put(_ENCODER_AVAILABLE_CACHE, cache_key, ok, runner)
         return ok
 
 
@@ -2840,7 +2891,12 @@ def render_clip(
     # invisible until a client sees the captions. Checked here, not only in the golden test.
     assert_rtl_stack(buildconf, linked_libraries(binary))
 
-    if not encoder_available(encoder, binary):
+    encoder_ok = (
+        encoder_available(encoder, binary, gpu_index=gpu_index)
+        if gpu_index is not None
+        else encoder_available(encoder, binary)
+    )
+    if not encoder_ok:
         raise RenderError(
             f"{binary} has no {encoder.value} encoder. §6 puts NVENC on hawapc01; falling back "
             f"to x264 here would make any throughput figure a measurement of the wrong encoder."

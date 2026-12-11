@@ -1055,13 +1055,118 @@ def _remap_crops_to_assembly_spans(
     spans: Sequence[AssemblySpan],
     *,
     clip_in_ms: int,
+    fps: float = 25.0,
 ) -> tuple[LockedCropWindow, ...]:
+    """Project clip-relative crops onto assembled spans, preserving ``tpad`` head/tail holds."""
     if not crops or not spans:
         return ()
-    return _project_crops_to_intervals(
-        crops,
-        [(sp.source_in_ms - clip_in_ms, sp.source_out_ms - clip_in_ms) for sp in spans],
-    )
+    frame_ms = max(1, int(round(1000.0 / max(1.0, float(fps)))))
+    projected: list[LockedCropWindow] = []
+    out_offset = 0
+    for sp in spans:
+        dur = sp.source_out_ms - sp.source_in_ms
+        if dur <= 0:
+            continue
+        head_cut_ms = sp.video_head_freeze_ms + frame_ms if sp.video_head_freeze_ms > 0 else 0
+        tail_cut_ms = sp.video_tail_freeze_ms + frame_ms if sp.video_tail_freeze_ms > 0 else 0
+        min_live_ms = min(dur, 2 * frame_ms)
+        avail_cut_ms = max(0, dur - min_live_ms)
+        total_cut_ms = head_cut_ms + tail_cut_ms
+        if total_cut_ms > avail_cut_ms and total_cut_ms > 0:
+            ratio = avail_cut_ms / float(total_cut_ms)
+            head_cut_ms = int(round(head_cut_ms * ratio))
+            tail_cut_ms = int(round(tail_cut_ms * ratio))
+        live_in = max(
+            sp.source_in_ms, min(sp.source_out_ms - min_live_ms, sp.source_in_ms + head_cut_ms)
+        )
+        live_out = min(sp.source_out_ms, max(live_in + min_live_ms, sp.source_out_ms - tail_cut_ms))
+        head_hold_ms = live_in - sp.source_in_ms
+        rel_in = live_in - clip_in_ms
+        rel_out = live_out - clip_in_ms
+        live_offset = out_offset + head_hold_ms
+
+        span_crops: list[LockedCropWindow] = []
+        for c in crops:
+            ov_s = max(c.start_ms, rel_in)
+            ov_e = min(c.end_ms, rel_out)
+            if ov_e <= ov_s:
+                continue
+            span_crops.append(
+                LockedCropWindow(
+                    start_ms=live_offset + (ov_s - rel_in),
+                    end_ms=live_offset + (ov_e - rel_in),
+                    focus_x_px=c.focus_x_px,
+                    face_center_y_px=c.face_center_y_px,
+                    face_height_px=c.face_height_px,
+                    active_track_id=c.active_track_id,
+                )
+            )
+        if not span_crops:
+            raw_in = sp.source_in_ms - clip_in_ms
+            raw_out = sp.source_out_ms - clip_in_ms
+            for c in crops:
+                ov_s = max(c.start_ms, raw_in)
+                ov_e = min(c.end_ms, raw_out)
+                if ov_e <= ov_s:
+                    continue
+                span_crops.append(
+                    LockedCropWindow(
+                        start_ms=out_offset + (ov_s - raw_in),
+                        end_ms=out_offset + (ov_e - raw_in),
+                        focus_x_px=c.focus_x_px,
+                        face_center_y_px=c.face_center_y_px,
+                        face_height_px=c.face_height_px,
+                        active_track_id=c.active_track_id,
+                    )
+                )
+        if span_crops:
+            span_crops.sort(key=lambda c: (c.start_ms, c.end_ms))
+            if head_hold_ms > 0 and span_crops[0].start_ms > out_offset:
+                first_c = span_crops[0]
+                span_crops[0] = LockedCropWindow(
+                    start_ms=out_offset,
+                    end_ms=first_c.end_ms,
+                    focus_x_px=first_c.focus_x_px,
+                    face_center_y_px=first_c.face_center_y_px,
+                    face_height_px=first_c.face_height_px,
+                    active_track_id=first_c.active_track_id,
+                )
+            span_end = out_offset + dur
+            if sp.video_tail_freeze_ms > 0 and span_crops[-1].end_ms < span_end:
+                last_c = span_crops[-1]
+                span_crops[-1] = LockedCropWindow(
+                    start_ms=last_c.start_ms,
+                    end_ms=span_end,
+                    focus_x_px=last_c.focus_x_px,
+                    face_center_y_px=last_c.face_center_y_px,
+                    face_height_px=last_c.face_height_px,
+                    active_track_id=last_c.active_track_id,
+                )
+            projected.extend(span_crops)
+        out_offset += dur
+
+    coalesced: list[LockedCropWindow] = []
+    for item in projected:
+        if (
+            coalesced
+            and coalesced[-1].end_ms == item.start_ms
+            and coalesced[-1].focus_x_px == item.focus_x_px
+            and coalesced[-1].face_center_y_px == item.face_center_y_px
+            and coalesced[-1].face_height_px == item.face_height_px
+            and coalesced[-1].active_track_id == item.active_track_id
+        ):
+            prev = coalesced[-1]
+            coalesced[-1] = LockedCropWindow(
+                start_ms=prev.start_ms,
+                end_ms=item.end_ms,
+                focus_x_px=prev.focus_x_px,
+                face_center_y_px=prev.face_center_y_px,
+                face_height_px=prev.face_height_px,
+                active_track_id=prev.active_track_id,
+            )
+        else:
+            coalesced.append(item)
+    return tuple(coalesced)
 
 
 def _project_detections_and_scores_to_intervals(
@@ -4298,7 +4403,7 @@ def _prepare_real_timeline(
             if explicit_shot_cuts_ms
             else detect_exact_assembled_cuts_ms(
                 source_mp4,
-                [(sp.source_in_ms, sp.source_out_ms) for sp in spans_tuple],
+                spans_tuple,
                 fps=src_fps,
                 ffmpeg=binary,
                 assembled_proxy_mp4=(
@@ -7238,19 +7343,35 @@ def compile_v8_clip(
                 raw_crops
                 if semantic_assembly_spans
                 else _remap_crops_to_assembly_spans(
-                    raw_crops, prepared.assembly_spans, clip_in_ms=clip_in_ms
+                    raw_crops,
+                    prepared.assembly_spans,
+                    clip_in_ms=clip_in_ms,
+                    fps=effective_fps,
                 )
             )
-            cfr_cuts = (
-                prepared.effective_shot_cuts_ms
-                if semantic_assembly_spans
-                else detect_exact_assembled_cuts_ms(
+            if semantic_assembly_spans:
+                cfr_cuts = prepared.effective_shot_cuts_ms
+            else:
+                cuts_proxy: Path | None = None
+                if (
+                    active_cfg.episode_proxy is not None
+                    and active_cfg.episode_proxy.proxy_video_640p.is_file()
+                    and abs(effective_fps - active_cfg.episode_proxy.fps) <= 0.1
+                ):
+                    cuts_proxy = work_dir / "clip_assembled_cuts_proxy.mp4"
+                    slice_proxy_spans_fast(
+                        active_cfg.episode_proxy,
+                        prepared.assembly_spans,
+                        cuts_proxy,
+                        ffmpeg=active_cfg.ffmpeg or _resolve_ffmpeg(active_cfg.ffmpeg),
+                    )
+                cfr_cuts = detect_exact_assembled_cuts_ms(
                     source_mp4,
-                    [(sp.source_in_ms, sp.source_out_ms) for sp in prepared.assembly_spans],
+                    prepared.assembly_spans,
                     fps=effective_fps,
                     ffmpeg=active_cfg.ffmpeg,
+                    assembled_proxy_mp4=cuts_proxy,
                 )
-            )
             snapped_shot_crops = snap_locked_crops_to_cuts(
                 tuple(
                     LockedShotCrop(

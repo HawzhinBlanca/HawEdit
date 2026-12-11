@@ -351,6 +351,8 @@ def test_build_or_load_episode_proxy_explicit_cuda_fails_stop_and_invalid_spans(
     captured_cmds: list[list[str]] = []
 
     def _fake_cuda_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd and cmd[0] == "nvidia-smi":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         captured_cmds.append(cmd)
         # Materialize the two staging paths (mp4 + wav) at the end of each output group.
         for arg in cmd:

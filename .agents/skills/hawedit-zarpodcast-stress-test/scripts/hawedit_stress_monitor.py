@@ -53,7 +53,7 @@ from hawedit.v8.face_occlusion import (
     DEFAULT_HOOK_DEFER_END_MS,
     DUAL_PANE_BOTTOM_FACE_Y_FRAC,
 )
-from hawedit.v8.lang_profile import get_language_profile
+from hawedit.v8.lang_profile import detect_transcript_language, get_language_profile
 from hawedit.v8.schema import DirectorScript
 from hawedit.v8.story_editor import _ends_on_unclosed_conditional
 from hawedit.v8.tiktok_subs import (
@@ -78,7 +78,29 @@ _SRT_TIMECODE_CAPTURE_RE: Final[re.Pattern[str]] = re.compile(
 )
 _SRT_MIN_CUE_MS: Final[int] = 140
 _SRT_MAX_CPS: Final[float] = 45.0
-_PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…\u200f\u200e"
+_PUNCT_STRIP: Final[str] = ".,،!؟?؛;:\"'«»()[]{}-—–…\u200f\u200e\u201c\u201d\u2018\u2019"
+_NON_CKB_DANGLING_OPENERS: Final[dict[str, frozenset[str]]] = {
+    "en": frozenset(
+        {
+            "and",
+            "but",
+            "so",
+            "or",
+            "because",
+            "then",
+            "also",
+            "um",
+            "uh",
+            "erm",
+            "well",
+            "like",
+            "basically",
+            "actually",
+            "yeah",
+        }
+    ),
+    "ar": frozenset({"و", "لكن", "بس", "لأن", "أو", "ثم", "يعني", "ام", "آه"}),
+}
 _DANGLING_TRAILING_PREPOSITIONS_CKB: Final[frozenset[str]] = frozenset(
     {
         "لە",
@@ -321,7 +343,7 @@ def _extract_srt_tokens(srt_path: Path) -> tuple[int, list[str], list[str]]:
 def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list[str]:
     """Detect severed dangling cues, weak starts, or unclosed conditionals at SRT edges."""
     raw = srt_path.read_text(encoding="utf-8-sig")
-    cue_tokens_list: list[tuple[int, list[str]]] = []
+    cue_tokens_list: list[tuple[int, list[str], list[str]]] = []
     cue_num = 0
     for block in re.split(r"\r?\n\r?\n+", raw.strip()):
         lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
@@ -334,23 +356,30 @@ def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list
         cue_num += 1
         body = " ".join(lines[tc_idx + 1 :])
         cleaned = _ASS_TAG_RE.sub("", body).replace("\u200f", "").replace("\u200e", "")
-        toks = [_clean_token(tok) for tok in cleaned.split() if _clean_token(tok)]
+        raw_toks: list[str] = []
+        toks: list[str] = []
+        for raw_tok in cleaned.split():
+            cleaned_tok = _clean_token(raw_tok)
+            if cleaned_tok:
+                raw_toks.append(raw_tok)
+                toks.append(cleaned_tok)
         if toks:
-            cue_tokens_list.append((cue_num, toks))
+            cue_tokens_list.append((cue_num, toks, raw_toks))
 
     dangling: list[str] = []
     lang_code = language.strip().lower() if language else "ckb"
     if lang_code != "ckb":
         if cue_tokens_list:
             profile = get_language_profile(lang_code)
-            first_idx, first_toks = cue_tokens_list[0]
+            bad_openers = _NON_CKB_DANGLING_OPENERS.get(profile.code, frozenset())
+            first_idx, first_toks, _ = cue_tokens_list[0]
             first_key = first_toks[0].lower() if not profile.is_rtl else first_toks[0]
-            if first_key in profile.weak_start_tokens:
+            if first_key in bad_openers:
                 dangling.append(
                     f"first cue[{first_idx}] opens on weak start token "
                     f"{first_toks[0]!r} ('{' '.join(first_toks)}')"
                 )
-            last_idx, last_toks = cue_tokens_list[-1]
+            last_idx, last_toks, _ = cue_tokens_list[-1]
             last_key = last_toks[-1].lower() if not profile.is_rtl else last_toks[-1]
             if last_key in profile.dangling_conjunctions or (
                 not profile.is_rtl and last_key in _EN_DANGLING_TAIL_WORDS
@@ -361,11 +390,11 @@ def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list
                 )
         return dangling
 
-    for idx, toks in cue_tokens_list:
+    for idx, toks, _ in cue_tokens_list:
         if len(toks) >= 2 and toks[-2:] == ["کە", "لە"]:
             dangling.append(f"cue[{idx}] ends on dangling 'کە لە' ('{' '.join(toks)}')")
     if cue_tokens_list:
-        last_idx, last_toks = cue_tokens_list[-1]
+        last_idx, last_toks, _ = cue_tokens_list[-1]
         # In Sorani Kurdish, clause-final 'بێ' after an interrogative/predicate (e.g. 'چی بێ',
         # 'باش بێ', 'ساڵ بێ') is the colloquial subjunctive verb 'بێت' ("would be"), not the
         # preposition 'بێ' ("without").
@@ -440,15 +469,15 @@ def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list
             ("کە", "شتێکە"),
             ("کە", "شتێکی"),
         }
-        first_idx, first_toks = cue_tokens_list[0]
+        first_idx, first_toks, _ = cue_tokens_list[0]
         if first_toks and first_toks[0] == "ئای":
             dangling.append(
                 f"first cue[{first_idx}] opens on severed loanword 'ئای' ('{' '.join(first_toks)}')"
             )
-        all_tail_toks = [tok for _, toks in cue_tokens_list[-3:] for tok in toks]
-        tail_slice = [tok for _, toks in cue_tokens_list for tok in toks][-24:]
+        all_tail_toks = [tok for _, toks, _ in cue_tokens_list[-3:] for tok in toks]
+        tail_slice_raw = [rtok for _, _, rtoks in cue_tokens_list for rtok in rtoks][-24:]
         syn_tail_words = [
-            Word(tok, i * 300, i * 300 + 250, 1.0) for i, tok in enumerate(tail_slice)
+            Word(tok, i * 300, i * 300 + 250, 1.0) for i, tok in enumerate(tail_slice_raw)
         ]
         unclosed_cond_idx = (
             _ends_on_unclosed_conditional(syn_tail_words, 0, len(syn_tail_words) - 1)
@@ -490,7 +519,7 @@ def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list
         elif unclosed_cond_idx is not None:
             dangling.append(
                 f"final cue[{last_idx}] ends on unclosed conditional clause "
-                f"'{' '.join(tail_slice[unclosed_cond_idx:])}'"
+                f"'{' '.join(tail_slice_raw[unclosed_cond_idx:])}'"
             )
     return dangling
 
@@ -928,12 +957,27 @@ def _check_bit_3_kurdish_sorani(
     if lang_code == "ckb" and isinstance(hook_title, str) and _has_arabic_regression(hook_title):
         arabic_regressions.append(f"hook:{hook_title}")
 
+    declared_lang = words_data.get("language")
+    if isinstance(declared_lang, str) and declared_lang.strip():
+        declared_norm = declared_lang.strip().lower()
+        if declared_norm != lang_code:
+            issues.append(
+                f".words.json language metadata {declared_norm!r} disagrees with "
+                f"expected language {lang_code!r}"
+            )
     if lang_code == "en":
         if latin_word_count == 0:
             issues.append("no English/Latin tokens found in .words.json")
     else:
         if kurdish_word_count == 0:
             issues.append("no Sorani Kurdish/Arabic-script tokens found in .words.json")
+    if word_objs:
+        detected_lang = detect_transcript_language(word_objs)
+        if detected_lang != lang_code:
+            issues.append(
+                f"detected transcript language {detected_lang!r} disagrees with "
+                f"expected language {lang_code!r}"
+            )
     if lang_code == "ckb" and arabic_regressions:
         issues.append(f"Arabic-only ي/ك regressions found: {arabic_regressions[:5]}")
     if non_monotonic_indices:
@@ -1102,9 +1146,10 @@ def _check_bit_4_story_context_closure(
                 )
         elif hook_toks:
             profile = get_language_profile(lang_code)
+            bad_openers = _NON_CKB_DANGLING_OPENERS.get(profile.code, frozenset())
             first_key = hook_toks[0].lower() if not profile.is_rtl else hook_toks[0]
             last_key = hook_toks[-1].lower() if not profile.is_rtl else hook_toks[-1]
-            if first_key in profile.weak_start_tokens:
+            if first_key in bad_openers:
                 dangling_clauses.append(
                     f"hook_title_ckb starts on weak start token {hook_toks[0]!r} ({raw_hook!r})"
                 )
@@ -2447,7 +2492,7 @@ def run_monitor(
 
     raw_lang = (
         language
-        if language is not None
+        if (language is not None and language.strip().lower() != "auto")
         else (words_data.get("language") if isinstance(words_data, Mapping) else None)
     )
     resolved_lang = (
