@@ -3117,3 +3117,66 @@ def test_p10_d383_shortening_and_lengthening_replace_repairs_split_3word_beats(
     assert res.script.caption_beats[0].power_word_index is None
     assert res.script.caption_beats[1].power_word_index == 2
     assert seen_sub_beats and [b.word_indices for b in seen_sub_beats[-1]] == [(0, 1), (2,), (3,)]
+
+
+def test_p10_arc_discovery_rejects_interior_incomplete_sentences_offline_and_path_a(
+    tmp_path: Path,
+) -> None:
+    """Offline and Gemini Path A arc discovery never emit spans crossing complete=False."""
+    from hawedit.sentences import Sentence
+    from hawedit.v8.episode import _discover_arcs_gemini_path_a, discover_viral_arcs_offline
+
+    def _sent(tokens: list[str], start_ms: int, end_ms: int, *, complete: bool = True) -> Sentence:
+        step = max(1, (end_ms - start_ms) // len(tokens))
+        ws = tuple(
+            Word(tok, start_ms + idx * step, min(end_ms, start_ms + (idx + 1) * step), 0.96)
+            for idx, tok in enumerate(tokens)
+        )
+        return Sentence(words=ws, complete=complete)
+
+    # Sentence 0..2 span 32 s, with sentence 1 incomplete BEFORE min_duration_ms (20 s) is hit.
+    # Sentence 3..4 form a clean 24 s complete arc right after the incomplete sentence!
+    sentences = (
+        _sent(["یەکەم", "بابەتی", "گرنگە."], 0, 10_000, complete=True),
+        _sent(["بەڵام", "ئەمە", "نیوەچڵە"], 10_200, 18_000, complete=False),
+        _sent(["کۆتایی", "بەشی", "یەکەم."], 18_200, 32_000, complete=True),
+        _sent(["نهێنی", "سەرکەوتنی", "کارەکە", "لێرەدایە."], 33_000, 45_000, complete=True),
+        _sent(["بۆیە", "هەمووان", "باوەڕیان", "پێکرد."], 45_200, 57_000, complete=True),
+    )
+    all_words = tuple(w for s in sentences for w in s.words)
+
+    # 1. Offline discovery must NEVER include incomplete sentence index 1, and picks clean (3, 4).
+    wav = _make_wav(tmp_path / "incomplete_guard.wav", duration_s=1.0)
+    arcs_off = discover_viral_arcs_offline(
+        sentences,
+        wav,
+        max_clips=3,
+        min_duration_ms=20_000,
+        max_duration_ms=40_000,
+        min_separation_ms=500,
+        language="ckb",
+    )
+    assert arcs_off
+    for sent_indices, _score, _reason in arcs_off:
+        assert 1 not in sent_indices
+        assert all(sentences[idx].complete for idx in sent_indices)
+    assert any(sent_indices == (3, 4) for sent_indices, _, _ in arcs_off)
+
+    # 2. Gemini Path A skips higher-scored candidate spanning incomplete index 1 and selects (3, 4).
+    def _fake_path_a(*_a: Any, **_kw: Any) -> list[Any]:
+        return [
+            types.SimpleNamespace(in_ms=0, out_ms=32_000, score=0.99, rank=1),
+            types.SimpleNamespace(in_ms=33_000, out_ms=57_000, score=0.85, rank=2),
+        ]
+
+    arcs_pa = _discover_arcs_gemini_path_a(
+        media_id="path-a-incomplete",
+        words=all_words,
+        sentences=sentences,
+        audio_wav_path=None,
+        cfg=V8EpisodeConfig(max_clips=2, min_separation_ms=500, language="ckb"),
+        gemini_discoverer=_fake_path_a,
+        language="ckb",
+    )
+    assert len(arcs_pa) == 1
+    assert arcs_pa[0][0] == (3, 4)

@@ -1165,15 +1165,17 @@ def discover_viral_arcs_offline(
         base_bonus, base_tags = sent_opening_meta[i]
         peak_excite = metrics[i].excitement_score
         for j in range(i, n):
+            s_end = sentences[j]
+            if not s_end.complete:
+                break
             if j > i and metrics[j].excitement_score > peak_excite:
                 peak_excite = metrics[j].excitement_score
-            s_end = sentences[j]
             span_ms = s_end.end_ms - start_ms
             if span_ms > max_duration_ms:
                 break
             if span_ms < min_duration_ms:
                 continue
-            if not s_end.complete or _ends_with_dangling(s_end):
+            if _ends_with_dangling(s_end):
                 continue
 
             span_n = j - i + 1
@@ -1826,7 +1828,7 @@ def _discover_arcs_gemini_path_a(
         )
         if not indices:
             continue
-        if not sentences[indices[0]].complete or not sentences[indices[-1]].complete:
+        if any(not sentences[idx].complete for idx in indices):
             continue
         span_start = sentences[indices[0]].start_ms
         span_end = sentences[indices[-1]].end_ms
