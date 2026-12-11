@@ -2982,3 +2982,138 @@ def test_p10_parallel_dual_gpu_offline_compilation_pool_and_surplus_cleanup(
     assert any(v >= 6 for v in seen_sem_cap)
     # Surplus reserve candidate 3 sidecars were cleaned up cleanly!
     assert not any(p.name.find("-r03-") != -1 for p in out_dir.iterdir() if p.is_file())
+
+
+def test_p10_d383_shortening_and_lengthening_replace_repairs_split_3word_beats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D-383 holds for shortening repairs in offline director AND lengthening replace repairs."""
+    from hawedit.v8.director import _build_offline_caption_beats
+    from hawedit.v8.editorial_polish import EditorialPolishResult
+
+    # 1. Shortening repair direction: repaired_words <=14 chars while raw_words is 17 chars.
+    raw_long = (
+        Word("ئەوە", 0, 200, 0.96),
+        Word("ژیری", 250, 450, 0.96),
+        Word("دەستکرد", 500, 750, 0.96),
+    )
+    repaired_short = (
+        Word("ئەوە", 0, 200, 0.96),
+        Word("ئەی", 250, 450, 0.96),
+        Word("ئای", 500, 750, 0.96),
+    )
+    assert len(" ".join(w.w for w in raw_long)) == 17
+    assert len(" ".join(w.w for w in repaired_short)) == 12
+    beats_guarded = _build_offline_caption_beats(
+        repaired_short,
+        power_indices=frozenset(),
+        raw_words=raw_long,
+    )
+    assert [b.word_indices for b in beats_guarded] == [(0, 1), (2,)]
+
+    # 2. Lengthening op="replace" direction in compiler.py:
+    #    Director emits a valid 12-char 3-word beat ('ئەوە ئەی ئای'), then polish/replace expands
+    #    it to 17 chars ('ئەوە ژیری دەستکرد'); compiler splits it cleanly without D-383 crash!
+    src = tmp_path / "replace_d383.mp4"
+    src.write_bytes(b"mp4")
+    wav = _make_wav(tmp_path / "replace_d383.wav")
+    words_short = (
+        Word("ئەوە", 0, 250, 0.97),
+        Word("ئەی", 300, 550, 0.97),
+        Word("ئای", 600, 900, 0.97),
+        Word("گرنگە.", 950, 1_400, 0.97),
+    )
+    monkeypatch.setattr(
+        compiler_mod,
+        "_prepare_real_timeline",
+        lambda **_kw: compiler_mod._PreparedTimeline(
+            source_width=1920,
+            source_height=1080,
+            source_fps=25.0,
+            effective_duration_ms=2_000,
+            effective_words=words_short,
+            raw_shot_cuts_ms=(),
+            effective_shot_cuts_ms=(),
+            effective_jump_cuts_ms=(),
+            silence_plan=None,
+            assembly_spans=None,
+            clip_wav_path=wav,
+            proxy_mp4_path=src,
+            director_proxy_mp4=None,
+        ),
+    )
+    monkeypatch.setattr(
+        "hawedit.visual_saliency.analyze_visual_saliency",
+        lambda *_a, **_kw: VisualSaliencyTimeline((), (), (), (), ("test",)),
+    )
+    monkeypatch.setattr(
+        "hawedit.v8.editorial_polish.polish_clip_editorial_ckb",
+        lambda *_a, **_kw: EditorialPolishResult(
+            hook_title_ckb="ئەوە ژیری دەستکرد گرنگە",
+            hook_synthesized=True,
+            word_repairs=(
+                WordRepair(word_index=1, original="ئەی", repaired="ژیری", reason="replace"),
+                WordRepair(word_index=2, original="ئای", repaired="دەستکرد", reason="replace"),
+            ),
+            insight_interrupts=(),
+            visual_cues=(),
+        ),
+    )
+
+    seen_sub_beats: list[tuple[CaptionBeat, ...]] = []
+
+    def _fake_subs(_self: Any, **kw: Any) -> SubtitleArtifact:
+        seen_sub_beats.append(kw["script"].caption_beats)
+        out_p: Path = kw["out_dir"]
+        out_p.mkdir(parents=True, exist_ok=True)
+        ass_p = out_p / f"{kw['script'].clip_id}.v8.ass"
+        ass_p.write_text("[Script Info]\n", encoding="utf-8")
+        return SubtitleArtifact(engine="libass", ass_path=ass_p, chunk_count=2)
+
+    def _fake_media(_self: Any, **kw: Any) -> Path:
+        mp4_p: Path = kw["output_mp4"]
+        mp4_p.write_bytes(b"mp4")
+        return mp4_p
+
+    monkeypatch.setattr(compiler_mod.DefaultV8SubtitleRenderer, "render_subtitles", _fake_subs)
+    monkeypatch.setattr(compiler_mod.DefaultV8ClipRenderer, "render_clip_media", _fake_media)
+
+    class _ShortBeatDir:
+        def direct_clip(self, **kw: Any) -> DirectorScript:
+            return DirectorScript(
+                clip_id=kw["clip_id"],
+                hook_title_ckb="ئەوە گرنگە",
+                caption_beats=(
+                    CaptionBeat(word_indices=(0, 1, 2), power_word_index=2, accent_color="#B8FF2E"),
+                    CaptionBeat(word_indices=(3,), power_word_index=None, accent_color="#FFE500"),
+                ),
+            )
+
+        def critique_clip(self, **_kw: Any) -> CritiqueVerdict:
+            return CritiqueVerdict(approved=True, score=95.0)
+
+    monkeypatch.setattr(compiler_mod, "create_director_brain", lambda *_a, **_kw: _ShortBeatDir())
+
+    res = compile_v8_clip(
+        source_mp4=src,
+        clip_id="r8-replace-d383",
+        clip_in_ms=0,
+        clip_out_ms=2_000,
+        words=words_short,
+        out_dir=tmp_path / "out_replace_d383",
+        config=V8CompileConfig(
+            language="ckb",
+            director_backend="gemini",
+            sub_engine="libass",
+            enable_audio_proofread=False,
+            enable_asd=False,
+            enable_grill=False,
+            enable_critique=False,
+            enable_local_vlm=False,
+        ),
+    )
+    assert [w.w for w in res.repaired_words[:3]] == ["ئەوە", "ژیری", "دەستکرد"]
+    assert [b.word_indices for b in res.script.caption_beats] == [(0, 1), (2,), (3,)]
+    assert res.script.caption_beats[0].power_word_index is None
+    assert res.script.caption_beats[1].power_word_index == 2
+    assert seen_sub_beats and [b.word_indices for b in seen_sub_beats[-1]] == [(0, 1), (2,), (3,)]

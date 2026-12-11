@@ -8772,6 +8772,7 @@ def compile_v8_clip(
             if filtered_dir_repairs != script.word_repairs:
                 script = replace(script, word_repairs=filtered_dir_repairs)
 
+        repairs_augmented = False
         if editorial_polish_res is not None and editorial_polish_res.word_repairs:
             # Audio-grounded multi-token repairs (merge/split/delete) preempt overlapping 1:1
             # Director guesses so split compounds like "باخ + لاوەیە -> پاقلاوەیە" never leave
@@ -8806,6 +8807,7 @@ def compile_v8_clip(
             )
             if combined_repairs != script.word_repairs:
                 script = replace(script, word_repairs=combined_repairs)
+                repairs_augmented = True
 
         # Augment multimodal Director repairs with deterministic Sorani spoken-year/number/compound
         # merges ("2000 و 30" -> "2030", "2 سەو پەنجا" -> "250", "سەپتای تڵ" -> "سەبتایتڵ") and
@@ -8875,6 +8877,8 @@ def compile_v8_clip(
                 merged_repairs = tuple(
                     sorted((*script.word_repairs, *extra_repairs), key=lambda r: r.word_index)
                 )
+                if extra_repairs:
+                    repairs_augmented = True
                 script = DirectorScript(
                     clip_id=script.clip_id,
                     hook_title_ckb=repaired_hook,
@@ -8885,6 +8889,46 @@ def compile_v8_clip(
                     visual_interrupts=script.visual_interrupts,
                     cold_open_span_ms=script.cold_open_span_ms,
                 )
+
+        # If compiler-augmented polish/deterministic repairs lengthened a 3-word beat past
+        # D-383's <= 14-char limit, split it into ([:2], [2:]) before _run validation.
+        if repairs_augmented and script.caption_beats and script.word_repairs and effective_words:
+            preview_texts = [w.w for w in effective_words]
+            for r in script.word_repairs:
+                end_i = r.span_end_index
+                if r.word_index < len(preview_texts) and end_i < len(preview_texts):
+                    preview_texts[r.word_index] = r.repaired
+                    for idx in range(r.word_index + 1, end_i + 1):
+                        preview_texts[idx] = ""
+            split_beats: list[CaptionBeat] = []
+            beats_split = False
+            for b in script.caption_beats:
+                non_empty = [
+                    preview_texts[i]
+                    for i in b.word_indices
+                    if 0 <= i < len(preview_texts) and preview_texts[i]
+                ]
+                if len(non_empty) == 3 and len(" ".join(non_empty)) > CAPTION_MAX_SHORT_3_CHARS:
+                    beats_split = True
+                    for sub in (b.word_indices[:2], b.word_indices[2:]):
+                        if not sub:
+                            continue
+                        sub_pw = (
+                            b.power_word_index
+                            if (b.power_word_index is not None and b.power_word_index in sub)
+                            else None
+                        )
+                        split_beats.append(
+                            CaptionBeat(
+                                word_indices=sub,
+                                power_word_index=sub_pw,
+                                accent_color=b.accent_color,
+                            )
+                        )
+                else:
+                    split_beats.append(b)
+            if beats_split:
+                script = replace(script, caption_beats=tuple(split_beats))
 
         # Normalize, space out, and guarantee full-clip coverage for text-only LLM caption_beats
         # so Electric Lime power words never bunch in the first 5 s or wash out to '#FFFFFF'.
@@ -9556,10 +9600,7 @@ def compile_v8_clip(
                     )
                     remapped_beats_set.add(effective_script.caption_beats)
                 elif (
-                    (
-                        effective_script.word_repairs
-                        and any(r.op != "replace" for r in effective_script.word_repairs)
-                    )
+                    bool(effective_script.word_repairs)
                     or coherence_applied
                     or stutter_deduped
                     or laughter_stripped

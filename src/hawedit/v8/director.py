@@ -2140,6 +2140,7 @@ def _build_offline_caption_beats(
     repaired_words: Sequence[Word],
     *,
     power_indices: frozenset[int],
+    raw_words: Sequence[Word] | None = None,
     max_short_3_chars: int = 14,
     long_word_chars: int = 8,
     pause_split_ms: int = 260,
@@ -2161,7 +2162,8 @@ def _build_offline_caption_beats(
             idx += 1
             continue
 
-        # Attempt 3 short words ONLY if <= max_short_3_chars total (matching schema.py D-383 law).
+        # Attempt 3 short words ONLY if <= max_short_3_chars total (matching schema.py D-383 law)
+        # on BOTH repaired_words and raw_words (when supplied).
         if idx + 2 < n:
             w0, w1, w2 = repaired_words[idx], repaired_words[idx + 1], repaired_words[idx + 2]
             c1 = w1.w.strip(_PUNCT_STRIP)
@@ -2169,6 +2171,12 @@ def _build_offline_caption_beats(
             gap01 = w1.start_ms - w0.end_ms
             gap12 = w2.start_ms - w1.end_ms
             surface_3 = f"{w0.w} {w1.w} {w2.w}"
+            raw_3_ok = (
+                raw_words is None
+                or idx + 2 >= len(raw_words)
+                or len(f"{raw_words[idx].w} {raw_words[idx + 1].w} {raw_words[idx + 2].w}")
+                <= max_short_3_chars
+            )
             if (
                 (idx + 1) not in power_indices
                 and (idx + 2) not in power_indices
@@ -2177,6 +2185,7 @@ def _build_offline_caption_beats(
                 and gap01 <= pause_split_ms
                 and gap12 <= pause_split_ms
                 and len(surface_3) <= max_short_3_chars
+                and raw_3_ok
             ):
                 beats.append(CaptionBeat(word_indices=(idx, idx + 1, idx + 2)))
                 idx += 3
@@ -2349,6 +2358,7 @@ class OfflineRestrainedDirector:
         caption_beats = _build_offline_caption_beats(
             repaired_words,
             power_indices=power_indices,
+            raw_words=words,
         )
 
         # 6. Earned visual interrupts: 0 on clips < 28 s, 1-2 on clips >= 28 s.
