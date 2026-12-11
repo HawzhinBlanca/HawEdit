@@ -20,6 +20,7 @@ import threading
 import uuid
 import weakref
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -34,6 +35,7 @@ __all__ = [
     "EpisodeProxyError",
     "build_or_load_episode_proxy",
     "clear_cuda_hwdecode_probe_cache",
+    "detect_cuda_gpu_indices",
     "probe_cuda_hwdecode_supported",
     "probe_cuda_scale_filter_supported",
     "slice_proxy_spans_fast",
@@ -52,9 +54,11 @@ _META_SCHEMA_VERSION: Final[int] = 1
 _PROBE_TIMEOUT_S: Final[float] = 30.0
 _ENCODE_TIMEOUT_S: Final[float] = 7_200.0
 _SLICE_TIMEOUT_S: Final[float] = 600.0
+_DUAL_GPU_MIN_DURATION_S: Final[float] = 600.0
 _CUDA_PROBE_LOCK: Final = threading.Lock()
 _CUDA_RUNTIME_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
 _CUDA_SCALE_PROBE_CACHE: dict[str, tuple[bool, weakref.ReferenceType[Any] | None]] = {}
+_CUDA_GPU_INDICES_CACHE: tuple[tuple[int, ...], weakref.ReferenceType[Any] | None] | None = None
 
 
 class EpisodeProxyError(RuntimeError):
@@ -109,10 +113,71 @@ def _assert_not_symlink_or_reparse(path: Path, label: str) -> None:
 
 
 def clear_cuda_hwdecode_probe_cache() -> None:
-    """Clear per-process runtime CUDA hardware-decode and scale_cuda probe caches (for tests)."""
+    """Clear per-process runtime CUDA hardware-decode, scale_cuda, and GPU index probe caches."""
+    global _CUDA_GPU_INDICES_CACHE
     with _CUDA_PROBE_LOCK:
         _CUDA_RUNTIME_PROBE_CACHE.clear()
         _CUDA_SCALE_PROBE_CACHE.clear()
+        _CUDA_GPU_INDICES_CACHE = None
+
+
+def detect_cuda_gpu_indices() -> tuple[int, ...]:
+    """Return available CUDA GPU indices from ``nvidia-smi``, or ``()`` on CPU-only/error hosts.
+
+    Cached per process against ``subprocess.run`` identity so monkeypatched runners in tests
+    never observe stale results.
+    """
+    global _CUDA_GPU_INDICES_CACHE
+    runner = subprocess.run
+    with _CUDA_PROBE_LOCK:
+        cached = _CUDA_GPU_INDICES_CACHE
+        if cached is not None:
+            cached_indices, cached_ref = cached
+            if cached_ref is not None and cached_ref() is runner:
+                return cached_indices
+
+    indices: list[int] = []
+    try:
+        proc = runner(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        if proc.returncode == 0:
+            seen: set[int] = set()
+            valid = True
+            for raw_line in proc.stdout.splitlines():
+                tok = raw_line.strip()
+                if not tok:
+                    continue
+                try:
+                    idx = int(tok)
+                except ValueError:
+                    valid = False
+                    break
+                if idx < 0:
+                    valid = False
+                    break
+                if idx not in seen:
+                    seen.add(idx)
+                    indices.append(idx)
+            if not valid:
+                indices.clear()
+    except (OSError, subprocess.SubprocessError):
+        indices.clear()
+
+    result = tuple(indices)
+    try:
+        runner_ref: weakref.ReferenceType[Any] | None = weakref.ref(runner)
+    except TypeError:
+        runner_ref = None
+    with _CUDA_PROBE_LOCK:
+        _CUDA_GPU_INDICES_CACHE = (result, runner_ref)
+    return result
 
 
 def _probe_cuda_device_runtime(ffmpeg: Path) -> bool:
@@ -409,24 +474,36 @@ def _load_cached_proxy(
         return None
 
 
-def _proxy_encode_args(use_nvenc: bool, gop: int, *, cuda_frames: bool = False) -> list[str]:
+def _proxy_encode_args(
+    use_nvenc: bool,
+    gop: int,
+    *,
+    cuda_frames: bool = False,
+    gpu_index: int | None = None,
+) -> list[str]:
     if use_nvenc:
         args = [
             "-c:v",
             Encoder.NVENC.value,
-            "-preset",
-            "p1",
-            "-rc",
-            "vbr",
-            "-cq",
-            "26",
-            "-b:v",
-            "0",
-            "-g",
-            str(gop),
-            "-bf",
-            "0",
         ]
+        if gpu_index is not None:
+            args.extend(["-gpu", str(gpu_index)])
+        args.extend(
+            [
+                "-preset",
+                "p1",
+                "-rc",
+                "vbr",
+                "-cq",
+                "26",
+                "-b:v",
+                "0",
+                "-g",
+                str(gop),
+                "-bf",
+                "0",
+            ]
+        )
         # Pure-GPU CUDA frames already carry NV12 surfaces from scale_cuda; forcing -pix_fmt yuv420p
         # injects a software format filter that fails on AV_PIX_FMT_CUDA links.
         if not cuda_frames:
@@ -547,44 +624,23 @@ def build_or_load_episode_proxy(
     token = uuid.uuid4().hex[:12]
     tmp_proxy = work_dir / f".{token}.proxy.mp4"
     tmp_wav = work_dir / f".{token}.audio.wav"
-    cmd: list[str] = [
-        str(ffmpeg),
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        *hwaccel_in_args,
-        "-i",
-        str(source_video),
-        "-map",
-        "0:v:0",
-        "-vf",
-        vf_expr,
-        *_proxy_encode_args(use_nvenc, gop, cuda_frames=use_cuda_scale),
-        "-an",
-        "-movflags",
-        "+faststart",
-        "-f",
-        "mp4",
-        str(tmp_proxy),
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-ac",
-        "2",
-        "-ar",
-        "48000",
-        "-c:a",
-        "pcm_s16le",
-        "-f",
-        "wav",
-        str(tmp_wav),
-    ]
+    tmp_part0 = work_dir / f".{token}.part0.mp4"
+    tmp_part1 = work_dir / f".{token}.part1.mp4"
+    tmp_concat = work_dir / f".{token}.concat.txt"
 
-    try:
+    duration_s = duration_ms / 1000.0
+    gpu_indices = (
+        detect_cuda_gpu_indices()
+        if (hwaccel_used == "cuda" and use_nvenc and duration_s >= _DUAL_GPU_MIN_DURATION_S)
+        else ()
+    )
+    mid_frame = int(round((duration_s / 2.0) * float(fps)))
+    use_dual_gpu = len(gpu_indices) >= 2 and mid_frame >= 1
+
+    def _run_ffmpeg_step(step_cmd: list[str], label: str) -> None:
         try:
             proc = subprocess.run(
-                cmd,
+                step_cmd,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -593,12 +649,172 @@ def build_or_load_episode_proxy(
                 timeout=_ENCODE_TIMEOUT_S,
             )
         except (OSError, subprocess.SubprocessError) as exc:
-            raise EpisodeProxyError(f"Episode proxy ffmpeg failed: {exc}") from exc
+            raise EpisodeProxyError(f"{label} failed: {exc}") from exc
         if proc.returncode != 0:
             raise EpisodeProxyError(
-                f"Episode proxy ffmpeg exited {proc.returncode} "
-                f"(hwaccel={hwaccel_used}): {proc.stderr[-400:]}"
+                f"{label} exited {proc.returncode} (hwaccel={hwaccel_used}): {proc.stderr[-400:]}"
             )
+
+    try:
+        if use_dual_gpu:
+            g0, g1 = gpu_indices[0], gpu_indices[1]
+            mid_s = mid_frame / float(fps)
+            fps_str = f"{float(fps):g}"
+
+            def _gpu_hw_args(gpu_idx: int) -> tuple[str, ...]:
+                if use_cuda_scale:
+                    return (
+                        "-hwaccel",
+                        "cuda",
+                        "-hwaccel_device",
+                        str(gpu_idx),
+                        "-hwaccel_output_format",
+                        "cuda",
+                    )
+                return ("-hwaccel", "cuda", "-hwaccel_device", str(gpu_idx))
+
+            cmd_part0: list[str] = [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *_gpu_hw_args(g0),
+                "-i",
+                str(source_video),
+                "-map",
+                "0:v:0",
+                "-vf",
+                vf_expr,
+                "-r",
+                fps_str,
+                "-frames:v",
+                str(mid_frame),
+                *_proxy_encode_args(True, gop, cuda_frames=use_cuda_scale, gpu_index=g0),
+                "-an",
+                "-f",
+                "mp4",
+                str(tmp_part0),
+            ]
+            cmd_part1: list[str] = [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *_gpu_hw_args(g1),
+                "-ss",
+                f"{mid_s:.6f}",
+                "-i",
+                str(source_video),
+                "-map",
+                "0:v:0",
+                "-vf",
+                vf_expr,
+                "-r",
+                fps_str,
+                *_proxy_encode_args(True, gop, cuda_frames=use_cuda_scale, gpu_index=g1),
+                "-an",
+                "-f",
+                "mp4",
+                str(tmp_part1),
+            ]
+            cmd_audio: list[str] = [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(source_video),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(tmp_wav),
+            ]
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f0 = pool.submit(_run_ffmpeg_step, cmd_part0, f"Episode proxy GPU {g0} half 0")
+                f1 = pool.submit(_run_ffmpeg_step, cmd_part1, f"Episode proxy GPU {g1} half 1")
+                fa = pool.submit(_run_ffmpeg_step, cmd_audio, "Episode proxy audio extraction")
+                f0.result()
+                f1.result()
+                fa.result()
+            if not tmp_part0.is_file() or tmp_part0.stat().st_size <= 0:
+                raise EpisodeProxyError(f"Episode proxy half 0 produced no bytes: {tmp_part0}")
+            if not tmp_part1.is_file() or tmp_part1.stat().st_size <= 0:
+                raise EpisodeProxyError(f"Episode proxy half 1 produced no bytes: {tmp_part1}")
+
+            p0_escaped = tmp_part0.resolve().as_posix().replace("'", "'\\''")
+            p1_escaped = tmp_part1.resolve().as_posix().replace("'", "'\\''")
+            tmp_concat.write_text(
+                f"file '{p0_escaped}'\nfile '{p1_escaped}'\n",
+                encoding="utf-8",
+            )
+            cmd_concat: list[str] = [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(tmp_concat),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                str(tmp_proxy),
+            ]
+            _run_ffmpeg_step(cmd_concat, "Episode proxy lossless concat")
+        else:
+            cmd: list[str] = [
+                str(ffmpeg),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *hwaccel_in_args,
+                "-i",
+                str(source_video),
+                "-map",
+                "0:v:0",
+                "-vf",
+                vf_expr,
+                *_proxy_encode_args(use_nvenc, gop, cuda_frames=use_cuda_scale),
+                "-an",
+                "-movflags",
+                "+faststart",
+                "-f",
+                "mp4",
+                str(tmp_proxy),
+                "-map",
+                "0:a:0",
+                "-vn",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "pcm_s16le",
+                "-f",
+                "wav",
+                str(tmp_wav),
+            ]
+            _run_ffmpeg_step(cmd, "Episode proxy ffmpeg")
+
         if not tmp_proxy.is_file() or tmp_proxy.stat().st_size <= 0:
             raise EpisodeProxyError(f"Episode proxy ffmpeg produced no video bytes: {tmp_proxy}")
         if not tmp_wav.is_file() or tmp_wav.stat().st_size <= 44:
@@ -611,6 +827,10 @@ def build_or_load_episode_proxy(
         tmp_proxy.unlink(missing_ok=True)
         tmp_wav.unlink(missing_ok=True)
         raise
+    finally:
+        tmp_part0.unlink(missing_ok=True)
+        tmp_part1.unlink(missing_ok=True)
+        tmp_concat.unlink(missing_ok=True)
 
     meta_doc: dict[str, Any] = {
         "schema_version": _META_SCHEMA_VERSION,
@@ -658,10 +878,8 @@ def slice_proxy_spans_fast(
     """
     from hawedit.assembly import (
         AssemblySpan,
-        _needs_per_span_inputs,
-        _per_span_input_args,
         assembled_splice_filter,
-        assembly_seek_args,
+        clustered_span_input_args,
     )
     from hawedit.sentences import Sentence
     from hawedit.transcripts import Word
@@ -717,25 +935,17 @@ def slice_proxy_spans_fast(
     token = uuid.uuid4().hex[:12]
     tmp_out = dest_mp4.parent / f".{token}.slice.mp4"
 
-    if _needs_per_span_inputs(norm_spans):
-        source_args, span_offsets = _per_span_input_args(norm_spans, proxy.proxy_video_640p)
-        v_splice = assembled_splice_filter(
-            norm_spans,
-            crossfade_ms=0,
-            input_offsets_ms=span_offsets,
-            fps=proxy.fps,
-            video_only=True,
-        )
-    else:
-        seek_args, seek_offset = assembly_seek_args(norm_spans)
-        source_args = [*seek_args, "-i", str(proxy.proxy_video_640p)]
-        v_splice = assembled_splice_filter(
-            norm_spans,
-            crossfade_ms=0,
-            input_offset_ms=seek_offset,
-            fps=proxy.fps,
-            video_only=True,
-        )
+    source_args, span_input_indices, span_offsets = clustered_span_input_args(
+        norm_spans, proxy.proxy_video_640p
+    )
+    v_splice = assembled_splice_filter(
+        norm_spans,
+        crossfade_ms=0,
+        input_offsets_ms=span_offsets,
+        input_indices=span_input_indices,
+        fps=proxy.fps,
+        video_only=True,
+    )
 
     # Mirror render_clip's v=1:a=1 concat segment-end anchoring using zero-cost silent anchors
     # so non-40ms-aligned spans never accumulate per-span frame truncation drift vs 4K render.

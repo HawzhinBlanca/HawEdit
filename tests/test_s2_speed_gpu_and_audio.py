@@ -259,13 +259,26 @@ def test_resolve_mirage_pool_size_bounds_env_and_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("HAWEDIT_MIRAGE_WORKERS", raising=False)
-    for cpus, expected in ((1, 1), (2, 1), (4, 1), (8, 2), (12, 3), (128, 3)):
+    monkeypatch.delenv("HAWEDIT_MIRAGE_POOL_SIZE", raising=False)
+    # Low-RAM / probe-failure hosts stay safely capped at 3 (min(3, max(1, cpus // 4))).
+    for ram_bytes in (16 * 1024**3, None):
+        monkeypatch.setattr(mirage_mod, "_detect_total_ram_bytes", lambda r=ram_bytes: r)
+        for cpus, expected in ((1, 1), (2, 1), (4, 1), (8, 2), (12, 3), (128, 3)):
+            monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
+            assert resolve_mirage_pool_size() == expected
+
+    # High-RAM hosts (>= 24 GiB) scale up to min(8, max(1, cpus // 8)).
+    monkeypatch.setattr(mirage_mod, "_detect_total_ram_bytes", lambda: 64 * 1024**3)
+    for cpus, expected in ((1, 1), (8, 1), (16, 2), (32, 4), (64, 8), (128, 8)):
         monkeypatch.setattr(os, "cpu_count", lambda c=cpus: c)
         assert resolve_mirage_pool_size() == expected
 
     monkeypatch.setenv("HAWEDIT_MIRAGE_WORKERS", "2")
     assert resolve_mirage_pool_size() == 2
     assert resolve_mirage_pool_size(4) == 4
+    monkeypatch.setenv("HAWEDIT_MIRAGE_POOL_SIZE", "5")
+    assert resolve_mirage_pool_size() == 5
+    monkeypatch.delenv("HAWEDIT_MIRAGE_POOL_SIZE", raising=False)
 
     for bad_env in ("0", "-1", "abc"):
         monkeypatch.setenv("HAWEDIT_MIRAGE_WORKERS", bad_env)

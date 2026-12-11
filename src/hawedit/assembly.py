@@ -63,6 +63,8 @@ __all__ = [
     "assemble_spans",
     "assembled_splice_filter",
     "assembly_seek_args",
+    "cluster_assembly_spans",
+    "clustered_span_input_args",
     "judge_assembled_reel_multimodal",
     "judge_assembly",
     "plan_viral_story_cut",
@@ -71,7 +73,8 @@ __all__ = [
 
 _MIN_E3_PAD_MS: Final = 30
 _MAX_E3_PAD_MS: Final = 120
-_PER_SPAN_SEEK_GAP_MS: Final = 120_000
+_CLUSTER_GAP_MS: Final = 12_000
+_PER_SPAN_SEEK_GAP_MS: Final = _CLUSTER_GAP_MS
 _COLD_OPEN_MIN_CLIP_MS: Final = 25_000
 _COLD_OPEN_LATE_FRACTION: Final = 0.40
 _COLD_OPEN_MIN_BODY_OFFSET_MS: Final = 5_000
@@ -349,16 +352,76 @@ def assembly_seek_args(spans: Sequence[AssemblySpan]) -> tuple[list[str], int]:
     return (["-ss", f"{seek_in / 1000.0:.3f}", "-t", f"{dur_ms / 1000.0:.3f}"], seek_in)
 
 
+def cluster_assembly_spans(
+    spans: Sequence[AssemblySpan],
+    *,
+    max_gap_ms: int = _CLUSTER_GAP_MS,
+) -> tuple[tuple[AssemblySpan, ...], ...]:
+    """Group consecutive in-order spans whose gap is ``<= max_gap_ms`` into seek clusters.
+
+    Out-of-order / cold-open / overlapping spans (``curr.source_in_ms < prev.source_out_ms``)
+    or gaps exceeding ``max_gap_ms`` start a new cluster so 4K decode skips dead interior gaps.
+    """
+    if not spans:
+        raise ValueError("Cannot cluster empty spans")
+    if max_gap_ms < 0:
+        raise ValueError(f"max_gap_ms must be non-negative, got {max_gap_ms}")
+    clusters: list[list[AssemblySpan]] = [[spans[0]]]
+    for prev, curr in pairwise(spans):
+        if curr.source_in_ms < prev.source_out_ms or (
+            curr.source_in_ms - prev.source_out_ms > max_gap_ms
+        ):
+            clusters.append([curr])
+        else:
+            clusters[-1].append(curr)
+    return tuple(tuple(c) for c in clusters)
+
+
+def clustered_span_input_args(
+    spans: Sequence[AssemblySpan],
+    source_video_path: Path,
+    *,
+    max_gap_ms: int = _CLUSTER_GAP_MS,
+) -> tuple[list[str], tuple[int, ...], tuple[int, ...]]:
+    """Build gap-clustered FFmpeg seek args, per-span input indices, and per-span offsets.
+
+    Returns ``(input_args, span_input_indices, span_offsets_ms)`` with one ``-ss/-t -i`` input
+    per cluster (omitting ``-ss/-t`` for a single early cluster with ``min_in < 2_000``).
+    """
+    clusters = cluster_assembly_spans(spans, max_gap_ms=max_gap_ms)
+    args: list[str] = []
+    span_indices: list[int] = []
+    span_offsets: list[int] = []
+    for cluster_idx, cluster in enumerate(clusters):
+        c_in = min(sp.source_in_ms for sp in cluster)
+        c_out = max(sp.source_out_ms for sp in cluster)
+        if len(clusters) == 1 and c_in < 2_000:
+            seek_in = 0
+            args.extend(["-i", str(source_video_path)])
+        else:
+            seek_in = c_in - 1_000 if c_in >= 2_000 else 0
+            dur_ms = (c_out + 1_000) - seek_in
+            args.extend(
+                [
+                    "-ss",
+                    f"{seek_in / 1000.0:.3f}",
+                    "-t",
+                    f"{dur_ms / 1000.0:.3f}",
+                    "-i",
+                    str(source_video_path),
+                ]
+            )
+        for _ in cluster:
+            span_indices.append(cluster_idx)
+            span_offsets.append(seek_in)
+    return args, tuple(span_indices), tuple(span_offsets)
+
+
 def _needs_per_span_inputs(spans: Sequence[AssemblySpan]) -> bool:
-    """Return True when multi-span assembly has out-of-order/overlapping spans or >120s gaps."""
+    """Return True when multi-span assembly needs >1 seek cluster (out-of-order or >12s gap)."""
     if len(spans) <= 1:
         return False
-    for prev, curr in pairwise(spans):
-        if curr.source_in_ms < prev.source_out_ms:
-            return True
-        if curr.source_in_ms - prev.source_out_ms > _PER_SPAN_SEEK_GAP_MS:
-            return True
-    return False
+    return len(cluster_assembly_spans(spans)) > 1
 
 
 def _per_span_input_args(
@@ -393,6 +456,7 @@ def assembled_splice_filter(
     crossfade_ms: int = 0,
     input_offset_ms: int = 0,
     input_offsets_ms: Sequence[int] | None = None,
+    input_indices: Sequence[int] | None = None,
     fps: float = 25.0,
     video_only: bool = False,
 ) -> str:
@@ -409,6 +473,14 @@ def assembled_splice_filter(
     if crossfade_ms < 0:
         raise ValueError(f"crossfade_ms must be non-negative, got {crossfade_ms}")
     min_frame_ms = max(1, int(math.floor(1000.0 / float(fps))))
+    if input_indices is not None:
+        if len(input_indices) != len(spans):
+            raise ValueError(
+                f"input_indices length ({len(input_indices)}) must match spans ({len(spans)})"
+            )
+        for idx_val in input_indices:
+            if type(idx_val) is not int or idx_val < 0:
+                raise ValueError(f"input_indices entry must be a non-negative int, got {idx_val!r}")
     if input_offsets_ms is not None:
         if len(input_offsets_ms) != len(spans):
             raise ValueError(
@@ -426,7 +498,11 @@ def assembled_splice_filter(
 
     n = len(spans)
     for i, span in enumerate(spans):
-        src_idx = i if input_offsets_ms is not None else 0
+        src_idx = (
+            input_indices[i]
+            if input_indices is not None
+            else (i if input_offsets_ms is not None else 0)
+        )
         offset_ms = input_offsets_ms[i] if input_offsets_ms is not None else input_offset_ms
         in_s = (span.source_in_ms - offset_ms) / 1000.0
         out_s = (span.source_out_ms - offset_ms) / 1000.0
@@ -570,13 +646,14 @@ def render_assembled_reel(
     )
     ass_path.write_text(ass_content, encoding="utf-8")
 
-    if _needs_per_span_inputs(reel.spans):
-        input_args, per_span_offsets = _per_span_input_args(reel.spans, source_video_path)
-        splice_part = assembled_splice_filter(reel.spans, input_offsets_ms=per_span_offsets)
-    else:
-        seek_args, input_offset_ms = assembly_seek_args(reel.spans)
-        input_args = [*seek_args, "-i", str(source_video_path)]
-        splice_part = assembled_splice_filter(reel.spans, input_offset_ms=input_offset_ms)
+    input_args, span_input_indices, span_offsets = clustered_span_input_args(
+        reel.spans, source_video_path
+    )
+    splice_part = assembled_splice_filter(
+        reel.spans,
+        input_offsets_ms=span_offsets,
+        input_indices=span_input_indices,
+    )
     sub_filter = subtitle_filter(ass_path, resolved_fonts)
 
     video_filter = crop_filter(

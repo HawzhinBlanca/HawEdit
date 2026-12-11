@@ -1098,7 +1098,7 @@ def _smooth_high_flux_splice_transients(
     if n_total < 8 or overlap_end <= overlap_start:
         return blended_2d
 
-    collar = max(4, int(round(0.002 * sample_rate)))
+    collar = max(4, int(round(0.004 * sample_rate)))
     z_lo = max(1, overlap_start - collar)
     z_hi = min(n_total - 1, overlap_end + collar)
     if z_hi - z_lo < 3:

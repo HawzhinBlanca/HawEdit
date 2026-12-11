@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import ctypes
 import hashlib
 import hmac
 import importlib
@@ -35,6 +36,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import deque
@@ -404,26 +406,82 @@ def _resolve_cactus_python(cactus_python: Path | None = None) -> Path | None:
     return cand if cand.is_file() else None
 
 
+_HIGH_RAM_THRESHOLD_BYTES: Final[int] = 24 * 1024 * 1024 * 1024
+
+
+def _detect_total_ram_bytes() -> int | None:
+    """Return total physical system RAM in bytes, or ``None`` if unavailable."""
+    if sys.platform == "win32":
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = (
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            )
+
+        windll: Any = getattr(ctypes, "windll", None)
+        if windll is None:
+            return None
+        try:
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                total = int(mem.ullTotalPhys)
+                return total if total > 0 else None
+        except (OSError, AttributeError, ValueError):
+            return None
+        return None
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        return kb * 1024 if kb > 0 else None
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def resolve_mirage_pool_size(pool_size: int | None = None) -> int:
-    """Return bounded Cactus Mirage worker pool size (default ``min(3, max(1, cpus//4))``)."""
+    """Return bounded Cactus Mirage worker pool size scaled by RAM and logical CPUs.
+
+    - Honors explicit ``pool_size`` first, then ``HAWEDIT_MIRAGE_POOL_SIZE`` /
+      ``HAWEDIT_MIRAGE_WORKERS`` env overrides.
+    - When system RAM is ``>= 24 GiB``, scales up to ``min(8, max(1, cpus // 8))``.
+    - On lower-RAM hosts or probe failure, caps safely at ``min(3, max(1, cpus // 4))``.
+    """
     if pool_size is not None:
         if type(pool_size) is not int or pool_size < 1:
             raise CactusMirageError(
                 f"Mirage worker pool_size must be a positive int, got {pool_size!r}"
             )
         return pool_size
-    env_raw = (os.environ.get("HAWEDIT_MIRAGE_WORKERS") or "").strip()
-    if env_raw:
-        try:
-            parsed = int(env_raw)
-        except ValueError as exc:
-            raise CactusMirageError(
-                f"Invalid HAWEDIT_MIRAGE_WORKERS={env_raw!r}; expected positive integer"
-            ) from exc
-        if parsed < 1:
-            raise CactusMirageError(f"HAWEDIT_MIRAGE_WORKERS must be >= 1, got {parsed}")
-        return parsed
-    return min(3, max(1, (os.cpu_count() or 2) // 4))
+    for env_name in ("HAWEDIT_MIRAGE_POOL_SIZE", "HAWEDIT_MIRAGE_WORKERS"):
+        env_raw = (os.environ.get(env_name) or "").strip()
+        if env_raw:
+            try:
+                parsed = int(env_raw)
+            except ValueError as exc:
+                raise CactusMirageError(
+                    f"Invalid {env_name}={env_raw!r}; expected positive integer"
+                ) from exc
+            if parsed < 1:
+                raise CactusMirageError(f"{env_name} must be >= 1, got {parsed}")
+            return parsed
+    cpus = os.cpu_count() or 2
+    total_ram = _detect_total_ram_bytes()
+    if total_ram is not None and total_ram >= _HIGH_RAM_THRESHOLD_BYTES:
+        return min(8, max(1, cpus // 8))
+    return min(3, max(1, cpus // 4))
 
 
 class _SubprocessMirageRunner:
