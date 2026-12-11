@@ -68,6 +68,7 @@ __all__ = [
     "detect_kurdish_asr_suspects",
     "has_unclosed_sorani_ezafe",
     "is_echo_or_weak_hook",
+    "is_hallucinated_fused_echo_repair",
     "is_stronger_hook",
     "polish_clip_editorial_ckb",
     "repair_kurdish_spoken_numbers_and_compounds",
@@ -320,7 +321,6 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
         "ڕێڕەوی کات",
         "ڕاستی",
         "ڕاستی گرنگ",
-        "تێبینی گرنگ",
         "دەرەنجام",
         "ئەنجام",
         "پێشبینی",
@@ -333,6 +333,7 @@ _CLEAN_CARD_KICKERS: Final[frozenset[str]] = frozenset(
         "داهێنان",
     }
 )
+_BANNED_GENERIC_KICKERS_CKB: Final[frozenset[str]] = frozenset({"تێبینی گرنگ"})
 _CKB_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"چۆن", "بۆچی", "کێ", "کام", "ئایا"})
 _EN_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"why", "how", "what", "who", "which"})
 _AR_INTERROGATIVE_TOKENS: Final[frozenset[str]] = frozenset({"لماذا", "كيف", "هل", "من", "أي"})
@@ -418,6 +419,7 @@ def _normalize_card_kicker(
     )
     if (
         clean
+        and clean not in _BANNED_GENERIC_KICKERS_CKB
         and _has_target_script(clean, require_arabic_script=require_arabic)
         and not _contains_broken_asr_token(clean, garbled_originals)
         and (
@@ -680,6 +682,63 @@ _GLUED_VERBAL_SUBSTRS: Final[tuple[str, ...]] = (
 )
 
 
+_DOUBLED_SORANI_MORPHEMES: Final[tuple[str, ...]] = ("ەکەک", "ێکێک", "انان")
+
+
+def _edit_distance(source: str, target: str) -> int:
+    """Exact Levenshtein character edit distance."""
+    if source == target:
+        return 0
+    if not source:
+        return len(target)
+    if not target:
+        return len(source)
+    if len(source) < len(target):
+        source, target = target, source
+    prev = list(range(len(target) + 1))
+    for i, sc in enumerate(source, start=1):
+        cur = [i] + [0] * len(target)
+        for j, tc in enumerate(target, start=1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (sc != tc))
+        prev = cur
+    return prev[-1]
+
+
+def is_hallucinated_fused_echo_repair(
+    original: str,
+    repaired: str,
+    prev_tokens: Sequence[str],
+) -> bool:
+    """Reject a replace repair that fuses the preceding 2 tokens while sharing <25% similarity."""
+    orig_norm = original.strip(_STRIP_EDGE).replace("\u200c", "")
+    rep_norm = repaired.strip(_STRIP_EDGE).replace("\u200c", "")
+    if not orig_norm or not rep_norm or orig_norm == rep_norm:
+        return False
+    clean_prev = [
+        tok.strip(_STRIP_EDGE).replace("\u200c", "")
+        for tok in prev_tokens
+        if tok.strip(_STRIP_EDGE).replace("\u200c", "")
+    ]
+    if len(clean_prev) < 2:
+        return False
+    fused = f"{clean_prev[-2]}{clean_prev[-1]}"
+    if len(fused) < 4:
+        return False
+    fused_dist = _edit_distance(rep_norm, fused)
+    fused_sim = 1.0 - (fused_dist / float(max(len(rep_norm), len(fused))))
+    fuses_prev_two = (
+        rep_norm == fused
+        or (len(fused) >= 5 and (rep_norm.startswith(fused) or fused.startswith(rep_norm)))
+        or fused_sim >= 0.85
+    )
+    if not fuses_prev_two:
+        return False
+    orig_dist = _edit_distance(orig_norm, rep_norm)
+    sim_orig = 1.0 - (orig_dist / float(len(orig_norm)))
+    sim_max = 1.0 - (orig_dist / float(max(len(orig_norm), len(rep_norm))))
+    return sim_orig < 0.25 or sim_max < 0.25
+
+
 def detect_kurdish_asr_suspects(
     words: Sequence[Word],
     *,
@@ -737,6 +796,10 @@ def detect_kurdish_asr_suspects(
             sub in tok and not tok.startswith(sub) for sub in _GLUED_VERBAL_SUBSTRS
         ):
             _add(idx, "split-candidate")
+        if any(sub in tok for sub in _DOUBLED_SORANI_MORPHEMES):
+            _add(idx, "doubled-morpheme")
+        if tok == "لەدایکە":
+            _add(idx, "split-candidate")
     return {k: tuple(v) for k, v in suspects.items()}
 
 
@@ -745,6 +808,7 @@ def _is_safe_single_word_repair(
     repaired: str,
     *,
     require_arabic_script: bool = True,
+    prev_tokens: Sequence[str] = (),
 ) -> bool:
     """Reject multi-word expansions, wrong-script hallucinations, or wild rewrites."""
     orig = original.strip()
@@ -756,6 +820,8 @@ def _is_safe_single_word_repair(
     if len(rep) > max(24, len(orig) * 2 + 4):
         return False
     if not _has_target_script(rep, require_arabic_script=require_arabic_script):
+        return False
+    if prev_tokens and is_hallucinated_fused_echo_repair(orig, rep, prev_tokens):
         return False
     if require_arabic_script:
         # Never strip or rewrite valid Sorani grammatical endings ('ێکی', 'ییە', 'ەکا').
@@ -1133,8 +1199,12 @@ def _is_safe_multi_token_repair(
 ) -> bool:
     """Validate replace/merge/split/delete repairs while protecting grammar & numbers."""
     if op == "replace":
+        prev_toks = tuple(words[k].w for k in range(max(0, word_index - 2), word_index))
         return end_word_index is None and _is_safe_single_word_repair(
-            words[word_index].w, repaired, require_arabic_script=require_arabic_script
+            words[word_index].w,
+            repaired,
+            require_arabic_script=require_arabic_script,
+            prev_tokens=prev_toks,
         )
     if op == "merge":
         if end_word_index is None or not (word_index < end_word_index <= word_index + 2):
@@ -1940,7 +2010,10 @@ def polish_clip_editorial_ckb(
                     # neutral fallback behavior).
                     ctx_src = (
                         f"{headline} {clean_hook}"
-                        if (card_type == "insight" and raw_kicker in ("", "خاڵی سەرەکی"))
+                        if (
+                            card_type == "insight"
+                            and raw_kicker in ("", "خاڵی سەرەکی", "تێبینی گرنگ")
+                        )
                         else headline
                     )
                     cand_toks = [
@@ -1951,12 +2024,6 @@ def polish_clip_editorial_ckb(
                         m in topical for m in ("ئامار", "ژمارە", "ڕێژە")
                     ):
                         kicker = topical
-                    elif (
-                        card_type == "insight"
-                        and raw_kicker in ("", "خاڵی سەرەکی")
-                        and clean_hook.strip()
-                    ):
-                        kicker = "تێبینی گرنگ"
                 text_ckb = f"{stat_hero} | {headline}" if stat_hero else f"{kicker} | {headline}"
                 card_toks = hl_toks
 

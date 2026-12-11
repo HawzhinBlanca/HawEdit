@@ -571,7 +571,7 @@ def test_s2_director_timeout_and_broll_blocked_windows_cap_and_kickers(
     )
     note_cards = extract_kurdish_insight_callouts(note_words, duration_ms=30_000, max_cards=1)
     assert len(note_cards) == 1
-    assert note_cards[0].text_ckb.startswith("تێبینی گرنگ | ")
+    assert note_cards[0].text_ckb.startswith("گۆڕانکاری | ")
 
 
 # ---------------------------------------------------------------------------

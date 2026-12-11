@@ -2692,9 +2692,11 @@ def test_d415_seam_tail_stripping_chapter_jump_island_and_900ms_closing_verb() -
         "کارەکە",
         "بکات",
     ]
-    # Trailing < 900 ms span carrying closing verb 'دەگۆڕێت.' is preserved!
+    # Trailing < 900 ms closing verb 'دەگۆڕێت.' is preserved AND coalesced into a continuous span
+    # (zero < 900 ms spliced tail fragment!).
     assert comp_jump.remapped_words[-1].w == "دەگۆڕێت."
-    assert comp_jump.assembly_spans[-1].duration_ms < 900
+    assert len(comp_jump.assembly_spans) == 2
+    assert comp_jump.assembly_spans[-1].duration_ms >= 900
 
 
 def test_d415_r5_micro_span_coalesce_pcm_fragment_floor_and_sorani_craft() -> None:

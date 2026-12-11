@@ -53,7 +53,9 @@ from hawedit.v8.face_occlusion import (
     DEFAULT_HOOK_DEFER_END_MS,
     DUAL_PANE_BOTTOM_FACE_Y_FRAC,
 )
+from hawedit.v8.lang_profile import get_language_profile
 from hawedit.v8.schema import DirectorScript
+from hawedit.v8.story_editor import _ends_on_unclosed_conditional
 from hawedit.v8.tiktok_subs import (
     _CONTEXT_DISPLAY_SPLIT_WORD_FUSIONS,
     _DISPLAY_SPLIT_WORD_FUSIONS,
@@ -63,6 +65,10 @@ from hawedit.v8.tiktok_subs import (
 
 _ARABIC_ONLY_REGRESSIONS: Final[tuple[str, str]] = ("\u064a", "\u0643")  # Arabic ي, ك
 _KURDISH_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[\u0600-\u06FF]")
+_LATIN_SCRIPT_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z]")
+_EN_DANGLING_TAIL_WORDS: Final[frozenset[str]] = frozenset(
+    {"the", "a", "an", "my", "your", "his", "her", "its", "our", "their"}
+)
 _ASS_TAG_RE: Final[re.Pattern[str]] = re.compile(r"\{[^}]*\}")
 _SRT_TIMECODE_RE: Final[re.Pattern[str]] = re.compile(
     r"^\d{2}:\d{2}:\d{2},\d{3}\s*-->\s*\d{2}:\d{2}:\d{2},\d{3}"
@@ -312,8 +318,8 @@ def _extract_srt_tokens(srt_path: Path) -> tuple[int, list[str], list[str]]:
     return cue_count, tokens, bad_arabic
 
 
-def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
-    """Detect severed dangling 'کە لە' cues or a dangling trailing preposition at SRT end."""
+def _find_srt_dangling_clauses(srt_path: Path, *, language: str = "ckb") -> list[str]:
+    """Detect severed dangling cues, weak starts, or unclosed conditionals at SRT edges."""
     raw = srt_path.read_text(encoding="utf-8-sig")
     cue_tokens_list: list[tuple[int, list[str]]] = []
     cue_num = 0
@@ -333,6 +339,28 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
             cue_tokens_list.append((cue_num, toks))
 
     dangling: list[str] = []
+    lang_code = language.strip().lower() if language else "ckb"
+    if lang_code != "ckb":
+        if cue_tokens_list:
+            profile = get_language_profile(lang_code)
+            first_idx, first_toks = cue_tokens_list[0]
+            first_key = first_toks[0].lower() if not profile.is_rtl else first_toks[0]
+            if first_key in profile.weak_start_tokens:
+                dangling.append(
+                    f"first cue[{first_idx}] opens on weak start token "
+                    f"{first_toks[0]!r} ('{' '.join(first_toks)}')"
+                )
+            last_idx, last_toks = cue_tokens_list[-1]
+            last_key = last_toks[-1].lower() if not profile.is_rtl else last_toks[-1]
+            if last_key in profile.dangling_conjunctions or (
+                not profile.is_rtl and last_key in _EN_DANGLING_TAIL_WORDS
+            ):
+                dangling.append(
+                    f"final cue[{last_idx}] ends on dangling trailing token "
+                    f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
+                )
+        return dangling
+
     for idx, toks in cue_tokens_list:
         if len(toks) >= 2 and toks[-2:] == ["کە", "لە"]:
             dangling.append(f"cue[{idx}] ends on dangling 'کە لە' ('{' '.join(toks)}')")
@@ -418,6 +446,15 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
                 f"first cue[{first_idx}] opens on severed loanword 'ئای' ('{' '.join(first_toks)}')"
             )
         all_tail_toks = [tok for _, toks in cue_tokens_list[-3:] for tok in toks]
+        tail_slice = [tok for _, toks in cue_tokens_list for tok in toks][-24:]
+        syn_tail_words = [
+            Word(tok, i * 300, i * 300 + 250, 1.0) for i, tok in enumerate(tail_slice)
+        ]
+        unclosed_cond_idx = (
+            _ends_on_unclosed_conditional(syn_tail_words, 0, len(syn_tail_words) - 1)
+            if syn_tail_words
+            else None
+        )
         if (
             last_toks[-1] in _DANGLING_TRAILING_PREPOSITIONS_CKB
             and not is_sorani_bi_verb
@@ -449,6 +486,11 @@ def _find_srt_dangling_clauses(srt_path: Path) -> list[str]:
             dangling.append(
                 f"final cue[{last_idx}] ends on dangling construct/izafe head "
                 f"{last_toks[-1]!r} ('{' '.join(last_toks)}')"
+            )
+        elif unclosed_cond_idx is not None:
+            dangling.append(
+                f"final cue[{last_idx}] ends on unclosed conditional clause "
+                f"'{' '.join(tail_slice[unclosed_cond_idx:])}'"
             )
     return dangling
 
@@ -810,7 +852,9 @@ def _check_bit_3_kurdish_sorani(
     srt_path: Path,
     ass_path: Path,
     require_client_pack: bool,
+    language: str = "ckb",
 ) -> tuple[BitResult, list[Word]]:
+    lang_code = language.strip().lower() if language else "ckb"
     if words_data is None:
         return (
             BitResult(
@@ -818,7 +862,7 @@ def _check_bit_3_kurdish_sorani(
                 name="kurdish_sorani_invariant1",
                 passed=False,
                 summary="Missing or unreadable .words.json manifest",
-                details={},
+                details={"language": lang_code},
                 root_cause_hint="Ensure V8 compilation emitted <clip_id>.words.json",
             ),
             [],
@@ -832,8 +876,8 @@ def _check_bit_3_kurdish_sorani(
                 name="kurdish_sorani_invariant1",
                 passed=False,
                 summary=".words.json has empty or invalid words array",
-                details={"word_count": 0},
-                root_cause_hint="Check Stage 0/1 Kurdish ASR & forced alignment output",
+                details={"word_count": 0, "language": lang_code},
+                root_cause_hint="Check Stage 0/1 ASR & forced alignment output",
             ),
             [],
         )
@@ -843,6 +887,7 @@ def _check_bit_3_kurdish_sorani(
     arabic_regressions: list[str] = []
     non_monotonic_indices: list[int] = []
     kurdish_word_count = 0
+    latin_word_count = 0
     prev_start = -1
     prev_end = -1
 
@@ -866,7 +911,9 @@ def _check_bit_3_kurdish_sorani(
         prev_end = end_ms
         if _KURDISH_SCRIPT_RE.search(token):
             kurdish_word_count += 1
-        if _has_arabic_regression(token):
+        if _LATIN_SCRIPT_RE.search(token):
+            latin_word_count += 1
+        if lang_code == "ckb" and _has_arabic_regression(token):
             arabic_regressions.append(token)
         word_objs.append(
             Word(
@@ -878,12 +925,16 @@ def _check_bit_3_kurdish_sorani(
         )
 
     hook_title = words_data.get("hook_title_ckb")
-    if isinstance(hook_title, str) and _has_arabic_regression(hook_title):
+    if lang_code == "ckb" and isinstance(hook_title, str) and _has_arabic_regression(hook_title):
         arabic_regressions.append(f"hook:{hook_title}")
 
-    if kurdish_word_count == 0:
-        issues.append("no Sorani Kurdish/Arabic-script tokens found in .words.json")
-    if arabic_regressions:
+    if lang_code == "en":
+        if latin_word_count == 0:
+            issues.append("no English/Latin tokens found in .words.json")
+    else:
+        if kurdish_word_count == 0:
+            issues.append("no Sorani Kurdish/Arabic-script tokens found in .words.json")
+    if lang_code == "ckb" and arabic_regressions:
         issues.append(f"Arabic-only ي/ك regressions found: {arabic_regressions[:5]}")
     if non_monotonic_indices:
         issues.append(f"non-monotonic word timestamps at indices {non_monotonic_indices[:5]}")
@@ -899,7 +950,7 @@ def _check_bit_3_kurdish_sorani(
         subtitle_source = "srt"
         _cues, srt_tokens, subtitle_arabic_bad = _extract_srt_tokens(srt_path)
         subtitle_missing_count = _tokens_ordered_subsequence(canonical_tokens, srt_tokens)
-        if subtitle_arabic_bad:
+        if lang_code == "ckb" and subtitle_arabic_bad:
             issues.append(f"Arabic-only ي/ك in .v8.srt: {subtitle_arabic_bad[:5]}")
         if subtitle_missing_count > 0:
             issues.append(
@@ -914,7 +965,7 @@ def _check_bit_3_kurdish_sorani(
         ass_set = set(ass_tokens)
         missing_in_ass = [t for t in canonical_tokens if t not in ass_set]
         subtitle_missing_count = len(missing_in_ass)
-        if subtitle_arabic_bad:
+        if lang_code == "ckb" and subtitle_arabic_bad:
             issues.append(f"Arabic-only ي/ك in .v8.ass: {subtitle_arabic_bad[:5]}")
         if subtitle_missing_count > 0:
             issues.append(
@@ -925,21 +976,27 @@ def _check_bit_3_kurdish_sorani(
         issues.append("neither .v8.srt nor .v8.ass found to verify canonical word fidelity")
 
     passed = not issues
+    if lang_code == "en":
+        pass_summary = f"{len(word_objs)} English tokens, monotonic, {subtitle_source} matched"
+    elif lang_code == "ar":
+        pass_summary = f"{len(word_objs)} Arabic tokens, monotonic, {subtitle_source} matched"
+    else:
+        pass_summary = (
+            f"{len(word_objs)} Sorani tokens, 0 ي/ك regressions, monotonic, "
+            f"{subtitle_source} matched"
+        )
     return (
         BitResult(
             bit=3,
             name="kurdish_sorani_invariant1",
             passed=passed,
-            summary=(
-                f"{len(word_objs)} Sorani tokens, 0 ي/ك regressions, monotonic, "
-                f"{subtitle_source} matched"
-                if passed
-                else "; ".join(issues)
-            ),
+            summary=pass_summary if passed else "; ".join(issues),
             details={
+                "language": lang_code,
                 "word_count": len(word_objs),
                 "kurdish_word_count": kurdish_word_count,
-                "arabic_regression_count": len(arabic_regressions),
+                "latin_word_count": latin_word_count,
+                "arabic_regression_count": len(arabic_regressions) if lang_code == "ckb" else 0,
                 "non_monotonic_count": len(non_monotonic_indices),
                 "subtitle_source": subtitle_source,
                 "subtitle_missing_canonical_count": subtitle_missing_count,
@@ -948,7 +1005,7 @@ def _check_bit_3_kurdish_sorani(
             root_cause_hint=(
                 None
                 if passed
-                else "Check hawedit.normalize.normalize_sorani, forced alignment timestamps, and "
+                else "Check transcript normalization, forced alignment timestamps, and "
                 "subtitle export / --client-pack"
             ),
         ),
@@ -964,14 +1021,16 @@ def _check_bit_4_story_context_closure(
     grill_data: Mapping[str, Any] | None = None,
     srt_path: Path | None = None,
     out_dur_s: float | None = None,
+    language: str = "ckb",
 ) -> BitResult:
+    lang_code = language.strip().lower() if language else "ckb"
     if not words:
         return BitResult(
             bit=4,
             name="story_context_closure",
             passed=False,
             summary="No compiled words available for story context closure check",
-            details={},
+            details={"language": lang_code},
             root_cause_hint="Fix Bit 3 (.words.json) first",
         )
 
@@ -985,7 +1044,7 @@ def _check_bit_4_story_context_closure(
 
     nodes: list[StorySentenceNode] = []
     for idx, sent in enumerate(sentences):
-        cues = detect_discourse_cues(sent.text, dialect="ckb")
+        cues = detect_discourse_cues(sent.text, dialect=lang_code)
         unresolved = (cues.leading_referent,) if (idx == 0 and cues.leading_referent) else ()
         nodes.append(
             StorySentenceNode(
@@ -1000,10 +1059,10 @@ def _check_bit_4_story_context_closure(
             )
         )
 
-    graph = StoryContextGraph(nodes, dialect="ckb")
+    graph = StoryContextGraph(nodes, dialect=lang_code)
     report = verify_context_closure([n.node_id for n in nodes], graph)
     dangling_clauses = (
-        _find_srt_dangling_clauses(srt_path)
+        _find_srt_dangling_clauses(srt_path, language=lang_code)
         if (srt_path is not None and srt_path.is_file() and srt_path.stat().st_size > 0)
         else []
     )
@@ -1029,17 +1088,32 @@ def _check_bit_4_story_context_closure(
     raw_hook = str(words_data.get("hook_title_ckb") or "").strip() if words_data else ""
     if raw_hook:
         hook_toks = [_clean_token(t) for t in raw_hook.split() if _clean_token(t)]
-        # Complete Sorani 'لە <X> بۆ <Y>' ("From X to Y") arcs are grammatical titles,
-        # unlike truncated preposition fragments ('لە سەر...').
-        is_from_to_arc = (
-            len(hook_toks) >= 4
-            and hook_toks[0] == "لە"
-            and bool(set(hook_toks[2:-1]) & {"بۆ", "تا"})
-        )
-        if hook_toks and hook_toks[0] in bad_hook_starts and not is_from_to_arc:
-            dangling_clauses.append(
-                f"hook_title_ckb starts on bare verb/fragment {hook_toks[0]!r} ({raw_hook!r})"
+        if lang_code == "ckb":
+            # Complete Sorani 'لە <X> بۆ <Y>' ("From X to Y") arcs are grammatical titles,
+            # unlike truncated preposition fragments ('لە سەر...').
+            is_from_to_arc = (
+                len(hook_toks) >= 4
+                and hook_toks[0] == "لە"
+                and bool(set(hook_toks[2:-1]) & {"بۆ", "تا"})
             )
+            if hook_toks and hook_toks[0] in bad_hook_starts and not is_from_to_arc:
+                dangling_clauses.append(
+                    f"hook_title_ckb starts on bare verb/fragment {hook_toks[0]!r} ({raw_hook!r})"
+                )
+        elif hook_toks:
+            profile = get_language_profile(lang_code)
+            first_key = hook_toks[0].lower() if not profile.is_rtl else hook_toks[0]
+            last_key = hook_toks[-1].lower() if not profile.is_rtl else hook_toks[-1]
+            if first_key in profile.weak_start_tokens:
+                dangling_clauses.append(
+                    f"hook_title_ckb starts on weak start token {hook_toks[0]!r} ({raw_hook!r})"
+                )
+            elif last_key in profile.dangling_conjunctions or (
+                not profile.is_rtl and last_key in _EN_DANGLING_TAIL_WORDS
+            ):
+                dangling_clauses.append(
+                    f"hook_title_ckb ends on dangling token {hook_toks[-1]!r} ({raw_hook!r})"
+                )
     eff_dur_s = out_dur_s if out_dur_s is not None else (words[-1].end_ms / 1000.0)
     cuts_per_min = _compute_cuts_per_min(words_data, grill_data, eff_dur_s)
 
@@ -1068,6 +1142,7 @@ def _check_bit_4_story_context_closure(
             else "; ".join(fail_parts)
         ),
         details={
+            "language": lang_code,
             "sentence_count": len(nodes),
             "pause_ms_used": pause_ms_used,
             "edge_count": len(graph.edges),
@@ -1548,6 +1623,7 @@ def _check_bit_9_subtitles_rtl_pacing(
     srt_path: Path,
     ass_path: Path,
     require_client_pack: bool,
+    language: str = "ckb",
 ) -> BitResult:
     if grill_data is None:
         return BitResult(
@@ -1593,7 +1669,7 @@ def _check_bit_9_subtitles_rtl_pacing(
     if srt_path.is_file() and srt_path.stat().st_size > 0:
         subtitle_file = srt_path.name
         cue_count, _toks, _bad = _extract_srt_tokens(srt_path)
-        srt_dangling_clauses = _find_srt_dangling_clauses(srt_path)
+        srt_dangling_clauses = _find_srt_dangling_clauses(srt_path, language=language)
         if srt_dangling_clauses:
             issues.append(
                 f"{srt_path.name} contains dangling clause(s): {srt_dangling_clauses[:2]}"
@@ -2334,6 +2410,7 @@ def run_monitor(
     require_client_pack: bool,
     confidential: bool = False,
     require_cards: bool = False,
+    language: str | None = None,
 ) -> dict[str, Any]:
     """Execute all 14 deterministic bit checks and return the structured scorecard."""
     ffmpeg, ffprobe = _resolve_ffmpeg_tools()
@@ -2368,6 +2445,17 @@ def run_monitor(
         except Exception:
             grill_data = None
 
+    raw_lang = (
+        language
+        if language is not None
+        else (words_data.get("language") if isinstance(words_data, Mapping) else None)
+    )
+    resolved_lang = (
+        raw_lang.strip().lower() if isinstance(raw_lang, str) and raw_lang.strip() else "ckb"
+    )
+    if resolved_lang not in ("ckb", "en", "ar"):
+        resolved_lang = "ckb"
+
     bit1, source_dur_s = _check_bit_1_source_landscape(ffprobe, source_mp4)
     bit2, out_dur_s = _check_bit_2_output_vertical(
         ffprobe, mp4_path, min_dur_s=min_dur_s, max_dur_s=max_dur_s
@@ -2377,6 +2465,7 @@ def run_monitor(
         srt_path=srt_path,
         ass_path=ass_path,
         require_client_pack=require_client_pack,
+        language=resolved_lang,
     )
     bit4 = _check_bit_4_story_context_closure(
         clip_id,
@@ -2385,6 +2474,7 @@ def run_monitor(
         grill_data=grill_data,
         srt_path=srt_path,
         out_dur_s=out_dur_s,
+        language=resolved_lang,
     )
     bit5 = _check_bit_5_audio_craft(ffmpeg, mp4_path, grill_data, words_data)
     bit6 = _check_bit_6_semi_markov_camera(camera_plan_path, grill_data)
@@ -2396,6 +2486,7 @@ def run_monitor(
         srt_path=srt_path,
         ass_path=ass_path,
         require_client_pack=require_client_pack,
+        language=resolved_lang,
     )
     bit10 = _check_bit_10_watch_and_grill(
         grill_data,
@@ -2439,6 +2530,7 @@ def run_monitor(
         "clip_id": clip_id,
         "clip_dir": str(clip_dir),
         "source_mp4": str(source_mp4),
+        "language": resolved_lang,
         "all_passed": len(failed) == 0,
         "passed_count": len(results) - len(failed),
         "total_bits": len(results),
@@ -2489,6 +2581,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enforce confidential source URI redaction (file://<basename>, no host paths).",
     )
+    p.add_argument(
+        "--lang",
+        type=str,
+        choices=("ckb", "en", "ar"),
+        default=None,
+        help="Target clip language (defaults to .words.json 'language' field or 'ckb').",
+    )
     p.add_argument("--json", action="store_true", help="Emit full JSON scorecard to stdout.")
     return p
 
@@ -2518,6 +2617,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             require_client_pack=bool(args.require_client_pack),
             confidential=bool(args.confidential),
             require_cards=bool(args.require_cards),
+            language=args.lang,
         )
     except Exception as exc:
         print(f"hawedit_stress_monitor fatal error: {exc}", file=sys.stderr)

@@ -1080,8 +1080,9 @@ def trim_recipe_to_max_duration(
     *,
     min_duration_ms: int = 22_000,
     reserve_ms: int = 0,
+    language: str = "ckb",
 ) -> MultiCutStoryRecipe:
-    """Trim an oversized story recipe backwards to a clean Kurdish clause boundary (D-425).
+    """Trim an oversized story recipe backwards to a clean clause boundary (D-425).
 
     Preserves the opening hook and narrative spine while clipping trailing beats/clauses so
     the assembled reel (including any cold-open reserve) stays within ``max_duration_ms``
@@ -1090,6 +1091,8 @@ def trim_recipe_to_max_duration(
     if not words or not recipe.keep_spans or max_duration_ms <= 0:
         return recipe
     _validate_recipe_word_bounds(words, recipe)
+    lang_profile = _resolve_story_language_profile(language, words)
+    is_ckb = lang_profile.code == "ckb"
     avail_ms = max(1, max_duration_ms - max(0, reserve_ms))
     eff_min = min(max(0, min_duration_ms), avail_ms)
     budget_ms = avail_ms
@@ -1162,6 +1165,7 @@ def trim_recipe_to_max_duration(
         )
 
     best_pause_cand: tuple[tuple[WordSpan, ...], tuple[DropRange, ...]] | None = None
+    best_clean_cand: tuple[tuple[WordSpan, ...], tuple[DropRange, ...]] | None = None
     for pos in range(len(surviving) - 2, 3, -1):
         sp_idx, wi = surviving[pos]
         sp = recipe.keep_spans[sp_idx]
@@ -1172,20 +1176,38 @@ def trim_recipe_to_max_duration(
         if est_c < floor_ms:
             break
         tok = words[wi].w.strip(_HOOK_EDGE)
-        if tok in _TRAILING_CATAPHORIC_VERBS:
-            continue
-        if _ends_on_unclosed_conditional(words, sp.start_word_idx, wi) is not None:
-            continue
-        if _is_clean_clause_end(words, wi, sp.start_word_idx):
-            return _finalize(spans_c, drops_c)
-        if best_pause_cand is None and tok not in _DANGLING_ENDING_TAILS:
-            next_wi = surviving[pos + 1][1]
-            gap_ms = max(0, words[next_wi].start_ms - words[wi].end_ms)
-            if gap_ms >= 280 or words[wi].w.rstrip().endswith((".", "!", "؟", "?", "؛", "،")):
-                best_pause_cand = (spans_c, drops_c)
+        if is_ckb:
+            if tok in _TRAILING_CATAPHORIC_VERBS:
+                continue
+            if (
+                _ends_on_unclosed_conditional(words, sp.start_word_idx, wi, dropped=dropped)
+                is not None
+            ):
+                continue
+            if _is_clean_clause_end(words, wi, sp.start_word_idx, language="ckb"):
+                return _finalize(spans_c, drops_c)
+            if best_pause_cand is None and tok not in _DANGLING_ENDING_TAILS:
+                next_wi = surviving[pos + 1][1]
+                gap_ms = max(0, words[next_wi].start_ms - words[wi].end_ms)
+                if gap_ms >= 280 or words[wi].w.rstrip().endswith((".", "!", "؟", "?", "؛", "،")):
+                    best_pause_cand = (spans_c, drops_c)
+        else:
+            if not _is_clean_clause_end(words, wi, sp.start_word_idx, language=lang_profile.code):
+                continue
+            if words[wi].w.rstrip("""'"»”’)]""").endswith(tuple(_HOOK_TERMINAL)):
+                return _finalize(spans_c, drops_c)
+            if best_pause_cand is None:
+                next_wi = surviving[pos + 1][1]
+                gap_ms = max(0, words[next_wi].start_ms - words[wi].end_ms)
+                if gap_ms >= 280 or words[wi].w.rstrip().endswith((";", ",", "؛", "،")):
+                    best_pause_cand = (spans_c, drops_c)
+            if best_clean_cand is None:
+                best_clean_cand = (spans_c, drops_c)
 
     if best_pause_cand is not None:
         return _finalize(best_pause_cand[0], best_pause_cand[1])
+    if best_clean_cand is not None:
+        return _finalize(best_clean_cand[0], best_clean_cand[1])
     return recipe
 
 
@@ -1231,6 +1253,7 @@ def _parse_and_validate_recipes(
     max_stories: int,
     min_duration_ms: int,
     max_duration_ms: int,
+    language: str = "ckb",
 ) -> tuple[MultiCutStoryRecipe, ...]:
     raw_stories = payload.get("stories")
     if not isinstance(raw_stories, list):
@@ -1352,6 +1375,7 @@ def _parse_and_validate_recipes(
                 ),
                 max_duration_ms,
                 min_duration_ms=min_duration_ms,
+                language=language,
             )
             keeps = list(trimmed_probe.keep_spans)
             drops = list(trimmed_probe.drop_ranges)
@@ -1624,6 +1648,7 @@ def plan_episode_multicut_stories(
                 max_stories=win_max_stories,
                 min_duration_ms=min_duration_ms,
                 max_duration_ms=max_duration_ms,
+                language=lang_profile.code,
             )
 
         if cache_file is not None and cache_file.is_file():
@@ -2319,7 +2344,9 @@ def _cure_local_story_boundaries_word_level(
         visual_cues=final_cues,
         cold_open_span=co_span,
     )
-    return _trim_trailing_dangling_clause(words, cured, min_duration_ms=min_duration_ms)
+    return _trim_trailing_dangling_clause(
+        words, cured, min_duration_ms=min_duration_ms, language=eff_profile.code
+    )
 
 
 def _rerank_multicut_finalists(
@@ -2978,9 +3005,11 @@ def plan_local_block_multicut_stories(
             )
             for r in winners
         )
-    elif lang_profile.code == "ckb":
+    else:
         winners = tuple(
-            _trim_trailing_dangling_clause(words, r, min_duration_ms=min_duration_ms)
+            _trim_trailing_dangling_clause(
+                words, r, min_duration_ms=min_duration_ms, language=lang_profile.code
+            )
             for r in winners
         )
     return winners
@@ -3819,9 +3848,9 @@ def refine_story_pruning(
         visual_cues=final_cues,
         cold_open_span=final_cold_open,
     )
-    if lang_profile.code != "ckb":
-        return refined
-    return _trim_trailing_dangling_clause(words, refined, min_kept_ms=min_kept_ms)
+    return _trim_trailing_dangling_clause(
+        words, refined, min_kept_ms=min_kept_ms, language=lang_profile.code
+    )
 
 
 def _render_recipe_texts(
@@ -3969,9 +3998,12 @@ _BOOKEND_SNAP_SYSTEM_PROMPT: Final[str] = (
     "(with following source words), each labeled [idx].\n"
     "Rules:\n"
     "1. OPENING (`opening_start_word_idx`): Keep CURRENT_START if it starts cleanly on an "
-    "intelligible Kurdish thought. If the first 1..6 words are an unintelligible ASR garble, "
-    "speaker stutter, or broken tail from a prior sentence, advance `opening_start_word_idx` "
-    "forward by +1..+8 words to the first clean, intelligible hook word.\n"
+    "intelligible Kurdish thought. If CURRENT_START lacks its subject because the subject sits "
+    "1..6 words earlier in the OPENING WINDOW, step `opening_start_word_idx` backward by -1..-6 "
+    "words to include the subject. If the first 1..6 words are an unintelligible ASR garble, "
+    "speaker stutter, broken tail from a prior sentence, or a bare 1-2 word bilingual topic "
+    "heading (e.g. 'مێدیسن پزیشکی'), advance `opening_start_word_idx` forward by +1..+8 words "
+    "to the first clean, intelligible hook word.\n"
     "2. CLOSING (`closing_end_word_idx`): The clip MUST end on a complete, resolved Sorani "
     "Kurdish sentence or punchline — NEVER on a speech-introducing quotative verb ('ئەڵێ', "
     "'دەڵێ', 'وتی', 'وتم'), NEVER mid-quote ('ئەڵێ نەبەخوا'), NEVER on an izafe noun head "
@@ -4013,9 +4045,11 @@ def _bookend_snap_system_prompt(profile: LanguageProfile) -> str:
         "words (with following source words), each labeled [idx].\n"
         "Rules:\n"
         "1. OPENING (`opening_start_word_idx`): Keep CURRENT_START if it starts cleanly on an "
-        f"intelligible {lang_name} thought. If the first 1..6 words are an unintelligible ASR "
-        "garble, speaker stutter, or broken tail from a prior sentence, advance "
-        "`opening_start_word_idx` forward by +1..+8 words to the first clean hook word.\n"
+        f"intelligible {lang_name} thought. If CURRENT_START lacks its subject because the subject "
+        "sits 1..6 words earlier in the OPENING WINDOW, step `opening_start_word_idx` backward by "
+        "-1..-6 words to include it. If the first 1..6 words are an unintelligible ASR garble, "
+        "speaker stutter, broken tail from a prior sentence, or a bare 1-2 word topic heading, "
+        "advance `opening_start_word_idx` forward by +1..+8 words to the first clean hook word.\n"
         "2. CLOSING (`closing_end_word_idx`): The clip MUST end on a complete, resolved "
         f"{lang_name} sentence or punchline — never on a dangling conjunction, mid-quote, or "
         "stray unfinished new-sentence opener tacked onto the end.\n"
@@ -4064,7 +4098,7 @@ def snap_story_bookends_with_llm(
     close_min = max(last_sp.start_word_idx + 4, orig_end - 12)
     user_prompt = (
         f"Story ID: {recipe.story_id}\n"
-        f"CURRENT_START: {orig_start} (allowed range: {orig_start}..{open_max})\n"
+        f"CURRENT_START: {orig_start} (allowed range: {open_lo}..{open_max})\n"
         f"OPENING WINDOW:\n{open_str}\n\n"
         f"CURRENT_END: {orig_end} (allowed range: {close_min}..{close_hi})\n"
         f"CLOSING WINDOW:\n{close_str}\n"
@@ -4088,11 +4122,7 @@ def snap_story_bookends_with_llm(
     raw_start = payload.get("opening_start_word_idx")
     raw_end = payload.get("closing_end_word_idx")
     new_start = orig_start
-    if (
-        type(raw_start) is int
-        and orig_start <= raw_start <= min(first_sp.end_word_idx - 3, orig_start + 8)
-        and raw_start < n_words
-    ):
+    if type(raw_start) is int and open_lo <= raw_start <= open_max and raw_start < n_words:
         new_start = raw_start
 
     new_end = orig_end
@@ -4102,21 +4132,42 @@ def snap_story_bookends_with_llm(
         and raw_end < n_words
     ):
         # Accept extension/trim only when it does not degrade a clean ending into an unclosed tail.
-        if lang_profile.code == "ckb":
-            orig_clean = _is_clean_clause_end(words, orig_end, last_sp.start_word_idx)
-            cand_clean = _is_clean_clause_end(words, raw_end, last_sp.start_word_idx)
-            if cand_clean or not orig_clean:
-                new_end = raw_end
-        else:
-            orig_tok = words[orig_end].w.strip(_HOOK_EDGE)
-            cand_tok = words[raw_end].w.strip(_HOOK_EDGE)
-            if not lang_profile.is_rtl:
-                orig_tok = orig_tok.lower()
-                cand_tok = cand_tok.lower()
-            orig_clean = orig_tok not in lang_profile.dangling_conjunctions
-            cand_clean = cand_tok not in lang_profile.dangling_conjunctions
-            if cand_clean or not orig_clean:
-                new_end = raw_end
+        orig_clean = _is_clean_clause_end(
+            words, orig_end, last_sp.start_word_idx, language=lang_profile.code
+        ) and (
+            lang_profile.code != "ckb"
+            or _ends_on_unclosed_conditional(words, last_sp.start_word_idx, orig_end) is None
+        )
+        cand_clean = _is_clean_clause_end(
+            words, raw_end, last_sp.start_word_idx, language=lang_profile.code
+        ) and (
+            lang_profile.code != "ckb"
+            or _ends_on_unclosed_conditional(words, last_sp.start_word_idx, raw_end) is None
+        )
+        if cand_clean or not orig_clean:
+            new_end = raw_end
+
+    if new_start < orig_start:
+        # Backward subject recovery is strictly bounded by max_duration_ms.
+        probe_spans: tuple[WordSpan, ...] = (
+            (WordSpan(new_start, new_end, first_sp.role),)
+            if len(recipe.keep_spans) == 1
+            else (
+                WordSpan(new_start, first_sp.end_word_idx, first_sp.role),
+                *recipe.keep_spans[1:-1],
+                WordSpan(last_sp.start_word_idx, new_end, last_sp.role),
+            )
+        )
+        probe_kept = {
+            wi for sp in probe_spans for wi in range(sp.start_word_idx, sp.end_word_idx + 1)
+        }
+        probe_drops = tuple(
+            dr
+            for dr in recipe.drop_ranges
+            if all(wi in probe_kept for wi in range(dr.start_word_idx, dr.end_word_idx + 1))
+        )
+        if _estimate_kept_duration_ms(words, probe_spans, probe_drops) > max_duration_ms:
+            new_start = orig_start
 
     if new_start == orig_start and new_end == orig_end:
         return recipe
@@ -5087,7 +5138,35 @@ _UNANSWERED_QUESTION_ENDINGS: Final[frozenset[str]] = frozenset(
     {"چییە", "چین", "کێیە", "چۆنە", "بۆچی", "کامەیە", "کەیە"}
 )
 _SUBJUNCTIVE_COND_VERBS: Final[frozenset[str]] = frozenset(
-    {"بێ", "بێت", "بێتن", "هەبێ", "هەبێت", "هەبێتن", "بکەی", "بکەیت", "بکەین"}
+    {
+        "بێ",
+        "بێت",
+        "بێتن",
+        "هەبێ",
+        "هەبێت",
+        "هەبێتن",
+        "بکەی",
+        "بکەیت",
+        "بکەین",
+        "نەبێ",
+        "نەبێت",
+        "نەبێتن",
+        "نەکا",
+        "نەکات",
+        "نەکەی",
+        "نەکەیت",
+        "نەکەین",
+        "نەتوانێ",
+        "نەتوانێت",
+        "نەبوایە",
+        "نەهەبێ",
+    }
+)
+_DIRECTIONAL_VERB_POSTPOSITIONS_CKB: Final[frozenset[str]] = frozenset(
+    {"سەرەوە", "خوارەوە", "دەرەوە", "ژوورەوە", "پێشەوە", "دواوە"}
+)
+_EN_DANGLING_TAIL_WORDS: Final[frozenset[str]] = frozenset(
+    {"the", "a", "an", "my", "your", "his", "her", "its", "our", "their"}
 )
 
 
@@ -5122,11 +5201,23 @@ def _ends_on_unclosed_conditional(
     while pos > 0 and words[kept[pos]].w.strip(_HOOK_EDGE) in _DANGLING_ENDING_TAILS:
         pos -= 1
     tail_tok = words[kept[pos]].w.strip(_HOOK_EDGE)
-    if tail_tok not in _SUBJUNCTIVE_COND_VERBS:
+    if tail_tok in _SUBJUNCTIVE_COND_VERBS:
+        for j in range(pos - 1, max(-1, pos - 19), -1):
+            if words[kept[j]].w.strip(_HOOK_EDGE) == "ئەگەر":
+                return kept[j]
         return None
-    for j in range(pos - 1, max(-1, pos - 19), -1):
+    # Short single-clause 'ئەگەر ... <pred>' (<= 6 tokens) with no second clause closer inside.
+    for j in range(pos - 1, max(-1, pos - 7), -1):
         if words[kept[j]].w.strip(_HOOK_EDGE) == "ئەگەر":
-            return kept[j]
+            has_inner_closer = any(
+                _is_kurdish_clause_closer(words[kept[m]].w)
+                or _is_sorani_finite_verb(words[kept[m]].w)
+                or words[kept[m]].w.strip(_HOOK_EDGE) in _SUBJUNCTIVE_COND_VERBS
+                for m in range(j + 1, pos)
+            )
+            if not has_inner_closer:
+                return kept[j]
+            break
     return None
 
 
@@ -5178,8 +5269,22 @@ def _is_cold_open_weak_start(
     return detect_discourse_cues(probe_txt, dialect="ckb").leading_referent is not None
 
 
-def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bool:
-    """Return True when ``words[idx]`` cleanly closes a Sorani clause or copula complement."""
+def _is_clean_clause_end(
+    words: Sequence[Word], idx: int, span_start: int, *, language: str = "ckb"
+) -> bool:
+    """Return True when ``words[idx]`` cleanly closes a clause in the target language."""
+    if language != "ckb":
+        profile = get_language_profile(language)
+        raw = words[idx].w
+        tok = raw.strip(_HOOK_EDGE)
+        if not tok:
+            return False
+        key = tok.lower() if not profile.is_rtl else tok
+        if key in profile.dangling_conjunctions:
+            return False
+        if raw.rstrip("""'"»”’)]""").endswith(tuple(_HOOK_TERMINAL)):
+            return True
+        return not (not profile.is_rtl and key in _EN_DANGLING_TAIL_WORDS)
     tok = words[idx].w.strip(_HOOK_EDGE)
     if not tok or tok in _DANGLING_ENDING_TAILS:
         return False
@@ -5196,6 +5301,15 @@ def _is_clean_clause_end(words: Sequence[Word], idx: int, span_start: int) -> bo
             return False
         if tok == "دەمێکە" and prev_tok == "زۆر":
             return False
+        # Directional-verb closers ('چۆتە سەرەوە', 'هاتۆتە خوارەوە', 'چووە پێشەوە', 'بچێتە دەرەوە').
+        if tok in _DIRECTIONAL_VERB_POSTPOSITIONS_CKB and (
+            _is_sorani_finite_verb(words[idx - 1].w)
+            or _is_kurdish_clause_closer(words[idx - 1].w)
+            or (
+                len(prev_tok) >= 4 and prev_tok.endswith(("ۆتە", "اتە", "ێتە", "یتە", "وتە", "ووە"))
+            )
+        ):
+            return True
     if _closes_with_copula_complement(words, idx, span_start):
         return True
     return _is_kurdish_clause_closer(words[idx].w)
@@ -5207,10 +5321,13 @@ def _trim_trailing_dangling_clause(
     *,
     min_duration_ms: int = 0,
     min_kept_ms: int = 0,
+    language: str = "ckb",
 ) -> MultiCutStoryRecipe:
-    """Trim 1..6 unclosed trailing words back to the last Sorani clause closer if above floor."""
+    """Trim 1..6 unclosed trailing words back to the last clean clause closer if above floor."""
     if not words or not recipe.keep_spans:
         return recipe
+    lang_profile = _resolve_story_language_profile(language, words)
+    is_ckb = lang_profile.code == "ckb"
     dropped: set[int] = set()
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
@@ -5223,7 +5340,14 @@ def _trim_trailing_dangling_clause(
     ]
     if len(surviving) < 2:
         return recipe
-    if _is_clean_clause_end(words, surviving[-1], last.start_word_idx):
+    unclosed_cond = (
+        _ends_on_unclosed_conditional(words, last.start_word_idx, surviving[-1], dropped=dropped)
+        if is_ckb
+        else None
+    )
+    if unclosed_cond is None and _is_clean_clause_end(
+        words, surviving[-1], last.start_word_idx, language=lang_profile.code
+    ):
         return recipe
 
     floor_ms = (
@@ -5235,15 +5359,25 @@ def _trim_trailing_dangling_clause(
             else max(18_000, int(min_duration_ms * 0.78))
         )
     )
-    max_back = min(6, len(surviving) - 1)
+    if unclosed_cond is not None and unclosed_cond in surviving:
+        cond_pos = surviving.index(unclosed_cond)
+        max_back = min(max(6, len(surviving) - cond_pos + 1), 12, len(surviving) - 1)
+    else:
+        max_back = min(6, len(surviving) - 1)
     for back in range(1, max_back + 1):
         cand_idx = surviving[-1 - back]
         cand_tok = words[cand_idx].w.strip(_HOOK_EDGE)
-        if cand_tok in _TRAILING_CATAPHORIC_VERBS:
+        if is_ckb and cand_tok in _TRAILING_CATAPHORIC_VERBS:
             continue
-        if not _is_clean_clause_end(words, cand_idx, last.start_word_idx):
+        if not _is_clean_clause_end(
+            words, cand_idx, last.start_word_idx, language=lang_profile.code
+        ):
             continue
-        if _ends_on_unclosed_conditional(words, last.start_word_idx, cand_idx) is not None:
+        if (
+            is_ckb
+            and _ends_on_unclosed_conditional(words, last.start_word_idx, cand_idx, dropped=dropped)
+            is not None
+        ):
             continue
         trimmed_spans = (
             *recipe.keep_spans[:-1],
@@ -5286,14 +5420,35 @@ def _trim_trailing_dangling_clause(
 def synthesize_cold_open_span(
     words: Sequence[Word],
     recipe: MultiCutStoryRecipe,
+    *,
+    language: str = "ckb",
 ) -> WordSpan | None:
-    """Pick a punchy 1.6-3.8 s verb/predicate-closed climax teaser when --cold-open is enabled."""
+    """Pick a punchy 1.6-3.8 s closed climax teaser when --cold-open is enabled."""
     if recipe.cold_open_span is not None or not recipe.keep_spans or not words:
         return None
+    lang_profile = _resolve_story_language_profile(language, words)
+    is_ckb = lang_profile.code == "ckb"
     dropped: set[int] = set()
     for dr in recipe.drop_ranges:
         dropped.update(range(dr.start_word_idx, dr.end_word_idx + 1))
-    dropped.update(_detect_spoken_filler_indices(words, recipe.keep_spans))
+    filler_single_lexicon: frozenset[str] = (
+        _AUTO_PRUNE_FILLER_SINGLES
+        if is_ckb
+        else frozenset(
+            t.lower() if not lang_profile.is_rtl else t
+            for t in lang_profile.filler_tokens
+            if " " not in t
+        )
+    )
+    if is_ckb:
+        dropped.update(_detect_spoken_filler_indices(words, recipe.keep_spans))
+    else:
+        for sp in recipe.keep_spans:
+            for wi in range(sp.start_word_idx, min(sp.end_word_idx + 1, len(words))):
+                w_clean = words[wi].w.strip().strip(_STRIP_PUNCT_FILLER)
+                w_key = w_clean.lower() if not lang_profile.is_rtl else w_clean
+                if w_key in filler_single_lexicon:
+                    dropped.add(wi)
     # Sample later beats so the hook teases what is coming without repeating beat 0.
     candidates: list[WordSpan] = (
         list(reversed(recipe.keep_spans[1:]))
@@ -5303,6 +5458,16 @@ def synthesize_cold_open_span(
     first_body_start = recipe.keep_spans[0].start_word_idx
     hook_stems, body_stems = _extract_story_subject_stems(
         recipe.hook_title_ckb, words, recipe.keep_spans
+    )
+    non_ckb_hook_words: frozenset[str] = (
+        frozenset()
+        if is_ckb
+        else frozenset(
+            (t.lower() if not lang_profile.is_rtl else t)
+            for raw_t in recipe.hook_title_ckb.split()
+            if len(t := raw_t.strip(_HOOK_EDGE)) >= 4
+            and (t.lower() if not lang_profile.is_rtl else t) not in lang_profile.weak_start_tokens
+        )
     )
     n_words = len(words)
     # D-415: cutting from the teaser into a Beat 0 that opens on a subjectless dangling verb
@@ -5315,9 +5480,9 @@ def synthesize_cold_open_span(
         ),
         None,
     )
-    if beat0_first is None or _cold_open_has_broken_subject(words, beat0_first):
+    if beat0_first is None or (is_ckb and _cold_open_has_broken_subject(words, beat0_first)):
         return None
-    b0_stems = _beat0_stems(words, recipe.keep_spans, dropped)
+    b0_stems = _beat0_stems(words, recipe.keep_spans, dropped) if is_ckb else frozenset()
     scored: list[tuple[int, int, int]] = []  # (score, s_idx, e_idx)
     for sp in candidates:
         surviving = [
@@ -5335,79 +5500,92 @@ def synthesize_cold_open_span(
             if s_idx == first_body_start:
                 continue
             s_tok = words[s_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
-            if (
-                not s_tok
-                or _is_cold_open_weak_start(words, s_idx, min(sp.end_word_idx, n_words - 1))
-                or s_tok in _NON_CLOSING_MODALS
+            if not s_tok or _is_cold_open_weak_start(
+                words, s_idx, min(sp.end_word_idx, n_words - 1), language=lang_profile.code
             ):
                 continue
-            if s_tok in {"نابێ", "نابێت", "دەتوانین", "ئەتوانین"}:
-                continue
-            # Never open a cold-open teaser on a hanging relative-clause opener ('1/یەک شت کە...').
-            if (
-                s_tok in {"1", "یەک"}
-                and start_pos + 2 < len(surviving)
-                and words[surviving[start_pos + 1]].w.strip(_HOOK_EDGE) in {"شت", "شتێک", "شتی"}
-                and words[surviving[start_pos + 2]].w.strip(_HOOK_EDGE) == "کە"
-            ):
-                continue
-            # Never split a prepositional or determiner noun phrase ('لەم تۆڕە...') or 'ئەی ئای'.
-            if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in (
-                _PREPOSITION_OBJECT_INTROS | frozenset({"ئەم", "ئەو", "لەم", "لەو", "بەم", "بەو"})
-            ):
-                continue
-            if (
-                s_tok == "ئای"
-                and s_idx > 0
-                and words[s_idx - 1].w.strip(_HOOK_EDGE)
-                in {
-                    "ئەی",
-                    "ئێی",
-                }
-            ):
-                continue
-            if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
-                continue
-            # Start only at a natural clause boundary (span start, pause, dropped filler, closer,
-            # or a concrete subject noun following a CTC-smeared pause word >= 750 ms).
-            smeared_pause_before = (
-                s_idx > 0
-                and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
-                and _is_definite_or_explicit_subject(s_tok, hook_stems)
-            )
-            # Only true standalone discourse fillers open a new clause after them — never
-            # subordinators/demonstratives ('کە', 'ئەوە', 'بۆیە') which sit mid-clause.
-            # Exception: a conditional clause starting with 'ئەگەر' after causal/contrastive
-            # connectors ('چونکە', 'بۆیە', 'بەڵام') is self-contained.
-            prev_tok_clean = (
-                words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if s_idx > 0 else ""
-            )
-            standalone_prev_fillers = _AUTO_PRUNE_FILLER_SINGLES | frozenset(
-                {"باشە", "ئینجا", "ئێستا", "جا", "کەواتە"}
-            )
-            prev_is_standalone_filler = (
-                s_idx > 0
-                and (
-                    prev_tok_clean in standalone_prev_fillers
-                    or (s_tok == "ئەگەر" and prev_tok_clean in {"چونکە", "بۆیە", "بەڵام"})
+            if is_ckb:
+                if s_tok in _NON_CLOSING_MODALS:
+                    continue
+                if s_tok in {"نابێ", "نابێت", "دەتوانین", "ئەتوانین"}:
+                    continue
+                # Never open a cold-open teaser on a hanging relative-clause ('1/یەک شت کە...').
+                if (
+                    s_tok in {"1", "یەک"}
+                    and start_pos + 2 < len(surviving)
+                    and words[surviving[start_pos + 1]].w.strip(_HOOK_EDGE) in {"شت", "شتێک", "شتی"}
+                    and words[surviving[start_pos + 2]].w.strip(_HOOK_EDGE) == "کە"
+                ):
+                    continue
+                # Never split a prepositional/determiner NP ('لەم تۆڕە...') or 'ئەی ئای'.
+                if s_idx > 0 and words[s_idx - 1].w.strip(_HOOK_EDGE) in (
+                    _PREPOSITION_OBJECT_INTROS
+                    | frozenset({"ئەم", "ئەو", "لەم", "لەو", "بەم", "بەو"})
+                ):
+                    continue
+                if (
+                    s_tok == "ئای"
+                    and s_idx > 0
+                    and words[s_idx - 1].w.strip(_HOOK_EDGE)
+                    in {
+                        "ئەی",
+                        "ئێی",
+                    }
+                ):
+                    continue
+                if s_tok.endswith("ەوە") and not _is_kurdish_clause_closer(words[s_idx].w):
+                    continue
+                # Start only at a natural clause boundary (span start, pause, dropped filler,
+                # closer, or a subject noun following a CTC-smeared pause word >= 750 ms).
+                smeared_pause_before = (
+                    s_idx > 0
+                    and (words[s_idx - 1].end_ms - words[s_idx - 1].start_ms) >= 750
+                    and _is_definite_or_explicit_subject(s_tok, hook_stems)
                 )
-                and not (
-                    s_idx > 1 and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
+                prev_tok_clean = (
+                    words[s_idx - 1].w.strip().strip(_STRIP_PUNCT_FILLER) if s_idx > 0 else ""
                 )
-            )
-            at_clause_start = (
-                s_idx == sp.start_word_idx
-                or s_idx == 0
-                or (s_idx - 1) in dropped
-                or prev_is_standalone_filler
-                or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
-                or _is_kurdish_clause_closer(words[s_idx - 1].w)
-                or smeared_pause_before
-            )
-            if not at_clause_start:
-                continue
-            if _cold_open_has_broken_subject(words, s_idx):
-                continue
+                standalone_prev_fillers = _AUTO_PRUNE_FILLER_SINGLES | frozenset(
+                    {"باشە", "ئینجا", "ئێستا", "جا", "کەواتە"}
+                )
+                prev_is_standalone_filler = (
+                    s_idx > 0
+                    and (
+                        prev_tok_clean in standalone_prev_fillers
+                        or (s_tok == "ئەگەر" and prev_tok_clean in {"چونکە", "بۆیە", "بەڵام"})
+                    )
+                    and not (
+                        s_idx > 1
+                        and words[s_idx - 2].w.strip(_HOOK_EDGE) in _PREPOSITION_OBJECT_INTROS
+                    )
+                )
+                at_clause_start = (
+                    s_idx == sp.start_word_idx
+                    or s_idx == 0
+                    or (s_idx - 1) in dropped
+                    or prev_is_standalone_filler
+                    or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
+                    or _is_kurdish_clause_closer(words[s_idx - 1].w)
+                    or smeared_pause_before
+                )
+                if not at_clause_start or _cold_open_has_broken_subject(words, s_idx):
+                    continue
+            else:
+                if _cold_open_preceded_by_bound_modifier(words, s_idx, language=lang_profile.code):
+                    continue
+                prev_raw = words[s_idx - 1].w if s_idx > 0 else ""
+                prev_tok_clean = prev_raw.strip().strip(_STRIP_PUNCT_FILLER)
+                prev_key = prev_tok_clean.lower() if not lang_profile.is_rtl else prev_tok_clean
+                at_clause_start = (
+                    s_idx == sp.start_word_idx
+                    or s_idx == 0
+                    or (s_idx - 1) in dropped
+                    or prev_key in filler_single_lexicon
+                    or (words[s_idx].start_ms - words[s_idx - 1].end_ms) >= 220
+                    or prev_raw.rstrip("""'"»”’)]""").endswith(tuple(_HOOK_TERMINAL))
+                )
+                if not at_clause_start:
+                    continue
             # Never open a cold-open teaser on an isolated 1-word stub before a >= 420 ms gap.
             if (
                 s_idx + 1 < n_words
@@ -5440,43 +5618,92 @@ def synthesize_cold_open_span(
                 if dur_ms > 3_800:
                     break
                 e_tok = words[e_idx].w.strip().strip(_STRIP_PUNCT_FILLER)
-                if not e_tok or e_tok in _DANGLING_ENDING_TAILS:
+                if not e_tok:
                     continue
-                if _ends_on_unclosed_conditional(words, s_idx, e_idx, dropped=dropped) is not None:
-                    continue
-                if not _closes_cold_open_clause(words, e_idx, s_idx, dropped=dropped):
-                    continue
-                slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
-                if any(bad in slice_toks for bad in ("بەڵێ",)) or any(
-                    _is_laughter_token(t) for t in slice_toks
-                ):
-                    continue
-                if (
-                    any(t in _COLD_OPEN_META_TOKENS for t in slice_toks)
-                    or (
-                        len(slice_toks) >= 2 and slice_toks[0] == "پێش" and slice_toks[1] == "ئەوەی"
+                if is_ckb:
+                    if e_tok in _DANGLING_ENDING_TAILS:
+                        continue
+                    if (
+                        _ends_on_unclosed_conditional(words, s_idx, e_idx, dropped=dropped)
+                        is not None
+                    ):
+                        continue
+                    if not _closes_cold_open_clause(words, e_idx, s_idx, dropped=dropped):
+                        continue
+                    slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
+                    if any(bad in slice_toks for bad in ("بەڵێ",)) or any(
+                        _is_laughter_token(t) for t in slice_toks
+                    ):
+                        continue
+                    if (
+                        any(t in _COLD_OPEN_META_TOKENS for t in slice_toks)
+                        or (
+                            len(slice_toks) >= 2
+                            and slice_toks[0] == "پێش"
+                            and slice_toks[1] == "ئەوەی"
+                        )
+                        or (
+                            len(slice_toks) >= 2
+                            and slice_toks[0] == "من"
+                            and slice_toks[1] == "مەبەستم"
+                        )
+                    ):
+                        continue
+                    closure_ok, subject_bonus = _cold_open_subject_closure_ok(
+                        words,
+                        s_idx,
+                        e_idx,
+                        hook_stems,
+                        body_stems,
+                        dropped=dropped,
+                        beat0_stems=b0_stems,
+                        language="ckb",
                     )
-                    or (
-                        len(slice_toks) >= 2
-                        and slice_toks[0] == "من"
-                        and slice_toks[1] == "مەبەستم"
+                    if not closure_ok:
+                        continue
+                    hit_score = subject_bonus + sum(
+                        2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdecimal()
                     )
-                ):
-                    continue
-                closure_ok, subject_bonus = _cold_open_subject_closure_ok(
-                    words,
-                    s_idx,
-                    e_idx,
-                    hook_stems,
-                    body_stems,
-                    dropped=dropped,
-                    beat0_stems=b0_stems,
-                )
-                if not closure_ok:
-                    continue
-                hit_score = subject_bonus + sum(
-                    2 for t in slice_toks if t in _COLD_OPEN_CLIMAX_MARKERS or t.isdecimal()
-                )
+                else:
+                    if not _is_clean_clause_end(words, e_idx, s_idx, language=lang_profile.code):
+                        continue
+                    closure_ok, subject_bonus = _cold_open_subject_closure_ok(
+                        words,
+                        s_idx,
+                        e_idx,
+                        hook_stems,
+                        body_stems,
+                        dropped=dropped,
+                        language=lang_profile.code,
+                    )
+                    if not closure_ok:
+                        continue
+                    slice_toks = [words[k].w.strip().strip(_STRIP_PUNCT_FILLER) for k in kept_in_co]
+                    slice_keys = {
+                        (t.lower() if not lang_profile.is_rtl else t) for t in slice_toks if t
+                    }
+                    ends_punct = (
+                        words[e_idx].w.rstrip("""'"»”’)]""").endswith(tuple(_HOOK_TERMINAL))
+                    )
+                    ends_pause = (
+                        e_idx == sp.end_word_idx
+                        or (e_idx + 1) in dropped
+                        or (
+                            e_idx + 1 < n_words
+                            and (words[e_idx + 1].start_ms - words[e_idx].end_ms) >= 220
+                        )
+                    )
+                    hook_overlap = len(slice_keys & non_ckb_hook_words)
+                    hit_score = (
+                        subject_bonus
+                        + (4 if ends_punct else (2 if ends_pause else 0))
+                        + min(9, hook_overlap * 3)
+                        + sum(
+                            2
+                            for t in slice_toks
+                            if any(ch.isdecimal() or ch in ("%", "$") for ch in t)
+                        )
+                    )
                 if 2_000 <= dur_ms <= 3_300:
                     hit_score += 1
                 if not dropped_inside:
@@ -6131,6 +6358,23 @@ def _snap_keep_spans_to_clause_bounds(
             if s + 1 <= first.end_word_idx and s + 1 < n_words
             else ""
         )
+        nxt2_tok = (
+            words[s + 2].w.strip().strip(_STRIP_PUNCT_FILLER)
+            if s + 2 <= first.end_word_idx and s + 2 < n_words
+            else ""
+        )
+        intensifier_adjs = frozenset({"زۆر", "کەم", "باش", "خراپ"})
+        fresh_turn_openers = frozenset({"ئێستا", "باشە", "کەواتە", "جا"})
+        copula_probe = nxt2_tok if nxt_tok in intensifier_adjs else nxt_tok
+        starts_bare_intensifier_copula = start_tok in intensifier_adjs and (
+            copula_probe in _COPULA_PREDICATES_CKB
+            or (
+                len(copula_probe) >= 4
+                and copula_probe.endswith("ە")
+                and copula_probe not in _WEAK_OPENING_TAILS
+                and copula_probe not in _AUTO_PRUNE_FILLER_SINGLES
+            )
+        )
         starts_mid_verb = (
             len(start_tok) >= 5
             and start_tok.startswith(("ئە", "دە"))
@@ -6154,6 +6398,8 @@ def _snap_keep_spans_to_clause_bounds(
             s = s - 1
         elif (
             prev_tok in _OPENING_PREPOSITION_CONNECTORS
+            or prev_tok in {"ئەوەیە", "ئەمەیە"}
+            or starts_bare_intensifier_copula
             or starts_mid_verb
             or starts_compound_verb
             or starts_mid_prep
@@ -6162,7 +6408,35 @@ def _snap_keep_spans_to_clause_bounds(
             for back in range(1, min(7, s + 1)):
                 cand = s - back
                 c_tok = words[cand].w.strip().strip(_STRIP_PUNCT_FILLER)
-                if c_tok in _AUTO_PRUNE_FILLER_SINGLES or c_tok in _WEAK_OPENING_TAILS:
+                if c_tok in _AUTO_PRUNE_FILLER_SINGLES:
+                    break
+                if c_tok in fresh_turn_openers:
+                    if c_tok not in _WEAK_OPENING_TAILS:
+                        new_s = cand
+                    break
+                if (
+                    c_tok in intensifier_adjs
+                    and cand > 0
+                    and words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER) == "زۆر"
+                ):
+                    break
+                is_eweya_bridge = c_tok in {"ئەوەیە", "ئەمەیە"} or (
+                    c_tok == "کە"
+                    and cand > 1
+                    and words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER) in {"ئەوەیە", "ئەمەیە"}
+                )
+                if is_eweya_bridge:
+                    if cand == 0 or (words[cand].start_ms - words[cand - 1].end_ms) >= 340:
+                        break
+                    prev_bridge_tok = words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    if (
+                        prev_bridge_tok not in _OPENING_PREPOSITION_CONNECTORS
+                        and prev_bridge_tok not in {"ئەوەیە", "ئەمەیە"}
+                        and _is_kurdish_clause_closer(words[cand - 1].w)
+                    ):
+                        break
+                    continue
+                if c_tok in _WEAK_OPENING_TAILS:
                     break
                 if c_tok in {"حاڵ", "ئەوە", "ئەمە"}:
                     break
@@ -6173,6 +6447,8 @@ def _snap_keep_spans_to_clause_bounds(
                     cand > 0
                     and words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
                     not in _OPENING_PREPOSITION_CONNECTORS
+                    and words[cand - 1].w.strip().strip(_STRIP_PUNCT_FILLER)
+                    not in {"ئەوەیە", "ئەمەیە"}
                     and _is_kurdish_clause_closer(words[cand - 1].w)
                 ):
                     break
@@ -6226,6 +6502,22 @@ def _snap_keep_spans_to_clause_bounds(
                         first = spans[0]
                         s = first.start_word_idx
                         break
+
+    # 1a1. Unconditionally trim a 1-word leftover adjective tail ('کەم'/'زۆر'/'باش'/'خراپ')
+    #      immediately before a fresh turn opener ('ئێستا'/'باشە'/'کەواتە'/'جا') (cures r08).
+    if (
+        (first.end_word_idx - s) >= 6
+        and s + 1 < n_words
+        and words[s].w.strip(_HOOK_EDGE) in {"کەم", "زۆر", "باش", "خراپ"}
+        and words[s + 1].w.strip(_HOOK_EDGE) in {"ئێستا", "باشە", "کەواتە", "جا"}
+    ):
+        spans[0] = WordSpan(
+            start_word_idx=s + 1,
+            end_word_idx=first.end_word_idx,
+            role=first.role,
+        )
+        first = spans[0]
+        s = s + 1
 
     # 1a2. Trim leftover tail of a previous topic when a fresh host Q&A turn opens cleanly inside
     #      the first 1..22 words (e.g. '...غەڵەتیشی زۆر کەم | ئێستا... یەکەم دانە چییە? [pause]').
@@ -6507,11 +6799,15 @@ def _snap_keep_spans_to_clause_bounds(
                     or c_tok in _DOM_META_MARKERS
                     or c_tok in _UNANSWERED_QUESTION_ENDINGS
                     or c_tok == "ئیتر"
+                    or c_tok == "ئەگەر"
                     or c_tok in _TRAILING_CATAPHORIC_VERBS
                     or (gap_prev >= 320 and c_tok in _TRAILING_TURN_OPENERS)
                 ):
                     break
-                if _is_clean_clause_end(words, cand, last.start_word_idx):
+                if (
+                    _is_clean_clause_end(words, cand, last.start_word_idx)
+                    and _ends_on_unclosed_conditional(words, last.start_word_idx, cand) is None
+                ):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )
@@ -6523,7 +6819,10 @@ def _snap_keep_spans_to_clause_bounds(
                 c_tok = words[cand].w.strip(_HOOK_EDGE)
                 if c_tok in _TRAILING_CATAPHORIC_VERBS:
                     continue
-                if _is_clean_clause_end(words, cand, last.start_word_idx):
+                if (
+                    _is_clean_clause_end(words, cand, last.start_word_idx)
+                    and _ends_on_unclosed_conditional(words, last.start_word_idx, cand) is None
+                ):
                     spans[-1] = WordSpan(
                         start_word_idx=last.start_word_idx, end_word_idx=cand, role=last.role
                     )
@@ -7764,30 +8063,95 @@ def compile_story_to_assembly_spans(
 
             out_cursor_ms += sub_dur
 
-    # Never leave a tiny < 900 ms trailing fragment after a jump-cut at the very end of the
-    # reel (prevents jarring trailing cuts in the final 0.80 s) -- unless (D-415) that fragment
-    # carries the closing verb, or popping it would end the reel on a dangling connector or right
-    # before a sliced continuation ('کە', 'چونکە', ...).
-    def _tail_tok(i: int) -> str:
-        return eff_src_words[i].w.strip().strip(_STRIP_PUNCT_FILLER)
-
+    # Never leave a tiny < 900 ms spliced tail fragment after a jump-cut at the end of the reel:
+    # if the tail is clean, not an unclosed conditional, and within <= 900 ms of spans[-2],
+    # coalesce spans[-2] + spans[-1] into one continuous span; otherwise pop spans[-1].
     while len(assembly_spans) >= 2 and assembly_spans[-1].duration_ms < 900:
+        last_span = assembly_spans[-1]
+        prev_span = assembly_spans[-2]
+        if (
+            len(assembly_spans) == 2
+            and prev_span.role == "cold_open"
+            and last_span.role != "cold_open"
+        ):
+            break
         last_src, prev_src = span_src_indices[-1], span_src_indices[-2]
         exposed = prev_src[-1]
         tail_gap_ms = eff_src_words[last_src[0]].start_ms - eff_src_words[exposed].end_ms
-        if 0 <= tail_gap_ms < 1_500 and _is_clean_clause_end(
-            eff_src_words, last_src[-1], min(prev_src[0], last_src[0])
-        ):
-            break
-        if (
-            not _is_clean_clause_end(eff_src_words, exposed, prev_src[0])
-            or _tail_tok(exposed) in _CONTINUATION_AFTER_CLIP
-            or (
-                exposed + 1 < len(eff_src_words)
-                and _tail_tok(exposed + 1) in _CONTINUATION_AFTER_CLIP
+        can_coalesce = (
+            prev_span.role == last_span.role
+            and 0 <= tail_gap_ms <= 900
+            and last_span.source_in_ms >= prev_span.source_in_ms
+            and last_span.source_out_ms > prev_span.source_out_ms
+            and _is_clean_clause_end(
+                eff_src_words,
+                last_src[-1],
+                min(prev_src[0], last_src[0]),
+                language=lang_profile.code,
             )
-        ):
-            break
+            and (
+                not is_ckb
+                or _ends_on_unclosed_conditional(
+                    eff_src_words,
+                    min(prev_src[0], last_src[0]),
+                    last_src[-1],
+                )
+                is None
+            )
+        )
+        if can_coalesce:
+            assembly_spans.pop()
+            assembly_spans.pop()
+            span_src_indices.pop()
+            span_src_indices.pop()
+            prev_out_cursor = out_cursor_ms - last_span.duration_ms - prev_span.duration_ms
+            merged_in = prev_span.source_in_ms
+            merged_out = last_span.source_out_ms
+            merged_dur = merged_out - merged_in
+            mid_indices = [
+                k for k in range(prev_src[-1] + 1, last_src[0]) if 0 <= k < len(eff_src_words)
+            ]
+            if mid_indices:
+                dropped_word_count = max(0, dropped_word_count - len(mid_indices))
+            merged_src_indices = [*prev_src, *mid_indices, *last_src]
+            remapped_words = [w for w in remapped_words if w.end_ms <= prev_out_cursor]
+            semantic_cuts = [
+                sc for sc in semantic_cuts if sc[0] < prev_out_cursor + prev_span.duration_ms
+            ]
+            merged_words_src = tuple(
+                Word(
+                    w=eff_src_words[i].w,
+                    start_ms=max(merged_in, eff_src_words[i].start_ms),
+                    end_ms=min(merged_out, eff_src_words[i].end_ms),
+                    conf=eff_src_words[i].conf,
+                )
+                for i in merged_src_indices
+                if min(merged_out, eff_src_words[i].end_ms)
+                > max(merged_in, eff_src_words[i].start_ms)
+            )
+            assembly_spans.append(
+                AssemblySpan(
+                    span_index=len(assembly_spans),
+                    source_in_ms=merged_in,
+                    source_out_ms=merged_out,
+                    duration_ms=merged_dur,
+                    sentences=(Sentence(words=merged_words_src, complete=True),),
+                    role=prev_span.role,
+                )
+            )
+            span_src_indices.append(merged_src_indices)
+            for src_i in merged_src_indices:
+                w = eff_src_words[src_i]
+                ws = prev_out_cursor + max(0, w.start_ms - merged_in)
+                we = prev_out_cursor + min(merged_dur, w.end_ms - merged_in)
+                if we <= ws:
+                    continue
+                if prev_span.role != "cold_open" or src_i not in orig_to_out_idx:
+                    orig_to_out_idx[src_i] = len(remapped_words)
+                    orig_to_out_ms[src_i] = ws
+                remapped_words.append(Word(w=w.w, start_ms=ws, end_ms=we, conf=w.conf))
+            out_cursor_ms = prev_out_cursor + merged_dur
+            continue
         dropped_tail = assembly_spans.pop()
         span_src_indices.pop()
         out_cursor_ms -= dropped_tail.duration_ms

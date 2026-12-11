@@ -173,6 +173,8 @@ KURDISH_ASR_ORTHOGRAPHY_FIXES: Final[dict[str, str]] = {
     "مادەکان": "ماددەکان",
     "لیمیتیانە": "لیمیتانە",
     "دەرەوەکانە": "دەرەوەکاندا",
+    # P10: Spoken Sorani doubled-morpheme ASR typo (preserves 1:1 Word count & CTC timestamps).
+    "ئیشەکەکەم": "ئیش ئەکەم",
 }
 
 # D-381 / D-418: General Sorani double-yaa rule for nouns ending in consonant + vowel `ی`
@@ -239,6 +241,10 @@ _SORANI_ONE_COLLOCATES: Final[tuple[str, ...]] = (
     "کێشە",
     "ڕێگە",
     "خاڵ",
+    "پەتا",
+    "پەتای",
+    "دەرمان",
+    "دەرمانی",
 )
 _SORANI_TWO_COLLOCATES: Final[tuple[str, ...]] = (
     "سەد",
@@ -278,6 +284,10 @@ _SORANI_TWO_COLLOCATES: Final[tuple[str, ...]] = (
     "کێشە",
     "ڕێگە",
     "خاڵ",
+    "پەتا",
+    "پەتای",
+    "دەرمان",
+    "دەرمانی",
 )
 
 # D-381: Context-aware 2-word phonetic/boundary ASR repairs preserving strict 1-to-1 token
@@ -309,6 +319,8 @@ KURDISH_ASR_BIGRAM_FIXES: Final[dict[tuple[str, str], tuple[str, str]]] = {
     ("ئەتوانی", "بوو"): ("ئەتوانێ", "بۆت"),
     ("بوو", "پێشکەشکا"): ("بۆت", "پێشکەشکا"),
     ("ئەژیری", "دەستکرد"): ("ژیری", "دەستکرد"),
+    ("لەدایکە", "بە"): ("لەدایک", "ئەبێ"),
+    ("لەدایکە", "بێ"): ("لەدایک", "ئەبێ"),
     # D-381 / D-400: Restore spoken Kurdish 'یەک' / 'دوو' before measure/scale/noun collocates.
     **{(d, noun): ("یەک", noun) for d in ("1", "١", "۱") for noun in _SORANI_ONE_COLLOCATES},
     **{(d, noun): ("دوو", noun) for d in ("2", "٢", "۲") for noun in _SORANI_TWO_COLLOCATES},
@@ -755,6 +767,18 @@ def normalize_sorani_digits(sentences: Sequence[Sentence]) -> tuple[Sentence, ..
     return tuple(normalized_sentences)
 
 
+_SORANI_INDEFINITE_ONE_SUFFIXES: Final[tuple[str, ...]] = ("ێک", "ێکم", "ێکی", "ێکت")
+
+
+def _is_sorani_indefinite_one_noun(token: str) -> bool:
+    """True for Sorani nouns carrying indefinite suffix ێک/ێکم/ێکی/ێکت (e.g. 'دەرمانێکم')."""
+    return (
+        len(token) >= 4
+        and token.endswith(_SORANI_INDEFINITE_ONE_SUFFIXES)
+        and any("\u0600" <= ch <= "\u06ff" for ch in token)
+    )
+
+
 def _repair_single_sorani_core(core: str) -> str:
     """Apply unambiguous single-word Sorani ASR spelling and double-yaa orthography fixes."""
     if not core:
@@ -811,6 +835,12 @@ def repair_kurdish_asr_orthography(
             if fixed_pair is not None:
                 parts_list[idx][1] = fixed_pair[0]
                 parts_list[idx + 1][1] = fixed_pair[1]
+            elif (
+                parts_list[idx][1] in ("1", "١", "۱")
+                and not any(ch in "$€£¥+-" for ch in parts_list[idx][0])
+                and _is_sorani_indefinite_one_noun(parts_list[idx + 1][1])
+            ):
+                parts_list[idx][1] = "یەک"
 
         for idx in range(len(parts_list) - 2):
             if any(ch in _TERMINAL_PUNCT for ch in parts_list[idx][2]) or any(
